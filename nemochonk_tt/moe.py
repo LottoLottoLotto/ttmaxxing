@@ -374,6 +374,15 @@ class ShortcutMoETT:
             self._k1_verify[M] = (r, e)
         return self._k1_verify[M]
 
+    def get_grouped_experts(self):
+        if not hasattr(self, "_grouped_experts") or self._grouped_experts is None:
+            from nemochonk_tt.grouped_experts import NemoChonkGroupedExperts
+            self._grouped_experts = NemoChonkGroupedExperts(
+                self.md, self.w1_bank, self.w2_bank,
+                latent=768, intermediate=1024, num_experts=self.num_experts, splits=4,
+            )
+        return self._grouped_experts
+
     def forward_k1_verify_M_inplace(self, ffn_in_bf16, shortcut_in_bf16, M: int, k1_bufs: dict):
         """Fully on-device M-row K1 ShortcutMoE verify (M in {1, 2, 4}; same 1D-mcast configs as M=1)."""
         cfg = self.cfgs["hifi4_fp32"]

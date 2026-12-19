@@ -332,6 +332,7 @@ class NemoChonkBatchedExperts:
         rows: int = 1,
         up_splits: int = 2,
         down_splits: Optional[int] = None,
+        math_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.LoFi,
     ) -> None:
         if rows not in (1, 2, 4, 8, 16):
             raise ValueError(f"rows must be in (1,2,4,8,16), got {rows}")
@@ -343,6 +344,7 @@ class NemoChonkBatchedExperts:
         self.num_experts = num_experts
         self.top_k = top_k
         self.rows = rows
+        self.math_fidelity = math_fidelity
         self.tile_rows = min(rows, 8)
         self.row_groups = rows // self.tile_rows
         self.selected = rows * top_k
@@ -477,7 +479,7 @@ class NemoChonkBatchedExperts:
             brisc_named_compile_time_args=common,
             trisc_named_compile_time_args=common,
             trisc_compute_config=ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.LoFi,
+                math_fidelity=self.math_fidelity,
                 fp32_dest_acc_en=True,
                 math_approx_mode=False,
             ),

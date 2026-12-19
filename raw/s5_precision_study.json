@@ -1,0 +1,52 @@
+{
+  "stage": "S5 Precision Study (K1 LoFi vs HiFi4 vs FP32 norm interfaces)",
+  "k1_lofi_bf16": {
+    "p256_inst": {
+      "rt_all256_pct": 89.501,
+      "rt_last": "261/280",
+      "pcc": 0.983231,
+      "top1_eq": true
+    },
+    "p256": {
+      "rt_all256_pct": 88.334,
+      "rt_last": "174/280",
+      "pcc": 0.748765,
+      "top1_eq": false
+    },
+    "aggregate_rt_pct": 88.917,
+    "k1_experts_us": 54.11,
+    "k1_28L_ms": 1.515
+  },
+  "k1_hifi4_bf16": {
+    "p256_inst": {
+      "rt_all256_pct": 89.501,
+      "rt_last": "261/280",
+      "pcc": 0.983231,
+      "top1_eq": true
+    },
+    "p256": {
+      "rt_all256_pct": 88.334,
+      "rt_last": "174/280",
+      "pcc": 0.748765,
+      "top1_eq": false
+    },
+    "aggregate_rt_pct": 88.917,
+    "k1_experts_us": 54.16,
+    "k1_28L_ms": 1.516
+  },
+  "k1_hifi4_fp32_norms": {
+    "p256_inst": {
+      "rt_all256_pct": 89.904,
+      "rt_last": "267/280",
+      "pcc": 0.982952,
+      "top1_eq": true
+    },
+    "p256": {
+      "rt_all256_pct": 88.922,
+      "rt_last": "237/280",
+      "pcc": 0.971868,
+      "top1_eq": true
+    },
+    "aggregate_rt_pct": 89.413
+  }
+}

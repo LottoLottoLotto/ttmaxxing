@@ -1,0 +1,25 @@
+{
+  "stage": "S3 1-chip pre-flight (GroupedExperts + FlashAttention-2 SDPA)",
+  "tiny_32": {
+    "G": 26,
+    "pcc": 0.999726,
+    "max_abs": 0.0005,
+    "avg_ms": 0.088
+  },
+  "real_512_C512": {
+    "G": 350,
+    "pcc": 0.999738,
+    "max_abs": 0.00212,
+    "avg_ms": 2.196
+  },
+  "sdpa_256x2048_causal": {
+    "pcc": 0.999943,
+    "max_abs": 0.00039,
+    "avg_ms": 0.401
+  },
+  "sdpa_256x8192_sparse": {
+    "pcc": 0.999886,
+    "max_abs": 0.00052,
+    "avg_ms": 1.453
+  }
+}

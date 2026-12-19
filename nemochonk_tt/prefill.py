@@ -241,46 +241,27 @@ def _dsa_chunk_prefill(
             v_all = ttnn.concat(state_tt._v_dev_chunks, dim=2)
             own_kv = True
 
-        # Reshape local 4 Q heads: [1, 1, C, 1024] -> [1, 4, C, 256] FP32
+        # Reshape local 4 Q heads: [1, 1, C, 1024] -> [1, 4, C, 256] BF16 for FlashAttention-2 SDPA
         q_r = ttnn.reshape(q_tt, (1, C, 4, 256))
         q_tt.deallocate(False)
-        q4 = ttnn.permute(q_r, (0, 2, 1, 3))
+        q4_f = ttnn.permute(q_r, (0, 2, 1, 3))
         q_r.deallocate(True)
+        q4 = ttnn.typecast(q4_f, ttnn.bfloat16)
+        q4_f.deallocate(True)
 
         if pos1 <= dsa_layer.topk:
-            kT = ttnn.permute(k_all, (0, 1, 3, 2))
-            scores = ttnn.matmul(q4, kT, dtype=ttnn.float32, compute_kernel_config=cfg)  # [1, 4, C, pos1]
-            q4.deallocate(True); kT.deallocate(True)
-            ttnn.mul_(scores, dsa_layer.scale)
             q_pos = torch.arange(pos0, pos1).unsqueeze(1)
             k_pos = torch.arange(0, pos1).unsqueeze(0)
             mask_h = torch.where(k_pos > q_pos, -1e4, 0.0).to(torch.bfloat16).reshape(1, 1, C, pos1)
-            mask_rm = ttnn.from_torch(mask_h, device=dsa_layer.md, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
-            mask_tt = ttnn.tilize(mask_rm)
-            mask_rm.deallocate(True)
-            scores_m = ttnn.add(scores, mask_tt)
-            scores.deallocate(True); mask_tt.deallocate(True)
-            probs = ttnn.softmax(scores_m, dim=-1, numeric_stable=True, compute_kernel_config=cfg)
-            scores_m.deallocate(True)
-            o4 = ttnn.matmul(probs, v_all, dtype=ttnn.float32, compute_kernel_config=cfg)  # [1, 4, C, 256]
-            probs.deallocate(True)
         else:
-            # On-device indexer QK^T + weighted sum -> [1, 1, C, pos1] FP32
+            # On-device indexer QK^T + weighted sum -> [1, 1, C, pos1] BF16 (4-head loop avoids 4D dim=1 pad-to-32 OOM!)
             qn_tt = ttnn.linear(x_bf16, dsa_layer.idx_w_proj, dtype=ttnn.float32, compute_kernel_config=cfg)
             iw_h = ttnn.to_torch(ttnn.get_device_tensors(qn_tt)[0])[0, 0, :C, :4].float()  # [C, 4]
             qn_tt.deallocate(True)
-            iw4_tt = ttnn.from_torch(
-                iw_h.T.contiguous().reshape(1, 4, C, 1),
-                device=dsa_layer.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep,
-            )
             from nemochonk_tt.ops import exact_layernorm
             q_in_n = exact_layernorm(x_bf16, dsa_layer.idx_q_norm_w, dsa_layer.idx_q_norm_b, dsa_layer.idx_norm_eps, out_dtype=ttnn.bfloat16)
-            iq_tt = ttnn.linear(q_in_n, dsa_layer.idx_wq_b, dtype=ttnn.float32, compute_kernel_config=cfg)
+            iq_tt = ttnn.linear(q_in_n, dsa_layer.idx_wq_b, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
             q_in_n.deallocate(True)
-            iq_r = ttnn.reshape(iq_tt, (1, C, 4, dsa_layer.idx_head_dim))
-            iq_tt.deallocate(False)
-            iq4 = ttnn.permute(iq_r, (0, 2, 1, 3))
-            iq_r.deallocate(True)
 
             if len(state_tt._ik_dev_chunks) == 1:
                 ik_all = state_tt._ik_dev_chunks[0]
@@ -288,17 +269,33 @@ def _dsa_chunk_prefill(
             else:
                 ik_all = ttnn.concat(state_tt._ik_dev_chunks, dim=2)
                 own_ik = True
-            ikT = ttnn.permute(ik_all, (0, 1, 3, 2))
-            isc_raw = ttnn.matmul(iq4, ikT, dtype=ttnn.float32, compute_kernel_config=cfg)  # [1, 4, C, pos1]
-            iq4.deallocate(True); ikT.deallocate(True)
+            ik_bf = ttnn.typecast(ik_all, ttnn.bfloat16)
             if own_ik:
                 ik_all.deallocate(True)
-            isc = ttnn.relu(isc_raw)
-            isc_raw.deallocate(True)
-            w_isc = ttnn.multiply(isc, iw4_tt)
-            isc.deallocate(True); iw4_tt.deallocate(True)
-            tot_sc_tt = ttnn.sum(w_isc, dim=1, keepdim=True)  # [1, 1, C, pos1]
-            w_isc.deallocate(True)
+            ikT = ttnn.permute(ik_bf, (0, 1, 3, 2))
+            ik_bf.deallocate(True)
+
+            hd_idx = dsa_layer.idx_head_dim
+            tot_sc_tt = None
+            for h_i in range(4):
+                iq_h = ttnn.slice(iq_tt, [0, 0, 0, h_i * hd_idx], [1, 1, C, (h_i + 1) * hd_idx])
+                sc_raw = ttnn.matmul(iq_h, ikT, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+                iq_h.deallocate(True)
+                sc_r = ttnn.relu(sc_raw)
+                sc_raw.deallocate(True)
+                iw_h_tt = ttnn.from_torch(
+                    iw_h[:, h_i].contiguous().reshape(1, 1, C, 1),
+                    device=dsa_layer.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep,
+                )
+                sc_w = ttnn.multiply(sc_r, iw_h_tt)
+                sc_r.deallocate(True); iw_h_tt.deallocate(True)
+                if tot_sc_tt is None:
+                    tot_sc_tt = sc_w
+                else:
+                    nxt = ttnn.add(tot_sc_tt, sc_w)
+                    tot_sc_tt.deallocate(True); sc_w.deallocate(True)
+                    tot_sc_tt = nxt
+            iq_tt.deallocate(True); ikT.deallocate(True)
 
             tot_sc = ttnn.to_torch(ttnn.get_device_tensors(tot_sc_tt)[0])[0, 0, :C, :pos1].float()
             tot_sc_tt.deallocate(True)
@@ -313,71 +310,38 @@ def _dsa_chunk_prefill(
             for r_i in le_rows.tolist():
                 mask_h[r_i, : pos0 + r_i + 1] = 0.0
             if gt_rows.numel() > 0:
-                sel = torch.topk(tot_sc[gt_rows], k=dsa_layer.topk, dim=-1).indices
+                sel = torch.topk(tot_sc[gt_rows], k=dsa_layer.topk, dim=-1, sorted=False).indices
                 mask_h[gt_rows] = mask_h[gt_rows].scatter(1, sel, 0.0)
+            mask_h = mask_h.reshape(1, 1, C, pos1)
 
-            # Online tiled FP32 FlashAttention over K blocks of 2048 (constant L1 footprint at 8K/32K/128K!)
-            B_k = 2048
-            m_acc = None
-            l_acc = None
-            o_acc = None
-            for k0 in range(0, pos1, B_k):
-                k1 = min(k0 + B_k, pos1)
-                k_blk = ttnn.slice(k_all, [0, 0, k0, 0], [1, 1, k1, 256])
-                v_blk = ttnn.slice(v_all, [0, 0, k0, 0], [1, 1, k1, 256])
-                kT_b = ttnn.permute(k_blk, (0, 1, 3, 2))
-                k_blk.deallocate(True)
-                s_b = ttnn.matmul(q4, kT_b, dtype=ttnn.float32, compute_kernel_config=cfg)
-                kT_b.deallocate(True)
-                ttnn.mul_(s_b, dsa_layer.scale)
-                m_blk_rm = ttnn.from_torch(
-                    mask_h[:, k0:k1].contiguous().reshape(1, 1, C, k1 - k0),
-                    device=dsa_layer.md, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep,
-                )
-                m_blk_tt = ttnn.tilize(m_blk_rm)
-                m_blk_rm.deallocate(True)
-                s_bm = ttnn.add(s_b, m_blk_tt)
-                s_b.deallocate(True); m_blk_tt.deallocate(True)
-
-                m_b = ttnn.max(s_bm, dim=-1, keepdim=True)
-                s_shift = ttnn.subtract(s_bm, m_b)
-                s_bm.deallocate(True)
-                p_b = ttnn.exp(s_shift)
-                s_shift.deallocate(True)
-                l_b = ttnn.sum(p_b, dim=-1, keepdim=True)
-                o_b = ttnn.matmul(p_b, v_blk, dtype=ttnn.float32, compute_kernel_config=cfg)
-                p_b.deallocate(True); v_blk.deallocate(True)
-
-                if m_acc is None:
-                    m_acc, l_acc, o_acc = m_b, l_b, o_b
-                else:
-                    m_new = ttnn.maximum(m_acc, m_b)
-                    d_old = ttnn.subtract(m_acc, m_new)
-                    d_new = ttnn.subtract(m_b, m_new)
-                    m_acc.deallocate(True); m_b.deallocate(True)
-                    a_old = ttnn.exp(d_old); d_old.deallocate(True)
-                    a_new = ttnn.exp(d_new); d_new.deallocate(True)
-                    l1 = ttnn.multiply(l_acc, a_old); l_acc.deallocate(True)
-                    l2 = ttnn.multiply(l_b, a_new); l_b.deallocate(True)
-                    l_acc = ttnn.add(l1, l2); l1.deallocate(True); l2.deallocate(True)
-                    o1 = ttnn.multiply(o_acc, a_old); o_acc.deallocate(True); a_old.deallocate(True)
-                    o2 = ttnn.multiply(o_b, a_new); o_b.deallocate(True); a_new.deallocate(True)
-                    o_acc = ttnn.add(o1, o2); o1.deallocate(True); o2.deallocate(True)
-                    m_acc = m_new
-            q4.deallocate(True)
-            m_acc.deallocate(True)
-            inv_l = ttnn.reciprocal(l_acc); l_acc.deallocate(True)
-            o4 = ttnn.multiply(o_acc, inv_l); o_acc.deallocate(True); inv_l.deallocate(True)
-
+        # S3: Single fused FlashAttention-2 SDPA kernel (zero [4, C, pos1] DRAM materialization!)
+        mask_rm = ttnn.from_torch(mask_h, device=dsa_layer.md, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
+        mask_tt = ttnn.tilize(mask_rm)
+        mask_rm.deallocate(True)
+        sdpa_cfg = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
+        sdpa_pc = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=dsa_layer.md.compute_with_storage_grid_size(),
+            q_chunk_size=min(256, C),
+            k_chunk_size=128,
+            exp_approx_mode=False,
+        )
+        o4 = ttnn.transformer.scaled_dot_product_attention(
+            q4, k_all, v_all, attn_mask=mask_tt, is_causal=False, scale=dsa_layer.scale,
+            program_config=sdpa_pc, compute_kernel_config=sdpa_cfg,
+        )
+        q4.deallocate(True); mask_tt.deallocate(True)
         if own_kv:
             k_all.deallocate(True); v_all.deallocate(True)
 
         o_p = ttnn.permute(o4, (0, 2, 1, 3))
         o4.deallocate(True)
-        o_flat = ttnn.reshape(o_p, (1, 1, C, 1024))
+        o_tt = ttnn.reshape(o_p, (1, 1, C, 1024))
         o_p.deallocate(False)
-        o_tt = ttnn.typecast(o_flat, ttnn.bfloat16)
-        o_flat.deallocate(True)
     else:
         k_tt.deallocate(True); v_tt.deallocate(True)
         if ik_tt is not None:
@@ -476,6 +440,44 @@ def _moe_chunk_prefill(
     # 2. Batched router + latent down_proj on all C tokens
     rl_tt = ttnn.linear(shortcut_in_bf16, moe_layer.gate_w, dtype=ttnn.float32, compute_kernel_config=cfg)
     z_tt = ttnn.linear(shortcut_in_bf16, moe_layer.down_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+
+    if moe_layer.use_k1 and C >= 64:
+        # S3: Expert-grouped prefill (stream each expert's BFP8 weights ONCE per chunk!)
+        from nemochonk_tt.grouped_experts import (
+            build_group_metadata_cpu,
+            grouped_combine,
+            grouped_pack,
+        )
+        r_logits = ttnn.to_torch(ttnn.get_device_tensors(rl_tt)[0])[0, 0, :C, :].float()
+        rl_tt.deallocate(True)
+        topk_ids, topk_weights = sigmoid_bias_topk(
+            r_logits, moe_layer.router_biases, topk=moe_layer.topk, routed_scale=moe_layer.routed_scale
+        )
+        if routing_log is not None:
+            for r_i in range(C):
+                routing_log.append(topk_ids[r_i].tolist())
+        meta_h, gmap_h, inv_h, G = build_group_metadata_cpu(topk_ids, topk_weights, moe_layer.num_experts)
+        meta_tt = ttnn.from_torch(meta_h, device=moe_layer.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
+        gmap_tt = ttnn.from_torch(gmap_h, device=moe_layer.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
+        inv_tt = ttnn.from_torch(inv_h, device=moe_layer.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
+
+        xp, rp = grouped_pack(z_tt, gmap_tt, meta_tt, G)
+        z_tt.deallocate(True); gmap_tt.deallocate(True)
+        h_buf = ttnn.empty([1, 1, G * 32, 1024], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=moe_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        y_buf = ttnn.empty([1, 1, G * 32, 768], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=moe_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        moe_layer.get_grouped_experts().run(xp, rp, meta_tt, h_buf, y_buf)
+        xp.deallocate(True); rp.deallocate(True); meta_tt.deallocate(True); h_buf.deallocate(True)
+
+        rlat_p = grouped_combine(y_buf, inv_tt, selected=moe_layer.topk)
+        y_buf.deallocate(True); inv_tt.deallocate(True)
+        rlat_tt = all_reduce_tp(rlat_p, num_links=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        rlat_n = exact_rmsnorm(rlat_tt, moe_layer.routed_norm_w, moe_layer.norm_eps, out_dtype=ttnn.bfloat16)
+        rlat_tt.deallocate(True)
+        routed_out = ttnn.linear(rlat_n, moe_layer.up_proj, dtype=ttnn.float32, compute_kernel_config=cfg)
+        rlat_n.deallocate(True)
+        out = ttnn.add(routed_out, shared_out)
+        routed_out.deallocate(True); shared_out.deallocate(True)
+        return out
 
     if moe_layer.use_k1:
         B = 16

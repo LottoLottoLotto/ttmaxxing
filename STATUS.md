@@ -450,3 +450,32 @@
 
 - **Reset budget:** `0 / 3` used. Server stopped cleanly via `SIGTERM`; all 4 `/proc/driver/tenstorrent/{0..3}/pids` empty.
 - **Next (queued per Lotto):** Quantisation work per `QUANT_PLAN.md` (MXFP4 -> BFP4/BFP8 mixed formats + BF16 -> BFP8 dense/GDP weights, which directly halves the `28.7 MB` `wqkvgdb` BF16 read to push plain decode below `20 ms / >= 50 tok/s`) and P150-style `GroupedExperts` prefill.
+
+
+---
+
+## 2026-12-19 22:32Z — S1 Micro-Profile, S5 Precision Study, S3 GroupedExperts + FlashSDPA Prefill Checkpoint
+
+### 1. S1 Launch-by-Launch Micro-Profile & Layout Re-Evaluation (`S1_ANALYSIS.md`, `raw/s1_microprofile.json`)
+- **GDP (`263.42 us` traced, 5 launches/layer):** `wqkvgdb = 89.40 us (321.1 GB/s)`, `d3_conv_l2 = 54.86 us`, `d3_fused_rec = 68.34 us`, `wo = 19.06 us`, `all_reduce_3072_fp32_1link = 56.44 us`.
+- **MoE (`277.93 us` traced, 15 launches/layer):** `sh_w1 = 34.99 us`, `cr2 = 13.86 us`, `sh_w2 = 30.33 us`, `gate_w = 30.32 us`, `sigmoid = 10.89 us`, `add_bias = 10.10 us`, `k1_router = 17.51 us`, `down_proj = 31.78 us`, `k1_experts_10x = 53.41 us (314.1 GB/s)`, `all_reduce_768 = 42.96 us`, `typecast = 7.29 us`, `rnorm = 15.29 us`, `up_proj = 25.69 us`, `add = 10.99 us`, `all_reduce_3072 = 56.44 us`.
+- **Total `all_reduce`:** `5.27 ms` (`24.2%` of `21.77 ms` pure trace).
+- **Layout verdict (release BF16, `10.33 GB`/tok):** `TP=4` (`21.77 ms`) is strictly optimal (`PP=4` loses by `~17–20 ms`, `TP=2×PP=2` loses by `~4.5 ms`, replicating `Dense`/`DSA`/`MoE-shared` loses by `+0.18–0.44 ms` at BF16).
+- **Verify-row scaling (`M=1 -> M=4`, `+11.53 ms`):** **`GDP` is `+7.62 ms` (`66%` of the entire M=4 verify delta!)**, `MoE +3.39 ms`, `D2 wide +1.57 ms`, `DSA +0.98 ms`.
+
+### 2. S5 Precision Study (`run_s5_precision_study.py`, `raw/s5_precision_study.json`)
+- **`k1_lofi_bf16` vs `k1_hifi4_bf16`:** **bit-identical** (`88.917%` agg routing, `PCC 0.748765`, `54.11 us` vs `54.16 us` = `0.00 ms` delta); `LoFi` is exact for `BFP8_B × BF16`.
+- **`k1_hifi4_fp32_norms`:** haystack `PCC 0.7488 -> 0.9719`, `top1_eq: False -> True`, `rt_last: 174 -> 237/280`, agg routing `88.917% -> 89.413%` (`+0.50%`). Remaining `3.8%` gap to `93.2%` upstream BF16 emulation is Blackhole BF16 `SrcB` + BF16 K1 CBs + BFP8 shared-exponent rounding.
+
+### 3. S3 Prefill (`GroupedExperts` + `FlashSDPA` + `K3 GDP`, `raw/s3_preflight.json`, `raw/s3_prefill_bench.json`)
+- **New custom kernels (1-chip pre-flighted, `PCC=0.999738`):** `nemochonk_grouped_{pack,experts_kernel,combine}.cpp`, `grouped_experts.py`; wired into `moe.py` & `prefill.py` with `G_buf` 128-bucketing + runtime `weight_addr` + 4-head DSA indexer loop (fixes `ttnn.sum(..., dim=1)` pad-to-32 OOM at 32K).
+- **Gates (`raw/s3_prefill_bench.log`):** `T=16 vs ref PCC=0.9998324` (`top1=True, top5=True`), `T=256 det repeat_max_abs=0.0`, **`needle_2504 PASS`** (`ORBITAL-VELVET-9412</s>` verbatim, `repeat_max_abs=0.0`).
+- **Warm Prefill Benchmark (`C=512`):** `1K = 461.1 tok/s (2.22s)`, **`8K = 353.1 tok/s (23.20s)`**, **`32K = 304.3 tok/s (107.69s)`**.
+- **True synchronized 8K breakdown (1-layer isolated profile):**
+  - `MoE (GroupedExperts, C=512, G=435)`: **`9.69 ms`/layer-chunk** (`shared=1.06, router+meta=2.11, h2d=0.43, pack=1.20, GE=3.25, combine=0.82, ar+norm+up=0.82`) -> **`4.34 s` (`19%`)** across 28 layers × 16 chunks (`~1,890 tok/s`).
+  - `DSA (8K sparse, C=512)`: **`23.34 ms`/layer-chunk** (`idx_dev=2.02, idx_d2h=3.39, cpu_topk+mask=12.16 -> 4.4 with sorted=False, mask_h2d+tilize=4.16, sdpa=1.62`) -> **`~2.2 s` (`10%`)**; remaining `~3.2 s` is uncached shape overhead across varying `pos1`.
+  - **`K3 GDP (32 layers, sequential for t=0..C-1 on 6 cores)`:** **`~11.8 s` (`51%` of 8K prefill!)** — `~45 us/tok/layer` (`~695 tok/s` ceiling for GDP alone).
+
+### 4. Key Strategic Finding & Next Step
+- **GDP is the single common bottleneck across ALL THREE targets:** `39%` of `M=1` decode, `66%` of `M=4` MTP verify overhead (`+7.62 ms`), and `51%` of `8K` prefill (`11.8 s`).
+- **Next:** (1) Optimize/fuse `d3_conv_l2` + `d3_fused_rec` (remove `4×` redundant `copy_tiles_fp32(cur_S, cb_S_mm)` = 64 FP32 tile copies/step, replace 1024-word `volatile` `fill_fp32_tile` loops, pack 4 tiles/acquire in outer product, fuse conv+L2+rec into 1 kernel) -> cuts both `M=1` (`<= 20 ms / >= 50 tok/s`) and `M=4` (`33.3 -> ~26 ms`); (2) Implement chunked WY parallel GDP prefill to push 8K prefill past `1,000 tok/s`; (3) Re-run live HTTP server benchmark with S2 adaptive `K` + S4 batched `verify_m4` prompt prefill.
