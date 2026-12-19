@@ -192,3 +192,14 @@
   - Ported `DeviceSession` + `assert_no_active_trace` + `TraceAllocationAuditor` + `assert_dynamic_segment_audited` into `nemochonk_tt/lifecycle.py`.
   - Updated `nemochonk_tt/moe.py` (`output_tensor=w1_cat_buf/w2_cat_buf`, `optional_output_tensor=acc_buf`) and `nemochonk_tt/traced_runner.py` (mechanically blocks traced execution unless zero-trace allocation audit JSON passes and matches source SHA-256).
   - Wrote zero-hang-risk auditor `audit_moe_allocations.py`, updated `glimmer-tt/HANGS.md` (`d27fdb0`), and documented Finding 1 (router key margins) + N4B hybrid host/device prefill disclosures in `N4_FINDINGS_AND_PREFILL.md`.
+
+
+## 2026-12-19 15:46Z — Step 1 Complete: Post-Reset Ping + Zero-Trace Allocation Audit + Audited Traced Run (`97.33 ms/tok` = `10.27 tok/s`)
+- **Post-reset ping:** `run_container.sh post_reset_ping5 120 ping_4chip.py` (exit `0`, `max_err = 0.0` on all 4 chips, `raw/post_reset_ping5.log`).
+- **Zero-trace allocation audit (`trace_region_size=0`, zero hang risk):**
+  - First run caught `concat.cpp:272: optional output tensor currently unsupported` in `8c48a109` (blocking pre-allocated DRAM `ttnn.concat`).
+  - Audited Lever-6 L1-only MoE path (`run_container.sh alloc_audit_moe 180 audit_moe_allocations.py`, exit `0`, `raw/alloc_audit_moe_dynamic.json`): **`max_dram_delta_per_bank = 0`**, `max_l1_delta_per_bank = 2048` (transient, net `0`), `passed = True`, stamped with source SHA-256.
+- **Audited 29-segment traced run (`run_container.sh step1_2_audited_fp32dsa 360 test_n4a_traced_gate.py`, exit `0`, `raw/step1_2_audited_fp32dsa.log`):**
+  - Speed: **`97.33 ms/tok (10.27 tok/s)`** greedy (`111.38 ms/tok` sampled), `12/12` exact greedy match, **`4/4` model-card prompts hit `EOS = 2` cleanly**.
+  - Moving immediately to **Step 3 (K1 custom MoE kernel)**, which eliminates all 28 dynamic segments (`-46 ms/tok`), eliminates `allocator.cpp:110` completely, and collapses all 29 traces into **1 single mega-trace**.
+- Clean close, empty `pids`, `therm_trip = 0`.

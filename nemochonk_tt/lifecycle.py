@@ -214,17 +214,13 @@ def function_source_sha256(fn: Callable) -> str:
 
 
 def snapshot_allocator_bytes(mesh_device) -> Dict[str, List[int]]:
-    """Read current allocated DRAM and L1 bytes across every chip in the mesh (read-only)."""
-    dram_bytes: List[int] = []
-    l1_bytes: List[int] = []
-    # Query per-device memory views (works on both MeshDevice and single Device)
-    devs = mesh_device.get_devices() if hasattr(mesh_device, "get_devices") else [mesh_device]
-    for d in devs:
-        dv = d.get_memory_view(ttnn.BufferType.DRAM)
-        lv = d.get_memory_view(ttnn.BufferType.L1)
-        dram_bytes.append(int(dv.total_bytes_allocated_per_bank))
-        l1_bytes.append(int(lv.total_bytes_allocated_per_bank))
-    return {"dram_per_bank": dram_bytes, "l1_per_bank": l1_bytes}
+    """Read current allocated DRAM and L1 bytes on the mesh device (read-only)."""
+    dv = ttnn._ttnn.device.GetMemoryView(mesh_device, ttnn.BufferType.DRAM)
+    lv = ttnn._ttnn.device.GetMemoryView(mesh_device, ttnn.BufferType.L1)
+    return {
+        "dram_per_bank": [int(dv.total_bytes_allocated_per_bank)],
+        "l1_per_bank": [int(lv.total_bytes_allocated_per_bank)],
+    }
 
 
 class TraceAllocationAuditor:

@@ -71,7 +71,7 @@ class NemoChonkTracedRunner:
         self.r_logits_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 512), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.z_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 768), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.acc_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 768), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
-        self.w_moe_buf = ttnn.from_torch(torch.zeros((1, 1, 10, 1), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self.w_moe_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 10), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         # Pre-allocated BFP8_B scratch buffers for zero-allocation Concat-MoE (8.3 MiB each, allocated BEFORE traces!)
         self.w1_cat_buf = ttnn.from_torch(torch.zeros((1, 1, 768, 10240), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.w2_cat_buf = ttnn.from_torch(torch.zeros((1, 1, 10240, 768), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
