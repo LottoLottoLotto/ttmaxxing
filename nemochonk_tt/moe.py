@@ -180,6 +180,76 @@ class ShortcutMoETT:
         shared_out.deallocate(True)
         return (out, dbg) if return_debug else out
 
+    def pre_experts_inplace(self, ffn_in_bf16, shortcut_in_bf16, shared_out_buf, r_logits_buf, z_buf):
+        """Trace-safe Part 1: shared expert + router logits + latent down_proj -> pre-allocated DRAM buffers."""
+        cfg = self.cfgs["hifi4_fp32"]
+        sh_h = ttnn.linear(ffn_in_bf16, self.sh_w1, dtype=ttnn.float32, program_config=self.pc_sh1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        sh_a = clamped_relu2_tt(sh_h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
+        sh_h.deallocate(True)
+        sh_p = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        sh_a.deallocate(True)
+        sh_out = all_reduce_tp(sh_p, memory_config=ttnn.L1_MEMORY_CONFIG)
+        ttnn.copy(sh_out, shared_out_buf)
+        sh_out.deallocate(True)
+
+        rl = ttnn.linear(shortcut_in_bf16, self.gate_w, dtype=ttnn.float32, program_config=self.pc_gate, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        ttnn.copy(rl, r_logits_buf)
+        rl.deallocate(True)
+
+        z = ttnn.linear(shortcut_in_bf16, self.down_proj, dtype=ttnn.bfloat16, program_config=self.pc_down, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        ttnn.copy(z, z_buf)
+        z.deallocate(True)
+
+    def run_dynamic_experts_batched(self, z_buf, r_logits_buf, acc_buf) -> List[int]:
+        """Dynamic 10-of-512 BFP8_B expert step in L1 with batched clamped_relu2 (5 ops instead of 50)."""
+        cfg = self.cfgs["hifi4_fp32"]
+        r_logits = ttnn.to_torch(ttnn.get_device_tensors(r_logits_buf)[0])[0, 0, :1, :].float()
+        topk_ids, topk_weights = sigmoid_bias_topk(r_logits, self.router_biases, topk=self.topk, routed_scale=self.routed_scale)
+        ids_list = topk_ids[0].tolist()
+        w_list = topk_weights[0].tolist()
+
+        # 10 w1 projections in L1 -> concat [1, 1, 10, 1024] -> ONE batched clamped_relu2!
+        eh_list = [
+            ttnn.linear(z_buf, self.exp_w1[e_id], dtype=ttnn.float32, program_config=self.pc_ew1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            for e_id in ids_list
+        ]
+        eh_cat = ttnn.concat(eh_list, dim=2, memory_config=ttnn.L1_MEMORY_CONFIG)
+        for t in eh_list:
+            t.deallocate(True)
+        ea_cat = clamped_relu2_tt(eh_cat, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
+        eh_cat.deallocate(True)
+
+        acc = None
+        for idx_k, (e_id, w_val) in enumerate(zip(ids_list, w_list)):
+            ea_k = ttnn.slice(ea_cat, [0, 0, idx_k, 0], [1, 1, idx_k + 1, 1024], memory_config=ttnn.L1_MEMORY_CONFIG)
+            ey = ttnn.linear(ea_k, self.exp_w2[e_id], dtype=ttnn.float32, program_config=self.pc_ew2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            ea_k.deallocate(True)
+            ey_w = ttnn.mul(ey, w_val, memory_config=ttnn.L1_MEMORY_CONFIG)
+            ey.deallocate(True)
+            if acc is None:
+                acc = ey_w
+            else:
+                nxt = ttnn.add(acc, ey_w, memory_config=ttnn.L1_MEMORY_CONFIG)
+                acc.deallocate(True); ey_w.deallocate(True)
+                acc = nxt
+        ea_cat.deallocate(True)
+        ttnn.copy(acc, acc_buf)
+        acc.deallocate(True)
+        return ids_list
+
+    def post_experts_inplace(self, acc_buf, shared_out_buf):
+        """Trace-safe Part 3: all_reduce(acc_buf) -> routed_expert_norm -> up_proj + shared_out_buf."""
+        cfg = self.cfgs["hifi4_fp32"]
+        acc_c = ttnn.clone(acc_buf, memory_config=ttnn.L1_MEMORY_CONFIG)
+        routed_lat = all_reduce_tp(acc_c, memory_config=ttnn.L1_MEMORY_CONFIG)
+        routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
+        routed_lat.deallocate(True)
+        routed_out = ttnn.linear(routed_lat_n, self.up_proj, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        routed_lat_n.deallocate(True)
+        out = ttnn.add(routed_out, shared_out_buf)
+        routed_out.deallocate(True)
+        return out
+
     def deallocate(self):
         for t in (self.sh_w1, self.sh_w2, self.gate_w, self.down_proj, self.routed_norm_w, self.up_proj):
             t.deallocate(True)

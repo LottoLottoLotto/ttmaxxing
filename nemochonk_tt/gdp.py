@@ -326,6 +326,78 @@ class GDPLayerTT:
         y = all_reduce_tp(y_partial, memory_config=ttnn.L1_MEMORY_CONFIG)
         return (y, dbg) if return_debug else y
 
+    def forward_step_inplace(self, x_bf16, state: GDPStateTT):
+        """Trace-safe single-token GDP forward: updates state.conv_{q,k,v} and state.S in-place via ttnn.copy."""
+        cfg = self.cfgs["hifi4_fp32"]
+        qkvg = ttnn.linear(x_bf16, self.wqkvg, dtype=ttnn.float32, program_config=self.pc_qkvg, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        q_lin = ttnn.slice(qkvg, [0, 0, 0, 0], [1, 1, 1, 768])
+        k_lin = ttnn.slice(qkvg, [0, 0, 0, 768], [1, 1, 1, 3072])
+        v_lin = ttnn.slice(qkvg, [0, 0, 0, 3072], [1, 1, 1, 4224])
+        gate_lin = ttnn.slice(qkvg, [0, 0, 0, 4224], [1, 1, 1, 4608])
+        qkvg.deallocate(True)
+
+        db = ttnn.linear(x_bf16, self.w_db, dtype=ttnn.float32, program_config=self.pc_db, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        decay_6 = ttnn.slice(db, [0, 0, 0, 0], [1, 1, 1, self.H])
+        beta_18 = ttnn.slice(db, [0, 0, 0, 32], [1, 1, 1, 32 + self.H * self.Nh])
+        db.deallocate(True)
+
+        def _conv_ip(x_in, cw, buf):
+            t0 = ttnn.mul(buf[0], cw[0]); t1 = ttnn.mul(buf[1], cw[1])
+            t2 = ttnn.mul(buf[2], cw[2]); t3 = ttnn.mul(x_in, cw[3])
+            s01 = ttnn.add(t0, t1); t0.deallocate(True); t1.deallocate(True)
+            s23 = ttnn.add(t2, t3); t2.deallocate(True); t3.deallocate(True)
+            acc = ttnn.add(s01, s23); s01.deallocate(True); s23.deallocate(True)
+            out = ttnn.silu(acc); acc.deallocate(True)
+            ttnn.copy(buf[1], buf[0])
+            ttnn.copy(buf[2], buf[1])
+            ttnn.copy(x_in, buf[2])
+            x_in.deallocate(True)
+            return out
+
+        q_c = _conv_ip(q_lin, self.q_conv, state.conv_q)
+        k_c = _conv_ip(k_lin, self.k_conv, state.conv_k)
+        v_c = _conv_ip(v_lin, self.v_conv, state.conv_v)
+
+        q_h = ttnn.reshape(q_c, (1, self.H, 1, self.Dk)); q_c.deallocate(True)
+        k_all = ttnn.reshape(k_c, (1, self.H, self.Nh, self.Dk)); k_c.deallocate(True)
+        v_all = ttnn.reshape(v_c, (1, self.H, self.Nh, self.Dv)); v_c.deallocate(True)
+        q_n = _l2_normalize_fp32(q_h, eps=1e-6, scale=self.q_scale); q_h.deallocate(True)
+        k_n = _l2_normalize_fp32(k_all, eps=1e-6, scale=1.0); k_all.deallocate(True)
+
+        d_h = ttnn.reshape(decay_6, (1, self.H, 1, 1)); decay_6.deallocate(True)
+        dpb = ttnn.add(d_h, self.dt_bias); d_h.deallocate(True)
+        sp = ttnn.softplus(dpb); dpb.deallocate(True)
+        g = ttnn.mul(self.neg_exp_A, sp); sp.deallocate(True)
+        exp_g = ttnn.exp(g, fast_and_approximate_mode=False); g.deallocate(True)
+        b_sig = ttnn.sigmoid(beta_18); beta_18.deallocate(True)
+        b_all = ttnn.reshape(b_sig, (1, self.H, self.Nh, 1)); b_sig.deallocate(True)
+
+        S_cur = ttnn.mul(state.S, exp_g); exp_g.deallocate(True)
+        for hh in range(self.Nh):
+            kh = ttnn.slice(k_n, [0, 0, hh, 0], [1, self.H, hh + 1, self.Dk])
+            vh = ttnn.slice(v_all, [0, 0, hh, 0], [1, self.H, hh + 1, self.Dv])
+            bh = ttnn.slice(b_all, [0, 0, hh, 0], [1, self.H, hh + 1, 1])
+            vp = ttnn.matmul(kh, S_cur, dtype=ttnn.float32, compute_kernel_config=cfg)
+            err = ttnn.sub(vh, vp); vh.deallocate(True); vp.deallocate(True)
+            delt = ttnn.mul(err, bh); err.deallocate(True); bh.deallocate(True)
+            kht = ttnn.transpose(kh, -2, -1); kh.deallocate(True)
+            upd = ttnn.matmul(kht, delt, dtype=ttnn.float32, compute_kernel_config=cfg)
+            kht.deallocate(True); delt.deallocate(True)
+            S_nxt = ttnn.add(S_cur, upd); S_cur.deallocate(True); upd.deallocate(True)
+            S_cur = S_nxt
+        k_n.deallocate(True); v_all.deallocate(True); b_all.deallocate(True)
+        ttnn.copy(S_cur, state.S); S_cur.deallocate(True)
+
+        o_h = ttnn.matmul(q_n, state.S, dtype=ttnn.float32, compute_kernel_config=cfg); q_n.deallocate(True)
+        g_h = ttnn.reshape(gate_lin, (1, self.H, 1, self.Dv)); gate_lin.deallocate(True)
+        g_s = ttnn.silu(g_h); g_h.deallocate(True)
+        gated = ttnn.mul(o_h, g_s); o_h.deallocate(True); g_s.deallocate(True)
+        n_h = exact_rmsnorm(gated, self.o_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16); gated.deallocate(True)
+        normed = ttnn.reshape(n_h, (1, 1, 1, self.H * self.Dv)); n_h.deallocate(True)
+        yp = ttnn.linear(normed, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        normed.deallocate(True)
+        return all_reduce_tp(yp, memory_config=ttnn.L1_MEMORY_CONFIG)
+
     def deallocate(self):
         for t in (self.wqkvg, self.w_db, self.wo, self.neg_exp_A, self.dt_bias, self.o_norm_w):
             t.deallocate(True)

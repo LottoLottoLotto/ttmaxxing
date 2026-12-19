@@ -73,8 +73,7 @@ class NemoChonkModelTT:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         self.readout_facs = precompute_read_factors(self.store.get("wide_residual_readout.read_logit"))
-        self.sh_norm_mem, self.sh_norm_cfg = make_sharded_rmsnorm_cfg(hidden_size=3072, gx=6, gy=2)
-        self.final_norm_w = to_sharded_rmsnorm_weight(mesh_device, self.store.get("norm.weight"))
+        self.final_norm_w = to_norm_weight_fp32(mesh_device, self.store.get("norm.weight"))
         self.lm_head_w = to_weight_tile(
             mesh_device,
             None,
@@ -110,7 +109,7 @@ class NemoChonkModelTT:
                 self.store.get(f"layers.{mi}.attention_connection.writer.discount.retention_logit"),
                 max_forget=self.max_forget,
             )
-            self.attn_norm_w[mi] = to_sharded_rmsnorm_weight(mesh_device, self.store.get(f"layers.{mi}.attention_norm.weight"))
+            self.attn_norm_w[mi] = to_norm_weight_fp32(mesh_device, self.store.get(f"layers.{mi}.attention_norm.weight"))
 
             if blk.mixer_type == "M":
                 self.mixers[mi] = GDPLayerTT(mesh_device, self.store, mi, self.params, self.cfgs)
@@ -127,7 +126,7 @@ class NemoChonkModelTT:
                     self.store.get(f"layers.{fi}.ffn_connection.writer.discount.retention_logit"),
                     max_forget=self.max_forget,
                 )
-                self.ffn_norm_w[fi] = to_sharded_rmsnorm_weight(mesh_device, self.store.get(f"layers.{fi}.ffn_norm.weight"))
+                self.ffn_norm_w[fi] = to_norm_weight_fp32(mesh_device, self.store.get(f"layers.{fi}.ffn_norm.weight"))
 
                 if blk.ffn_type == "-":
                     self.ffns[fi] = DenseFFNTT(mesh_device, self.store, fi, self.params, self.cfgs)
@@ -135,7 +134,7 @@ class NemoChonkModelTT:
                     self.sc_read_facs[fi] = precompute_read_factors(
                         self.store.get(f"layers.{fi}.shortcut_moe_reader.read_logit")
                     )
-                    self.sc_norm_w[fi] = to_sharded_rmsnorm_weight(
+                    self.sc_norm_w[fi] = to_norm_weight_fp32(
                         mesh_device, self.store.get(f"layers.{fi}.shortcut_moe_pre_norm.weight")
                     )
                     t_m0 = time.perf_counter()
@@ -199,14 +198,14 @@ class NemoChonkModelTT:
         for blk in self.blocks:
             mi = blk.mixer_idx
             a_read = wide_read_tt(streams, self.attn_read_facs[mi])
-            attn_in = sharded_rmsnorm_decode(a_read, self.attn_norm_w[mi], self.norm_eps, self.sh_norm_mem, self.sh_norm_cfg, norm_cfg)
+            attn_in = exact_rmsnorm(a_read, self.attn_norm_w[mi], self.norm_eps, out_dtype=ttnn.bfloat16)
             a_read.deallocate(True)
 
             shortcut_in = None
             if blk.ffn_type == "E":
                 fi = blk.ffn_idx
                 sc_read = wide_read_tt(streams, self.sc_read_facs[fi])
-                shortcut_in = sharded_rmsnorm_decode(sc_read, self.sc_norm_w[fi], self.norm_eps, self.sh_norm_mem, self.sh_norm_cfg, norm_cfg)
+                shortcut_in = exact_rmsnorm(sc_read, self.sc_norm_w[fi], self.norm_eps, out_dtype=ttnn.bfloat16)
                 sc_read.deallocate(True)
 
             if blk.mixer_type == "M":
@@ -222,7 +221,7 @@ class NemoChonkModelTT:
             if blk.ffn_idx is not None:
                 fi = blk.ffn_idx
                 f_read = wide_read_tt(streams, self.ffn_read_facs[fi])
-                ffn_in = sharded_rmsnorm_decode(f_read, self.ffn_norm_w[fi], self.norm_eps, self.sh_norm_mem, self.sh_norm_cfg, norm_cfg)
+                ffn_in = exact_rmsnorm(f_read, self.ffn_norm_w[fi], self.norm_eps, out_dtype=ttnn.bfloat16)
                 f_read.deallocate(True)
                 if blk.ffn_type == "-":
                     ffn_out = self.ffns[fi].forward(ffn_in)
@@ -244,14 +243,12 @@ class NemoChonkModelTT:
             for s in streams:
                 s.deallocate(True)
             streams = []
-            h_norm = sharded_rmsnorm_decode(h_read, self.final_norm_w, self.norm_eps, self.sh_norm_mem, self.sh_norm_cfg, norm_cfg)
+            h_norm = exact_rmsnorm(h_read, self.final_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
             h_read.deallocate(True)
-            h_norm_d = ttnn.to_memory_config(h_norm, ttnn.DRAM_MEMORY_CONFIG)
-            h_norm.deallocate(True)
             logits_sh = ttnn.linear(
-                h_norm_d, self.lm_head_w, dtype=ttnn.float32, program_config=self.pc_lm_head, compute_kernel_config=norm_cfg
+                h_norm, self.lm_head_w, dtype=ttnn.float32, program_config=self.pc_lm_head, compute_kernel_config=norm_cfg
             )
-            h_norm_d.deallocate(True)
+            h_norm.deallocate(True)
             shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(logits_sh)]
             logits_sh.deallocate(True)
             logits = torch.cat(shards, dim=-1)

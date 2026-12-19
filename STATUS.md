@@ -146,3 +146,18 @@
   2. `wide_norm (70.95) + gdp_32 (101.03) + moe_28 (110.91)` are **100% Python host-dispatch bound** (`~5,500` untraced ops × `~50 µs/op`). Trace capture + 2CQ + batched 10-expert activation/sum is the dominant lever.
   3. Width-sharded `ttnn.rms_norm` (BF16 input cast before norm) lowered prefill `PCC` (`0.99924 → 0.99615`), routing (`279/280 → 274/280`), and greedy match (`12/12 → 6/12`); reverting to `exact_rmsnorm` inside traces restores full `0.99924` / `279/280` / `12/12` accuracy at negligible traced device cost.
 - Clean close, empty `pids`, `therm_trip = 0`.
+
+
+## 2026-12-19 15:08Z — N4A Lever 4+5: 29-Segment Traced Decode + Batched MoE Activation + On-Device Argmax (`9.82 tok/s`, `3.0×` speedup!)
+- **Pre-flights:**
+  - `test_n4a_trace_preflight.py` (`raw/n4a_trace_preflight.json`, exit `0`): traced GDP `711.6 µs/layer` (`22.77 ms` for 32 layers, `4.44×` faster), traced `lm_head + argmax` exact in `5.42 ms`.
+  - `test_n4a_hybrid_trace_preflight.py` (`raw/n4a_hybrid_trace_preflight.log`, exit `0`): 20/20 interleaved `[trace_seg -> L1 expert ops -> trace_seg]` iterations bit-exact (`max_err = 0.0`).
+- **Full 95B Gate & Benchmark (`test_n4a_traced_gate.py`, `raw/n4a_traced_29seg.json`, exit `0`, `warm_load_s = 17.21 s`, `trace_capture_s = 0.79 s`):**
+  - **Decode speed:** **`101.86 – 102.27 ms/tok` (`9.82 tok/s`)** greedy (**`2.92×` faster** than baseline `297.87 ms/tok`!), `115.19 ms/tok` (`8.68 tok/s`) sampled (`card_primes_sampled`).
+  - **Synced breakdown (`113.37 ms`):** `static_traces_29 = 54.67 ms`, `dynamic_moe_28 = 56.30 ms`, `argmax_readback = 2.40 ms`.
+  - **Gates (restored `exact_rmsnorm` inside traces):**
+    - Prefill logits vs `nemochonk_ref.py`: `PCC = 0.9986594`, `KL = 0.0`, **`top1_match = True`**, **`top5_exact_order = True`**.
+    - MoE routing: **`276/280 (98.57%)`**, `24/28` exact-set layers.
+    - Greedy decode: **`12/12` exact match** vs N0 CPU reference.
+    - Model-card prompts: **`4/4` hit `EOS = 2` cleanly** with zero trace recapture between prompts.
+- Clean close, empty `pids`, `therm_trip = 0`.

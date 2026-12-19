@@ -290,6 +290,37 @@ class DSALayerTT:
         y = all_reduce_tp(y_partial)
         return (y, dbg) if return_debug else y
 
+    def forward_decode_inplace(self, x_bf16, state: DSAStateTT, pos_buf):
+        """Trace-safe short-context (cur_len <= 2048) DSA decode using pre-allocated pos_buf + CoreCoord(1,1)."""
+        cfg = self.cfgs["hifi4_fp32"]
+        q_flat = ttnn.linear(x_bf16, self.wq, dtype=ttnn.bfloat16, program_config=self.pc_wq, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=cfg)
+        k_tok = ttnn.linear(x_bf16, self.wk, dtype=ttnn.bfloat16, program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        v_tok = ttnn.linear(x_bf16, self.wv, dtype=ttnn.bfloat16, program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        k_sh = ttnn.to_memory_config(k_tok, self.kv_sh_mem)
+        v_sh = ttnn.to_memory_config(v_tok, self.kv_sh_mem)
+        k_tok.deallocate(True); v_tok.deallocate(True)
+        ttnn.experimental.paged_update_cache(state.k_cache_paged, k_sh, update_idxs_tensor=pos_buf, page_table=state.page_table)
+        ttnn.experimental.paged_update_cache(state.v_cache_paged, v_sh, update_idxs_tensor=pos_buf, page_table=state.page_table)
+        k_sh.deallocate(True); v_sh.deallocate(True)
+        q_4h = ttnn.reshape(q_flat, (1, 1, self.n_heads, self.head_dim))
+        q_flat.deallocate(True)
+        o_4h = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+            q_4h,
+            state.k_cache_paged,
+            state.v_cache_paged,
+            cur_pos_tensor=pos_buf,
+            page_table_tensor=state.page_table,
+            scale=self.scale,
+            program_config=self.sdpa_pc_1x1,
+            compute_kernel_config=cfg,
+        )
+        q_4h.deallocate(True)
+        o_flat = ttnn.reshape(o_4h, (1, 1, 1, self.n_heads * self.head_dim))
+        o_4h.deallocate(True)
+        y_partial = ttnn.linear(o_flat, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        o_flat.deallocate(True)
+        return all_reduce_tp(y_partial, memory_config=ttnn.L1_MEMORY_CONFIG)
+
     def deallocate(self):
         for t in (
             self.wq, self.wk, self.wv, self.wo,
