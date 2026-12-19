@@ -1,0 +1,349 @@
+{
+  "stage": "Step 4.2+4.3",
+  "verify_exactness": {
+    "M2": {
+      "rows": [
+        {
+          "row": 0,
+          "pcc": 1.0,
+          "max_abs": 0.0,
+          "mean_abs": 0.0,
+          "rms_ratio": 1.0,
+          "top1_eq": true
+        },
+        {
+          "row": 1,
+          "pcc": 1.0,
+          "max_abs": 0.0,
+          "mean_abs": 0.0,
+          "rms_ratio": 1.0,
+          "top1_eq": true
+        }
+      ],
+      "all_top1_eq": true,
+      "max_abs_over_rows": 0.0
+    },
+    "M4": {
+      "rows": [
+        {
+          "row": 0,
+          "pcc": 1.0,
+          "max_abs": 0.0,
+          "mean_abs": 0.0,
+          "rms_ratio": 1.0,
+          "top1_eq": true
+        },
+        {
+          "row": 1,
+          "pcc": 1.0,
+          "max_abs": 0.0,
+          "mean_abs": 0.0,
+          "rms_ratio": 1.0,
+          "top1_eq": true
+        },
+        {
+          "row": 2,
+          "pcc": 1.0,
+          "max_abs": 0.0,
+          "mean_abs": 0.0,
+          "rms_ratio": 1.0,
+          "top1_eq": true
+        },
+        {
+          "row": 3,
+          "pcc": 1.0,
+          "max_abs": 0.0,
+          "mean_abs": 0.0,
+          "rms_ratio": 1.0,
+          "top1_eq": true
+        }
+      ],
+      "all_top1_eq": true,
+      "max_abs_over_rows": 0.0
+    }
+  },
+  "rollback_gate": {
+    "pcc": 1.0,
+    "max_abs": 0.0,
+    "mean_abs": 0.0,
+    "rms_ratio": 1.0,
+    "top1_eq": true
+  },
+  "plain_greedy": {
+    "card_primes_greedy": {
+      "gen_len": 206,
+      "hit_eos": true,
+      "decode_s": 11.068,
+      "ms_per_tok": 53.99,
+      "tok_per_s": 18.52
+    },
+    "factual_france_greedy": {
+      "gen_len": 54,
+      "hit_eos": true,
+      "decode_s": 2.861,
+      "ms_per_tok": 53.99,
+      "tok_per_s": 18.52
+    },
+    "code_palindrome_greedy": {
+      "gen_len": 274,
+      "hit_eos": true,
+      "decode_s": 14.747,
+      "ms_per_tok": 54.02,
+      "tok_per_s": 18.51
+    }
+  },
+  "mtp_greedy": {
+    "K1": {
+      "prompts": {
+        "card_primes_greedy": {
+          "K": 1,
+          "M": 2,
+          "gen_len": 206,
+          "hit_eos": true,
+          "cycles": 117,
+          "tok_per_cycle": 1.752,
+          "accepted_hist": {
+            "0": 28,
+            "1": 89
+          },
+          "prefill_s": 1.454,
+          "decode_s": 10.369,
+          "ms_per_cycle": 88.62,
+          "ms_per_tok": 50.58,
+          "tok_per_s": 19.77,
+          "exact_match_plain": true,
+          "first_diff_idx": null
+        },
+        "factual_france_greedy": {
+          "K": 1,
+          "M": 2,
+          "gen_len": 54,
+          "hit_eos": true,
+          "cycles": 30,
+          "tok_per_cycle": 1.767,
+          "accepted_hist": {
+            "0": 7,
+            "1": 23
+          },
+          "prefill_s": 1.698,
+          "decode_s": 2.658,
+          "ms_per_cycle": 88.6,
+          "ms_per_tok": 50.15,
+          "tok_per_s": 19.94,
+          "exact_match_plain": true,
+          "first_diff_idx": null
+        },
+        "code_palindrome_greedy": {
+          "K": 1,
+          "M": 2,
+          "gen_len": 274,
+          "hit_eos": true,
+          "cycles": 153,
+          "tok_per_cycle": 1.784,
+          "accepted_hist": {
+            "0": 32,
+            "1": 121
+          },
+          "prefill_s": 2.306,
+          "decode_s": 13.558,
+          "ms_per_cycle": 88.62,
+          "ms_per_tok": 49.66,
+          "tok_per_s": 20.14,
+          "exact_match_plain": true,
+          "first_diff_idx": null
+        }
+      },
+      "summary": {
+        "all_exact": true,
+        "total_dec_tokens": 531,
+        "total_decode_s": 26.585,
+        "weighted_tok_per_cycle": 1.77,
+        "weighted_tok_per_s": 19.97
+      }
+    },
+    "K2": {
+      "prompts": {
+        "card_primes_greedy": {
+          "K": 2,
+          "M": 4,
+          "gen_len": 206,
+          "hit_eos": true,
+          "cycles": 92,
+          "tok_per_cycle": 2.228,
+          "accepted_hist": {
+            "0": 21,
+            "1": 28,
+            "2": 43
+          },
+          "prefill_s": 1.456,
+          "decode_s": 13.216,
+          "ms_per_cycle": 143.65,
+          "ms_per_tok": 64.47,
+          "tok_per_s": 15.51,
+          "exact_match_plain": true,
+          "first_diff_idx": null
+        },
+        "factual_france_greedy": {
+          "K": 2,
+          "M": 4,
+          "gen_len": 54,
+          "hit_eos": true,
+          "cycles": 23,
+          "tok_per_cycle": 2.304,
+          "accepted_hist": {
+            "0": 5,
+            "1": 5,
+            "2": 13
+          },
+          "prefill_s": 1.699,
+          "decode_s": 3.302,
+          "ms_per_cycle": 143.57,
+          "ms_per_tok": 62.31,
+          "tok_per_s": 16.05,
+          "exact_match_plain": true,
+          "first_diff_idx": null
+        },
+        "code_palindrome_greedy": {
+          "K": 2,
+          "M": 4,
+          "gen_len": 274,
+          "hit_eos": true,
+          "cycles": 118,
+          "tok_per_cycle": 2.314,
+          "accepted_hist": {
+            "0": 27,
+            "1": 27,
+            "2": 64
+          },
+          "prefill_s": 2.304,
+          "decode_s": 16.96,
+          "ms_per_cycle": 143.73,
+          "ms_per_tok": 62.13,
+          "tok_per_s": 16.1,
+          "exact_match_plain": true,
+          "first_diff_idx": null
+        }
+      },
+      "summary": {
+        "all_exact": true,
+        "total_dec_tokens": 531,
+        "total_decode_s": 33.478,
+        "weighted_tok_per_cycle": 2.279,
+        "weighted_tok_per_s": 15.86
+      }
+    },
+    "K3": {
+      "prompts": {
+        "card_primes_greedy": {
+          "K": 3,
+          "M": 4,
+          "gen_len": 206,
+          "hit_eos": true,
+          "cycles": 81,
+          "tok_per_cycle": 2.531,
+          "accepted_hist": {
+            "0": 21,
+            "1": 24,
+            "2": 7,
+            "3": 29
+          },
+          "prefill_s": 1.456,
+          "decode_s": 12.126,
+          "ms_per_cycle": 149.7,
+          "ms_per_tok": 59.15,
+          "tok_per_s": 16.91,
+          "exact_match_plain": true,
+          "first_diff_idx": null
+        },
+        "factual_france_greedy": {
+          "K": 3,
+          "M": 4,
+          "gen_len": 54,
+          "hit_eos": true,
+          "cycles": 19,
+          "tok_per_cycle": 2.789,
+          "accepted_hist": {
+            "0": 4,
+            "1": 4,
+            "2": 2,
+            "3": 9
+          },
+          "prefill_s": 1.696,
+          "decode_s": 2.846,
+          "ms_per_cycle": 149.79,
+          "ms_per_tok": 53.7,
+          "tok_per_s": 18.62,
+          "exact_match_plain": true,
+          "first_diff_idx": null
+        },
+        "code_palindrome_greedy": {
+          "K": 3,
+          "M": 4,
+          "gen_len": 274,
+          "hit_eos": true,
+          "cycles": 102,
+          "tok_per_cycle": 2.676,
+          "accepted_hist": {
+            "0": 27,
+            "1": 21,
+            "2": 11,
+            "3": 43
+          },
+          "prefill_s": 2.312,
+          "decode_s": 15.268,
+          "ms_per_cycle": 149.69,
+          "ms_per_tok": 55.93,
+          "tok_per_s": 17.88,
+          "exact_match_plain": true,
+          "first_diff_idx": null
+        }
+      },
+      "summary": {
+        "all_exact": true,
+        "total_dec_tokens": 531,
+        "total_decode_s": 30.24,
+        "weighted_tok_per_cycle": 2.629,
+        "weighted_tok_per_s": 17.56
+      }
+    }
+  },
+  "mtp_sampled": {
+    "card_primes_sampled_K1": {
+      "K": 1,
+      "M": 2,
+      "gen_len": 267,
+      "hit_eos": true,
+      "cycles": 149,
+      "tok_per_cycle": 1.785,
+      "accepted_hist": {
+        "0": 32,
+        "1": 117
+      },
+      "prefill_s": 1.463,
+      "decode_s": 14.819,
+      "ms_per_cycle": 99.45,
+      "ms_per_tok": 55.71,
+      "tok_per_s": 17.95
+    },
+    "card_primes_sampled_K3": {
+      "K": 3,
+      "M": 4,
+      "gen_len": 163,
+      "hit_eos": true,
+      "cycles": 55,
+      "tok_per_cycle": 2.945,
+      "accepted_hist": {
+        "0": 8,
+        "1": 8,
+        "2": 17,
+        "3": 22
+      },
+      "prefill_s": 1.462,
+      "decode_s": 8.808,
+      "ms_per_cycle": 160.14,
+      "ms_per_tok": 54.37,
+      "tok_per_s": 18.39
+    }
+  },
+  "elapsed_s": 288.44
+}

@@ -1,0 +1,21 @@
+{
+  "segment_name": "spec_verify_m2",
+  "code_hash": "f3bd04ef9d3f4a63f4608fb700eb12d28f7a6294f539de94c873bd2535e33d7d",
+  "allow_l1_scratch": false,
+  "max_dram_delta_per_bank": 0,
+  "max_l1_delta_per_bank": 0,
+  "passed": true,
+  "per_op": [
+    {
+      "op": "verify_m2",
+      "dram_delta_per_bank": [
+        0
+      ],
+      "l1_delta_per_bank": [
+        0
+      ],
+      "max_dram_delta": 0,
+      "max_l1_delta": 0
+    }
+  ]
+}

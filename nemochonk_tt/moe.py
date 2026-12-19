@@ -52,10 +52,10 @@ class DenseFFNTT:
 
     def forward(self, x_bf16):
         cfg = self.cfgs["hifi4_fp32"]
-        is_m1 = x_bf16.shape[2] == 1
-        pc1 = self.pc_w1 if is_m1 else None
-        pc2 = self.pc_w2 if is_m1 else None
-        mem = ttnn.L1_MEMORY_CONFIG if is_m1 else ttnn.DRAM_MEMORY_CONFIG
+        is_small = x_bf16.shape[2] <= 32
+        pc1 = self.pc_w1 if is_small else None
+        pc2 = self.pc_w2 if is_small else None
+        mem = ttnn.L1_MEMORY_CONFIG if is_small else ttnn.DRAM_MEMORY_CONFIG
         h = ttnn.linear(x_bf16, self.w1, dtype=ttnn.float32, program_config=pc1, memory_config=mem, compute_kernel_config=cfg)
         a = clamped_relu2_tt(h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
         h.deallocate(True)
@@ -176,6 +176,9 @@ class ShortcutMoETT:
                 latent=768, intermediate=1024, num_experts=self.num_experts, top_k=self.topk,
                 rows=1, up_splits=2, down_splits=1,
             )
+            self._k1_verify: Dict[int, Tuple[NemoChonkTopKRouting, NemoChonkBatchedExperts]] = {
+                1: (self.k1_router, self.k1_experts)
+            }
         else:
             for e in range(self.num_experts):
                 c1 = f"{cache_dir}/L{layer_idx}/e{e}_w1" if cache_dir else None
@@ -372,6 +375,54 @@ class ShortcutMoETT:
         lat.deallocate(True)
 
         # 3. All-reduce K1 partial -> exact FP32 routed_norm -> up_proj + shared_out
+        routed_lat = ttnn.all_reduce(
+            k1_bufs["out"], cluster_axis=1, num_links=2, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
+        )
+        routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
+        routed_lat.deallocate(True)
+        routed_out = ttnn.linear(routed_lat_n, self.up_proj, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        routed_lat_n.deallocate(True)
+
+        out = ttnn.add(routed_out, sh_out, memory_config=ttnn.L1_MEMORY_CONFIG)
+        routed_out.deallocate(True)
+        sh_out.deallocate(True)
+        return out
+
+    def get_k1_for_rows(self, M: int) -> Tuple[NemoChonkTopKRouting, NemoChonkBatchedExperts]:
+        if M not in self._k1_verify:
+            r = NemoChonkTopKRouting(
+                self.md, num_experts=self.num_experts, top_k=self.topk, rows=M, routed_scale=self.routed_scale
+            )
+            e = NemoChonkBatchedExperts(
+                self.md, self.w1_bank, self.w2_bank,
+                latent=768, intermediate=1024, num_experts=self.num_experts, top_k=self.topk,
+                rows=M, up_splits=3 if M > 1 else 2, down_splits=1,
+            )
+            self._k1_verify[M] = (r, e)
+        return self._k1_verify[M]
+
+    def forward_k1_verify_M_inplace(self, ffn_in_bf16, shortcut_in_bf16, M: int, k1_bufs: dict):
+        """Fully on-device M-row K1 ShortcutMoE verify (M in {1, 2, 4}; same 1D-mcast configs as M=1)."""
+        cfg = self.cfgs["hifi4_fp32"]
+        router_m, experts_m = self.get_k1_for_rows(M)
+
+        sh_h = ttnn.linear(ffn_in_bf16, self.sh_w1, dtype=ttnn.float32, program_config=self.pc_sh1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        sh_a = clamped_relu2_tt(sh_h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
+        sh_h.deallocate(True)
+        sh_p = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        sh_a.deallocate(True)
+        sh_out = all_reduce_tp(sh_p, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+        lg = ttnn.linear(shortcut_in_bf16, self.gate_w, dtype=ttnn.float32, program_config=self.pc_gate, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        ttnn.sigmoid(lg, output_tensor=k1_bufs["scores"])
+        lg.deallocate(True)
+        ttnn.add(k1_bufs["scores"], self.router_biases_tt, output_tensor=k1_bufs["keys"])
+        router_m.run(k1_bufs["keys"], k1_bufs["scores"], k1_bufs["sel"], k1_bufs["rw"])
+
+        lat = ttnn.linear(shortcut_in_bf16, self.down_proj, dtype=ttnn.bfloat16, program_config=self.pc_down, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        experts_m.run(lat, k1_bufs["sel"], k1_bufs["rw"], k1_bufs["h"], k1_bufs["out"])
+        lat.deallocate(True)
+
         routed_lat = ttnn.all_reduce(
             k1_bufs["out"], cluster_axis=1, num_links=2, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
         )

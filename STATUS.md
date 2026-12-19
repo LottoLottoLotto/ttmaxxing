@@ -247,3 +247,28 @@
   - Steady-state 100: greedy `53.89 ms/tok (18.56 tok/s)`, sampled `61.31 ms/tok (16.31 tok/s)`.
 - **Reference label:** `reference: agrees with llama.cpp F32/MXFP4 on blocks 0..3 (N0), MXFP4xQ8_0 activation quant noise from block 4; all_pass=False on fixed thresholds`.
 - **Post-run 4-chip dispatch ping (`raw/k1_4_post_ping.log`):** PASS (`max_err=0.0`).
+
+## 2026-12-19 — Step 4: MTP-3 Speculative Decode (`MTPHeadTT` + Multi-Row Verify `M=2, 4` + Distribution-Exact `min_p` Sampler) PASS (0/3 resets used)
+- **Raw captures:** `raw/step4_1_mtp_head.json`, `raw/alloc_audit_mtp.json`, `raw/step4_2_mtp_full.json`, `raw/alloc_audit_verify_m2.json`, `raw/step4_2_mtp_full_v2.log`.
+- **Files:** `nemochonk_tt/mtp.py` (`MTPHeadRef` + `MTPHeadTT`), `nemochonk_tt/spec_sample.py`, `nemochonk_tt/spec_runner.py`, `run_step4_1_mtp_head.py`, `run_step4_2_mtp_full.py`, plus `forward_verify_M_inplace` in `gdp.py`, `dsa.py`, `moe.py`.
+- **Step 4.1 (MTP-3 Draft Head vs CPU FP32 `MTPHeadRef`):**
+  - 3 chained depths: `depth=1` `lg_PCC=0.9998950` (`top1=True`); `depth=2` `lg_PCC=0.9997809` (`top1=True`); `depth=3` `lg_PCC=0.9997773` (`top1=True`).
+  - Zero-trace allocation audit: `max_dram_delta=0`, `max_l1_delta=0`, `passed=True`.
+  - Traced draft latency: **`5.441 ms / draft step`**.
+- **Step 4.2 (Multi-Row Verify & GDP Rollback Bit-Exactness Gates):**
+  - `verify M=2` vs sequential `M=1` (full-vocab `[2, 262144]`): **`max_abs = 0.000000`**, `row_pccs = [1.0, 1.0]`, `all_top1_eq = True`.
+  - `verify M=4` vs sequential `M=1` (full-vocab `[4, 262144]`): **`max_abs = 0.000000`**, `row_pccs = [1.0, 1.0, 1.0, 1.0]`, `all_top1_eq = True`.
+  - `GDP rollback` (`verify M=4` with wrong drafts -> `rollback_gdp(0)` -> `M=1`): **`max_abs = 0.000000`**, `PCC = 1.0000000`, `top1_eq = True`.
+  - Zero-trace audit (`verify_m2`): `max_dram_delta=0`, `max_l1_delta=0`, `passed=True`; `0` `allocator.cpp:110` warnings.
+- **Step 4.3 (`spec_sample.py` CPU test + End-to-End `K = 1, 2, 3` Greedy & Sampled Benchmark, 3 greedy + 1 sampled model-card prompts to `EOS=2`):**
+  - `spec_sample.py` CPU distribution test (`N=50,000`, `T=1.0, top_p=1.0, min_p=0.005`): `tv_exact = 0.0084` vs `tv_planted_bug = 0.07991` (**PASS**). Sparse `sample_from_probs` cuts CPU `min_p` sampling from `22.5 ms` to `<0.3 ms`.
+  - **Measured Speed & Exactness Table (all greedy runs 100% token-for-token exact == plain `M=1`, `diff=None`):**
+
+| Mode | Verify `M` | `ms/cycle` | `tok/cycle` (weighted) | Greedy `tok/s` | Sampled `tok/s` (`T=1.0, min_p=0.005`) | Exact == Plain |
+|---|---:|---:|---:|---:|---:|---|
+| Plain `M=1` (K1 mega-trace) | 1 | 54.0 | 1.000 | 18.52 | 15.33–16.31 | baseline |
+| **MTP `K=1` (winner greedy)** | **2** | **88.6** | **1.770** | **19.97** (`20.14` code) | **17.95** (`1.78 tok/cyc`) | **3/3 exact** |
+| MTP `K=2` | 4 | 143.7 | 2.279 | 15.86 | — | 3/3 exact |
+| **MTP `K=3` (winner sampled)** | **4** | **149.7** | **2.629** (`2.94–3.27` sampled) | 17.56 | **18.39–18.81** | **3/3 exact** |
+
+- **Limiter identified:** MTP acceptance is strong (`77%` at `K=1`, `2.63–3.27 tok/cyc` at `K=3`) and K1 MoE scales sub-linearly (`1.91 -> 3.21 -> 4.99 ms`), but stock-op sequential GDP recurrence (32 layers) adds `~27 ms/row` to multi-row verify (K3 in `CUSTOM_KERNEL_OPTIONS.md`).

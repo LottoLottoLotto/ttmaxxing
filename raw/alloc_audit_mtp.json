@@ -1,0 +1,21 @@
+{
+  "segment_name": "mtp_step",
+  "code_hash": "fe902c36b070e02ac4e7c093201d0b1eab47068491daf4f4c7649707a2569310",
+  "allow_l1_scratch": false,
+  "max_dram_delta_per_bank": 0,
+  "max_l1_delta_per_bank": 0,
+  "passed": true,
+  "per_op": [
+    {
+      "op": "mtp_step",
+      "dram_delta_per_bank": [
+        0
+      ],
+      "l1_delta_per_bank": [
+        0
+      ],
+      "max_dram_delta": 0,
+      "max_l1_delta": 0
+    }
+  ]
+}

@@ -1,0 +1,573 @@
+"""NemoChonkSpecRunner: Plain M=1 + Multi-Row Verify (M=2, M=4) + MTP-3 Draft Head on 4 Blackhole Chips.
+
+All paths execute inside captured traces with ZERO host round trips per layer and ZERO allocations
+under active traces:
+  - `decode_m1`: 1-token full 72-sublayer K1 mega-trace (also saves post-final_norm h_norm -> h_norm_m1_buf)
+  - `verify_m2`: 2-token full 72-sublayer K1 mega-trace (K=1 spec decode) + GDP snapshot[0]
+  - `verify_m4`: 4-token full 72-sublayer K1 mega-trace (K=2 or K=3 spec decode) + GDP snapshots[0..2]
+  - `mtp_step`:  1-token MTP-3 draft step (`mtp_layers.0` DSA + K1 MoE + shared lm_head)
+  - `rollback_0..2`: traced on-device GDP state restore from snapshot `r` (~0.3 ms)
+"""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import ttnn
+
+from nemochonk_tt.gdp import GDPStateTT
+from nemochonk_tt.lifecycle import TraceAllocationAuditor
+from nemochonk_tt.model import NemoChonkModelTT
+from nemochonk_tt.moe import ShortcutMoETT
+from nemochonk_tt.mtp import MTPHeadTT
+from nemochonk_tt.ops import all_gather_tp, col_mapper, exact_rmsnorm, rep_mapper, wide_read_tt
+from nemochonk_tt.spec_sample import filter_logits_to_probs, sample_from_probs, verify_draft_sampled
+from nemochonk_tt.traced_runner import _wide_write_inplace
+
+
+class NemoChonkSpecRunner:
+    def __init__(
+        self,
+        model: NemoChonkModelTT,
+        mtp: MTPHeadTT,
+        session,
+        verify_widths: Tuple[int, ...] = (2, 4),
+        max_seq_len: int = 2048,
+    ):
+        assert model.use_k1, "NemoChonkSpecRunner requires model loaded with use_k1=True"
+        self.model = model
+        self.mtp = mtp
+        self.sess = session
+        self.md = model.md
+        self.rep = rep_mapper(self.md)
+        self.verify_widths = tuple(verify_widths)
+        self.max_M = max(self.verify_widths) if self.verify_widths else 1
+        self.max_seq_len = max_seq_len
+        session.assert_no_active_trace("NemoChonkSpecRunner.__init__")
+
+        self.states = model.init_states(max_seq_len=max_seq_len)
+        self.gdp_ids = [blk.mixer_idx for blk in model.blocks if blk.mixer_type == "M"]
+        self.dsa_ids = [blk.mixer_idx for blk in model.blocks if blk.mixer_type == "*"]
+
+        # GDP snapshots for rollback (max_M - 1 snapshots: snaps[0 .. max_M - 2])
+        self.gdp_snaps: Dict[int, List[GDPStateTT]] = {}
+        for mi in self.gdp_ids:
+            self.gdp_snaps[mi] = [
+                model.mixers[mi].init_state() for _ in range(max(self.max_M - 1, 1))
+            ]
+
+        # Pre-allocate M=1 buffers
+        self.tok_m1 = ttnn.from_torch(torch.zeros((1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        self.pos_m1 = ttnn.from_torch(torch.zeros((1,), dtype=torch.int32), device=self.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        self.mask_m1 = ttnn.from_torch(torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self._mask_m1_pt = torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32)
+        self.streams_m1 = [
+            ttnn.from_torch(torch.zeros((1, 1, 1, 3072), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+            for _ in range(3)
+        ]
+        self.h_norm_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 3072), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self.logits_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 262144), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_mapper(self.md))
+        self.am_idx_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        self.am_val_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+
+        # Shared K1 L1 buffers per row width (1, 2, 4)
+        first_moe = next(m for m in model.ffns.values() if isinstance(m, ShortcutMoETT))
+        self.k1_bufs: Dict[int, dict] = {}
+        for M in (1, *self.verify_widths):
+            r_m, e_m = first_moe.get_k1_for_rows(M)
+            sel_b, rw_b = r_m.alloc_outputs()
+            h_b, out_b = e_m.alloc_buffers()
+            self.k1_bufs[M] = {
+                "scores": ttnn.empty([1, 1, M, first_moe.num_experts], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "keys": ttnn.empty([1, 1, M, first_moe.num_experts], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "sel": sel_b, "rw": rw_b, "h": h_b, "out": out_b,
+            }
+
+        # Pre-allocate per-width verify buffers
+        self.vbufs: Dict[int, dict] = {}
+        for M in self.verify_widths:
+            self.vbufs[M] = {
+                "toks": ttnn.from_torch(torch.zeros((1, M), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep),
+                "pos_list": [
+                    ttnn.from_torch(torch.zeros((1,), dtype=torch.int32), device=self.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+                    for _ in range(M)
+                ],
+                "mask": ttnn.from_torch(torch.full((1, 1, M * 4, max_seq_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+                "mask_pt": torch.full((1, 1, M * 4, max_seq_len), -1e9, dtype=torch.float32),
+                "streams": [
+                    ttnn.from_torch(torch.zeros((1, 1, M, 3072), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+                    for _ in range(3)
+                ],
+                "h_norm": ttnn.from_torch(torch.zeros((1, 1, M, 3072), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+                "logits": ttnn.from_torch(torch.zeros((1, 1, M, 262144), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_mapper(self.md)),
+                "am_idx": ttnn.from_torch(torch.zeros((1, 1, M, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep),
+                "am_val": ttnn.from_torch(torch.zeros((1, 1, M, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+            }
+
+        # Pre-allocate MTP buffers
+        self.mtp_tok = ttnn.from_torch(torch.zeros((1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        self.mtp_pos = ttnn.from_torch(torch.zeros((1,), dtype=torch.int32), device=self.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        self.mtp_mask = ttnn.from_torch(torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self._mtp_mask_pt = torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32)
+        self.mtp_h_in = ttnn.from_torch(torch.zeros((1, 1, 1, 3072), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self.mtp_h_out = ttnn.from_torch(torch.zeros((1, 1, 1, 3072), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self.mtp_logits = ttnn.from_torch(torch.zeros((1, 1, 1, 262144), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_mapper(self.md))
+        self.mtp_am_idx = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        self.mtp_am_val = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+
+        # Host zero templates
+        self._z0_q = ttnn.from_torch(torch.zeros((1, 1, 1, 768), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self._z0_k = ttnn.from_torch(torch.zeros((1, 1, 1, 2304), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self._z0_v = ttnn.from_torch(torch.zeros((1, 1, 1, 1152), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self._z0_S = ttnn.from_torch(torch.zeros((1, 6, 128, 64), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+
+        self._compile_all_traces()
+
+    def _run_m1_graph(self):
+        m = self.model
+        emb_sh = ttnn.embedding(self.tok_m1, m.emb_w, layout=ttnn.TILE_LAYOUT)
+        emb_4d = ttnn.reshape(emb_sh, (1, 1, 1, 768)); emb_sh.deallocate(True)
+        emb_bf16 = all_gather_tp(emb_4d, dim=3)
+        emb_fp32 = ttnn.typecast(emb_bf16, ttnn.float32); emb_bf16.deallocate(True)
+        for i in range(3):
+            ttnn.copy(emb_fp32, self.streams_m1[i])
+        emb_fp32.deallocate(True)
+
+        for blk in m.blocks:
+            mi = blk.mixer_idx
+            a_read = wide_read_tt(self.streams_m1, m.attn_read_facs[mi])
+            attn_in = exact_rmsnorm(a_read, m.attn_norm_w[mi], m.norm_eps, out_dtype=ttnn.bfloat16)
+            a_read.deallocate(True)
+
+            shortcut_in = None
+            if blk.ffn_type == "E":
+                fi = blk.ffn_idx
+                sc_read = wide_read_tt(self.streams_m1, m.sc_read_facs[fi])
+                shortcut_in = exact_rmsnorm(sc_read, m.sc_norm_w[fi], m.norm_eps, out_dtype=ttnn.bfloat16)
+                sc_read.deallocate(True)
+
+            if blk.mixer_type == "M":
+                mixer_out = m.mixers[mi].forward_step_inplace(attn_in, self.states[mi])
+            else:
+                mixer_out = m.mixers[mi].forward_decode_inplace(attn_in, self.states[mi], self.pos_m1, self.mask_m1)
+            attn_in.deallocate(True)
+
+            ws, rets = m.attn_write_facs[mi]
+            _wide_write_inplace(self.streams_m1, mixer_out, ws, rets)
+            mixer_out.deallocate(True)
+
+            if blk.ffn_idx is not None:
+                fi = blk.ffn_idx
+                f_read = wide_read_tt(self.streams_m1, m.ffn_read_facs[fi])
+                ffn_in = exact_rmsnorm(f_read, m.ffn_norm_w[fi], m.norm_eps, out_dtype=ttnn.bfloat16)
+                f_read.deallocate(True)
+                if blk.ffn_type == "-":
+                    ffn_out = m.ffns[fi].forward(ffn_in)
+                    ffn_in.deallocate(True)
+                else:
+                    ffn_out = m.ffns[fi].forward_k1_inplace(ffn_in, shortcut_in, self.k1_bufs[1])
+                    ffn_in.deallocate(True); shortcut_in.deallocate(True)
+                ws_f, rets_f = m.ffn_write_facs[fi]
+                _wide_write_inplace(self.streams_m1, ffn_out, ws_f, rets_f)
+                ffn_out.deallocate(True)
+
+        h_read = wide_read_tt(self.streams_m1, m.readout_facs)
+        h_norm = exact_rmsnorm(h_read, m.final_norm_w, m.norm_eps, out_dtype=ttnn.bfloat16)
+        h_read.deallocate(True)
+        ttnn.copy(h_norm, self.h_norm_m1)
+        lg_sh = ttnn.linear(
+            h_norm, m.lm_head_w, dtype=ttnn.float32,
+            program_config=m.pc_lm_head, compute_kernel_config=m.cfgs["hifi4_fp32"],
+        )
+        h_norm.deallocate(True)
+        ttnn.copy(lg_sh, self.logits_m1)
+        am = ttnn.argmax(lg_sh, dim=-1, keepdim=True)
+        mv = ttnn.max(lg_sh, dim=-1, keepdim=True)
+        lg_sh.deallocate(True)
+        ttnn.copy(am, self.am_idx_m1); am.deallocate(True)
+        ttnn.copy(mv, self.am_val_m1); mv.deallocate(True)
+
+    def _run_verify_M_graph(self, M: int):
+        m = self.model
+        vb = self.vbufs[M]
+        emb_sh = ttnn.embedding(vb["toks"], m.emb_w, layout=ttnn.TILE_LAYOUT)
+        emb_4d = ttnn.reshape(emb_sh, (1, 1, M, 768)); emb_sh.deallocate(True)
+        emb_bf16 = all_gather_tp(emb_4d, dim=3)
+        emb_fp32 = ttnn.typecast(emb_bf16, ttnn.float32); emb_bf16.deallocate(True)
+        for i in range(3):
+            ttnn.copy(emb_fp32, vb["streams"][i])
+        emb_fp32.deallocate(True)
+
+        for blk in m.blocks:
+            mi = blk.mixer_idx
+            a_read = wide_read_tt(vb["streams"], m.attn_read_facs[mi])
+            attn_in = exact_rmsnorm(a_read, m.attn_norm_w[mi], m.norm_eps, out_dtype=ttnn.bfloat16)
+            a_read.deallocate(True)
+
+            shortcut_in = None
+            if blk.ffn_type == "E":
+                fi = blk.ffn_idx
+                sc_read = wide_read_tt(vb["streams"], m.sc_read_facs[fi])
+                shortcut_in = exact_rmsnorm(sc_read, m.sc_norm_w[fi], m.norm_eps, out_dtype=ttnn.bfloat16)
+                sc_read.deallocate(True)
+
+            if blk.mixer_type == "M":
+                mixer_out = m.mixers[mi].forward_verify_M_inplace(attn_in, self.states[mi], M, self.gdp_snaps[mi])
+            else:
+                mixer_out = m.mixers[mi].forward_verify_M_inplace(attn_in, self.states[mi], M, vb["pos_list"], vb["mask"])
+            attn_in.deallocate(True)
+
+            ws, rets = m.attn_write_facs[mi]
+            _wide_write_inplace(vb["streams"], mixer_out, ws, rets)
+            mixer_out.deallocate(True)
+
+            if blk.ffn_idx is not None:
+                fi = blk.ffn_idx
+                f_read = wide_read_tt(vb["streams"], m.ffn_read_facs[fi])
+                ffn_in = exact_rmsnorm(f_read, m.ffn_norm_w[fi], m.norm_eps, out_dtype=ttnn.bfloat16)
+                f_read.deallocate(True)
+                if blk.ffn_type == "-":
+                    ffn_out = m.ffns[fi].forward(ffn_in)
+                    ffn_in.deallocate(True)
+                else:
+                    ffn_out = m.ffns[fi].forward_k1_verify_M_inplace(ffn_in, shortcut_in, M, self.k1_bufs[M])
+                    ffn_in.deallocate(True); shortcut_in.deallocate(True)
+                ws_f, rets_f = m.ffn_write_facs[fi]
+                _wide_write_inplace(vb["streams"], ffn_out, ws_f, rets_f)
+                ffn_out.deallocate(True)
+
+        h_read = wide_read_tt(vb["streams"], m.readout_facs)
+        h_norm = exact_rmsnorm(h_read, m.final_norm_w, m.norm_eps, out_dtype=ttnn.bfloat16)
+        h_read.deallocate(True)
+        ttnn.copy(h_norm, vb["h_norm"])
+        lg_sh = ttnn.linear(
+            h_norm, m.lm_head_w, dtype=ttnn.float32,
+            program_config=m.pc_lm_head, compute_kernel_config=m.cfgs["hifi4_fp32"],
+        )
+        h_norm.deallocate(True)
+        ttnn.copy(lg_sh, vb["logits"])
+        am = ttnn.argmax(lg_sh, dim=-1, keepdim=True)
+        mv = ttnn.max(lg_sh, dim=-1, keepdim=True)
+        lg_sh.deallocate(True)
+        ttnn.copy(am, vb["am_idx"]); am.deallocate(True)
+        ttnn.copy(mv, vb["am_val"]); mv.deallocate(True)
+
+    def _run_mtp_graph(self):
+        self.mtp.forward_step_inplace(
+            self.mtp_tok, self.mtp_h_in, self.mtp_pos, self.mtp_mask, self.k1_bufs[1],
+            self.mtp_h_out, self.mtp_logits, self.mtp_am_idx, self.mtp_am_val,
+        )
+
+    def _run_rollback_graph(self, r: int):
+        for mi in self.gdp_ids:
+            st = self.states[mi]
+            sn = self.gdp_snaps[mi][r]
+            ttnn.copy(sn.S, st.S)
+            for c_i in range(3):
+                ttnn.copy(sn.conv_q[c_i], st.conv_q[c_i])
+                ttnn.copy(sn.conv_k[c_i], st.conv_k[c_i])
+                ttnn.copy(sn.conv_v[c_i], st.conv_v[c_i])
+
+    def _compile_all_traces(self):
+        t0 = time.perf_counter()
+        # 1. Warmup compile ALL graphs untraced
+        self.sess.check_health("spec_warmup_m1")
+        self._run_m1_graph()
+        for M in self.verify_widths:
+            self.sess.check_health(f"spec_warmup_m{M}")
+            self._run_verify_M_graph(M)
+        self.sess.check_health("spec_warmup_mtp")
+        self._run_mtp_graph()
+        for r in range(max(self.max_M - 1, 1)):
+            self._run_rollback_graph(r)
+        ttnn.synchronize_device(self.md)
+
+        # 2. Zero-trace allocation audit on M=2 verify (or first width)
+        if self.verify_widths:
+            M0 = self.verify_widths[0]
+            aud = TraceAllocationAuditor(self.sess, f"spec_verify_m{M0}", self._run_verify_M_graph)
+            aud.check_op(f"verify_m{M0}", lambda: self._run_verify_M_graph(M0))
+            rep = aud.finalize(Path(f"/home/ttuser/work/nemochonk/raw/alloc_audit_verify_m{M0}.json"))
+            print(f"[SpecRunner audit M={M0}] max_dram_delta={rep['max_dram_delta_per_bank']} "
+                  f"max_l1_delta={rep['max_l1_delta_per_bank']} passed={rep['passed']}", flush=True)
+            if not rep["passed"]:
+                raise RuntimeError(f"Verify M={M0} audit FAILED: {rep}")
+
+        # 3. Reset states, capture all traces cleanly
+        self.reset_states()
+        with self.sess.capture_trace("decode_m1", cq_id=0):
+            self._run_m1_graph()
+        for M in self.verify_widths:
+            self.reset_states()
+            with self.sess.capture_trace(f"verify_m{M}", cq_id=0):
+                self._run_verify_M_graph(M)
+        self.reset_states()
+        with self.sess.capture_trace("mtp_step", cq_id=0):
+            self._run_mtp_graph()
+        for r in range(max(self.max_M - 1, 1)):
+            with self.sess.capture_trace(f"rollback_{r}", cq_id=0):
+                self._run_rollback_graph(r)
+
+        self.reset_states()
+        self.capture_s = round(time.perf_counter() - t0, 2)
+        print(f"NemoChonkSpecRunner: captured M=1, verify={self.verify_widths}, mtp, rollback in {self.capture_s}s.", flush=True)
+
+    def reset_states(self):
+        for mi in self.gdp_ids:
+            st = self.states[mi]
+            for b in st.conv_q:
+                ttnn.copy_host_to_device_tensor(self._z0_q, b)
+            for b in st.conv_k:
+                ttnn.copy_host_to_device_tensor(self._z0_k, b)
+            for b in st.conv_v:
+                ttnn.copy_host_to_device_tensor(self._z0_v, b)
+            ttnn.copy_host_to_device_tensor(self._z0_S, st.S)
+        for mi in self.dsa_ids:
+            self.states[mi].cur_len = 0
+        self._mask_m1_pt.fill_(-1e9)
+        self._mtp_mask_pt.fill_(-1e9)
+        for M in self.verify_widths:
+            self.vbufs[M]["mask_pt"].fill_(-1e9)
+        self.mtp.reset_state()
+        ttnn.synchronize_device(self.md)
+
+    def step_m1(self, token_id: int, pos: int, return_logits: bool = False) -> Tuple[int, Optional[torch.Tensor]]:
+        th = ttnn.from_torch(torch.tensor([[token_id]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        ph = ttnn.from_torch(torch.tensor([pos], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        if pos == 0:
+            self._mask_m1_pt.fill_(-1e9)
+        self._mask_m1_pt[0, 0, 0, : pos + 1] = 0.0
+        mh = ttnn.from_torch(self._mask_m1_pt, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        ttnn.copy_host_to_device_tensor(th, self.tok_m1)
+        ttnn.copy_host_to_device_tensor(ph, self.pos_m1)
+        ttnn.copy_host_to_device_tensor(mh, self.mask_m1)
+
+        ttnn.execute_trace(self.md, self.sess.get_trace_id("decode_m1"), cq_id=0, blocking=False)
+
+        if return_logits:
+            shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(self.logits_m1)]
+            logits = torch.cat(shards, dim=-1)
+            return int(logits.argmax().item()), logits
+
+        idxs = [int(ttnn.to_torch(d).reshape(-1)[0].item()) for d in ttnn.get_device_tensors(self.am_idx_m1)]
+        vals = [float(ttnn.to_torch(d).reshape(-1)[0].item()) for d in ttnn.get_device_tensors(self.am_val_m1)]
+        best_c = max(range(4), key=lambda c: vals[c])
+        return best_c * 65536 + idxs[best_c], None
+
+    def step_verify_M(
+        self,
+        token_ids: List[int],
+        start_pos: int,
+        M: int,
+        return_logits: bool = False,
+    ) -> Tuple[List[int], Optional[torch.Tensor]]:
+        assert len(token_ids) == M and M in self.vbufs
+        vb = self.vbufs[M]
+        th = ttnn.from_torch(torch.tensor([token_ids], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        ttnn.copy_host_to_device_tensor(th, vb["toks"])
+        vb["mask_pt"].fill_(-1e9)
+        for r in range(M):
+            ph = ttnn.from_torch(torch.tensor([start_pos + r], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+            ttnn.copy_host_to_device_tensor(ph, vb["pos_list"][r])
+            vb["mask_pt"][0, 0, r * 4 : (r + 1) * 4, : start_pos + r + 1] = 0.0
+        mh = ttnn.from_torch(vb["mask_pt"], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        ttnn.copy_host_to_device_tensor(mh, vb["mask"])
+
+        ttnn.execute_trace(self.md, self.sess.get_trace_id(f"verify_m{M}"), cq_id=0, blocking=False)
+
+        if return_logits:
+            shards = [ttnn.to_torch(d)[0, 0, :M, :].float() for d in ttnn.get_device_tensors(vb["logits"])]
+            logits = torch.cat(shards, dim=-1)  # [M, 262144]
+            top1s = [int(logits[r].argmax().item()) for r in range(M)]
+            return top1s, logits
+
+        idxs_all = [ttnn.to_torch(d).reshape(-1)[:M].tolist() for d in ttnn.get_device_tensors(vb["am_idx"])]
+        vals_all = [ttnn.to_torch(d).reshape(-1)[:M].tolist() for d in ttnn.get_device_tensors(vb["am_val"])]
+        top1s = []
+        for r in range(M):
+            best_c = max(range(4), key=lambda c: vals_all[c][r])
+            top1s.append(best_c * 65536 + int(idxs_all[best_c][r]))
+        return top1s, None
+
+    def rollback_gdp(self, row_idx: int):
+        ttnn.execute_trace(self.md, self.sess.get_trace_id(f"rollback_{row_idx}"), cq_id=0, blocking=False)
+
+    def _set_mtp_h_from_m1(self):
+        # Host-side tiny 6 KB transfer from h_norm_m1 -> mtp_h_in (zero device allocation!)
+        h_pt = ttnn.to_torch(ttnn.get_device_tensors(self.h_norm_m1)[0])[0, 0, :1, :].to(torch.bfloat16)
+        hh = ttnn.from_torch(h_pt.view(1, 1, 1, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        ttnn.copy_host_to_device_tensor(hh, self.mtp_h_in)
+
+    def _set_mtp_h_from_verify(self, M: int, row_idx: int):
+        h_pt = ttnn.to_torch(ttnn.get_device_tensors(self.vbufs[M]["h_norm"])[0])[0, 0, row_idx : row_idx + 1, :].to(torch.bfloat16)
+        hh = ttnn.from_torch(h_pt.view(1, 1, 1, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        ttnn.copy_host_to_device_tensor(hh, self.mtp_h_in)
+
+    def _chain_mtp_h(self):
+        h_pt = ttnn.to_torch(ttnn.get_device_tensors(self.mtp_h_out)[0])[0, 0, :1, :].to(torch.bfloat16)
+        hh = ttnn.from_torch(h_pt.view(1, 1, 1, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        ttnn.copy_host_to_device_tensor(hh, self.mtp_h_in)
+
+    def step_mtp(self, token_id: int, mtp_pos: int) -> int:
+        th = ttnn.from_torch(torch.tensor([[token_id]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        ph = ttnn.from_torch(torch.tensor([mtp_pos], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        # Hole-free mask (P150 mtp_holes_REPORT.md): only attend to positions actually written
+        # by valid MTP steps <= mtp_pos (never attend to unwritten holes or rejected slots!).
+        self._mtp_mask_pt[0, 0, 0, mtp_pos] = 0.0
+        self._mtp_mask_pt[0, 0, 0, mtp_pos + 1 :] = -1e9
+        mh = ttnn.from_torch(self._mtp_mask_pt, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        ttnn.copy_host_to_device_tensor(th, self.mtp_tok)
+        ttnn.copy_host_to_device_tensor(ph, self.mtp_pos)
+        ttnn.copy_host_to_device_tensor(mh, self.mtp_mask)
+
+        ttnn.execute_trace(self.md, self.sess.get_trace_id("mtp_step"), cq_id=0, blocking=False)
+
+        idxs = [int(ttnn.to_torch(d).reshape(-1)[0].item()) for d in ttnn.get_device_tensors(self.mtp_am_idx)]
+        vals = [float(ttnn.to_torch(d).reshape(-1)[0].item()) for d in ttnn.get_device_tensors(self.mtp_am_val)]
+        best_c = max(range(4), key=lambda c: vals[c])
+        return best_c * 65536 + idxs[best_c]
+
+    def generate_mtp(
+        self,
+        prompt_ids: List[int],
+        *,
+        K: int = 1,
+        max_new_tokens: int = 256,
+        eos_id: int = 2,
+        sampled: bool = False,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        min_p: float = 0.005,
+        seed: int = 42,
+    ) -> dict:
+        """End-to-end MTP speculative generation (greedy or distribution-exact sampled)."""
+        assert K in (1, 2, 3)
+        M = 2 if K == 1 else 4
+        assert M in self.vbufs
+        self.reset_states()
+        gen = torch.Generator().manual_seed(seed)
+
+        # Prefill prompt via M=1, also populating MTP KV cache on positions 0 .. T-2
+        t_pre = time.perf_counter()
+        cur_tok = -1
+        last_lg = None
+        for pos, tid in enumerate(prompt_ids):
+            is_last = (pos == len(prompt_ids) - 1)
+            cur_tok, last_lg = self.step_m1(tid, pos, return_logits=(is_last and sampled))
+            if pos < len(prompt_ids) - 1:
+                self._set_mtp_h_from_m1()
+                self.step_mtp(prompt_ids[pos + 1], pos)
+        pre_s = time.perf_counter() - t_pre
+
+        if sampled:
+            p0 = filter_logits_to_probs(last_lg, temperature=temperature, top_p=top_p, min_p=min_p)
+            cur_tok = sample_from_probs(p0, gen)
+
+        generated = [cur_tok]
+        if cur_tok == eos_id or max_new_tokens <= 1:
+            return {"tokens": generated, "hit_eos": (cur_tok == eos_id), "cycles": 0, "accepted_hist": {}, "tok_per_s": 0.0}
+
+        # Seed MTP h_in with last prompt token's post-final_norm hidden state
+        self._set_mtp_h_from_m1()
+        cur_pos = len(prompt_ids)
+        cycles = 0
+        acc_hist = {i: 0 for i in range(K + 1)}
+
+        t_dec = time.perf_counter()
+        while len(generated) < max_new_tokens and generated[-1] != eos_id:
+            # 1. Draft K tokens sequentially with MTP head
+            drafts: List[int] = []
+            d_in = cur_tok
+            for d_i in range(K):
+                d_tok = self.step_mtp(d_in, cur_pos - 1 + d_i)
+                drafts.append(d_tok)
+                if d_i + 1 < K:
+                    self._chain_mtp_h()
+                    d_in = d_tok
+
+            # 2. Verify M tokens ([cur_tok, d_0, ..., d_{K-1}] + padding if K==2 & M==4)
+            v_in = [cur_tok] + drafts
+            while len(v_in) < M:
+                v_in.append(eos_id)
+            top1s, v_logits = self.step_verify_M(v_in, cur_pos, M, return_logits=sampled)
+
+            # 3. Accept/reject
+            if not sampled:
+                n_acc = 0
+                for d_i in range(K):
+                    if top1s[d_i] == drafts[d_i]:
+                        n_acc += 1
+                    else:
+                        break
+                committed = drafts[:n_acc] + [top1s[n_acc]]
+            else:
+                committed, n_acc = verify_draft_sampled(
+                    drafts, v_logits[: K + 1], gen, temperature=temperature, top_p=top_p, min_p=min_p
+                )
+
+            acc_hist[n_acc] += 1
+            cycles += 1
+
+            # 4. Rollback GDP state to row n_acc if n_acc < M - 1
+            if n_acc < M - 1:
+                self.rollback_gdp(n_acc)
+
+            # 5. Append committed tokens up to EOS / max_new_tokens
+            stop = False
+            for tok in committed:
+                generated.append(tok)
+                if tok == eos_id or len(generated) >= max_new_tokens:
+                    stop = True
+                    break
+            if stop:
+                break
+
+            # 6. Prepare next cycle: seed MTP with row n_acc's target h_norm, advance pos,
+            #    and mask out any rejected MTP KV slots >= cur_pos + n_acc.
+            self._mtp_mask_pt[0, 0, 0, cur_pos + n_acc :] = -1e9
+            self._set_mtp_h_from_verify(M, n_acc)
+            cur_tok = committed[-1]
+            cur_pos += n_acc + 1
+
+        dec_s = time.perf_counter() - t_dec
+        n_dec = max(len(generated) - 1, 1)
+        return {
+            "K": K,
+            "M": M,
+            "tokens": generated,
+            "gen_len": len(generated),
+            "hit_eos": (generated[-1] == eos_id),
+            "cycles": cycles,
+            "tok_per_cycle": round(n_dec / max(cycles, 1), 3),
+            "accepted_hist": acc_hist,
+            "prefill_s": round(pre_s, 3),
+            "decode_s": round(dec_s, 3),
+            "ms_per_cycle": round(dec_s * 1000.0 / max(cycles, 1), 2),
+            "ms_per_tok": round(dec_s * 1000.0 / n_dec, 2),
+            "tok_per_s": round(n_dec / dec_s, 2) if dec_s > 0 else 0.0,
+        }
+
+    def close(self):
+        self.sess.release_all_traces()
+        for t in (self.tok_m1, self.pos_m1, self.mask_m1, self.h_norm_m1, self.logits_m1, self.am_idx_m1, self.am_val_m1):
+            t.deallocate(True)
+        for s in self.streams_m1:
+            s.deallocate(True)
+        for kb in self.k1_bufs.values():
+            for t in kb.values():
+                t.deallocate(True)
+        for vb in self.vbufs.values():
+            for k in ("toks", "mask", "h_norm", "logits", "am_idx", "am_val"):
+                vb[k].deallocate(True)
+            for p in vb["pos_list"]:
+                p.deallocate(True)
+            for s in vb["streams"]:
+                s.deallocate(True)
+        for t in (self.mtp_tok, self.mtp_pos, self.mtp_mask, self.mtp_h_in, self.mtp_h_out, self.mtp_logits, self.mtp_am_idx, self.mtp_am_val):
+            t.deallocate(True)
+        for mi in self.gdp_ids:
+            for sn in self.gdp_snaps[mi]:
+                sn.deallocate()
+        self.model.free_states(self.states)

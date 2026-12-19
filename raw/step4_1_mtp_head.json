@@ -1,0 +1,122 @@
+{
+  "stage": "Step 4.1",
+  "depths": {
+    "depth_1": {
+      "h_metrics": {
+        "pcc": 0.9998806,
+        "max_abs": 0.383986,
+        "mean_abs": 0.028335,
+        "rms_ratio": 1.001744
+      },
+      "logits_metrics": {
+        "pcc": 0.999895,
+        "max_abs": 0.211128,
+        "mean_abs": 0.023452,
+        "rms_ratio": 1.000944
+      },
+      "top1_match": true,
+      "top5_exact": false,
+      "ref_top5": [
+        1080,
+        1039,
+        2004,
+        1041,
+        1320
+      ],
+      "tt_top5": [
+        1080,
+        2004,
+        1039,
+        1041,
+        1320
+      ],
+      "pass": true
+    },
+    "depth_2": {
+      "h_metrics": {
+        "pcc": 0.9997788,
+        "max_abs": 0.628502,
+        "mean_abs": 0.04039,
+        "rms_ratio": 1.002408
+      },
+      "logits_metrics": {
+        "pcc": 0.9997809,
+        "max_abs": 0.257451,
+        "mean_abs": 0.035444,
+        "rms_ratio": 0.998659
+      },
+      "top1_match": true,
+      "top5_exact": false,
+      "ref_top5": [
+        21945,
+        4994,
+        99776,
+        1661,
+        6671
+      ],
+      "tt_top5": [
+        21945,
+        4994,
+        99776,
+        1661,
+        1320
+      ],
+      "pass": true
+    },
+    "depth_3": {
+      "h_metrics": {
+        "pcc": 0.9998013,
+        "max_abs": 0.660625,
+        "mean_abs": 0.040034,
+        "rms_ratio": 1.001142
+      },
+      "logits_metrics": {
+        "pcc": 0.9997773,
+        "max_abs": 0.269645,
+        "mean_abs": 0.034773,
+        "rms_ratio": 0.999347
+      },
+      "top1_match": true,
+      "top5_exact": false,
+      "ref_top5": [
+        1320,
+        42534,
+        6094,
+        2104,
+        1722
+      ],
+      "tt_top5": [
+        1320,
+        42534,
+        6094,
+        2104,
+        2920
+      ],
+      "pass": true
+    }
+  },
+  "alloc_audit": {
+    "segment_name": "mtp_step",
+    "code_hash": "fe902c36b070e02ac4e7c093201d0b1eab47068491daf4f4c7649707a2569310",
+    "allow_l1_scratch": false,
+    "max_dram_delta_per_bank": 0,
+    "max_l1_delta_per_bank": 0,
+    "passed": true,
+    "per_op": [
+      {
+        "op": "mtp_step",
+        "dram_delta_per_bank": [
+          0
+        ],
+        "l1_delta_per_bank": [
+          0
+        ],
+        "max_dram_delta": 0,
+        "max_l1_delta": 0
+      }
+    ]
+  },
+  "traced_ms_per_draft": 5.441,
+  "all_pass": true,
+  "elapsed_s": 78.76
+}

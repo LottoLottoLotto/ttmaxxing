@@ -1,0 +1,15 @@
+{
+  "threads": 16,
+  "host_mem_copy": {
+    "1GiB_copy_ms": 88.28,
+    "1GiB_effective_GB_s_rw": 24.33,
+    "1GiB_payload_GB_s": 12.16
+  },
+  "ops_ms": {
+    "expert_768x4096x768_fp32_1tok": 5.113,
+    "expert_768x4096x768_bf16_1tok": 5.05,
+    "gdp_recurrence_1tok_1layer_fp32": 0.125,
+    "router_top10_512_fp32": 0.0076,
+    "sample_min_p_262k_fp32": 22.531
+  }
+}

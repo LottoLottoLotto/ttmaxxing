@@ -315,6 +315,44 @@ class DSALayerTT:
         o_flat.deallocate(True)
         return all_reduce_tp(y_partial, memory_config=ttnn.L1_MEMORY_CONFIG)
 
+    def forward_verify_M_inplace(self, x_bf16, state: DSAStateTT, M: int, pos_bufs: list, mask_M_buf):
+        """Trace-safe M-row exact FP32 MQA verify (M in {2, 4}, cur_len <= 2048): bit-consistent with M=1."""
+        cfg = self.cfgs["hifi4_fp32"]
+        q_flat = ttnn.linear(x_bf16, self.wq, dtype=ttnn.float32, program_config=self.pc_wq, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=cfg)
+        k_tok = ttnn.linear(x_bf16, self.wk, dtype=ttnn.bfloat16, program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        v_tok = ttnn.linear(x_bf16, self.wv, dtype=ttnn.bfloat16, program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+
+        for r in range(M):
+            kr = ttnn.slice(k_tok, [0, 0, r, 0], [1, 1, r + 1, self.head_dim], memory_config=ttnn.L1_MEMORY_CONFIG)
+            vr = ttnn.slice(v_tok, [0, 0, r, 0], [1, 1, r + 1, self.head_dim], memory_config=ttnn.L1_MEMORY_CONFIG)
+            k_sh = ttnn.to_memory_config(kr, self.kv_sh_mem)
+            v_sh = ttnn.to_memory_config(vr, self.kv_sh_mem)
+            kr.deallocate(True); vr.deallocate(True)
+            ttnn.experimental.paged_update_cache(state.k_cache_paged, k_sh, update_idxs_tensor=pos_bufs[r], page_table=state.page_table)
+            ttnn.experimental.paged_update_cache(state.v_cache_paged, v_sh, update_idxs_tensor=pos_bufs[r], page_table=state.page_table)
+            k_sh.deallocate(True); v_sh.deallocate(True)
+        k_tok.deallocate(True); v_tok.deallocate(True)
+
+        q_4h = ttnn.reshape(q_flat, (1, 1, M * self.n_heads, self.head_dim))
+        q_flat.deallocate(True)
+        max_len = state.k_cache_paged.shape[0] * state.block_size
+        k2 = ttnn.reshape(state.k_cache_paged, (1, 1, max_len, self.head_dim))
+        v2 = ttnn.reshape(state.v_cache_paged, (1, 1, max_len, self.head_dim))
+        kt = ttnn.transpose(k2, -2, -1)
+        sc = ttnn.matmul(q_4h, kt, dtype=ttnn.float32, compute_kernel_config=cfg)
+        q_4h.deallocate(True); kt.deallocate(True)
+        scs = ttnn.mul(sc, self.scale); sc.deallocate(True)
+        scm = ttnn.add(scs, mask_M_buf); scs.deallocate(True)
+        pr = ttnn.softmax(scm, dim=-1); scm.deallocate(True)
+        o_4h_f = ttnn.matmul(pr, v2, dtype=ttnn.float32, compute_kernel_config=cfg)
+        pr.deallocate(True)
+        o_4h = ttnn.typecast(o_4h_f, ttnn.bfloat16); o_4h_f.deallocate(True)
+        o_flat = ttnn.reshape(o_4h, (1, 1, M, self.n_heads * self.head_dim))
+        o_4h.deallocate(True)
+        y_partial = ttnn.linear(o_flat, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        o_flat.deallocate(True)
+        return all_reduce_tp(y_partial, memory_config=ttnn.L1_MEMORY_CONFIG)
+
     def deallocate(self):
         for t in (
             self.wq, self.wk, self.wv, self.wo,

@@ -1,0 +1,162 @@
+"""Distribution-exact speculative sampling for NemoChonk-Nano-95B (temperature, top_p, min_p).
+
+Model-card defaults: temperature=1.0, top_p=1.0, min_p=0.005.
+Deterministic drafter (MTP-3 greedy draft tokens d_0..d_{K-1}):
+  At position i = 0..K-1, target distribution is p_i = filter(logits_i, T, top_p, min_p).
+  Since the drafter proposes d_i with probability q(d_i) = 1:
+    - Accept d_i with probability p_i(d_i) (draw u ~ U[0, 1); accept if u < p_i(d_i)).
+    - On FIRST rejection at i: sample replacement token from residual distribution
+        r_i(x) = p_i(x) / (1 - p_i(d_i)) for x != d_i, and r_i(d_i) = 0.
+      (Proof of exactness: P(out = d_i) = p_i(d_i); for x != d_i,
+       P(out = x) = (1 - p_i(d_i)) * p_i(x) / (1 - p_i(d_i)) = p_i(x). Exact!)
+    - If ALL K drafts accepted: sample bonus token from p_K = filter(logits_K).
+"""
+from __future__ import annotations
+
+from typing import List, Tuple
+
+import torch
+import torch.nn.functional as F
+
+
+def filter_logits_to_probs(
+    logits: torch.Tensor,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    min_p: float = 0.005,
+) -> torch.Tensor:
+    """Convert 1D logits [V] -> exact filtered probability distribution [V] in FP64/FP32."""
+    if temperature <= 0.0:
+        out = torch.zeros_like(logits, dtype=torch.float32)
+        out[int(logits.argmax().item())] = 1.0
+        return out
+
+    scaled = logits.float() / float(temperature)
+    probs = F.softmax(scaled, dim=-1)
+
+    if min_p > 0.0:
+        thresh = probs.max() * float(min_p)
+        probs = torch.where(probs >= thresh, probs, torch.zeros_like(probs))
+
+    if 0.0 < top_p < 1.0:
+        sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+        cum = torch.cumsum(sorted_probs, dim=-1)
+        remove = (cum - sorted_probs) > float(top_p)
+        remove[0] = False
+        sorted_probs = torch.where(remove, torch.zeros_like(sorted_probs), sorted_probs)
+        probs = torch.zeros_like(probs)
+        probs.scatter_(-1, sorted_idx, sorted_probs)
+
+    total = probs.sum()
+    if total.item() <= 0.0:
+        out = torch.zeros_like(probs)
+        out[int(logits.argmax().item())] = 1.0
+        return out
+    return probs / total
+
+
+def sample_from_probs(probs: torch.Tensor, gen: torch.Generator) -> int:
+    # Fast sparse sampling: min_p=0.005 leaves ~1..50 non-zero tokens out of 262,144!
+    # Avoids 22.5 ms dense torch.multinomial over 262K zeros (<0.3 ms instead!).
+    nz = torch.nonzero(probs > 0.0, as_tuple=False).squeeze(-1)
+    if nz.numel() == 0:
+        return int(probs.argmax().item())
+    if nz.numel() == 1:
+        return int(nz[0].item())
+    sub_p = probs[nz]
+    idx = int(torch.multinomial(sub_p, num_samples=1, generator=gen).item())
+    return int(nz[idx].item())
+
+
+def verify_draft_sampled(
+    draft_tokens: List[int],
+    target_logits: torch.Tensor,  # [K + 1, V]
+    gen: torch.Generator,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    min_p: float = 0.005,
+    *,
+    _bug_skip_residual_zero: bool = False,
+) -> Tuple[List[int], int]:
+    """Distribution-exact speculative verification for K deterministic drafts.
+
+    Returns (committed_tokens, n_accepted) where len(committed_tokens) == n_accepted + 1.
+    """
+    K = len(draft_tokens)
+    assert target_logits.shape[0] >= K + 1
+    committed: List[int] = []
+    for i in range(K):
+        p_i = filter_logits_to_probs(target_logits[i], temperature=temperature, top_p=top_p, min_p=min_p)
+        d_i = int(draft_tokens[i])
+        p_d = float(p_i[d_i].item())
+        u = float(torch.rand((), generator=gen).item())
+        if u < p_d:
+            committed.append(d_i)
+        else:
+            # Residual distribution: zero out d_i and renormalize
+            if p_d >= 1.0 - 1e-12:
+                committed.append(d_i)
+                return committed, i + 1
+            res = p_i.clone()
+            if not _bug_skip_residual_zero:
+                res[d_i] = 0.0
+            res_sum = res.sum()
+            if res_sum.item() <= 0.0:
+                committed.append(int(target_logits[i].argmax().item()))
+            else:
+                res = res / res_sum
+                committed.append(sample_from_probs(res, gen))
+            return committed, i
+
+    # All K accepted -> sample bonus token from target_logits[K]
+    p_bonus = filter_logits_to_probs(target_logits[K], temperature=temperature, top_p=top_p, min_p=min_p)
+    committed.append(sample_from_probs(p_bonus, gen))
+    return committed, K
+
+
+def run_cpu_self_test() -> dict:
+    """Verify exactness on 50,000 draws (chi-square + TV) AND verify planted-bug detection."""
+    import math
+
+    V = 32
+    torch.manual_seed(1234)
+    logits = torch.randn(2, V) * 1.4
+    p0 = filter_logits_to_probs(logits[0], temperature=1.0, top_p=1.0, min_p=0.005)
+    draft_tok = int(p0.topk(2).indices[1].item())  # 2nd most likely (~15-25% prob -> exercises rejection heavily!)
+
+    N = 50000
+    g_ok = torch.Generator().manual_seed(99)
+    counts_ok = torch.zeros(V, dtype=torch.int64)
+    for _ in range(N):
+        toks, _ = verify_draft_sampled([draft_tok], logits, g_ok, temperature=1.0, top_p=1.0, min_p=0.005)
+        counts_ok[toks[0]] += 1
+    emp_ok = counts_ok.float() / N
+    tv_ok = 0.5 * float((emp_ok - p0).abs().sum().item())
+
+    # Planted bug: skip zeroing d_i in residual -> over-samples d_i by p_d*(1-p_d)!
+    g_bug = torch.Generator().manual_seed(99)
+    counts_bug = torch.zeros(V, dtype=torch.int64)
+    for _ in range(N):
+        toks, _ = verify_draft_sampled(
+            [draft_tok], logits, g_bug, temperature=1.0, top_p=1.0, min_p=0.005, _bug_skip_residual_zero=True
+        )
+        counts_bug[toks[0]] += 1
+    emp_bug = counts_bug.float() / N
+    tv_bug = 0.5 * float((emp_bug - p0).abs().sum().item())
+
+    # Bound for N=50000, support <= 32: ~0.015
+    passed = (tv_ok < 0.015) and (tv_bug > 0.05)
+    return {
+        "N": N,
+        "draft_prob": round(float(p0[draft_tok].item()), 4),
+        "tv_exact": round(tv_ok, 5),
+        "tv_planted_bug": round(tv_bug, 5),
+        "passed": passed,
+    }
+
+
+if __name__ == "__main__":
+    import json
+    res = run_cpu_self_test()
+    print(json.dumps(res, indent=2))
+    assert res["passed"], f"spec_sample self-test FAILED: {res}"
