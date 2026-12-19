@@ -13,3 +13,18 @@
 - **Part 2e (COMPLETE):** [ARCHITECTURE.md](file:///home/ttuser/work/nemochonk/ARCHITECTURE.md) with `file:line` citations and P150 Qwen4 equivalence mapping for `gdp`, `dsa`, `shortcut_moe`, `wide_residual`, and `mtp`.
 - **N0 Reference Status:** Mistral's vLLM fork (`vllm/models/mistral/mistral_large5/nvidia/`) requires CUDA/Triton (`triton` kernels in `mlp.py`, `moe.py`, `wide_residual.py`, `sparse_mqa.py`) and cannot run on CPU. Next step (CPU-only, no card access needed): write the standalone pure-PyTorch CPU reference (`nemochonk_ref.py`) directly from `mistral-nemochonk-vllm` with `file:line` citations, plus Tekken v15 tokenizer (`tekken.json`), and validate coherence on the model card's example prompts.
 - **Card Block for N2:** Before any NemoChonk card work (`N2`) can begin, hung Glimmer microbenchmark container `088411afd0f4` (`glimmer_bench_packed_mm_544681`, `glimmer-tt/raw/packed_mm_hang_state.txt`, `therm_trip = 0`, all 4 heartbeats alive) must be recovered by the reviewer (resets used: `3 / 5`; per card rules, a 4th reset stops card work and is left to the reviewer).
+- **Recovery #4 (`13:22Z`, `/home/ttuser/work/glimmer-tt/raw/reviewer_recovery_1322.txt`):** Reviewer recovered `088411afd0f4` (`tt-smi -r all` exit 0, 4 chips back, `therm_trip = 0`). **Resets used: `4 / 5`. ALL card work paused until Lotto's decision; continuing CPU-only work (N0 reference, validation options, stock-ops-only design).**
+
+## 2026-12-19 — N0 Standalone CPU Reference, Post-Reset Ping & N2 Pre-Flight
+- **Post-reset 4-chip dispatch ping (`ping_4chip.py`, `raw/post_reset_ping4.log`):** **`PASS`** (`max_err = 0.0` on all 4 chips, clean close, empty `pids`, `therm_trip = 0`).
+- **N0 Standalone CPU Reference (`nemochonk_ref.py`, `test_n0_ref.py`, `N0_VALIDATION.md`, `STOCK_OPS_DESIGN.md`):**
+  - Created `/home/ttuser/work/venvs/nemochonk-cpu` (`torch 2.16.0+cpu`, `safetensors`, `numpy`, `mistral-common 1.13.1`, frozen in `nemochonk-cpu.freeze.txt`).
+  - Independent validation option identified: `llama.cpp` PR #35028 (`refs/pull/35028/head` @ `14e7c7ad`, verified via `git ls-remote`). Until cross-checked, `nemochonk_ref.py` stays labelled **`UNVALIDATED`**.
+  - Tiny unit tests (`M-*E`, 4 sublayers): `prefill == sequential decode` `max_abs = 5.36e-7` (T=8 > topk=4), causality `0.0`, `clamped_relu2` bounds exact, Tekken v15 round-trip exact.
+  - Real-weight 95B CPU smoke (`raw/n0_cpu_smoke.json`, `raw/n0_cpu_smoke.log`): 16-token prompt prefilled in `28.1 s`, generated 12 coherent on-task tokens (`[THINK] "I need respond to user: What is capital of France"`) in `57.8 s`. Key audit: `0` unexpected non-indexer keys (32 indexer query keys unused only because `T=16 <= topk=2048`).
+- **N2 Tiny-Config Pre-Flight (100% stock `ttnn` ops, `test_n2_preflight.py`, `raw/n2_preflight.json`, `raw/n2_preflight.log`):**
+  - `wide_residual_fp32`: `read_max_abs = 0.0`, `write_max_abs = 0.0`
+  - `clamped_relu2_fp32`: `max_abs = 1.22e-4`
+  - `gdp_state_update_fp32` (`6` heads, `[128, 64]` FP32 state): `state_max_abs = 8.37e-5`, `out_max_abs = 3.61e-5`
+  - `dsa_mqa_head256` (`paged_scaled_dot_product_attention_decode`, `head_dim=256`): `supported = True`, `max_abs = 4.11e-4`
+  - Clean close, empty `pids`, `therm_trip = 0`.

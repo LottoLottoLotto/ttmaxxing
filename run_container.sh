@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Safe detached container runner for NemoChonk-TT on 2x P300c (STOCK tt-metal ONLY, no overlay).
+TAG="${1:?tag required}"
+TIMEOUT_S="${2:?timeout_sec required}"
+SCRIPT="${3:?script required}"
+shift 3
+
+IMAGE="ghcr.io/tenstorrent/tt-inference-server/vllm-tt-metal-src-release-ubuntu-22.04-amd64@sha256:955f52308b34ee907d8f1446d5299769bf9e2d470490565efc5319c0bb141ebe"
+MGD="/home/container_app_user/tt-metal/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto"
+PY="/home/container_app_user/tt-metal/python_env/bin/python3"
+RAW_DIR="/home/ttuser/work/nemochonk/raw"
+KCACHE_DIR="/home/ttuser/work/scratch/tt_metal_cache"
+mkdir -p "$RAW_DIR" "$KCACHE_DIR"
+
+# 1. Confirm all 4 Tenstorrent pids files are empty
+for i in 0 1 2 3; do
+  if [ -s "/proc/driver/tenstorrent/$i/pids" ]; then
+    echo "ABORT: /proc/driver/tenstorrent/$i/pids is non-empty:"
+    cat "/proc/driver/tenstorrent/$i/pids"
+    exit 90
+  fi
+done
+
+CNAME="nemochonk_${TAG}_$$"
+LOG_FILE="${RAW_DIR}/${TAG}.log"
+TELEM_FILE="${RAW_DIR}/${TAG}_telemetry.txt"
+
+echo "=== Starting container ${CNAME} (timeout=${TIMEOUT_S}s, ttnn=stock) at $(date -u +%Y-%m-%dT%H:%M:%SZ) ===" | tee "$LOG_FILE"
+
+CID=$(docker run -d --name "$CNAME" \
+  --device=/dev/tenstorrent:/dev/tenstorrent \
+  --volume=/dev/hugepages-1G:/dev/hugepages-1G \
+  --volume=/home/ttuser/work/nemochonk:/workspace/nemochonk \
+  --volume=/home/ttuser/work/glimmer-tt:/workspace/glimmer-tt:ro \
+  --volume=/home/ttuser/work/models:/models:ro \
+  --volume=/home/ttuser/work/scratch:/scratch \
+  --volume="${KCACHE_DIR}:/home/container_app_user/.cache/tt-metal-cache" \
+  --ipc=host \
+  -e ARCH_NAME=blackhole \
+  -e TT_MESH_GRAPH_DESC_PATH="$MGD" \
+  -e PYTHONPATH="/home/container_app_user/tt-metal:/workspace/nemochonk:/workspace/glimmer-tt" \
+  --entrypoint "$PY" \
+  "$IMAGE" \
+  "/workspace/nemochonk/${SCRIPT}" "$@")
+
+START_TS=$(date +%s)
+EXIT_CODE=0
+TIMED_OUT=0
+
+while true; do
+  STATE=$(docker inspect -f '{{.State.Running}}' "$CID" 2>/dev/null || echo "false")
+  if [ "$STATE" != "true" ]; then
+    EXIT_CODE=$(docker inspect -f '{{.State.ExitCode}}' "$CID" 2>/dev/null || echo 1)
+    break
+  fi
+  NOW=$(date +%s)
+  ELAPSED=$((NOW - START_TS))
+  if [ "$ELAPSED" -ge "$TIMEOUT_S" ]; then
+    echo "WATCHDOG: timeout ${TIMEOUT_S}s reached; sending SIGTERM (never SIGKILL)..." | tee -a "$LOG_FILE"
+    TIMED_OUT=1
+    docker kill --signal=SIGTERM "$CID" >/dev/null 2>&1 || true
+    for _ in $(seq 1 60); do
+      sleep 2
+      ST2=$(docker inspect -f '{{.State.Running}}' "$CID" 2>/dev/null || echo "false")
+      if [ "$ST2" != "true" ]; then
+        EXIT_CODE=$(docker inspect -f '{{.State.ExitCode}}' "$CID" 2>/dev/null || echo 124)
+        break
+      fi
+    done
+    ST3=$(docker inspect -f '{{.State.Running}}' "$CID" 2>/dev/null || echo "false")
+    if [ "$ST3" = "true" ]; then
+      echo "HUNG: container $CID did NOT exit within 120s of SIGTERM. Leaving it untouched!" | tee -a "$LOG_FILE"
+      docker logs "$CID" >> "$LOG_FILE" 2>&1 || true
+      exit 99
+    fi
+    break
+  fi
+  sleep 2
+done
+
+docker logs "$CID" >> "$LOG_FILE" 2>&1 || true
+docker rm "$CID" >/dev/null 2>&1 || true
+
+{
+  echo "=== Post-run telemetry $(date -u +%Y-%m-%dT%H:%M:%SZ) exit=${EXIT_CODE} timed_out=${TIMED_OUT} ==="
+  for i in 0 1 2 3; do
+    echo "chip${i} pids: $(cat /proc/driver/tenstorrent/$i/pids 2>/dev/null || true)"
+    echo "chip${i} aiclk=$(cat /sys/class/tenstorrent/tenstorrent!$i/tt_aiclk 2>/dev/null || echo NA) heartbeat=$(cat /sys/class/tenstorrent/tenstorrent!$i/tt_heartbeat 2>/dev/null || echo NA) therm_trip=$(cat /sys/class/tenstorrent/tenstorrent!$i/tt_therm_trip_count 2>/dev/null || echo NA)"
+  done
+  echo "=== tt-smi -s ==="
+  /home/ttuser/.tenstorrent-venv/bin/tt-smi -s 2>&1 || true
+} > "$TELEM_FILE"
+
+for i in 0 1 2 3; do
+  TRIP=$(cat "/sys/class/tenstorrent/tenstorrent!$i/tt_therm_trip_count" 2>/dev/null || echo 0)
+  if [ "$TRIP" != "0" ]; then
+    echo "THERMAL TRIP DETECTED on chip $i: $TRIP" | tee -a "$LOG_FILE"
+    exit 95
+  fi
+done
+
+echo "=== Finished ${TAG} exit=${EXIT_CODE} log=${LOG_FILE} telem=${TELEM_FILE} ==="
+exit "$EXIT_CODE"
