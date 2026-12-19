@@ -1,0 +1,169 @@
+"""Stock-ttnn-only Dense FFN and Shortcut Latent MoE (512 MXFP4->BFP8_B experts, TP=4) for NemoChonk-Nano-95B.
+
+Exact architecture per mistral-nemochonk-vllm (mlp.py:32-109, moe.py:50-100, 424-453):
+  - DenseFFNTT: w1 [3072, 12288] col-sharded -> clamped_relu2(16.0) -> w2 [12288, 3072] row-sharded -> all_reduce
+  - ShortcutMoETT:
+      * Shared expert on ffn_in: w1 [3072, 4096] col -> clamped_relu2(16.0) -> w2 [4096, 3072] row -> all_reduce
+      * Router on shortcut_in: gate [3072, 512] FP32 -> host exact sigmoid_bias_topk (k=10, scale=3.16)
+      * Latent down-proj on shortcut_in: [3072, 768] replicated BF16
+      * 512 routed experts (MXFP4 decoded -> BFP8_B 100.0% bit-exact, TP=4 across hidden=4096 -> 1024/chip):
+          lockstep SPMD on same 10 active experts across all 4 chips -> FP32 weighted sum -> all_reduce
+      * routed_expert_norm (RMSNorm on 768) AFTER routed experts, BEFORE routed_expert_up_proj [768, 3072]
+      * Final output = routed_out + shared_out (FP32)
+"""
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import ttnn
+
+from nemochonk_ref import decode_mxfp4, sigmoid_bias_topk
+from nemochonk_tt.ops import (
+    all_reduce_tp,
+    clamped_relu2_tt,
+    exact_rmsnorm,
+    to_norm_weight_fp32,
+    to_weight_tile,
+)
+
+
+class DenseFFNTT:
+    """Dense clamped squared-ReLU FFN (layers 1, 3, 69, 71), BF16 TP=4."""
+
+    def __init__(self, mesh_device, store, layer_idx: int, params: dict, cfgs: dict):
+        self.md = mesh_device
+        self.idx = layer_idx
+        self.cfgs = cfgs
+        self.clamp_scale = params["squared_relu_tanh_clamp_scale"]
+        p = f"layers.{layer_idx}.ffn.ffn"
+        self.w1 = to_weight_tile(mesh_device, store.get(f"{p}.w1.weight"), shard="col", dtype=ttnn.bfloat16)
+        self.w2 = to_weight_tile(mesh_device, store.get(f"{p}.w2.weight"), shard="row", dtype=ttnn.bfloat16)
+
+    def forward(self, x_bf16):
+        cfg = self.cfgs["hifi4_fp32"]
+        h = ttnn.linear(x_bf16, self.w1, dtype=ttnn.float32, compute_kernel_config=cfg)
+        a = clamped_relu2_tt(h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
+        h.deallocate(True)
+        y_partial = ttnn.linear(a, self.w2, dtype=ttnn.float32, compute_kernel_config=cfg)
+        a.deallocate(True)
+        return all_reduce_tp(y_partial)
+
+    def deallocate(self):
+        self.w1.deallocate(True)
+        self.w2.deallocate(True)
+
+
+class ShortcutMoETT:
+    """Shortcut Latent MoE with 512 BFP8_B experts (TP=4) + BF16 shared expert + FP32 router."""
+
+    def __init__(self, mesh_device, store, layer_idx: int, params: dict, cfgs: dict):
+        self.md = mesh_device
+        self.idx = layer_idx
+        self.cfgs = cfgs
+        self.norm_eps = params["norm_eps"]
+        self.clamp_scale = params["squared_relu_tanh_clamp_scale"]
+        moe = params["moe"]
+        self.num_experts = moe["num_experts"]               # 512
+        self.topk = moe["num_experts_per_tok"]              # 10
+        self.routed_scale = moe["routed_scale"]             # 3.16
+
+        p = f"layers.{layer_idx}"
+        # Shared expert (BF16 exact, TP=4)
+        self.sh_w1 = to_weight_tile(mesh_device, store.get(f"{p}.shared_experts.w1.weight"), shard="col", dtype=ttnn.bfloat16)
+        self.sh_w2 = to_weight_tile(mesh_device, store.get(f"{p}.shared_experts.w2.weight"), shard="row", dtype=ttnn.bfloat16)
+
+        # Router (BF16 weight, FP32 logits & host bias)
+        self.gate_w = to_weight_tile(mesh_device, store.get(f"{p}.gate.weight"), shard="rep", dtype=ttnn.bfloat16)
+        self.router_biases = store.get(f"{p}.router_biases").float().clone()
+
+        # Latent projections & post-routed norm (BF16 / FP32 exact)
+        self.down_proj = to_weight_tile(mesh_device, store.get(f"{p}.routed_expert_down_proj.weight"), shard="rep", dtype=ttnn.bfloat16)
+        self.routed_norm_w = to_norm_weight_fp32(mesh_device, store.get(f"{p}.routed_expert_norm.weight"))
+        self.up_proj = to_weight_tile(mesh_device, store.get(f"{p}.routed_expert_up_proj.weight"), shard="rep", dtype=ttnn.bfloat16)
+
+        # 512 routed experts: decode MXFP4 -> exact FP32 -> upload as BFP8_B (100.0% bit-exact!) TP=4
+        self.exp_w1: List = []
+        self.exp_w2: List = []
+        for e in range(self.num_experts):
+            w1_raw = store.get(f"{p}.experts.{e}.w1.weight")
+            w2_raw = store.get(f"{p}.experts.{e}.w2.weight")
+            if w1_raw.dtype == torch.uint8:
+                w1_f = decode_mxfp4(w1_raw, store.get(f"{p}.experts.{e}.w1.weight_scale"))
+                w2_f = decode_mxfp4(w2_raw, store.get(f"{p}.experts.{e}.w2.weight_scale"))
+            else:
+                w1_f, w2_f = w1_raw.float(), w2_raw.float()
+            self.exp_w1.append(to_weight_tile(mesh_device, w1_f, shard="col", dtype=ttnn.bfloat8_b))
+            self.exp_w2.append(to_weight_tile(mesh_device, w2_f, shard="row", dtype=ttnn.bfloat8_b))
+
+    def forward_step(self, ffn_in_bf16, shortcut_in_bf16, return_debug: bool = False):
+        """Single-token ShortcutMoE step for [1, 1, 1, 3072] BF16 inputs. Returns [1, 1, 1, 3072] FP32."""
+        cfg = self.cfgs["hifi4_fp32"]
+        dbg = {}
+
+        # 1. Shared expert on ffn_in
+        sh_h = ttnn.linear(ffn_in_bf16, self.sh_w1, dtype=ttnn.float32, compute_kernel_config=cfg)
+        sh_a = clamped_relu2_tt(sh_h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
+        sh_h.deallocate(True)
+        sh_partial = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, compute_kernel_config=cfg)
+        sh_a.deallocate(True)
+        shared_out = all_reduce_tp(sh_partial)
+
+        # 2. Router on shortcut_in (exact FP32 top-10 on host: 2 KB readback)
+        r_logits_tt = ttnn.linear(shortcut_in_bf16, self.gate_w, dtype=ttnn.float32, compute_kernel_config=cfg)
+        r_logits = ttnn.to_torch(ttnn.get_device_tensors(r_logits_tt)[0])[0, 0, :1, :].float()  # [1, 512]
+        r_logits_tt.deallocate(True)
+        topk_ids, topk_weights = sigmoid_bias_topk(
+            r_logits, self.router_biases, topk=self.topk, routed_scale=self.routed_scale
+        )
+        ids_list = topk_ids[0].tolist()
+        w_list = topk_weights[0].tolist()
+        if return_debug:
+            dbg["router_logits"] = r_logits[0]
+            dbg["topk_ids"] = ids_list
+            dbg["topk_weights"] = w_list
+            dbg["shared_out"] = ttnn.to_torch(ttnn.get_device_tensors(shared_out)[0])[0, 0, 0, :].float()
+
+        # 3. Latent down-proj [1, 1, 1, 768] BF16
+        z = ttnn.linear(shortcut_in_bf16, self.down_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+
+        # 4. 10 active BFP8_B experts in lockstep TP=4, accumulated in FP32
+        acc_partial = None
+        for e_id, w_val in zip(ids_list, w_list):
+            eh = ttnn.linear(z, self.exp_w1[e_id], dtype=ttnn.float32, compute_kernel_config=cfg)
+            ea = clamped_relu2_tt(eh, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
+            eh.deallocate(True)
+            ey = ttnn.linear(ea, self.exp_w2[e_id], dtype=ttnn.float32, compute_kernel_config=cfg)
+            ea.deallocate(True)
+            ey_w = ttnn.mul(ey, w_val)
+            ey.deallocate(True)
+            if acc_partial is None:
+                acc_partial = ey_w
+            else:
+                nxt = ttnn.add(acc_partial, ey_w)
+                acc_partial.deallocate(True)
+                ey_w.deallocate(True)
+                acc_partial = nxt
+        z.deallocate(True)
+
+        # 5. All-reduce [1, 1, 1, 768] FP32 -> routed_expert_norm -> up_proj -> + shared_out
+        routed_lat = all_reduce_tp(acc_partial)
+        if return_debug:
+            dbg["routed_lat_pre_norm"] = ttnn.to_torch(ttnn.get_device_tensors(routed_lat)[0])[0, 0, 0, :].float()
+        routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
+        routed_lat.deallocate(True)
+        routed_out = ttnn.linear(routed_lat_n, self.up_proj, dtype=ttnn.float32, compute_kernel_config=cfg)
+        routed_lat_n.deallocate(True)
+
+        out = ttnn.add(routed_out, shared_out)
+        routed_out.deallocate(True)
+        shared_out.deallocate(True)
+        return (out, dbg) if return_debug else out
+
+    def deallocate(self):
+        for t in (self.sh_w1, self.sh_w2, self.gate_w, self.down_proj, self.routed_norm_w, self.up_proj):
+            t.deallocate(True)
+        for t in self.exp_w1:
+            t.deallocate(True)
+        for t in self.exp_w2:
+            t.deallocate(True)

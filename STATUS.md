@@ -61,3 +61,15 @@
   - `long_T2500_topk_overlap`: **`2047/2048 (99.95%)`**.
   - `long_T2500_output` (top-2048 sparse FP32 MQA + `wo` + `all_reduce`): `PCC = 0.9998273`, `max_abs = 0.008703`, `mean_abs = 0.001431`, `rms_ratio = 0.993067`.
 - Clean close, empty `pids`, `therm_trip = 0`.
+
+
+## 2026-12-19 13:39Z — N2.4 Shortcut MoE (`layers.5`, 512 MXFP4→BFP8_B Experts) + Dense FFN (`layers.1`) (4 chips, STOCK ttnn)
+- **Script / Command:** `/home/ttuser/work/nemochonk/run_container.sh n2_4_moe_dense 240 test_n2_moe.py` (exit `0`, `40.38 s` device run; raw: `raw/n2_4_moe_dense.json`, `raw/n2_4_moe_dense.log`, `raw/n2_4_moe_dense_telemetry.txt`).
+- **Comparison vs `nemochonk_ref.py` (reference status: `UNVALIDATED`), `T=16` real-like inputs:**
+  - `dense_ffn_layer1` (`BF16` TP=4, clamped squared-ReLU): `PCC = 0.9999969`, `max_abs = 1.0512`, `mean_abs = 0.0438`, `rms_ratio = 0.997206`.
+  - `shortcut_moe_layer5` (all 512 MXFP4 experts decoded to `BFP8_B` TP=4 in `34.29 s`, BF16 shared expert, FP32 router):
+    - `router_logits`: `PCC = 0.9999999`, `max_abs = 0.003188`, `rms_ratio = 0.999688`.
+    - **Routing agreement:** `exact_set = 16/16`, `exact_order = 16/16`, `overlap = 160/160 (100.00%)`.
+    - **`shortcut_moe` output:** `PCC = 0.9999933`, `max_abs = 0.029171`, `mean_abs = 0.002844`, `rms_ratio = 0.999605`.
+- Clean close, empty `pids`, `therm_trip = 0`.
+- **N2 Complete:** All 4 component families (Embedding/WideResidual/LMHead, GDP + 4,096-tok K10 drift, DSA + top-2048 indexer, Shortcut MoE + Dense FFN) pass on 4 chips with 100% stock `ttnn` ops.
