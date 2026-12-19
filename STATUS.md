@@ -38,3 +38,16 @@
   - `final_rmsnorm` (`exact_rmsnorm` FP32 → BF16): `PCC = 0.9999992`, `max_abs = 0.065004`, `mean_abs = 0.002251`, `rms_ratio = 1.000614`.
   - `lm_head_fp32` (`TP=4` `[3072, 65536]` BF16 weights, `HiFi4` FP32 logits): `max_abs = 0.021399`, `mean_abs = 0.002487`, `rms_ratio = 1.000369`, `top1_match = 16/16`, `top5_exact_order = 16/16`.
 - Clean close, empty `pids`, `therm_trip = 0`.
+
+
+## 2026-12-19 13:34Z — N2.2 GDP Recurrent Layer (`layers.0`) + 4,096-Token K10 Drift Gate (4 chips, STOCK ttnn)
+- **Pre-flight:** `/home/ttuser/work/nemochonk/run_container.sh n2_2_preflight 120 test_n2_2_preflight.py` (exit `0`, `raw/n2_2_preflight.log`): tiny-dim `softplus+exp+bcast_mul` `max_abs = 1.31e-5`, `l2_norm+slice` `max_abs = 9.98e-5`.
+- **Full K10 Gate:** `/home/ttuser/work/nemochonk/run_container.sh n2_2_gdp_k10 300 test_n2_gdp.py` (exit `0`, `23.87 s` device run; raw: `raw/n2_2_gdp_k10.json`, `raw/n2_2_gdp_k10.log`, `raw/n2_2_gdp_k10_telemetry.txt`).
+- **Comparison vs `nemochonk_ref.py` (reference status: `UNVALIDATED`), real `layers.0` BF16 weights, FP32 state `S [1, 6, 128, 64]`/chip, 4,096 sequential tokens:**
+  - Step 16:   `y PCC = 0.9999944` (`max_abs = 0.0138`), `S PCC = 0.9999994` (`max_abs = 5.44e-4`, `rms_ratio = 0.999395`)
+  - Step 256:  `y PCC = 0.9999955` (`max_abs = 0.0359`), `S PCC = 0.9999991` (`max_abs = 1.26e-3`, `rms_ratio = 0.999625`)
+  - Step 1024: `y PCC = 0.9999953` (`max_abs = 0.0139`), `S PCC = 0.9999993` (`max_abs = 9.52e-4`, `rms_ratio = 0.999811`)
+  - Step 2048: `y PCC = 0.9999946` (`max_abs = 0.0154`), `S PCC = 0.9999993` (`max_abs = 8.15e-4`, `rms_ratio = 0.999868`)
+  - Step 4096: `y PCC = 0.9999953` (`max_abs = 0.0215`), `S PCC = 0.9999993` (`max_abs = 7.33e-4`, `rms_ratio = 0.999919`)
+  - `first_16_y PCC = 0.9999945` vs `last_16_y PCC = 0.9999948` — **zero drift across 4,096 tokens** (steady-state untraced `2.86 ms/step` incl. per-token host upload).
+- Clean close, empty `pids`, `therm_trip = 0`.

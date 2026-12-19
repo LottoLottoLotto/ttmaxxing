@@ -1,0 +1,306 @@
+"""Stock-ttnn-only GDP (Gated DeltaProduct) recurrent layer for NemoChonk-Nano-95B on 2x P300c (TP=4).
+
+Exact architecture per mistral-nemochonk-vllm (gdp.py:121-139, 792-798, 930-970, 1314):
+  - 24 heads total -> 6 heads/chip (TP=4), qk_head_dim=128, v_head_dim=64, num_householder=3
+  - Causal depthwise conv1d (k=4) + SiLU on q, k, v
+  - L2-normalize q (scaled by 1/sqrt(128)) and k (eps=1e-6)
+  - Decay g = -exp(A_log) * softplus(decay + dt_bias) applied on Householder step 0 only (FP32)
+  - 3 Householder updates on FP32 state S [1, 6, 128, 64]; readout on step 2 only
+  - RMSNormGated (group_size=64, norm_before_gate=False, activation="silu"): gate FIRST, then per-head RMSNorm
+  - wo [384, 3072]/chip -> all_reduce_tp
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import ttnn
+
+from nemochonk_tt.ops import (
+    all_reduce_tp,
+    col_mapper,
+    exact_rmsnorm,
+    rep_mapper,
+    to_norm_weight_fp32,
+    to_weight_tile,
+)
+
+
+def _pad_tp_cols(w_2d: torch.Tensor, tp: int = 4, pad_to: int = 32) -> torch.Tensor:
+    """Shard [out, in] into tp chunks along dim 0, pad each chunk's out-dim to pad_to, re-concat -> [tp*pad_to, in]."""
+    out_dim, in_dim = w_2d.shape
+    assert out_dim % tp == 0
+    chunk = out_dim // tp
+    assert chunk <= pad_to
+    parts = []
+    for c in range(tp):
+        sl = w_2d[c * chunk : (c + 1) * chunk, :]
+        if chunk < pad_to:
+            pad = torch.zeros((pad_to - chunk, in_dim), dtype=w_2d.dtype)
+            sl = torch.cat([sl, pad], dim=0)
+        parts.append(sl)
+    return torch.cat(parts, dim=0)
+
+
+def _shard_1d_to_heads_fp32(mesh_device, vec_1d: torch.Tensor, tp: int = 4):
+    """Upload [H] FP32 vector sharded across tp chips as [1, H/tp, 1, 1] FP32 TILE_LAYOUT."""
+    H = vec_1d.shape[0]
+    assert H % tp == 0
+    v4 = vec_1d.to(torch.float32).reshape(1, H, 1, 1)
+    mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_device.shape, dims=(None, 1))
+    return ttnn.from_torch(
+        v4,
+        device=mesh_device,
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=mapper,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+def _upload_conv_weights(mesh_device, w_ck: torch.Tensor) -> List:
+    """Upload conv1d weight [C, K=4] as K tensors each [1, 1, 1, C/4] FP32 TILE_LAYOUT (col-sharded)."""
+    K = w_ck.shape[1]
+    out = []
+    for k in range(K):
+        wk = w_ck[:, k].to(torch.float32).reshape(1, 1, 1, -1)
+        out.append(
+            ttnn.from_torch(
+                wk,
+                device=mesh_device,
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=col_mapper(mesh_device),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        )
+    return out
+
+
+def _l2_normalize_fp32(x, eps: float = 1e-6, scale: float = 1.0):
+    """Exact PyTorch F.normalize(x, p=2, dim=-1, eps=1e-6) * scale in FP32."""
+    sq = ttnn.mul(x, x)
+    s = ttnn.sum(sq, dim=-1, keepdim=True)
+    sq.deallocate(True)
+    n = ttnn.sqrt(s)
+    s.deallocate(True)
+    n_clamped = ttnn.maximum(n, eps)
+    n.deallocate(True)
+    inv_n = ttnn.reciprocal(n_clamped)
+    n_clamped.deallocate(True)
+    if scale != 1.0:
+        inv_n_s = ttnn.mul(inv_n, scale)
+        inv_n.deallocate(True)
+        inv_n = inv_n_s
+    out = ttnn.mul(x, inv_n)
+    inv_n.deallocate(True)
+    return out
+
+
+@dataclass
+class GDPStateTT:
+    conv_q: List  # 3 tensors [1, 1, 1, 768] FP32
+    conv_k: List  # 3 tensors [1, 1, 1, 2304] FP32
+    conv_v: List  # 3 tensors [1, 1, 1, 1152] FP32
+    S: object     # [1, 6, 128, 64] FP32
+
+    def deallocate(self):
+        for lst in (self.conv_q, self.conv_k, self.conv_v):
+            for t in lst:
+                t.deallocate(True)
+        self.S.deallocate(True)
+
+
+class GDPLayerTT:
+    """Single NemoChonk GDP recurrent layer on 1x4 P300x2 mesh (TP=4, 6 heads/chip)."""
+
+    def __init__(self, mesh_device, store, layer_idx: int, params: dict, cfgs: dict):
+        self.md = mesh_device
+        self.idx = layer_idx
+        self.cfgs = cfgs
+        self.norm_eps = params["norm_eps"]
+        gdp = params["gdp"]
+        self.H_total = gdp["n_qk_heads"]  # 24
+        self.H = self.H_total // 4        # 6
+        self.Dk = gdp["qk_head_dim"]      # 128
+        self.Dv = gdp["v_head_dim"]       # 64
+        self.Nh = gdp["num_householder"]  # 3
+        self.q_scale = self.Dk ** -0.5
+
+        p = f"layers.{layer_idx}.attention"
+        # Projections (BF16 exact)
+        self.wq = to_weight_tile(mesh_device, store.get(f"{p}.wq.weight"), shard="col", dtype=ttnn.bfloat16)
+        self.wk = to_weight_tile(mesh_device, store.get(f"{p}.wk.weight"), shard="col", dtype=ttnn.bfloat16)
+        self.wv = to_weight_tile(mesh_device, store.get(f"{p}.wv.weight"), shard="col", dtype=ttnn.bfloat16)
+        self.wo_gate = to_weight_tile(mesh_device, store.get(f"{p}.wo_gate.weight"), shard="col", dtype=ttnn.bfloat16)
+        self.wo = to_weight_tile(mesh_device, store.get(f"{p}.wo.weight"), shard="row", dtype=ttnn.bfloat16)
+
+        # w_decay [24, 3072] -> per-chip 6 cols padded to 32; w_beta [72, 3072] -> per-chip 18 cols padded to 32
+        self.w_decay = to_weight_tile(mesh_device, _pad_tp_cols(store.get(f"{p}.w_decay.weight"), 4, 32), shard="col", dtype=ttnn.bfloat16)
+        self.w_beta = to_weight_tile(mesh_device, _pad_tp_cols(store.get(f"{p}.w_beta.weight"), 4, 32), shard="col", dtype=ttnn.bfloat16)
+
+        # Conv1d weights [C, 4] -> 4 tensors of [1, 1, 1, C/4] FP32
+        self.q_conv = _upload_conv_weights(mesh_device, store.get(f"{p}.q_conv1d.weight"))
+        self.k_conv = _upload_conv_weights(mesh_device, store.get(f"{p}.k_conv1d.weight"))
+        self.v_conv = _upload_conv_weights(mesh_device, store.get(f"{p}.v_conv1d.weight"))
+
+        # Decay params: precompute -exp(A_log) [1, 6, 1, 1] and dt_bias [1, 6, 1, 1] FP32
+        neg_exp_A = -torch.exp(store.get(f"{p}.decay.A_log").float())
+        dt_bias = store.get(f"{p}.decay.dt_bias").float()
+        self.neg_exp_A = _shard_1d_to_heads_fp32(mesh_device, neg_exp_A, tp=4)
+        self.dt_bias = _shard_1d_to_heads_fp32(mesh_device, dt_bias, tp=4)
+
+        # o_norm weight [1536] -> per-chip [1, 6, 1, 64] FP32
+        o_norm_w = store.get(f"{p}.o_norm.weight").float().reshape(1, self.H_total, 1, self.Dv)
+        mapper_h = ttnn.ShardTensor2dMesh(mesh_device, mesh_device.shape, dims=(None, 1))
+        self.o_norm_w = ttnn.from_torch(
+            o_norm_w,
+            device=mesh_device,
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=mapper_h,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    def init_state(self) -> GDPStateTT:
+        rep = rep_mapper(self.md)
+        z_q = [ttnn.from_torch(torch.zeros((1, 1, 1, self.H * self.Dk), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep) for _ in range(3)]
+        z_k = [ttnn.from_torch(torch.zeros((1, 1, 1, self.H * self.Nh * self.Dk), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep) for _ in range(3)]
+        z_v = [ttnn.from_torch(torch.zeros((1, 1, 1, self.H * self.Nh * self.Dv), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep) for _ in range(3)]
+        S = ttnn.from_torch(torch.zeros((1, self.H, self.Dk, self.Dv), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
+        return GDPStateTT(conv_q=z_q, conv_k=z_k, conv_v=z_v, S=S)
+
+    def _conv1d_step_silu(self, x_fp32, conv_w: List, buf: List):
+        """Depthwise causal conv1d (k=4) + SiLU for a single token [1, 1, 1, C_local] FP32."""
+        t0 = ttnn.mul(buf[0], conv_w[0])
+        t1 = ttnn.mul(buf[1], conv_w[1])
+        t2 = ttnn.mul(buf[2], conv_w[2])
+        t3 = ttnn.mul(x_fp32, conv_w[3])
+        s01 = ttnn.add(t0, t1)
+        t0.deallocate(True); t1.deallocate(True)
+        s23 = ttnn.add(t2, t3)
+        t2.deallocate(True); t3.deallocate(True)
+        acc = ttnn.add(s01, s23)
+        s01.deallocate(True); s23.deallocate(True)
+        out = ttnn.silu(acc)
+        acc.deallocate(True)
+        # Shift rolling buffer (caller owns x_fp32; we keep it in buf[2] and free old buf[0])
+        buf[0].deallocate(True)
+        new_buf = [buf[1], buf[2], x_fp32]
+        return out, new_buf
+
+    def forward_step(self, x_bf16, state: GDPStateTT, return_debug: bool = False):
+        """Single-token forward pass for x_bf16 [1, 1, 1, 3072] BF16 TILE_LAYOUT. Returns [1, 1, 1, 3072] FP32."""
+        cfg = self.cfgs["hifi4_fp32"]
+        dbg = {}
+
+        # 1. Projections -> FP32
+        q_lin = ttnn.linear(x_bf16, self.wq, dtype=ttnn.float32, compute_kernel_config=cfg)
+        k_lin = ttnn.linear(x_bf16, self.wk, dtype=ttnn.float32, compute_kernel_config=cfg)
+        v_lin = ttnn.linear(x_bf16, self.wv, dtype=ttnn.float32, compute_kernel_config=cfg)
+        gate_lin = ttnn.linear(x_bf16, self.wo_gate, dtype=ttnn.float32, compute_kernel_config=cfg)
+        decay_pad = ttnn.linear(x_bf16, self.w_decay, dtype=ttnn.float32, compute_kernel_config=cfg)  # [1, 1, 1, 32]
+        beta_pad = ttnn.linear(x_bf16, self.w_beta, dtype=ttnn.float32, compute_kernel_config=cfg)    # [1, 1, 1, 32]
+
+        # 2. Causal conv1d (k=4) + SiLU
+        q_c, state.conv_q = self._conv1d_step_silu(q_lin, self.q_conv, state.conv_q)
+        k_c, state.conv_k = self._conv1d_step_silu(k_lin, self.k_conv, state.conv_k)
+        v_c, state.conv_v = self._conv1d_step_silu(v_lin, self.v_conv, state.conv_v)
+
+        # 3. Reshape q -> [1, 6, 1, 128], k -> [1, 6, 3, 128], v -> [1, 6, 3, 64]
+        q_h = ttnn.reshape(q_c, (1, self.H, 1, self.Dk))
+        q_c.deallocate(True)
+        k_h_all = ttnn.reshape(k_c, (1, self.H, self.Nh, self.Dk))
+        k_c.deallocate(True)
+        v_h_all = ttnn.reshape(v_c, (1, self.H, self.Nh, self.Dv))
+        v_c.deallocate(True)
+
+        # L2-normalize q (with 1/sqrt(128)) and k
+        q_norm = _l2_normalize_fp32(q_h, eps=1e-6, scale=self.q_scale)
+        q_h.deallocate(True)
+        k_norm_all = _l2_normalize_fp32(k_h_all, eps=1e-6, scale=1.0)
+        k_h_all.deallocate(True)
+
+        # 4. Decay exp_g [1, 6, 1, 1] and beta [1, 6, 3, 1] in FP32
+        decay_6 = ttnn.slice(decay_pad, [0, 0, 0, 0], [1, 1, 1, self.H])
+        decay_pad.deallocate(True)
+        decay_h = ttnn.reshape(decay_6, (1, self.H, 1, 1))
+        decay_6.deallocate(True)
+        d_plus_b = ttnn.add(decay_h, self.dt_bias)
+        decay_h.deallocate(True)
+        sp = ttnn.softplus(d_plus_b)
+        d_plus_b.deallocate(True)
+        g = ttnn.mul(self.neg_exp_A, sp)
+        sp.deallocate(True)
+        exp_g = ttnn.exp(g, fast_and_approximate_mode=False)
+        g.deallocate(True)
+
+        beta_18 = ttnn.slice(beta_pad, [0, 0, 0, 0], [1, 1, 1, self.H * self.Nh])
+        beta_pad.deallocate(True)
+        beta_sig = ttnn.sigmoid(beta_18)
+        beta_18.deallocate(True)
+        beta_h_all = ttnn.reshape(beta_sig, (1, self.H, self.Nh, 1))
+        beta_sig.deallocate(True)
+
+        if return_debug:
+            dbg["q_norm"] = ttnn.to_torch(ttnn.get_device_tensors(q_norm)[0]).float()
+            dbg["exp_g"] = ttnn.to_torch(ttnn.get_device_tensors(exp_g)[0]).float()
+            dbg["beta"] = ttnn.to_torch(ttnn.get_device_tensors(beta_h_all)[0]).float()
+
+        # 5. State update in FP32: step 0 decay, then 3 Householder updates
+        S_new = ttnn.mul(state.S, exp_g)
+        state.S.deallocate(True)
+        exp_g.deallocate(True)
+
+        for hh in range(self.Nh):
+            kh = ttnn.slice(k_norm_all, [0, 0, hh, 0], [1, self.H, hh + 1, self.Dk])  # [1, 6, 1, 128]
+            vh = ttnn.slice(v_h_all, [0, 0, hh, 0], [1, self.H, hh + 1, self.Dv])     # [1, 6, 1, 64]
+            bh = ttnn.slice(beta_h_all, [0, 0, hh, 0], [1, self.H, hh + 1, 1])        # [1, 6, 1, 1]
+
+            v_pred = ttnn.matmul(kh, S_new, dtype=ttnn.float32, compute_kernel_config=cfg)  # [1, 6, 1, 64]
+            err = ttnn.sub(vh, v_pred)
+            vh.deallocate(True); v_pred.deallocate(True)
+            delta = ttnn.mul(err, bh)
+            err.deallocate(True); bh.deallocate(True)
+            kh_t = ttnn.transpose(kh, -2, -1)  # [1, 6, 128, 1]
+            kh.deallocate(True)
+            upd = ttnn.matmul(kh_t, delta, dtype=ttnn.float32, compute_kernel_config=cfg)  # [1, 6, 128, 64]
+            kh_t.deallocate(True); delta.deallocate(True)
+            S_next = ttnn.add(S_new, upd)
+            S_new.deallocate(True); upd.deallocate(True)
+            S_new = S_next
+
+        k_norm_all.deallocate(True)
+        v_h_all.deallocate(True)
+        beta_h_all.deallocate(True)
+        state.S = S_new
+
+        # 6. Readout on step 2 only
+        o_h = ttnn.matmul(q_norm, state.S, dtype=ttnn.float32, compute_kernel_config=cfg)  # [1, 6, 1, 64]
+        q_norm.deallocate(True)
+
+        # 7. RMSNormGated (norm_before_gate=False): gate FIRST, then per-head RMSNorm
+        gate_h = ttnn.reshape(gate_lin, (1, self.H, 1, self.Dv))
+        gate_lin.deallocate(True)
+        gate_silu = ttnn.silu(gate_h)
+        gate_h.deallocate(True)
+        gated = ttnn.mul(o_h, gate_silu)
+        o_h.deallocate(True); gate_silu.deallocate(True)
+        normed_h = exact_rmsnorm(gated, self.o_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)  # [1, 6, 1, 64] BF16
+        gated.deallocate(True)
+        normed = ttnn.reshape(normed_h, (1, 1, 1, self.H * self.Dv))
+        normed_h.deallocate(True)
+
+        # 8. wo + all_reduce -> FP32
+        y_partial = ttnn.linear(normed, self.wo, dtype=ttnn.float32, compute_kernel_config=cfg)
+        normed.deallocate(True)
+        y = all_reduce_tp(y_partial)
+        return (y, dbg) if return_debug else y
+
+    def deallocate(self):
+        for t in (self.wq, self.wk, self.wv, self.wo_gate, self.wo, self.w_decay, self.w_beta, self.neg_exp_A, self.dt_bias, self.o_norm_w):
+            t.deallocate(True)
+        for lst in (self.q_conv, self.k_conv, self.v_conv):
+            for t in lst:
+                t.deallocate(True)
