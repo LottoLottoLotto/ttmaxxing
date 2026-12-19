@@ -1,0 +1,22 @@
+{
+  "stage": "Post-reset 4-chip dispatch ping + exception-inside-capture cleanup test",
+  "dispatch_ping_4chip": {
+    "pass": true,
+    "values": [
+      3.75,
+      3.75,
+      3.75,
+      3.75
+    ]
+  },
+  "fault_inject_capture_cleanup": {
+    "pass": true,
+    "has_active_trace_after": false,
+    "post_vals": [
+      3.75,
+      3.75,
+      3.75,
+      3.75
+    ]
+  }
+}

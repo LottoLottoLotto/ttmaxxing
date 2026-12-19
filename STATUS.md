@@ -479,3 +479,18 @@
 ### 4. Key Strategic Finding & Next Step
 - **GDP is the single common bottleneck across ALL THREE targets:** `39%` of `M=1` decode, `66%` of `M=4` MTP verify overhead (`+7.62 ms`), and `51%` of `8K` prefill (`11.8 s`).
 - **Next:** (1) Optimize/fuse `d3_conv_l2` + `d3_fused_rec` (remove `4×` redundant `copy_tiles_fp32(cur_S, cb_S_mm)` = 64 FP32 tile copies/step, replace 1024-word `volatile` `fill_fp32_tile` loops, pack 4 tiles/acquire in outer product, fuse conv+L2+rec into 1 kernel) -> cuts both `M=1` (`<= 20 ms / >= 50 tok/s`) and `M=4` (`33.3 -> ~26 ms`); (2) Implement chunked WY parallel GDP prefill to push 8K prefill past `1,000 tok/s`; (3) Re-run live HTTP server benchmark with S2 adaptive `K` + S4 batched `verify_m4` prompt prefill.
+
+
+---
+
+## 2026-12-19 22:55Z — Recovery #6 (`raw/reviewer_recovery_2249.txt`) & Mechanical Trace-Safety Gate
+
+- **Recovery pointer:** `raw/reviewer_recovery_2249.txt` (Hang #6 overall, NemoChonk #2; `1/3` resets used, `2` remain; `tt-smi -r all` exit 0, 4 chips healthy, therm trips `0`). Root cause and prevention recorded in `/home/ttuser/work/glimmer-tt/HANGS.md`.
+- **Mechanical fixes landed:**
+  - Added `DeviceSession.execute_trace` and `SingleDeviceSession` in `nemochonk_tt/lifecycle.py`.
+  - Migrated every `.py` file under `/home/ttuser/work/nemochonk/` (`101` files) off raw `ttnn.*_trace*` APIs; `python3 preflight_check.py --all` -> **`PREFLIGHT OK (101 files checked, 0 violations)`**.
+  - Wired `preflight_check.py` into both `run_container.sh` and `server/start_server.sh` (refuses container launch on any raw trace call or swallowed broad device exception).
+  - Made `all_reduce_tp(tensor, *, consume_input: bool, ...)` require explicit input-ownership across all callers.
+- **Post-reset + fault-injection gate (`test_post_reset_and_trace_fault.py` via `run_container.sh`, `raw/post_reset_and_trace_fault.json`):**
+  - 4-chip dispatch ping: **PASS** (`[3.75, 3.75, 3.75, 3.75]`).
+  - Deliberate exception raised inside `with sess.capture_trace(...)`: unwound cleanly (`has_active_trace_after=False`), follow-up 4-chip op **PASS**, clean exit (`pids` empty).

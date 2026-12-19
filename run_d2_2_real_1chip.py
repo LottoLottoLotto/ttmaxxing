@@ -14,6 +14,7 @@ import ttnn
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
 from nemochonk_tt.d2_wide import NemoChonkWideRMSNorm
+from nemochonk_tt.lifecycle import SingleDeviceSession
 from nemochonk_tt.ops import compare_tensors
 
 OUT_PATH = Path("/home/ttuser/work/nemochonk/raw/d2_2_real_1chip.json")
@@ -38,9 +39,8 @@ def main():
     D = 3072
     results = {"stage": "D2.2 (1-chip real D=3072)", "cases": []}
 
-    signal.alarm(45)
-    dev = ttnn.open_device(device_id=0, trace_region_size=32 * 1024 * 1024)
-    try:
+    with SingleDeviceSession(device_id=0, trace_region_size=32 * 1024 * 1024, deadline_s=45) as sess:
+        dev = sess.device
         torch.manual_seed(42)
         w0_pt = torch.randn((1, 1, 1, D), dtype=torch.float32) * 0.8 + 1.0
         w1_pt = torch.randn((1, 1, 1, D), dtype=torch.float32) * 0.8 + 1.0
@@ -82,19 +82,18 @@ def main():
                 c1 = compare_tensors(ttnn.to_torch(o1_tt)[0, 0, :M, :].float(), o1_ref[0, 0, :M, :]) if num_outs == 2 else None
 
                 # Traced latency benchmark (200 iterations inside trace)
-                tid = ttnn.begin_trace_capture(dev, cq_id=0)
-                try:
+                with sess.capture_trace("d2_2", cq_id=0):
                     for _ in range(20):
                         k.run(s_tt, w0_tt, o0_tt, r0, **kw)
+                try:
+                    sess.execute_trace("d2_2", cq_id=0, blocking=True)
+                    t_b0 = time.perf_counter()
+                    for _ in range(50):
+                        sess.execute_trace("d2_2", cq_id=0, blocking=False)
+                    ttnn.synchronize_device(dev)
+                    us_per_call = 1e6 * (time.perf_counter() - t_b0) / (50 * 20)
                 finally:
-                    ttnn.end_trace_capture(dev, tid, cq_id=0)
-                ttnn.execute_trace(dev, tid, cq_id=0, blocking=True)
-                t_b0 = time.perf_counter()
-                for _ in range(50):
-                    ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
-                ttnn.synchronize_device(dev)
-                us_per_call = 1e6 * (time.perf_counter() - t_b0) / (50 * 20)
-                ttnn.release_trace(dev, tid)
+                    sess.release_trace("d2_2")
 
                 row = {
                     "do_write": do_write,
@@ -118,9 +117,6 @@ def main():
                     t.deallocate(True)
 
         w0_tt.deallocate(True); w1_tt.deallocate(True)
-    finally:
-        ttnn.close_device(dev)
-        signal.alarm(0)
 
     results["elapsed_s"] = round(time.perf_counter() - t0, 2)
     results["passed"] = True

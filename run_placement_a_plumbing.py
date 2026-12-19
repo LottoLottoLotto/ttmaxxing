@@ -131,12 +131,12 @@ def bench_mesh_pcie_and_ccl() -> dict:
                     y.deallocate(True)
                 tid = sess.get_trace_id(tname)
                 for _ in range(10):
-                    ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+                    sess.execute_trace(tid, cq_id=0, blocking=False)
                 ttnn.synchronize_device(md)
                 N = 100
                 t0 = time.perf_counter()
                 for _ in range(N):
-                    ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+                    sess.execute_trace(tid, cq_id=0, blocking=False)
                 ttnn.synchronize_device(md)
                 us = (time.perf_counter() - t0) * 1e6 / N
                 sess.release_trace(tname)

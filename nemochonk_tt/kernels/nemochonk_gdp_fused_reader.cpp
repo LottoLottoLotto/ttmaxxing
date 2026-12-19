@@ -28,10 +28,10 @@ inline void read_fp32_row_to_row0(uint64_t src_tile_noc, uint32_t r, uint32_t ds
     noc_async_read(src_tile_noc + src_off + 1024u, dst_tile_l1 + 1024u, 64);
 }
 
-inline void fill_fp32_tile(uint32_t dst_tile_l1, uint32_t word) {
-    auto* p = reinterpret_cast<volatile uint32_t*>(dst_tile_l1);
-    for (uint32_t i = 0; i < 1024u; ++i) {
-        p[i] = word;
+__attribute__((noinline)) void fill_fp32_tile(uint32_t dst_tile_l1, uint32_t word) {
+    volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(dst_tile_l1);
+    for (uint32_t i = 0; i < 1024u; i += 4u) {
+        p[i + 0u] = word; p[i + 1u] = word; p[i + 2u] = word; p[i + 3u] = word;
     }
 }
 }  // namespace
@@ -92,6 +92,13 @@ void kernel_main() {
     const uint32_t k_head_base = head * T3_tiles * Dk_tiles;
     const uint32_t v_head_base = head * T3_tiles * Dv_tiles;
 
+    // Zero row-0-only CBs ONCE before t=0 (rows 1..31 stay 0 forever; each step only overwrites row 0!)
+    zero_l1(get_write_ptr(1), 2u * Dk_tiles * kTileBytes);
+    zero_l1(get_write_ptr(2), Nh * Dk_tiles * kTileBytes);
+    zero_l1(get_write_ptr(3), Nh * Dv_tiles * kTileBytes);
+    zero_l1(get_write_ptr(7), 2u * Dv_tiles * kTileBytes);
+    noc_async_read_barrier();
+
     for (uint32_t t = 0; t < T; ++t) {
         const uint32_t qt_tr = t >> 5;
         const uint32_t qt_r = t & 31u;
@@ -119,9 +126,6 @@ void kernel_main() {
         const uint32_t k_l1 = get_write_ptr(2);
         const uint32_t v_l1 = get_write_ptr(3);
         const uint32_t b_l1 = get_write_ptr(5);
-        zero_l1(k_l1, Nh * Dk_tiles * kTileBytes);
-        zero_l1(v_l1, Nh * Dv_tiles * kTileBytes);
-        noc_async_read_barrier();
 
         for (uint32_t hh = 0; hh < Nh; ++hh) {
             const uint32_t row3 = t * Nh + hh;
@@ -150,9 +154,6 @@ void kernel_main() {
         cb_reserve_back(7, Dv_tiles);
         const uint32_t q_l1 = get_write_ptr(1);
         const uint32_t gate_l1 = get_write_ptr(7);
-        zero_l1(q_l1, Dk_tiles * kTileBytes);
-        zero_l1(gate_l1, Dv_tiles * kTileBytes);
-        noc_async_read_barrier();
         for (uint32_t d = 0; d < Dk_tiles; ++d) {
             read_fp32_row_to_row0(
                 get_noc_addr(q_head_base + qt_tr * Dk_tiles + d, q_acc),

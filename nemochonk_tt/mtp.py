@@ -361,7 +361,7 @@ class MTPHeadTT:
         o_flat = ttnn.reshape(o_4h, (1, 1, 1, self.n_heads_local * self.head_dim)); o_4h.deallocate(False)
         y_p = ttnn.linear(o_flat, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         o_flat.deallocate(True)
-        attn_out = all_reduce_tp(y_p, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG)
+        attn_out = all_reduce_tp(y_p, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
         res2 = ttnn.add(residual, attn_out, memory_config=ttnn.L1_MEMORY_CONFIG)
         residual.deallocate(True); attn_out.deallocate(True)
@@ -406,7 +406,7 @@ class MTPHeadTT:
 
         comb = ttnn.add(sh_p, routed_q4, memory_config=ttnn.L1_MEMORY_CONFIG)
         sh_p.deallocate(True); routed_q4.deallocate(True)
-        ffn_out = all_reduce_tp(comb, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG)
+        ffn_out = all_reduce_tp(comb, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
         res3 = ttnn.add(res2, ffn_out, memory_config=ttnn.L1_MEMORY_CONFIG)
         res2.deallocate(True); ffn_out.deallocate(True)
 

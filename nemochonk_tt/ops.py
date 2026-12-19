@@ -123,7 +123,19 @@ def make_compute_configs(mesh_device):
     return {"hifi4_fp32": hifi4_fp32, "hifi2_fp32": hifi2_fp32}
 
 
-def all_reduce_tp(tensor, num_links: int = 2, topology=ttnn.Topology.Ring, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+def all_reduce_tp(
+    tensor,
+    *,
+    consume_input: bool,
+    num_links: int = 2,
+    topology=ttnn.Topology.Ring,
+    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+):
+    """TP=4 Ring all-reduce on cluster_axis=1.
+
+    `consume_input` is required and explicit: if True, `tensor` is deallocated after reduction;
+    if False, `tensor` remains live and owned by the caller.
+    """
     out = ttnn.all_reduce(
         tensor,
         cluster_axis=1,
@@ -131,7 +143,8 @@ def all_reduce_tp(tensor, num_links: int = 2, topology=ttnn.Topology.Ring, memor
         topology=topology,
         memory_config=memory_config,
     )
-    tensor.deallocate(True)
+    if consume_input:
+        tensor.deallocate(True)
     return out
 
 

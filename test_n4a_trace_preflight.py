@@ -142,7 +142,7 @@ def main():
             normed = ttnn.reshape(n_h, (1, 1, 1, gdp.H * gdp.Dv)); n_h.deallocate(True)
             yp = ttnn.linear(normed, gdp.wo, dtype=ttnn.float32, program_config=gdp.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
             normed.deallocate(True)
-            y_out = all_reduce_tp(yp, memory_config=ttnn.L1_MEMORY_CONFIG)
+            y_out = all_reduce_tp(yp, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
             ttnn.copy(y_out, y_buf); y_out.deallocate(True)
 
         # Warmup compile before capture, then reset state to zero and capture!
@@ -166,7 +166,7 @@ def main():
         for t in range(8):
             xh = ttnn.from_torch(x_all[t : t + 1].reshape(1, 1, 1, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
             ttnn.copy_host_to_device_tensor(xh, x_buf)
-            ttnn.execute_trace(md, cap.trace_id, cq_id=0, blocking=False)
+            sess.execute_trace(cap.trace_id, cq_id=0, blocking=False)
             ttnn.synchronize_device(md)
             ys_t.append(ttnn.to_torch(ttnn.get_device_tensors(y_buf)[0])[0, 0, 0, :].float())
         max_diff_gdp = max(float((a - b).abs().max().item()) for a, b in zip(ys_t, ys_u))
@@ -175,7 +175,7 @@ def main():
         ttnn.synchronize_device(md)
         t0 = time.perf_counter()
         for _ in range(50):
-            ttnn.execute_trace(md, cap.trace_id, cq_id=0, blocking=False)
+            sess.execute_trace(cap.trace_id, cq_id=0, blocking=False)
         ttnn.synchronize_device(md)
         gdp_traced_us = (time.perf_counter() - t0) * 1e6 / 50
         sess.release_trace("gdp_test")
@@ -208,7 +208,7 @@ def main():
         ttnn.synchronize_device(md)
         with sess.capture_trace("lm_test") as cap_lm:
             lm_argmax_step()
-        ttnn.execute_trace(md, cap_lm.trace_id, cq_id=0, blocking=False)
+        sess.execute_trace(cap_lm.trace_id, cq_id=0, blocking=False)
         ttnn.synchronize_device(md)
         idxs = [int(ttnn.to_torch(d).reshape(-1)[0].item()) for d in ttnn.get_device_tensors(idx_buf)]
         vals = [float(ttnn.to_torch(d).reshape(-1)[0].item()) for d in ttnn.get_device_tensors(val_buf)]
@@ -217,7 +217,7 @@ def main():
 
         t0 = time.perf_counter()
         for _ in range(30):
-            ttnn.execute_trace(md, cap_lm.trace_id, cq_id=0, blocking=False)
+            sess.execute_trace(cap_lm.trace_id, cq_id=0, blocking=False)
             ttnn.synchronize_device(md)
             _ = [int(ttnn.to_torch(d).reshape(-1)[0].item()) for d in ttnn.get_device_tensors(idx_buf)]
             _ = [float(ttnn.to_torch(d).reshape(-1)[0].item()) for d in ttnn.get_device_tensors(val_buf)]

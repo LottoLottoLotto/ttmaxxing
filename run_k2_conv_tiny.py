@@ -13,6 +13,7 @@ import ttnn
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
 from nemochonk_tt.k2_gdp import NemoChonkGDPConv, pack_conv_weights_for_k2
+from nemochonk_tt.lifecycle import SingleDeviceSession
 from nemochonk_tt.ops import compare_tensors
 
 OUT_PATH = Path("/home/ttuser/work/nemochonk/raw/k2_conv_preflight.json")
@@ -39,9 +40,9 @@ def main():
     signal.signal(signal.SIGALRM, _alarm_handler)
     signal.alarm(30)
 
-    dev = ttnn.open_device(device_id=0, trace_region_size=16 * 1024 * 1024)
     results = {"stage": "K2-Conv preflight", "tiny": {}, "real_speed_us": {}}
-    try:
+    with SingleDeviceSession(device_id=0, trace_region_size=16 * 1024 * 1024, deadline_s=30) as sess:
+        dev = sess.device
         # --- 1. Tiny (H=2, Dk=64, Dv=64, Nh=3): T=1, T=4 (snaps), T=32 ---
         H, Dk, Dv, Nh = 2, 64, 64, 3
         torch.manual_seed(55)
@@ -138,18 +139,19 @@ def main():
             snr = _to_dev(dev, torch.zeros(T_cur - 1, Hr, 96, 32)) if save_s else None
             kern.run(xr, cwr, str_, qcr, kcr, vcr, snr)
             ttnn.synchronize_device(dev)
-            tid = ttnn.begin_trace_capture(dev, cq_id=0)
-            kern.run(xr, cwr, str_, qcr, kcr, vcr, snr)
-            ttnn.end_trace_capture(dev, tid, cq_id=0)
-            for _ in range(5):
-                ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
-            ttnn.synchronize_device(dev)
-            ts = time.perf_counter()
-            for _ in range(iters):
-                ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
-            ttnn.synchronize_device(dev)
-            us = (time.perf_counter() - ts) * 1e6 / iters
-            ttnn.release_trace(dev, tid)
+            with sess.capture_trace("k2_conv", cq_id=0):
+                kern.run(xr, cwr, str_, qcr, kcr, vcr, snr)
+            try:
+                for _ in range(5):
+                    sess.execute_trace("k2_conv", cq_id=0, blocking=False)
+                ttnn.synchronize_device(dev)
+                ts = time.perf_counter()
+                for _ in range(iters):
+                    sess.execute_trace("k2_conv", cq_id=0, blocking=False)
+                ttnn.synchronize_device(dev)
+                us = (time.perf_counter() - ts) * 1e6 / iters
+            finally:
+                sess.release_trace("k2_conv")
             results["real_speed_us"][name] = {"us_per_layer": round(us, 2), "ms_32_layers": round(us * 32.0 / 1000.0, 3)}
             print(f"[K2-Conv Real {name:5s}] {us:7.1f} us/L | 32L = {us*32/1000:.3f} ms", flush=True)
             for x in (xr, str_, qcr, kcr, vcr):
@@ -158,8 +160,6 @@ def main():
                 snr.deallocate(True)
         cwr.deallocate(True)
         signal.alarm(0)
-    finally:
-        ttnn.close_device(dev)
 
     results["elapsed_s"] = round(time.perf_counter() - t0, 2)
     OUT_PATH.write_text(json.dumps(results, indent=2) + "\n")

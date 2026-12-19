@@ -5,6 +5,6 @@
   "S_vs_ref_pcc": 1.0,
   "S_vs_ref_max": 0.000226,
   "snaps_vs_ref_pcc": 1.000001,
-  "traced_conv_plus_rec_us_per_layer": 114.44,
-  "projected_32L_conv_rec_ms": 3.66
+  "traced_conv_plus_rec_us_per_layer": 111.7,
+  "projected_32L_conv_rec_ms": 3.57
 }

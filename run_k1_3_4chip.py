@@ -195,7 +195,7 @@ def main():
                 sh_h.deallocate(True)
                 sh_p = ttnn.linear(sh_a, sh_w2, dtype=ttnn.float32, program_config=pc2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
                 sh_a.deallocate(True)
-                sh_out = all_reduce_tp(sh_p, memory_config=ttnn.L1_MEMORY_CONFIG)
+                sh_out = all_reduce_tp(sh_p, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
                 # Router + K1 experts
                 lg = ttnn.linear(si_tt, gate_w, dtype=ttnn.float32, program_config=pcg, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
@@ -269,12 +269,12 @@ def main():
                 tid = sess.get_trace_id("k1_3")
 
                 for _ in range(10):
-                    ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+                    sess.execute_trace(tid, cq_id=0, blocking=False)
                 ttnn.synchronize_device(md)
                 N_ITERS = 100
                 ts = time.perf_counter()
                 for _ in range(N_ITERS):
-                    ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+                    sess.execute_trace(tid, cq_id=0, blocking=False)
                 ttnn.synchronize_device(md)
                 us = (time.perf_counter() - ts) * 1e6 / N_ITERS
                 results["speed_traced_us"]["rows_1_full_moe_4chip"] = {

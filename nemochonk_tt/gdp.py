@@ -411,7 +411,7 @@ class GDPLayerTT:
         # 8. wo + all_reduce -> FP32
         y_partial = ttnn.linear(normed, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         normed.deallocate(True)
-        y = all_reduce_tp(y_partial, memory_config=ttnn.L1_MEMORY_CONFIG)
+        y = all_reduce_tp(y_partial, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
         return (y, dbg) if return_debug else y
 
     def forward_step_inplace(self, x_bf16, state: GDPStateTT):
@@ -484,7 +484,7 @@ class GDPLayerTT:
         normed = ttnn.reshape(n_h, (1, 1, 1, self.H * self.Dv)); n_h.deallocate(False)
         yp = ttnn.linear(normed, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         normed.deallocate(True)
-        return all_reduce_tp(yp, memory_config=ttnn.L1_MEMORY_CONFIG)
+        return all_reduce_tp(yp, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
     def forward_verify_M_inplace(self, x_bf16, state: GDPStateTT, M: int, snaps: List[GDPStateTT]):
         """Trace-safe M-row verify (M in {2, 4}): batched wqkvg/w_db/decay/beta/gate/o_norm/wo
@@ -586,7 +586,7 @@ class GDPLayerTT:
         normed_all = ttnn.reshape(n_h, (1, 1, M, self.H * self.Dv)); n_h.deallocate(False)
         yp = ttnn.linear(normed_all, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         normed_all.deallocate(True)
-        return all_reduce_tp(yp, memory_config=ttnn.L1_MEMORY_CONFIG)
+        return all_reduce_tp(yp, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
     def forward_step_k2_inplace(self, x_bf16, state: GDPStateTT, k2_out_1):
         """Trace-safe K2 single-token GDP forward: fused FP32 3-Householder recurrence + readout in 1 launch."""
@@ -646,7 +646,7 @@ class GDPLayerTT:
         normed = ttnn.reshape(n_h, (1, 1, 1, self.H * self.Dv)); n_h.deallocate(False)
         yp = ttnn.linear(normed, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         normed.deallocate(True)
-        return all_reduce_tp(yp, memory_config=ttnn.L1_MEMORY_CONFIG)
+        return all_reduce_tp(yp, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
     def forward_verify_M_k2_inplace(self, x_bf16, state: GDPStateTT, M: int, snaps: List[GDPStateTT], k2_out_M, k2_snaps_M):
         """Trace-safe K2 M-row verify (M in {2, 4}): 1 single K2 launch for all M rows + snapshots, bit-exact with M x M=1."""
@@ -729,7 +729,7 @@ class GDPLayerTT:
         normed_all = ttnn.reshape(n_h, (1, 1, M, self.H * self.Dv)); n_h.deallocate(False)
         yp = ttnn.linear(normed_all, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         normed_all.deallocate(True)
-        return all_reduce_tp(yp, memory_config=ttnn.L1_MEMORY_CONFIG)
+        return all_reduce_tp(yp, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
     def forward_k2_k3_inplace(
         self,
@@ -806,7 +806,7 @@ class GDPLayerTT:
         normed_all = ttnn.reshape(n_h, (1, 1, M, self.H * self.Dv)); n_h.deallocate(False)
         yp = ttnn.linear(normed_all, self.wo, dtype=ttnn.float32, program_config=pc_wo, memory_config=mem_act, compute_kernel_config=cfg)
         normed_all.deallocate(False)
-        return all_reduce_tp(yp, memory_config=mem_act)
+        return all_reduce_tp(yp, memory_config=mem_act, consume_input=True)
 
     def forward_d3_inplace(
         self,
@@ -843,7 +843,7 @@ class GDPLayerTT:
 
         # 3. Output projection + TP all-reduce
         yp = ttnn.linear(bufs["d3_norm"], self.wo, dtype=ttnn.float32, program_config=pc_wo, memory_config=mem_act, compute_kernel_config=cfg)
-        return all_reduce_tp(yp, num_links=ar_links if is_small else 2, memory_config=mem_act)
+        return all_reduce_tp(yp, num_links=ar_links if is_small else 2, memory_config=mem_act, consume_input=True)
 
     def deallocate(self):
         for t in (self.wqkvg, self.w_db, self.wqkvgdb, self.wo, self.neg_exp_A, self.dt_bias, self.db_params_tt, self.o_norm_w, self.conv_w_k2):

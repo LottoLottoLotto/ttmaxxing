@@ -10,6 +10,7 @@ import torch
 import ttnn
 
 from nemochonk_tt.k2_gdp import NemoChonkGDPConvL2, NemoChonkGDPFusedRecurrence, pack_conv_weights_for_k2
+from nemochonk_tt.lifecycle import SingleDeviceSession
 from run_d3_1_gdp_tiny import _ref_gdp_step, pcc
 
 OUT_PATH = Path("/home/ttuser/work/nemochonk/raw/d3_2_gdp_real_1chip.json")
@@ -43,11 +44,11 @@ def main():
     db_params_t[0, 0, 0, :H] = dt_bias
     db_params_t[0, 0, 1, :H] = neg_exp_A
 
-    dev = ttnn.open_device(device_id=0, trace_region_size=32 * 1024 * 1024)
-    try:
+    with SingleDeviceSession(device_id=0, trace_region_size=32 * 1024 * 1024, deadline_s=120) as sess:
+        dev = sess.device
         conv_w_tt = ttnn.from_torch(conv_w_packed, device=dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
         dbp_tt = ttnn.from_torch(db_params_t, device=dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
-        onw_tt = ttnn.from_torch(o_norm_w.view(1, 1, 1, Dv), device=dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
+        onw_tt = ttnn.from_torch(o_norm_w.repeat(H).view(1, 1, 1, H * Dv), device=dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
 
         # T=4 correctness
         k_conv4 = NemoChonkGDPConvL2(dev, num_heads=H, dk=Dk, dv=Dv, nh=Nh, steps=T, save_snaps=True, q_scale=q_scale)
@@ -88,23 +89,23 @@ def main():
         k_rec1.run(qc_1, kc_1, vc_1, db_1, dbp_tt, qkvg_1, onw_tt, S_1, out_1)
         ttnn.synchronize_device(dev)
 
-        tid = ttnn.begin_trace_capture(dev, cq_id=0)
-        for _ in range(32):
-            k_conv1.run(qkvg_1, conv_w_tt, cst_1, qc_1, kc_1, vc_1)
-            k_rec1.run(qc_1, kc_1, vc_1, db_1, dbp_tt, qkvg_1, onw_tt, S_1, out_1)
-        ttnn.end_trace_capture(dev, tid, cq_id=0)
-        ttnn.synchronize_device(dev)
+        with sess.capture_trace("d3_2_gdp", cq_id=0):
+            for _ in range(32):
+                k_conv1.run(qkvg_1, conv_w_tt, cst_1, qc_1, kc_1, vc_1)
+                k_rec1.run(qc_1, kc_1, vc_1, db_1, dbp_tt, qkvg_1, onw_tt, S_1, out_1)
 
-        for _ in range(5):
-            ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
-        ttnn.synchronize_device(dev)
-        N = 50
-        t0 = time.perf_counter()
-        for _ in range(N):
-            ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
-        ttnn.synchronize_device(dev)
-        dt = time.perf_counter() - t0
-        ttnn.release_trace(dev, tid)
+        try:
+            for _ in range(5):
+                sess.execute_trace("d3_2_gdp", cq_id=0, blocking=False)
+            ttnn.synchronize_device(dev)
+            N = 50
+            t0 = time.perf_counter()
+            for _ in range(N):
+                sess.execute_trace("d3_2_gdp", cq_id=0, blocking=False)
+            ttnn.synchronize_device(dev)
+            dt = time.perf_counter() - t0
+        finally:
+            sess.release_trace("d3_2_gdp")
         us_per_layer = dt * 1e6 / (N * 32)
 
         res = {
@@ -122,8 +123,6 @@ def main():
         assert res["out_vs_ref_pcc"] >= 0.99999
         assert res["S_vs_ref_pcc"] >= 0.999999
         print("D3.2 REAL 1-CHIP GATE PASSED!", flush=True)
-    finally:
-        ttnn.close_device(dev)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ import ttnn
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
 from nemochonk_tt.k2_gdp import NemoChonkGDPRecurrence
+from nemochonk_tt.lifecycle import SingleDeviceSession
 from nemochonk_tt.ops import compare_tensors
 
 OUT_PATH = Path("/home/ttuser/work/nemochonk/raw/k2_2_real_1chip.json")
@@ -85,9 +86,9 @@ def main():
     ref_o256, ref_S256 = _ref_gdp_jit(q_all[:, :256], k_all[:, : 256 * 3], v_all[:, : 256 * 3], exp_g_all[:, :256], beta_all[:, : 256 * 3], S0)
     ref_o8k, ref_S8k = _ref_gdp_jit(q_all, k_all, v_all, exp_g_all, beta_all, S0)
 
-    dev = ttnn.open_device(device_id=0, trace_region_size=16 * 1024 * 1024)
     results = {"stage": "K2.2", "dims": {"H": H, "Dk": Dk, "Dv": Dv, "Nh": Nh}, "gates": {}, "speed_us": {}}
-    try:
+    with SingleDeviceSession(device_id=0, trace_region_size=16 * 1024 * 1024, deadline_s=120) as sess:
+        dev = sess.device
         k_t1 = NemoChonkGDPRecurrence(dev, num_heads=H, dk=Dk, dv=Dv, nh=Nh, steps=1, save_snaps=False)
         k_t2 = NemoChonkGDPRecurrence(dev, num_heads=H, dk=Dk, dv=Dv, nh=Nh, steps=2, save_snaps=True)
         k_t4 = NemoChonkGDPRecurrence(dev, num_heads=H, dk=Dk, dv=Dv, nh=Nh, steps=4, save_snaps=True)
@@ -201,19 +202,19 @@ def main():
             # Warmup + trace capture
             kern.run(qt, kt, vt, gt, bt, St, ot, snt)
             ttnn.synchronize_device(dev)
-            tid = ttnn.begin_trace_capture(dev, cq_id=0)
-            kern.run(qt, kt, vt, gt, bt, St, ot, snt)
-            ttnn.end_trace_capture(dev, tid, cq_id=0)
-
-            for _ in range(5):
-                ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
-            ttnn.synchronize_device(dev)
-            ts = time.perf_counter()
-            for _ in range(iters):
-                ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
-            ttnn.synchronize_device(dev)
-            us = (time.perf_counter() - ts) * 1e6 / iters
-            ttnn.release_trace(dev, tid)
+            with sess.capture_trace("k2_2", cq_id=0):
+                kern.run(qt, kt, vt, gt, bt, St, ot, snt)
+            try:
+                for _ in range(5):
+                    sess.execute_trace("k2_2", cq_id=0, blocking=False)
+                ttnn.synchronize_device(dev)
+                ts = time.perf_counter()
+                for _ in range(iters):
+                    sess.execute_trace("k2_2", cq_id=0, blocking=False)
+                ttnn.synchronize_device(dev)
+                us = (time.perf_counter() - ts) * 1e6 / iters
+            finally:
+                sess.release_trace("k2_2")
             results["speed_us"][name] = {
                 "us_per_layer": round(us, 2),
                 "ms_32_layers": round(us * 32.0 / 1000.0, 3),
@@ -226,8 +227,6 @@ def main():
                 snt.deallocate(True)
 
         signal.alarm(0)
-    finally:
-        ttnn.close_device(dev)
 
     results["elapsed_s"] = round(time.perf_counter() - t0, 2)
     OUT_PATH.write_text(json.dumps(results, indent=2) + "\n")

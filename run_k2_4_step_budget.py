@@ -28,11 +28,11 @@ def _time_traced(sess, md, name: str, fn, iters: int = 100) -> float:
         fn()
     tid = sess.get_trace_id(name)
     for _ in range(5):
-        ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+        sess.execute_trace(tid, cq_id=0, blocking=False)
     ttnn.synchronize_device(md)
     ts = time.perf_counter()
     for _ in range(iters):
-        ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+        sess.execute_trace(tid, cq_id=0, blocking=False)
     ttnn.synchronize_device(md)
     ms = (time.perf_counter() - ts) * 1000.0 / iters
     sess.release_all_traces()

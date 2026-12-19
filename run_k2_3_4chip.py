@@ -133,11 +133,11 @@ def main():
                     _run_fn()
                 tid = sess.get_trace_id(f"k2_3_M{M}")
                 for _ in range(5):
-                    ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+                    sess.execute_trace(tid, cq_id=0, blocking=False)
                 ttnn.synchronize_device(md)
                 ts = time.perf_counter()
                 for _ in range(iters):
-                    ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+                    sess.execute_trace(tid, cq_id=0, blocking=False)
                 ttnn.synchronize_device(md)
                 us = (time.perf_counter() - ts) * 1e6 / iters
                 sess.release_all_traces()

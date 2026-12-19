@@ -143,7 +143,7 @@ def main():
             o_dsa_ref = torch.softmax((qf @ kf.T) * (256 ** -0.5), dim=-1) @ vf
             dsa_err = float((o_dsa_got - o_dsa_ref).abs().max().item())
             results["dsa_mqa_head256"] = {"supported": True, "max_abs": round(dsa_err, 6)}
-        except Exception as e:
+        except RuntimeError as e:
             results["dsa_mqa_head256"] = {"supported": False, "error": str(e)[:160]}
         for t in (k_cache, v_cache, q_dsa, pt, cp):
             t.deallocate(True)

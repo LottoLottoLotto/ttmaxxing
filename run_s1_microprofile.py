@@ -50,18 +50,19 @@ def main():
         def tb(fn, iters=120):
             fn()
             ttnn.synchronize_device(md)
-            tid = ttnn.begin_trace_capture(md, cq_id=0)
-            fn()
-            ttnn.end_trace_capture(md, tid, cq_id=0)
-            for _ in range(10):
-                ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
-            ttnn.synchronize_device(md)
-            t0 = time.perf_counter()
-            for _ in range(iters):
-                ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
-            ttnn.synchronize_device(md)
-            us = (time.perf_counter() - t0) * 1e6 / iters
-            ttnn.release_trace(md, tid)
+            with sess.capture_trace("tb_tmp", cq_id=0):
+                fn()
+            try:
+                for _ in range(10):
+                    sess.execute_trace("tb_tmp", cq_id=0, blocking=False)
+                ttnn.synchronize_device(md)
+                t0 = time.perf_counter()
+                for _ in range(iters):
+                    sess.execute_trace("tb_tmp", cq_id=0, blocking=False)
+                ttnn.synchronize_device(md)
+                us = (time.perf_counter() - t0) * 1e6 / iters
+            finally:
+                sess.release_trace("tb_tmp")
             return round(us, 2)
 
         res = {"gdp_launches_us": {}, "moe_launches_us": {}, "all_reduce_us": {}, "verify_scaling_us": {}}

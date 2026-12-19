@@ -43,13 +43,12 @@ def main():
         print(f"[Full M=1 traced] {full_m1_ms:.2f} ms ({1000.0/full_m1_ms:.2f} tok/s)", flush=True)
 
         def bench_tid(name, iters=30):
-            tid = sess.get_trace_id(name)
             for _ in range(5):
-                ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+                sess.execute_trace(name, cq_id=0, blocking=False)
             ttnn.synchronize_device(md)
             t0 = time.perf_counter()
             for _ in range(iters):
-                ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+                sess.execute_trace(name, cq_id=0, blocking=False)
             ttnn.synchronize_device(md)
             return (time.perf_counter() - t0) * 1000.0 / iters
 
@@ -69,18 +68,19 @@ def main():
         def trace_bench(fn, iters=100):
             fn()
             ttnn.synchronize_device(md)
-            tid = ttnn.begin_trace_capture(md, cq_id=0)
-            fn()
-            ttnn.end_trace_capture(md, tid, cq_id=0)
-            for _ in range(10):
-                ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
-            ttnn.synchronize_device(md)
-            t0 = time.perf_counter()
-            for _ in range(iters):
-                ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
-            ttnn.synchronize_device(md)
-            ms = (time.perf_counter() - t0) * 1000.0 / iters
-            ttnn.release_trace(md, tid)
+            with sess.capture_trace("tb_d3", cq_id=0):
+                fn()
+            try:
+                for _ in range(10):
+                    sess.execute_trace("tb_d3", cq_id=0, blocking=False)
+                ttnn.synchronize_device(md)
+                t0 = time.perf_counter()
+                for _ in range(iters):
+                    sess.execute_trace("tb_d3", cq_id=0, blocking=False)
+                ttnn.synchronize_device(md)
+                ms = (time.perf_counter() - t0) * 1000.0 / iters
+            finally:
+                sess.release_trace("tb_d3")
             return ms
 
         moe_idx = next(b.ffn_idx for b in model.blocks if b.ffn_type == "E")

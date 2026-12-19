@@ -127,7 +127,7 @@ def main():
             for k, fi in enumerate(runner.moe_layer_ids):
                 ttnn.synchronize_device(sess.mesh_device)
                 ta = time.perf_counter()
-                ttnn.execute_trace(sess.mesh_device, sess.get_trace_id(runner.seg_trace_names[k]), cq_id=0, blocking=False)
+                sess.execute_trace(runner.seg_trace_names[k], cq_id=0, blocking=False)
                 ttnn.synchronize_device(sess.mesh_device)
                 tb = time.perf_counter()
                 t_tr += tb - ta
@@ -138,7 +138,7 @@ def main():
                 ttnn.synchronize_device(sess.mesh_device)
                 t_moe += time.perf_counter() - tb
             ta = time.perf_counter()
-            ttnn.execute_trace(sess.mesh_device, sess.get_trace_id(runner.seg_trace_names[-1]), cq_id=0, blocking=False)
+            sess.execute_trace(runner.seg_trace_names[-1], cq_id=0, blocking=False)
             ttnn.synchronize_device(sess.mesh_device)
             tb = time.perf_counter()
             t_tr += tb - ta

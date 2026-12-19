@@ -54,7 +54,7 @@ def main():
         for it in range(20):
             xh = ttnn.from_torch(torch.randn((1, 1, 1, 128), dtype=torch.bfloat16) * 0.1, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
             ttnn.copy_host_to_device_tensor(xh, x_buf)
-            ttnn.execute_trace(md, ca.trace_id, cq_id=0, blocking=False)
+            sess.execute_trace(ca.trace_id, cq_id=0, blocking=False)
             w1_c = ttnn.concat(exp_w1, dim=3)
             eh = ttnn.linear(z_buf, w1_c, dtype=ttnn.float32, program_config=pc1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=hifi4)
             w1_c.deallocate(True)
@@ -66,7 +66,7 @@ def main():
             acc = ttnn.linear(eaf, w2_c, dtype=ttnn.float32, program_config=pc2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=hifi4)
             eaf.deallocate(True); w2_c.deallocate(True)
             ttnn.copy(acc, acc_buf); acc.deallocate(True)
-            ttnn.execute_trace(md, cb.trace_id, cq_id=0, blocking=False)
+            sess.execute_trace(cb.trace_id, cq_id=0, blocking=False)
             ttnn.synchronize_device(md)
 
         sess.release_all_traces()
@@ -106,7 +106,7 @@ def main():
 
         fp32_mqa_step(); ttnn.synchronize_device(md)
         with sess.capture_trace("mqa") as cm: fp32_mqa_step()
-        ttnn.execute_trace(md, cm.trace_id, cq_id=0, blocking=False)
+        sess.execute_trace(cm.trace_id, cq_id=0, blocking=False)
         ttnn.synchronize_device(md)
         o_got = ttnn.to_torch(ttnn.get_device_tensors(o_buf)[0])[0, 0, :4, :].float()
         sess.release_all_traces()

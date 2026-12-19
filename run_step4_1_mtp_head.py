@@ -149,12 +149,12 @@ def main():
             _mtp_step()
         tid = sess.get_trace_id("mtp_step")
         for _ in range(10):
-            ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+            sess.execute_trace(tid, cq_id=0, blocking=False)
         ttnn.synchronize_device(md)
         N = 100
         ts = time.perf_counter()
         for _ in range(N):
-            ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+            sess.execute_trace(tid, cq_id=0, blocking=False)
         ttnn.synchronize_device(md)
         ms = (time.perf_counter() - ts) * 1000.0 / N
         results["traced_ms_per_draft"] = round(ms, 3)

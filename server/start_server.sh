@@ -9,6 +9,9 @@ PY="/home/container_app_user/tt-metal/python_env/bin/python"
 KCACHE_DIR="/home/ttuser/work/scratch/tt_metal_cache"
 mkdir -p "$KCACHE_DIR"
 
+# 0. Mechanical static pre-flight before touching the cards
+python3 /home/ttuser/work/nemochonk/preflight_check.py /home/ttuser/work/nemochonk/server/app.py
+
 for i in 0 1 2 3; do
   if [ -s "/proc/driver/tenstorrent/$i/pids" ]; then
     echo "ABORT: /proc/driver/tenstorrent/$i/pids is non-empty:"

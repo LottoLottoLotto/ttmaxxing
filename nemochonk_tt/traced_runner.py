@@ -253,8 +253,7 @@ class NemoChonkTracedRunner:
 
         routing: Dict[int, List[int]] = {}
         for k, fi in enumerate(self.moe_layer_ids):
-            tid = self.sess.get_trace_id(self.seg_trace_names[k])
-            ttnn.execute_trace(self.md, tid, cq_id=0, blocking=False)
+            self.sess.execute_trace(self.seg_trace_names[k], cq_id=0, blocking=False)
             ids_k = self.model.ffns[fi].run_dynamic_experts_batched(
                 self.z_buf, self.r_logits_buf, self.acc_buf, self.w_moe_buf, self.rep,
                 w1_cat_buf=self.w1_cat_buf, w2_cat_buf=self.w2_cat_buf,
@@ -263,8 +262,7 @@ class NemoChonkTracedRunner:
                 routing[fi] = ids_k
 
         # Final tail trace (last MoE suffix + dense blocks 38-39 + LM head + on-device argmax)
-        tid_last = self.sess.get_trace_id(self.seg_trace_names[-1])
-        ttnn.execute_trace(self.md, tid_last, cq_id=0, blocking=False)
+        self.sess.execute_trace(self.seg_trace_names[-1], cq_id=0, blocking=False)
 
         if return_logits:
             shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(self.logits_buf)]
@@ -631,8 +629,7 @@ class NemoChonkK1MegaRunner:
             # Untraced execution with identical kernels to read back per-layer K1 routing IDs
             self._run_full_step_graph(record_routing=routing)
         else:
-            tid = self.sess.get_trace_id(self.mega_trace_name)
-            ttnn.execute_trace(self.md, tid, cq_id=0, blocking=False)
+            self.sess.execute_trace(self.mega_trace_name, cq_id=0, blocking=False)
 
         if return_logits:
             shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(self.logits_buf)]

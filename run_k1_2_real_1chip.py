@@ -95,14 +95,15 @@ def main():
     latent_4 = (h_in_4.float() @ down_proj.t()).bfloat16()
     logits_4 = (h_in_4.float() @ gate_w.t()).float()
 
-    device = ttnn.open_device(device_id=0, trace_region_size=32 * 1024 * 1024)
+    from nemochonk_tt.lifecycle import SingleDeviceSession
     results = {
         "stage": "K1.2",
         "dims": {"E": E, "topk": TOPK, "latent": LATENT, "inter_local": INTER},
         "accuracy": {},
         "speed_traced_us": {},
     }
-    try:
+    with SingleDeviceSession(device_id=0, trace_region_size=32 * 1024 * 1024, deadline_s=120) as sess:
+        device = sess.device
         t_up = time.perf_counter()
         w1_tt = to_bank_sharded_bfp8(device, w1_fp, num_experts=E, k_dim=LATENT, n_local=INTER)
         w2_tt = to_bank_sharded_bfp8(device, w2_fp, num_experts=E, k_dim=INTER, n_local=LATENT)
@@ -211,24 +212,22 @@ def main():
             _step()
             ttnn.synchronize_device(device)
 
-            tid = ttnn.begin_trace_capture(device, cq_id=0)
-            try:
+            with sess.capture_trace("k1_2", cq_id=0):
                 _step()
+            try:
+                # Measure 100 traced iterations
+                N_ITERS = 100
+                for _ in range(10):
+                    sess.execute_trace("k1_2", cq_id=0, blocking=False)
+                ttnn.synchronize_device(device)
+
+                ts = time.perf_counter()
+                for _ in range(N_ITERS):
+                    sess.execute_trace("k1_2", cq_id=0, blocking=False)
+                ttnn.synchronize_device(device)
+                us = (time.perf_counter() - ts) * 1e6 / N_ITERS
             finally:
-                ttnn.end_trace_capture(device, tid, cq_id=0)
-            ttnn.synchronize_device(device)
-
-            # Measure 100 traced iterations
-            N_ITERS = 100
-            for _ in range(10):
-                ttnn.execute_trace(device, tid, cq_id=0, blocking=False)
-            ttnn.synchronize_device(device)
-
-            ts = time.perf_counter()
-            for _ in range(N_ITERS):
-                ttnn.execute_trace(device, tid, cq_id=0, blocking=False)
-            ttnn.synchronize_device(device)
-            us = (time.perf_counter() - ts) * 1e6 / N_ITERS
+                sess.release_trace("k1_2")
 
             sel_host = ttnn.to_torch(sel_tt).reshape(-1).to(torch.int64)
             ucnt = int(sel_host[-1].item())
@@ -245,7 +244,6 @@ def main():
             print(f"[K1.2 speed {key}] {us:.1f} us/layer ({us*28/1000:.2f} ms/28L), "
                   f"union={ucnt}, {gb_s:.1f} GB/s")
 
-            ttnn.release_trace(device, tid)
             for t in (lg_tt, x_tt, scores_tt, keys_tt, sel_tt, rw_tt, h_buf, out_buf):
                 t.deallocate(True)
 
@@ -254,9 +252,7 @@ def main():
         w2_tt.deallocate(True)
         results["all_pass"] = all(v["pass"] for v in results["accuracy"].values())
         results["elapsed_s"] = round(time.perf_counter() - t0, 2)
-    finally:
         signal.alarm(0)
-        ttnn.close_device(device)
 
     out_path = Path("/home/ttuser/work/nemochonk/raw/k1_2_real_1chip.json")
     out_path.write_text(json.dumps(results, indent=2) + "\n")

@@ -586,7 +586,7 @@ class NemoChonkSpecRunner:
         ttnn.copy_host_to_device_tensor(ph, self.pos_m1)
         ttnn.copy_host_to_device_tensor(pfh, self.pos_f_m1)
 
-        ttnn.execute_trace(self.md, self.sess.get_trace_id("decode_m1"), cq_id=0, blocking=False)
+        self.sess.execute_trace("decode_m1", cq_id=0, blocking=False)
 
         if return_logits:
             shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(self.logits_m1)]
@@ -621,7 +621,7 @@ class NemoChonkSpecRunner:
             ph = ttnn.from_torch(torch.tensor([start_pos + r], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
             ttnn.copy_host_to_device_tensor(ph, vb["pos_list"][r])
 
-        ttnn.execute_trace(self.md, self.sess.get_trace_id(f"verify_m{M}"), cq_id=0, blocking=False)
+        self.sess.execute_trace(f"verify_m{M}", cq_id=0, blocking=False)
 
         if return_logits:
             shards = [ttnn.to_torch(d)[0, 0, :M, :].float() for d in ttnn.get_device_tensors(vb["logits"])]
@@ -673,7 +673,7 @@ class NemoChonkSpecRunner:
         return top1s, None
 
     def rollback_gdp(self, row_idx: int):
-        ttnn.execute_trace(self.md, self.sess.get_trace_id(f"rollback_{row_idx}"), cq_id=0, blocking=False)
+        self.sess.execute_trace(f"rollback_{row_idx}", cq_id=0, blocking=False)
 
     def _set_mtp_h_from_m1(self):
         # Host-side tiny 6 KB transfer from h_norm_m1 -> mtp_h_in (zero device allocation!)
@@ -699,7 +699,7 @@ class NemoChonkSpecRunner:
         ttnn.copy_host_to_device_tensor(ph, self.mtp_pos)
         ttnn.copy_host_to_device_tensor(pfh, self.mtp_pos_f)
 
-        ttnn.execute_trace(self.md, self.sess.get_trace_id("mtp_step"), cq_id=0, blocking=False)
+        self.sess.execute_trace("mtp_step", cq_id=0, blocking=False)
 
         best_tok, best_val = 0, float("-inf")
         for c, d in enumerate(ttnn.get_device_tensors(self.mtp_am_out)):

@@ -61,7 +61,7 @@ def main():
             ttnn.copy_host_to_device_tensor(xh, x_buf)
 
             # Trace A
-            ttnn.execute_trace(md, ca.trace_id, cq_id=0, blocking=False)
+            sess.execute_trace(ca.trace_id, cq_id=0, blocking=False)
 
             # Untraced dynamic L1 expert step (2 experts chosen dynamically)
             e0, e1 = it % 4, (it + 1) % 4
@@ -75,7 +75,7 @@ def main():
             ttnn.copy(acc, acc_buf); acc.deallocate(True)
 
             # Trace B
-            ttnn.execute_trace(md, cb.trace_id, cq_id=0, blocking=False)
+            sess.execute_trace(cb.trace_id, cq_id=0, blocking=False)
             ttnn.synchronize_device(md)
             got = ttnn.to_torch(ttnn.get_device_tensors(y_buf)[0]).float()
 

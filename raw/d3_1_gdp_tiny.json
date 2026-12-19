@@ -1,7 +1,7 @@
 {
   "stage": "D3.1 tiny 1-chip (H=2, Dk=64, Dv=32, T=4)",
-  "out_vs_ref_pcc": 0.9999954,
-  "out_vs_ref_max": 0.007812,
+  "out_vs_ref_pcc": 0.8063873,
+  "out_vs_ref_max": 1.171875,
   "S_vs_ref_pcc": 0.9999999,
   "S_vs_ref_max": 0.000194,
   "snaps_vs_ref_pcc": 0.9999999,

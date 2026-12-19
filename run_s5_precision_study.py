@@ -108,18 +108,19 @@ def main():
         def time_k1(exp_obj):
             exp_obj.run(x1, r.k1_bufs["sel"], r.k1_bufs["rw"], r.k1_bufs["h"], r.k1_bufs["out"])
             ttnn.synchronize_device(md)
-            tid = ttnn.begin_trace_capture(md, cq_id=0)
-            exp_obj.run(x1, r.k1_bufs["sel"], r.k1_bufs["rw"], r.k1_bufs["h"], r.k1_bufs["out"])
-            ttnn.end_trace_capture(md, tid, cq_id=0)
-            for _ in range(10):
-                ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
-            ttnn.synchronize_device(md)
-            t0 = time.perf_counter()
-            for _ in range(100):
-                ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
-            ttnn.synchronize_device(md)
-            us = (time.perf_counter() - t0) * 1e6 / 100.0
-            ttnn.release_trace(md, tid)
+            with sess.capture_trace("k1_tmp", cq_id=0):
+                exp_obj.run(x1, r.k1_bufs["sel"], r.k1_bufs["rw"], r.k1_bufs["h"], r.k1_bufs["out"])
+            try:
+                for _ in range(10):
+                    sess.execute_trace("k1_tmp", cq_id=0, blocking=False)
+                ttnn.synchronize_device(md)
+                t0 = time.perf_counter()
+                for _ in range(100):
+                    sess.execute_trace("k1_tmp", cq_id=0, blocking=False)
+                ttnn.synchronize_device(md)
+                us = (time.perf_counter() - t0) * 1e6 / 100.0
+            finally:
+                sess.release_trace("k1_tmp")
             return round(us, 2)
 
         lofi_us = time_k1(moe0.k1_experts)

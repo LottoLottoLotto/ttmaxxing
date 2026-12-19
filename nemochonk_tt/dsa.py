@@ -227,7 +227,7 @@ class DSALayerTT:
             state.cur_len = cur_len
             y_partial = ttnn.linear(o_flat, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
             o_flat.deallocate(True)
-            y = all_reduce_tp(y_partial, memory_config=ttnn.L1_MEMORY_CONFIG)
+            y = all_reduce_tp(y_partial, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
             return y
 
         # Long-context (>2048) or debug path: mirror K/V/idx_K and run sparse top-2048 indexer + FP32 MQA
@@ -279,7 +279,7 @@ class DSALayerTT:
         state.cur_len = cur_len
         y_partial = ttnn.linear(o_flat, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, compute_kernel_config=cfg)
         o_flat.deallocate(True)
-        y = all_reduce_tp(y_partial)
+        y = all_reduce_tp(y_partial, consume_input=True)
         return (y, dbg) if return_debug else y
 
     def forward_decode_inplace(self, x_bf16, state: DSAStateTT, pos_buf, mask_buf):
@@ -313,7 +313,7 @@ class DSALayerTT:
         o_4h.deallocate(True)
         y_partial = ttnn.linear(o_flat, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         o_flat.deallocate(True)
-        return all_reduce_tp(y_partial, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG)
+        return all_reduce_tp(y_partial, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
     def forward_verify_M_inplace(self, x_bf16, state: DSAStateTT, M: int, pos_bufs: list, mask_M_buf):
         """Trace-safe M-row exact FP32 MQA verify (M in {2, 4}, cur_len <= 2048): bit-consistent with M=1."""
@@ -351,7 +351,7 @@ class DSALayerTT:
         o_4h.deallocate(True)
         y_partial = ttnn.linear(o_flat, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         o_flat.deallocate(True)
-        return all_reduce_tp(y_partial, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG)
+        return all_reduce_tp(y_partial, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
     def deallocate(self):
         for t in (

@@ -66,7 +66,7 @@ class DenseFFNTT:
             h.deallocate(True)
             y_partial = ttnn.linear(a, self.w2, dtype=ttnn.float32, program_config=pc2, memory_config=mem, compute_kernel_config=cfg)
             a.deallocate(True)
-        return all_reduce_tp(y_partial, num_links=1 if is_small else 2, memory_config=mem)
+        return all_reduce_tp(y_partial, num_links=1 if is_small else 2, memory_config=mem, consume_input=True)
 
     def deallocate(self):
         self.w1.deallocate(True)
@@ -212,7 +212,7 @@ class ShortcutMoETT:
         sh_h.deallocate(True)
         sh_partial = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         sh_a.deallocate(True)
-        shared_out = all_reduce_tp(sh_partial, memory_config=ttnn.L1_MEMORY_CONFIG)
+        shared_out = all_reduce_tp(sh_partial, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
         # 2. Router on shortcut_in (exact FP32 top-10 on host: 2 KB readback)
         r_logits_tt = ttnn.linear(shortcut_in_bf16, self.gate_w, dtype=ttnn.float32, program_config=self.pc_gate, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
@@ -252,7 +252,7 @@ class ShortcutMoETT:
         z.deallocate(True)
 
         # 5. All-reduce [1, 1, 1, 768] FP32 -> routed_expert_norm -> up_proj -> + shared_out
-        routed_lat = all_reduce_tp(acc_partial, memory_config=ttnn.L1_MEMORY_CONFIG)
+        routed_lat = all_reduce_tp(acc_partial, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
         if return_debug:
             dbg["routed_lat_pre_norm"] = ttnn.to_torch(ttnn.get_device_tensors(routed_lat)[0])[0, 0, 0, :].float()
         routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
@@ -273,7 +273,7 @@ class ShortcutMoETT:
         sh_h.deallocate(True)
         sh_p = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         sh_a.deallocate(True)
-        sh_out = all_reduce_tp(sh_p, memory_config=ttnn.L1_MEMORY_CONFIG)
+        sh_out = all_reduce_tp(sh_p, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
         ttnn.copy(sh_out, shared_out_buf)
         sh_out.deallocate(True)
 
@@ -348,7 +348,7 @@ class ShortcutMoETT:
         """Trace-safe Part 3: all_reduce(acc_buf) -> routed_expert_norm -> up_proj + shared_out_buf."""
         cfg = self.cfgs["hifi4_fp32"]
         acc_c = ttnn.clone(acc_buf, memory_config=ttnn.L1_MEMORY_CONFIG)
-        routed_lat = all_reduce_tp(acc_c, memory_config=ttnn.L1_MEMORY_CONFIG)
+        routed_lat = all_reduce_tp(acc_c, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
         routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
         routed_lat.deallocate(True)
         routed_out = ttnn.linear(routed_lat_n, self.up_proj, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
@@ -428,7 +428,7 @@ class ShortcutMoETT:
         comb = ttnn.add(sh_p, routed_q4, memory_config=ttnn.L1_MEMORY_CONFIG)
         sh_p.deallocate(True)
         routed_q4.deallocate(True)
-        return all_reduce_tp(comb, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG)
+        return all_reduce_tp(comb, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
     def deallocate(self):
         for t in (self.sh_w1, self.sh_w2, self.gate_w, self.down_proj, self.routed_norm_w, self.up_proj, self.up_proj_q4):

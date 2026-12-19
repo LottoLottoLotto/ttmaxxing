@@ -52,14 +52,20 @@ inline void copy_tiles_fp32(uint32_t in_cb, uint32_t out_cb, uint32_t count) {
 
 inline void mul_sfpu_scalar_tile(uint32_t s_cb, uint32_t scalar_cb, uint32_t scalar_idx, uint32_t out_cb, uint32_t count) {
     cb_reserve_back(out_cb, count);
-    for (uint32_t i = 0; i < count; ++i) {
+    for (uint32_t i = 0; i < count; i += 2u) {
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(s_cb);      copy_tile(s_cb, i, 0);
-        copy_tile_to_dst_init_short(scalar_cb); copy_tile(scalar_cb, scalar_idx, 1);
-        mul_binary_tile_init();                 mul_binary_tile(0, 1, 0);
+        copy_tile_to_dst_init_short(s_cb);
+#pragma GCC unroll 1
+        for (uint32_t j = 0; j < 2u; ++j) copy_tile(s_cb, i + j, j);
+        copy_tile_to_dst_init_short(scalar_cb);
+        copy_tile(scalar_cb, scalar_idx, 2);
+        mul_binary_tile_init();
+#pragma GCC unroll 1
+        for (uint32_t j = 0; j < 2u; ++j) mul_binary_tile(j, 2, j);
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, out_cb, i);
+#pragma GCC unroll 1
+        for (uint32_t j = 0; j < 2u; ++j) pack_tile(j, out_cb, i + j);
         tile_regs_release();
     }
     cb_push_back(out_cb, count);
@@ -67,14 +73,21 @@ inline void mul_sfpu_scalar_tile(uint32_t s_cb, uint32_t scalar_cb, uint32_t sca
 
 inline void add_sfpu_tiles(uint32_t a_cb, uint32_t b_cb, uint32_t out_cb, uint32_t count) {
     cb_reserve_back(out_cb, count);
-    for (uint32_t i = 0; i < count; ++i) {
+    for (uint32_t i = 0; i < count; i += 2u) {
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(a_cb); copy_tile(a_cb, i, 0);
-        copy_tile_to_dst_init_short(b_cb); copy_tile(b_cb, i, 1);
-        add_binary_tile_init();            add_binary_tile(0, 1, 0);
+        copy_tile_to_dst_init_short(a_cb);
+#pragma GCC unroll 1
+        for (uint32_t j = 0; j < 2u; ++j) copy_tile(a_cb, i + j, j);
+        copy_tile_to_dst_init_short(b_cb);
+#pragma GCC unroll 1
+        for (uint32_t j = 0; j < 2u; ++j) copy_tile(b_cb, i + j, 2u + j);
+        add_binary_tile_init();
+#pragma GCC unroll 1
+        for (uint32_t j = 0; j < 2u; ++j) add_binary_tile(j, 2u + j, j);
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, out_cb, i);
+#pragma GCC unroll 1
+        for (uint32_t j = 0; j < 2u; ++j) pack_tile(j, out_cb, i + j);
         tile_regs_release();
     }
     cb_push_back(out_cb, count);
@@ -101,12 +114,14 @@ inline void sub_mul_sfpu_tiles(
 inline void transpose_row_tiles(uint32_t in_cb, uint32_t in_off, uint32_t out_cb, uint32_t count) {
     cb_reserve_back(out_cb, count);
     transpose_wh_init(in_cb, out_cb);
-    for (uint32_t i = 0; i < count; ++i) {
+    for (uint32_t i = 0; i < count; i += 2u) {
         tile_regs_acquire();
-        transpose_wh_tile(in_cb, in_off + i, 0);
+#pragma GCC unroll 1
+        for (uint32_t j = 0; j < 2u; ++j) transpose_wh_tile(in_cb, in_off + i + j, j);
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, out_cb, i);
+#pragma GCC unroll 1
+        for (uint32_t j = 0; j < 2u; ++j) pack_tile(j, out_cb, i + j);
         tile_regs_release();
     }
     cb_push_back(out_cb, count);
@@ -115,16 +130,16 @@ inline void transpose_row_tiles(uint32_t in_cb, uint32_t in_off, uint32_t out_cb
 inline void mm_1_k_n(uint32_t a_cb, uint32_t a_off, uint32_t b_cb, uint32_t out_cb, uint32_t Kt, uint32_t Nt) {
     cb_reserve_back(out_cb, Nt);
     mm_init(a_cb, b_cb, out_cb);
+    tile_regs_acquire();
     for (uint32_t n = 0; n < Nt; ++n) {
-        tile_regs_acquire();
         for (uint32_t k = 0; k < Kt; ++k) {
-            matmul_tiles(a_cb, b_cb, a_off + k, k * Nt + n, 0);
+            matmul_tiles(a_cb, b_cb, a_off + k, k * Nt + n, n);
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, out_cb, n);
-        tile_regs_release();
     }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t n = 0; n < Nt; ++n) pack_tile(n, out_cb, n);
+    tile_regs_release();
     cb_push_back(out_cb, Nt);
 }
 
@@ -132,14 +147,14 @@ inline void mm_m_1_n(uint32_t a_cb, uint32_t b_cb, uint32_t out_cb, uint32_t Mt,
     cb_reserve_back(out_cb, Mt * Nt);
     mm_init(a_cb, b_cb, out_cb);
     for (uint32_t m = 0; m < Mt; ++m) {
+        tile_regs_acquire();
         for (uint32_t n = 0; n < Nt; ++n) {
-            tile_regs_acquire();
-            matmul_tiles(a_cb, b_cb, m, n, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(0, out_cb, m * Nt + n);
-            tile_regs_release();
+            matmul_tiles(a_cb, b_cb, m, n, n);
         }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t n = 0; n < Nt; ++n) pack_tile(n, out_cb, m * Nt + n);
+        tile_regs_release();
     }
     cb_push_back(out_cb, Mt * Nt);
 }

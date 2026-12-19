@@ -14,6 +14,9 @@ RAW_DIR="/home/ttuser/work/nemochonk/raw"
 KCACHE_DIR="/home/ttuser/work/scratch/tt_metal_cache"
 mkdir -p "$RAW_DIR" "$KCACHE_DIR"
 
+# 0. Mechanical static pre-flight: refuse to launch if raw trace APIs or swallowed device exceptions exist
+python3 /home/ttuser/work/nemochonk/preflight_check.py "/home/ttuser/work/nemochonk/${SCRIPT}"
+
 # 1. Confirm all 4 Tenstorrent pids files are empty
 for i in 0 1 2 3; do
   if [ -s "/proc/driver/tenstorrent/$i/pids" ]; then
@@ -32,18 +35,20 @@ echo "=== Starting container ${CNAME} (timeout=${TIMEOUT_S}s, ttnn=stock) at $(d
 CID=$(docker run -d --name "$CNAME" \
   --device=/dev/tenstorrent:/dev/tenstorrent \
   --volume=/dev/hugepages-1G:/dev/hugepages-1G \
+  --volume=/home/ttuser/work:/home/ttuser/work \
   --volume=/home/ttuser/work/nemochonk:/workspace/nemochonk \
   --volume=/home/ttuser/work/glimmer-tt:/workspace/glimmer-tt:ro \
   --volume=/home/ttuser/work/models:/models:ro \
   --volume=/home/ttuser/work/scratch:/scratch \
   --volume="${KCACHE_DIR}:/home/container_app_user/.cache/tt-metal-cache" \
   --ipc=host \
+  -w /home/ttuser/work/nemochonk \
   -e ARCH_NAME=blackhole \
   -e TT_MESH_GRAPH_DESC_PATH="$MGD" \
-  -e PYTHONPATH="/home/container_app_user/tt-metal:/workspace/nemochonk:/workspace/glimmer-tt" \
+  -e PYTHONPATH="/home/container_app_user/tt-metal:/home/ttuser/work/nemochonk:/workspace/glimmer-tt" \
   --entrypoint "$PY" \
   "$IMAGE" \
-  "/workspace/nemochonk/${SCRIPT}" "$@")
+  "/home/ttuser/work/nemochonk/${SCRIPT}" "$@")
 
 START_TS=$(date +%s)
 EXIT_CODE=0

@@ -170,7 +170,7 @@ def _gdp_chunk_prefill(
     normed_tt = ttnn.from_torch(normed.to(torch.bfloat16), device=gdp_layer.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_m)
     y_partial = ttnn.linear(normed_tt, gdp_layer.wo, dtype=ttnn.float32, compute_kernel_config=cfg)
     normed_tt.deallocate(True)
-    out_tt = all_reduce_tp(y_partial)
+    out_tt = all_reduce_tp(y_partial, consume_input=True)
     if timers is not None:
         timers["gdp_dev"] = timers.get("gdp_dev", 0.0) + (time.perf_counter() - t_dev1)
     return out_tt
@@ -411,7 +411,7 @@ def _dsa_chunk_prefill(
 
     y_partial = ttnn.linear(o_tt, dsa_layer.wo, dtype=ttnn.float32, compute_kernel_config=cfg)
     o_tt.deallocate(True)
-    return all_reduce_tp(y_partial, num_links=1)
+    return all_reduce_tp(y_partial, num_links=1, consume_input=True)
 
 
 def _moe_chunk_prefill(
@@ -435,7 +435,7 @@ def _moe_chunk_prefill(
     sh_h.deallocate(True)
     sh_p = ttnn.linear(sh_a, moe_layer.sh_w2, dtype=ttnn.float32, compute_kernel_config=cfg)
     sh_a.deallocate(True)
-    shared_out = all_reduce_tp(sh_p)
+    shared_out = all_reduce_tp(sh_p, consume_input=True)
 
     # 2. Batched router + latent down_proj on all C tokens
     rl_tt = ttnn.linear(shortcut_in_bf16, moe_layer.gate_w, dtype=ttnn.float32, compute_kernel_config=cfg)
@@ -470,7 +470,7 @@ def _moe_chunk_prefill(
 
         rlat_p = grouped_combine(y_buf, inv_tt, selected=moe_layer.topk)
         y_buf.deallocate(True); inv_tt.deallocate(True)
-        rlat_tt = all_reduce_tp(rlat_p, num_links=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        rlat_tt = all_reduce_tp(rlat_p, num_links=1, memory_config=ttnn.DRAM_MEMORY_CONFIG, consume_input=True)
         rlat_n = exact_rmsnorm(rlat_tt, moe_layer.routed_norm_w, moe_layer.norm_eps, out_dtype=ttnn.bfloat16)
         rlat_tt.deallocate(True)
         routed_out = ttnn.linear(rlat_n, moe_layer.up_proj, dtype=ttnn.float32, compute_kernel_config=cfg)

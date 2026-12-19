@@ -60,12 +60,12 @@ def main():
             for _ in range(10): run_7op()
 
         t0 = time.perf_counter()
-        for _ in range(20): ttnn.execute_trace(md, c1.trace_id, cq_id=0, blocking=False)
+        for _ in range(20): sess.execute_trace(c1.trace_id, cq_id=0, blocking=False)
         ttnn.synchronize_device(md)
         us_1op = (time.perf_counter() - t0) * 1e6 / 200
 
         t0 = time.perf_counter()
-        for _ in range(20): ttnn.execute_trace(md, c7.trace_id, cq_id=0, blocking=False)
+        for _ in range(20): sess.execute_trace(c7.trace_id, cq_id=0, blocking=False)
         ttnn.synchronize_device(md)
         us_7op = (time.perf_counter() - t0) * 1e6 / 200
         sess.release_all_traces()
