@@ -141,27 +141,46 @@ def to_bank_sharded_bfp8(
     cache_file_name: Optional[str] = None,
     loader_fn=None,
 ) -> ttnn.Tensor:
-    """Upload bank-shuffled [E, K, N_local] (or TP-sharded via mesh_mapper) as DRAM WIDTH_SHARDED BFP8_B."""
+    """Upload bank-shuffled [E, K, N_local] (or TP-sharded 2D via mesh_mapper) as DRAM WIDTH_SHARDED BFP8_B."""
     banks = device.dram_grid_size().x
     mem_cfg = make_dram_bank_sharded_config(device, num_experts * k_dim, n_local)
 
     if cache_file_name is not None:
-        cache_path = Path(cache_file_name + ".tensorbin")
-        if cache_path.exists():
-            return ttnn.load_tensor(str(cache_path), device=device)
+        p = Path(cache_file_name)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        existing = list(p.parent.glob(f"{p.name}*.tensorbin"))
+        if existing:
+            return ttnn.as_tensor(
+                None,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+                memory_config=mem_cfg,
+                mesh_mapper=mesh_mapper,
+                cache_file_name=cache_file_name,
+            )
 
     if weights_ekn is None:
         assert loader_fn is not None
         weights_ekn = loader_fn()
 
-    # If mesh_mapper is provided and weights_ekn is full [E, K, N_full] or [4, E*K, N_local]
-    # callers can pass pre-shuffled per-chip tensor when sharding across dim=0, or single-chip [E, K, N_local].
     if weights_ekn.ndim == 3:
         shuffled = shuffle_for_banks(weights_ekn, banks=banks)
     else:
         shuffled = weights_ekn
 
-    tt_t = ttnn.from_torch(
+    if cache_file_name is not None:
+        return ttnn.as_tensor(
+            shuffled,
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=mem_cfg,
+            mesh_mapper=mesh_mapper,
+            cache_file_name=cache_file_name,
+        )
+
+    return ttnn.from_torch(
         shuffled,
         dtype=ttnn.bfloat8_b,
         layout=ttnn.TILE_LAYOUT,
@@ -169,10 +188,6 @@ def to_bank_sharded_bfp8(
         memory_config=mem_cfg,
         mesh_mapper=mesh_mapper,
     )
-    if cache_file_name is not None:
-        Path(cache_file_name).parent.mkdir(parents=True, exist_ok=True)
-        ttnn.dump_tensor(cache_file_name + ".tensorbin", tt_t)
-    return tt_t
 
 
 class _CachedProgram:

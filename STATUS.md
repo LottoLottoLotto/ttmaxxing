@@ -225,3 +225,25 @@
   - Zero-trace allocation audit (`raw/alloc_audit_k1_3.json`): **`max_dram_delta=0, max_l1_delta=0, passed=True`**.
   - Traced 4-chip full MoE layer speed: **`304.6 µs/layer` (`8.53 ms` for all 28 full MoE layers)**.
   - Post-run 4-chip dispatch ping (`raw/k1_3_post_ping.log`): **PASS** (`max_err=0.0`).
+
+## 2026-12-19 — Stage K1.4: Full 95B 72-Sublayer Model on K1 + ONE Single Mega-Trace PASS (`18.60 tok/s` plain greedy, `PCC = 0.9998224`, 0/3 resets used)
+- **Raw capture:** `raw/k1_4_full.json`, `raw/k1_4_full.log`, `raw/alloc_audit_k1_mega.json`, `raw/k1_4_post_ping.log`.
+- **Cache:** `/home/ttuser/work/scratch/nemochonk_k1_cache/` populated (`56/56` bank-shuffled BFP8_B `.tensorbin` files for all 28 MoE layers). Warm model load + capture: `capture_s = 1.17s` (ONE single mega-trace `nemo_k1_mega` covering all 72 sublayers + `lm_head` + `argmax`, ZERO host round trips, **`0` `allocator.cpp:110` warnings**).
+- **Zero-trace allocation audit (`raw/alloc_audit_k1_mega.json`):** `max_dram_delta_per_bank = 0`, `max_l1_delta_per_bank = 0`, `passed = True`.
+- **Speed & Accuracy Progression (Full 95B Text Stack, 4 Blackhole Chips):**
+
+| Stage | MoE Engine | Traces | Greedy `ms/tok` (`tok/s`) | Sampled `ms/tok` (`tok/s`) | Ref `PCC` (16-tok) | `KL` | Top-5 Exact | Routing (28L) | Greedy 12 | Model-Card EOS |
+|---|---|---:|---:|---:|---:|---:|---|---|---:|---|
+| N3 Baseline (untraced) | Stock 10×1D-mcast | 0 | 297.87 (3.36) | — | 0.9992409 | 0.000000 | True | 279/280 (27/28) | 12/12 | 4/4 |
+| N4A Lever 6 (audited) | Stock L1 batched | 29 | 97.33 (10.27) | 111.38 (8.98) | 0.99606* | 0.000000 | True | 276/280 (24/28) | 12/12 | 4/4 |
+| **K1.4 Single Mega-Trace** | **K1 custom (on-dev router + streamed BFP8)** | **1** | **53.78 (18.60)** | **61.31 (16.31)** | **0.9998224** | **0.000000** | **True** | **279/280 (27/28)** | **12/12** | **4/4** |
+
+- **Bit-exactness:** `traced_vs_untraced_max = 0.000000`.
+- **Model-card prompts (all 4 hit `EOS=2`):**
+  - `card_primes_greedy`: 206 toks, `eos=True`, `53.78 ms/tok (18.59 tok/s)`
+  - `card_primes_sampled`: 152 toks, `eos=True`, `65.21 ms/tok (15.33 tok/s)`
+  - `factual_france_greedy`: 54 toks, `eos=True`, `53.77 ms/tok (18.60 tok/s)`
+  - `code_palindrome_greedy`: 274 toks, `eos=True`, `53.78 ms/tok (18.60 tok/s)`
+  - Steady-state 100: greedy `53.89 ms/tok (18.56 tok/s)`, sampled `61.31 ms/tok (16.31 tok/s)`.
+- **Reference label:** `reference: agrees with llama.cpp F32/MXFP4 on blocks 0..3 (N0), MXFP4xQ8_0 activation quant noise from block 4; all_pass=False on fixed thresholds`.
+- **Post-run 4-chip dispatch ping (`raw/k1_4_post_ping.log`):** PASS (`max_err=0.0`).

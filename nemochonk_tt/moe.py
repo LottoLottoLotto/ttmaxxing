@@ -19,11 +19,18 @@ import torch
 import ttnn
 
 from nemochonk_ref import decode_mxfp4, sigmoid_bias_topk
+from nemochonk_tt.k1_moe import (
+    NemoChonkBatchedExperts,
+    NemoChonkTopKRouting,
+    shuffle_for_banks,
+    to_bank_sharded_bfp8,
+)
 from nemochonk_tt.ops import (
     all_reduce_tp,
     clamped_relu2_tt,
     exact_rmsnorm,
     make_1d_mcast_cfg,
+    rep_mapper,
     to_norm_weight_fp32,
     to_weight_tile,
 )
@@ -64,10 +71,21 @@ class DenseFFNTT:
 class ShortcutMoETT:
     """Shortcut Latent MoE with 512 BFP8_B experts (TP=4) + BF16 shared expert + FP32 router."""
 
-    def __init__(self, mesh_device, store, layer_idx: int, params: dict, cfgs: dict, cache_dir: Optional[str] = None):
+    def __init__(
+        self,
+        mesh_device,
+        store,
+        layer_idx: int,
+        params: dict,
+        cfgs: dict,
+        cache_dir: Optional[str] = None,
+        use_k1: bool = False,
+        k1_cache_dir: Optional[str] = None,
+    ):
         self.md = mesh_device
         self.idx = layer_idx
         self.cfgs = cfgs
+        self.use_k1 = use_k1
         self.norm_eps = params["norm_eps"]
         self.clamp_scale = params["squared_relu_tanh_clamp_scale"]
         moe = params["moe"]
@@ -80,7 +98,7 @@ class ShortcutMoETT:
         self.sh_w1 = to_weight_tile(mesh_device, store.get(f"{p}.shared_experts.w1.weight"), shard="col", dtype=ttnn.bfloat16)
         self.sh_w2 = to_weight_tile(mesh_device, store.get(f"{p}.shared_experts.w2.weight"), shard="row", dtype=ttnn.bfloat16)
 
-        # Router (BF16 weight, FP32 logits & host bias)
+        # Router (BF16 weight, FP32 logits & bias)
         self.gate_w = to_weight_tile(mesh_device, store.get(f"{p}.gate.weight"), shard="rep", dtype=ttnn.bfloat16)
         self.router_biases = store.get(f"{p}.router_biases").float().clone()
 
@@ -100,23 +118,79 @@ class ShortcutMoETT:
         self.pc_ew1_cat = make_1d_mcast_cfg(768, 10240)
         self.pc_ew2_cat = make_1d_mcast_cfg(10240, 768)
 
-        # 512 routed experts: decode MXFP4 -> exact FP32 -> upload as BFP8_B (100.0% bit-exact!) TP=4
+        # 512 routed experts: K1 bank-shuffled (2 buffers/layer) OR stock (1,024 buffers/layer)
         self.exp_w1: List = []
         self.exp_w2: List = []
-        for e in range(self.num_experts):
-            c1 = f"{cache_dir}/L{layer_idx}/e{e}_w1" if cache_dir else None
-            c2 = f"{cache_dir}/L{layer_idx}/e{e}_w2" if cache_dir else None
+        self.w1_bank = None
+        self.w2_bank = None
+        self.router_biases_tt = None
+        self.k1_router = None
+        self.k1_experts = None
 
-            def _load_w1(e_idx=e):
-                raw = store.get(f"{p}.experts.{e_idx}.w1.weight")
-                return decode_mxfp4(raw, store.get(f"{p}.experts.{e_idx}.w1.weight_scale")) if raw.dtype == torch.uint8 else raw.float()
+        if use_k1:
+            self.router_biases_tt = ttnn.from_torch(
+                self.router_biases.view(1, 1, 1, self.num_experts),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=rep_mapper(mesh_device),
+            )
+            shard_col_mapper = ttnn.ShardTensor2dMesh(mesh_device, dims=(None, 1), mesh_shape=tuple(mesh_device.shape))
+            kc1 = f"{k1_cache_dir}/L{layer_idx}_k1_w1" if k1_cache_dir else None
+            kc2 = f"{k1_cache_dir}/L{layer_idx}_k1_w2" if k1_cache_dir else None
 
-            def _load_w2(e_idx=e):
-                raw = store.get(f"{p}.experts.{e_idx}.w2.weight")
-                return decode_mxfp4(raw, store.get(f"{p}.experts.{e_idx}.w2.weight_scale")) if raw.dtype == torch.uint8 else raw.float()
+            def _load_k1_w1():
+                w1_full = torch.empty((self.num_experts, 768, 4096), dtype=torch.float32)
+                for e_idx in range(self.num_experts):
+                    raw = store.get(f"{p}.experts.{e_idx}.w1.weight")
+                    w = decode_mxfp4(raw, store.get(f"{p}.experts.{e_idx}.w1.weight_scale")) if raw.dtype == torch.uint8 else raw.float()
+                    w1_full[e_idx] = w.t()
+                return torch.cat(
+                    [shuffle_for_banks(w1_full[:, :, c * 1024 : (c + 1) * 1024], banks=8) for c in range(4)], dim=1
+                )
 
-            self.exp_w1.append(to_weight_tile(mesh_device, None, shard="col", dtype=ttnn.bfloat8_b, cache_file_name=c1, loader_fn=_load_w1))
-            self.exp_w2.append(to_weight_tile(mesh_device, None, shard="row", dtype=ttnn.bfloat8_b, cache_file_name=c2, loader_fn=_load_w2))
+            def _load_k1_w2():
+                w2_full = torch.empty((self.num_experts, 4096, 768), dtype=torch.float32)
+                for e_idx in range(self.num_experts):
+                    raw = store.get(f"{p}.experts.{e_idx}.w2.weight")
+                    w = decode_mxfp4(raw, store.get(f"{p}.experts.{e_idx}.w2.weight_scale")) if raw.dtype == torch.uint8 else raw.float()
+                    w2_full[e_idx] = w.t()
+                return torch.cat(
+                    [shuffle_for_banks(w2_full[:, c * 1024 : (c + 1) * 1024, :], banks=8) for c in range(4)], dim=1
+                )
+
+            self.w1_bank = to_bank_sharded_bfp8(
+                mesh_device, None, num_experts=self.num_experts, k_dim=768, n_local=1024,
+                mesh_mapper=shard_col_mapper, cache_file_name=kc1, loader_fn=_load_k1_w1,
+            )
+            self.w2_bank = to_bank_sharded_bfp8(
+                mesh_device, None, num_experts=self.num_experts, k_dim=1024, n_local=768,
+                mesh_mapper=shard_col_mapper, cache_file_name=kc2, loader_fn=_load_k1_w2,
+            )
+            self.k1_router = NemoChonkTopKRouting(
+                mesh_device, num_experts=self.num_experts, top_k=self.topk, rows=1, routed_scale=self.routed_scale
+            )
+            self.k1_experts = NemoChonkBatchedExperts(
+                mesh_device, self.w1_bank, self.w2_bank,
+                latent=768, intermediate=1024, num_experts=self.num_experts, top_k=self.topk,
+                rows=1, up_splits=2, down_splits=1,
+            )
+        else:
+            for e in range(self.num_experts):
+                c1 = f"{cache_dir}/L{layer_idx}/e{e}_w1" if cache_dir else None
+                c2 = f"{cache_dir}/L{layer_idx}/e{e}_w2" if cache_dir else None
+
+                def _load_w1(e_idx=e):
+                    raw = store.get(f"{p}.experts.{e_idx}.w1.weight")
+                    return decode_mxfp4(raw, store.get(f"{p}.experts.{e_idx}.w1.weight_scale")) if raw.dtype == torch.uint8 else raw.float()
+
+                def _load_w2(e_idx=e):
+                    raw = store.get(f"{p}.experts.{e_idx}.w2.weight")
+                    return decode_mxfp4(raw, store.get(f"{p}.experts.{e_idx}.w2.weight_scale")) if raw.dtype == torch.uint8 else raw.float()
+
+                self.exp_w1.append(to_weight_tile(mesh_device, None, shard="col", dtype=ttnn.bfloat8_b, cache_file_name=c1, loader_fn=_load_w1))
+                self.exp_w2.append(to_weight_tile(mesh_device, None, shard="row", dtype=ttnn.bfloat8_b, cache_file_name=c2, loader_fn=_load_w2))
 
     def forward_step(self, ffn_in_bf16, shortcut_in_bf16, return_debug: bool = False):
         """Single-token ShortcutMoE step for [1, 1, 1, 3072] BF16 inputs. Returns [1, 1, 1, 3072] FP32."""
@@ -274,6 +348,43 @@ class ShortcutMoETT:
         routed_out.deallocate(True)
         return out
 
+    def forward_k1_inplace(self, ffn_in_bf16, shortcut_in_bf16, k1_bufs: dict):
+        """Fully on-device K1 ShortcutMoE step (ZERO host round trips, ZERO DRAM allocations, mega-trace safe!)."""
+        cfg = self.cfgs["hifi4_fp32"]
+
+        # 1. Shared expert on ffn_in
+        sh_h = ttnn.linear(ffn_in_bf16, self.sh_w1, dtype=ttnn.float32, program_config=self.pc_sh1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        sh_a = clamped_relu2_tt(sh_h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
+        sh_h.deallocate(True)
+        sh_p = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        sh_a.deallocate(True)
+        sh_out = all_reduce_tp(sh_p, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+        # 2. On-device FP32 router + K1 streamed 512-expert w1/clamped_relu2/w2
+        lg = ttnn.linear(shortcut_in_bf16, self.gate_w, dtype=ttnn.float32, program_config=self.pc_gate, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        ttnn.sigmoid(lg, output_tensor=k1_bufs["scores"])
+        lg.deallocate(True)
+        ttnn.add(k1_bufs["scores"], self.router_biases_tt, output_tensor=k1_bufs["keys"])
+        self.k1_router.run(k1_bufs["keys"], k1_bufs["scores"], k1_bufs["sel"], k1_bufs["rw"])
+
+        lat = ttnn.linear(shortcut_in_bf16, self.down_proj, dtype=ttnn.bfloat16, program_config=self.pc_down, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        self.k1_experts.run(lat, k1_bufs["sel"], k1_bufs["rw"], k1_bufs["h"], k1_bufs["out"])
+        lat.deallocate(True)
+
+        # 3. All-reduce K1 partial -> exact FP32 routed_norm -> up_proj + shared_out
+        routed_lat = ttnn.all_reduce(
+            k1_bufs["out"], cluster_axis=1, num_links=2, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
+        )
+        routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
+        routed_lat.deallocate(True)
+        routed_out = ttnn.linear(routed_lat_n, self.up_proj, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        routed_lat_n.deallocate(True)
+
+        out = ttnn.add(routed_out, sh_out, memory_config=ttnn.L1_MEMORY_CONFIG)
+        routed_out.deallocate(True)
+        sh_out.deallocate(True)
+        return out
+
     def deallocate(self):
         for t in (self.sh_w1, self.sh_w2, self.gate_w, self.down_proj, self.routed_norm_w, self.up_proj):
             t.deallocate(True)
@@ -281,3 +392,6 @@ class ShortcutMoETT:
             t.deallocate(True)
         for t in self.exp_w2:
             t.deallocate(True)
+        for t in (self.w1_bank, self.w2_bank, self.router_biases_tt):
+            if t is not None:
+                t.deallocate(True)

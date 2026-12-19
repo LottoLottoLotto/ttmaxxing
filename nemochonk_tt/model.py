@@ -47,10 +47,14 @@ class NemoChonkModelTT:
         cache_dir: Optional[str] = "/scratch/nemochonk_tt_cache",
         max_seq_len: int = 8192,
         session=None,
+        use_k1: bool = False,
+        k1_cache_dir: Optional[str] = None,
     ):
         self.md = mesh_device
         self.model_dir = Path(model_dir)
         self.cache_dir = cache_dir
+        self.use_k1 = use_k1
+        self.k1_cache_dir = k1_cache_dir
         self.max_seq_len = max_seq_len
         self.params = json.loads((self.model_dir / "params.json").read_text())
         self.store = WeightStore(model_dir=self.model_dir)
@@ -139,7 +143,8 @@ class NemoChonkModelTT:
                     )
                     t_m0 = time.perf_counter()
                     self.ffns[fi] = ShortcutMoETT(
-                        mesh_device, self.store, fi, self.params, self.cfgs, cache_dir=cache_dir
+                        mesh_device, self.store, fi, self.params, self.cfgs,
+                        cache_dir=cache_dir, use_k1=use_k1, k1_cache_dir=k1_cache_dir,
                     )
                     moe_loaded += 1
                     if moe_loaded % 4 == 0 or moe_loaded == 1 or moe_loaded == 28:

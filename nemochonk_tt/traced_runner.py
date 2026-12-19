@@ -287,3 +287,273 @@ class NemoChonkTracedRunner:
         for s in self.streams_buf:
             s.deallocate(True)
         self.model.free_states(self.states)
+
+
+class NemoChonkK1MegaRunner:
+    """Single mega-trace full-72-sublayer decode engine using K1 custom MoE kernels.
+
+    ZERO dynamic host segments, ZERO host round trips per token, ZERO device allocations during decode!
+    All 32 GDP layers, 8 FP32-MQA DSA layers, 4 Dense FFNs, 28 K1 MoE layers (on-device FP32 routing +
+    streamed bank-shuffled w1/clamped_relu2/w2), 72 wide residuals, embedding, LM head, and argmax
+    execute inside ONE single captured trace (`decode_mega`).
+    """
+
+    def __init__(
+        self,
+        model: NemoChonkModelTT,
+        session,
+        max_seq_len: int = 2048,
+        audit_out_path: Optional[Path] = None,
+        capture_now: bool = True,
+    ):
+        assert model.use_k1, "NemoChonkK1MegaRunner requires model loaded with use_k1=True"
+        self.model = model
+        self.sess = session
+        self.md = model.md
+        self.rep = rep_mapper(self.md)
+        self.max_seq_len = max_seq_len
+        session.assert_no_active_trace("NemoChonkK1MegaRunner.__init__")
+
+        self.states = model.init_states(max_seq_len=max_seq_len)
+
+        # Pre-allocate ALL persistent buffers BEFORE warmup / audit / trace capture
+        self.tok_id_buf = ttnn.from_torch(
+            torch.zeros((1, 1), dtype=torch.int32), device=self.md,
+            dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep,
+        )
+        self.pos_buf = ttnn.from_torch(
+            torch.zeros((1,), dtype=torch.int32), device=self.md,
+            dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep,
+        )
+        self.mask_buf = ttnn.from_torch(
+            torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32), device=self.md,
+            dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep,
+        )
+        self._mask_pt = torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32)
+
+        self.streams_buf = [
+            ttnn.from_torch(
+                torch.zeros((1, 1, 1, 3072), dtype=torch.float32), device=self.md,
+                dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep,
+            )
+            for _ in range(3)
+        ]
+        self.logits_buf = ttnn.from_torch(
+            torch.zeros((1, 1, 1, 262144), dtype=torch.float32), device=self.md,
+            dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_mapper(self.md),
+        )
+        self.argmax_idx_buf = ttnn.from_torch(
+            torch.zeros((1, 1, 1, 1), dtype=torch.int32), device=self.md,
+            dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep,
+        )
+        self.argmax_val_buf = ttnn.from_torch(
+            torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md,
+            dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep,
+        )
+
+        # Shared L1 scratch buffers for all 28 K1 MoE layers (pre-allocated once, reused sequentially)
+        first_moe = next(m for m in model.ffns.values() if isinstance(m, ShortcutMoETT))
+        sel_buf, rw_buf = first_moe.k1_router.alloc_outputs()
+        h_buf, out_buf = first_moe.k1_experts.alloc_buffers()
+        self.k1_bufs = {
+            "scores": ttnn.empty(
+                [1, 1, 1, first_moe.num_experts], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG,
+            ),
+            "keys": ttnn.empty(
+                [1, 1, 1, first_moe.num_experts], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG,
+            ),
+            "sel": sel_buf,
+            "rw": rw_buf,
+            "h": h_buf,
+            "out": out_buf,
+        }
+
+        # Host zero templates for zero-allocation state reset
+        self._z0_q = ttnn.from_torch(torch.zeros((1, 1, 1, 768), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self._z0_k = ttnn.from_torch(torch.zeros((1, 1, 1, 2304), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self._z0_v = ttnn.from_torch(torch.zeros((1, 1, 1, 1152), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self._z0_S = ttnn.from_torch(torch.zeros((1, 6, 128, 64), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+
+        self.mega_trace_name = "nemo_k1_mega"
+        self.audit_report: Optional[dict] = None
+        self._audit_out_path = audit_out_path
+        self._trace_captured = False
+        self.capture_s = 0.0
+        if capture_now:
+            self.capture_mega_trace()
+
+    def _run_full_step_graph(self, record_routing: Optional[Dict[int, List[int]]] = None):
+        m = self.model
+        # 1. Embedding -> 3 FP32 wide-residual streams
+        emb_sh = ttnn.embedding(self.tok_id_buf, m.emb_w, layout=ttnn.TILE_LAYOUT)
+        emb_4d = ttnn.reshape(emb_sh, (1, 1, 1, 768)); emb_sh.deallocate(True)
+        emb_bf16 = all_gather_tp(emb_4d, dim=3)
+        emb_fp32 = ttnn.typecast(emb_bf16, ttnn.float32); emb_bf16.deallocate(True)
+        for i in range(3):
+            ttnn.copy(emb_fp32, self.streams_buf[i])
+        emb_fp32.deallocate(True)
+
+        # 2. All 40 blocks (72 sublayers)
+        for blk in m.blocks:
+            mi = blk.mixer_idx
+            a_read = wide_read_tt(self.streams_buf, m.attn_read_facs[mi])
+            attn_in = exact_rmsnorm(a_read, m.attn_norm_w[mi], m.norm_eps, out_dtype=ttnn.bfloat16)
+            a_read.deallocate(True)
+
+            shortcut_in = None
+            if blk.ffn_type == "E":
+                fi = blk.ffn_idx
+                sc_read = wide_read_tt(self.streams_buf, m.sc_read_facs[fi])
+                shortcut_in = exact_rmsnorm(sc_read, m.sc_norm_w[fi], m.norm_eps, out_dtype=ttnn.bfloat16)
+                sc_read.deallocate(True)
+
+            if blk.mixer_type == "M":
+                mixer_out = m.mixers[mi].forward_step_inplace(attn_in, self.states[mi])
+            else:
+                mixer_out = m.mixers[mi].forward_decode_inplace(attn_in, self.states[mi], self.pos_buf, self.mask_buf)
+            attn_in.deallocate(True)
+
+            ws, rets = m.attn_write_facs[mi]
+            _wide_write_inplace(self.streams_buf, mixer_out, ws, rets)
+            mixer_out.deallocate(True)
+
+            if blk.ffn_idx is not None:
+                fi = blk.ffn_idx
+                f_read = wide_read_tt(self.streams_buf, m.ffn_read_facs[fi])
+                ffn_in = exact_rmsnorm(f_read, m.ffn_norm_w[fi], m.norm_eps, out_dtype=ttnn.bfloat16)
+                f_read.deallocate(True)
+                if blk.ffn_type == "-":
+                    ffn_out = m.ffns[fi].forward(ffn_in)
+                    ffn_in.deallocate(True)
+                else:
+                    ffn_out = m.ffns[fi].forward_k1_inplace(ffn_in, shortcut_in, self.k1_bufs)
+                    ffn_in.deallocate(True)
+                    shortcut_in.deallocate(True)
+                    if record_routing is not None:
+                        sel_h = ttnn.to_torch(ttnn.get_device_tensors(self.k1_bufs["sel"])[0]).reshape(-1).to(torch.int64)
+                        ucnt = int(sel_h[-1].item())
+                        record_routing[fi] = sel_h[:ucnt].tolist()
+                ws_f, rets_f = m.ffn_write_facs[fi]
+                _wide_write_inplace(self.streams_buf, ffn_out, ws_f, rets_f)
+                ffn_out.deallocate(True)
+
+        # 3. Readout -> final norm -> LM head -> on-device argmax
+        h_read = wide_read_tt(self.streams_buf, m.readout_facs)
+        h_norm = exact_rmsnorm(h_read, m.final_norm_w, m.norm_eps, out_dtype=ttnn.bfloat16)
+        h_read.deallocate(True)
+        lg_sh = ttnn.linear(
+            h_norm, m.lm_head_w, dtype=ttnn.float32,
+            program_config=m.pc_lm_head, compute_kernel_config=m.cfgs["hifi4_fp32"],
+        )
+        h_norm.deallocate(True)
+        ttnn.copy(lg_sh, self.logits_buf)
+        am = ttnn.argmax(lg_sh, dim=-1, keepdim=True)
+        mv = ttnn.max(lg_sh, dim=-1, keepdim=True)
+        lg_sh.deallocate(True)
+        ttnn.copy(am, self.argmax_idx_buf); am.deallocate(True)
+        ttnn.copy(mv, self.argmax_val_buf); mv.deallocate(True)
+
+    def capture_mega_trace(self):
+        if self._trace_captured:
+            return
+        self._compile_mega_trace(self._audit_out_path)
+        self._trace_captured = True
+
+    def _compile_mega_trace(self, audit_out_path: Optional[Path]):
+        from nemochonk_tt.lifecycle import TraceAllocationAuditor
+
+        t0 = time.perf_counter()
+        # 1. Warmup untraced run (compiles all kernels + caches all 28 K1 ProgramDescriptors)
+        self.sess.check_health("k1_mega_warmup")
+        self._run_full_step_graph()
+        ttnn.synchronize_device(self.md)
+
+        # 2. Zero-trace allocation audit of the full 72-sublayer K1 step
+        if audit_out_path is not None:
+            aud = TraceAllocationAuditor(self.sess, "k1_mega_full_step", self._run_full_step_graph)
+            aud.check_op("full_72_sublayer_k1_step", self._run_full_step_graph)
+            self.audit_report = aud.finalize(audit_out_path, allow_l1_scratch=False)
+            print(
+                f"K1 Mega Audit: max_dram_delta={self.audit_report['max_dram_delta_per_bank']} "
+                f"max_l1_delta={self.audit_report['max_l1_delta_per_bank']} passed={self.audit_report['passed']}",
+                flush=True,
+            )
+            if not self.audit_report["passed"]:
+                raise RuntimeError(f"K1 Mega allocation audit FAILED: {self.audit_report}")
+
+        # 3. Reset states and capture ONE SINGLE MEGA-TRACE!
+        self.reset_states()
+        self.sess.check_health("k1_mega_capture")
+        with self.sess.capture_trace(self.mega_trace_name, cq_id=0):
+            self._run_full_step_graph()
+        self.reset_states()
+        self.capture_s = round(time.perf_counter() - t0, 2)
+        print(f"NemoChonkK1MegaRunner: captured 1 single mega-trace in {self.capture_s}s.", flush=True)
+
+    def reset_states(self):
+        for blk in self.model.blocks:
+            mi = blk.mixer_idx
+            st = self.states[mi]
+            if blk.mixer_type == "M":
+                for b in st.conv_q:
+                    ttnn.copy_host_to_device_tensor(self._z0_q, b)
+                for b in st.conv_k:
+                    ttnn.copy_host_to_device_tensor(self._z0_k, b)
+                for b in st.conv_v:
+                    ttnn.copy_host_to_device_tensor(self._z0_v, b)
+                ttnn.copy_host_to_device_tensor(self._z0_S, st.S)
+            else:
+                st.cur_len = 0
+        self._mask_pt.fill_(-1e9)
+        ttnn.synchronize_device(self.md)
+
+    def step(
+        self,
+        token_id: int,
+        pos: int,
+        return_logits: bool = False,
+        record_routing: bool = False,
+    ) -> Tuple[int, Optional[torch.Tensor], Dict[int, List[int]]]:
+        th = ttnn.from_torch(torch.tensor([[token_id]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        ph = ttnn.from_torch(torch.tensor([pos], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        if pos == 0:
+            self._mask_pt.fill_(-1e9)
+        self._mask_pt[0, 0, 0, : pos + 1] = 0.0
+        mh = ttnn.from_torch(self._mask_pt, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        ttnn.copy_host_to_device_tensor(th, self.tok_id_buf)
+        ttnn.copy_host_to_device_tensor(ph, self.pos_buf)
+        ttnn.copy_host_to_device_tensor(mh, self.mask_buf)
+
+        routing: Dict[int, List[int]] = {}
+        if record_routing:
+            # Untraced execution with identical kernels to read back per-layer K1 routing IDs
+            self._run_full_step_graph(record_routing=routing)
+        else:
+            tid = self.sess.get_trace_id(self.mega_trace_name)
+            ttnn.execute_trace(self.md, tid, cq_id=0, blocking=False)
+
+        if return_logits:
+            shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(self.logits_buf)]
+            logits = torch.cat(shards, dim=-1)
+            next_tok = int(logits.argmax().item())
+            return next_tok, logits, routing
+
+        idxs = [int(ttnn.to_torch(d).reshape(-1)[0].item()) for d in ttnn.get_device_tensors(self.argmax_idx_buf)]
+        vals = [float(ttnn.to_torch(d).reshape(-1)[0].item()) for d in ttnn.get_device_tensors(self.argmax_val_buf)]
+        best_c = max(range(4), key=lambda c: vals[c])
+        next_tok = best_c * 65536 + idxs[best_c]
+        return next_tok, None, routing
+
+    def close(self):
+        self.sess.release_all_traces()
+        for t in (
+            self.tok_id_buf, self.pos_buf, self.mask_buf,
+            self.logits_buf, self.argmax_idx_buf, self.argmax_val_buf,
+            *self.k1_bufs.values(),
+        ):
+            t.deallocate(True)
+        for s in self.streams_buf:
+            s.deallocate(True)
+        self.model.free_states(self.states)

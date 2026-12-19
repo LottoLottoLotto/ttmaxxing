@@ -1,0 +1,21 @@
+{
+  "segment_name": "k1_mega_full_step",
+  "code_hash": "49aa542a3e82b27b0539d286a39d58e1edc411a952f2c3fa9124a5da6f90795b",
+  "allow_l1_scratch": false,
+  "max_dram_delta_per_bank": 0,
+  "max_l1_delta_per_bank": 0,
+  "passed": true,
+  "per_op": [
+    {
+      "op": "full_72_sublayer_k1_step",
+      "dram_delta_per_bank": [
+        0
+      ],
+      "l1_delta_per_bank": [
+        0
+      ],
+      "max_dram_delta": 0,
+      "max_l1_delta": 0
+    }
+  ]
+}
