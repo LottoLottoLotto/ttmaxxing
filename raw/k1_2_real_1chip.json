@@ -1,0 +1,86 @@
+{
+  "stage": "K1.2",
+  "dims": {
+    "E": 512,
+    "topk": 10,
+    "latent": 768,
+    "inter_local": 1024
+  },
+  "accuracy": {
+    "rows_1": {
+      "union_count": 10,
+      "ids_exact_match": true,
+      "metrics": {
+        "pcc": 0.9999847,
+        "max_abs": 0.007641,
+        "mean_abs": 0.001863,
+        "ref_rms": 0.163254,
+        "tt_rms": 0.161107
+      },
+      "pass": true
+    },
+    "rows_2": {
+      "union_count": 20,
+      "ids_exact_match": true,
+      "metrics": {
+        "pcc": 0.9999844,
+        "max_abs": 0.007641,
+        "mean_abs": 0.001557,
+        "ref_rms": 0.144833,
+        "tt_rms": 0.143002
+      },
+      "pass": true
+    },
+    "rows_4": {
+      "union_count": 39,
+      "ids_exact_match": true,
+      "metrics": {
+        "pcc": 0.9999859,
+        "max_abs": 0.007641,
+        "mean_abs": 0.001458,
+        "ref_rms": 0.140303,
+        "tt_rms": 0.138595
+      },
+      "pass": true
+    }
+  },
+  "speed_traced_us": {
+    "r1_u2_d1": {
+      "us_per_layer": 68.35,
+      "union_experts": 10,
+      "bytes_read_mb": 16.71,
+      "achieved_gb_s": 244.5,
+      "proj_28_layers_ms": 1.91
+    },
+    "r1_u3_d1": {
+      "us_per_layer": 68.58,
+      "union_experts": 10,
+      "bytes_read_mb": 16.71,
+      "achieved_gb_s": 243.7,
+      "proj_28_layers_ms": 1.92
+    },
+    "r1_u3_d3": {
+      "us_per_layer": 68.16,
+      "union_experts": 10,
+      "bytes_read_mb": 16.71,
+      "achieved_gb_s": 245.2,
+      "proj_28_layers_ms": 1.91
+    },
+    "r2_u3_d1": {
+      "us_per_layer": 114.51,
+      "union_experts": 20,
+      "bytes_read_mb": 33.42,
+      "achieved_gb_s": 291.9,
+      "proj_28_layers_ms": 3.21
+    },
+    "r4_u3_d1": {
+      "us_per_layer": 178.24,
+      "union_experts": 39,
+      "bytes_read_mb": 65.18,
+      "achieved_gb_s": 365.7,
+      "proj_28_layers_ms": 4.99
+    }
+  },
+  "all_pass": true,
+  "elapsed_s": 21.68
+}

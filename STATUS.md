@@ -203,3 +203,25 @@
   - Speed: **`97.33 ms/tok (10.27 tok/s)`** greedy (`111.38 ms/tok` sampled), `12/12` exact greedy match, **`4/4` model-card prompts hit `EOS = 2` cleanly**.
   - Moving immediately to **Step 3 (K1 custom MoE kernel)**, which eliminates all 28 dynamic segments (`-46 ms/tok`), eliminates `allocator.cpp:110` completely, and collapses all 29 traces into **1 single mega-trace**.
 - Clean close, empty `pids`, `therm_trip = 0`.
+
+## 2026-12-19 — Stage K1.1–K1.3: Custom MoE Kernel (`NemoChonkTopKRouting` + `NemoChonkBatchedExperts`) PASS (0 hangs, 0/3 resets used)
+- **Design:** [`K1_DESIGN.md`](K1_DESIGN.md) written before code. Adapted from P150 `BatchedExperts` / `BatchedTopKRouting` for NemoChonk's non-gated `clamped_relu2(x) = relu(32 * _sfpu_sigmoid_<true>(x * 0.125) - 16)^2`, FP32 score-space sigmoid+bias top-10 routing (exact IEEE-754 integer bit-order, ties to lower ID), and `WIDTH_SHARDED` bank-shuffled BFP8_B weights (100% bit-exact from MXFP4; `LoFi` with `SrcOrder::Reverse` has zero mantissa truncation on BF16×MXFP4-BFP8_B).
+- **Files:** `nemochonk_tt/kernels/nemochonk_routing.cpp`, `nemochonk_tt/kernels/nemochonk_experts_kernel.cpp`, `nemochonk_tt/k1_moe.py`.
+- **Stage K1.1 (Single chip `device 0`, tiny dims `E=16, topk=2, latent=256, inter=256`, `deadline=30s`):** `raw/k1_1_tiny.json` — **PASS**.
+  - `rows=1` (with injected exact tie between experts 3 and 11): `ids_match=True` (`[3, 5]`), `w_diff=0.002966`, **`PCC=0.9999840`**, `dram_delta=0`.
+  - `rows=2`: `ids_match=True` (`[4, 5, 11]`), `w_diff=0.003495`, **`PCC=0.9999819`**, `dram_delta=0`.
+  - Post-run 4-chip dispatch ping (`raw/k1_1_post_ping.log`): **PASS** (`max_err=0.0`).
+- **Stage K1.2 (Single chip `device 0`, REAL `layers.5` chip-0 TP=4 weights `E=512, topk=10, latent=768, inter=1024`):** `raw/k1_2_real_1chip.json` — **PASS**.
+  - Accuracy vs PyTorch FP32: `rows=1` `ids_match=True` **`PCC=0.9999847`** (`max_abs=0.007641`); `rows=2` `union=20` `ids_match=True` **`PCC=0.9999844`**; `rows=4` `union=39` `ids_match=True` **`PCC=0.9999859`**.
+  - Traced speed (router + K1 experts):
+    - `rows=1` (`u2_d1` / `u3_d3`): **`68.2–68.3 µs/layer` -> `1.91 ms` for all 28 layers (`245.2 GB/s`)** — **`24.2×` faster than stock dynamic MoE (`46.16 ms`)**!
+    - `rows=2` (`u3_d1`): **`114.5 µs/layer` (`3.21 ms/28L`, `291.9 GB/s`)**.
+    - `rows=4` (`u3_d1`): **`178.2 µs/layer` (`4.99 ms/28L`, `365.7 GB/s`)**.
+  - Post-run 4-chip dispatch ping (`raw/k1_2_post_ping.log`): **PASS** (`max_err=0.0`).
+- **Stage K1.3 (4 chips `1×4` mesh, 1 full TP=4 MoE layer `layers.5`):** `raw/k1_3_4chip.json` — **PASS**.
+  - Accuracy vs PyTorch FP32 (full layer incl. shared expert, router, K1 experts, both `all_reduce`s, exact FP32 `routed_norm`, `up_proj`):
+    - `rows=1`: `ids_match=True`, `chip0_k1_PCC=0.9999807`, **`total_PCC=0.9999849`** (`max_abs=0.031758`).
+    - `rows=2`: `ids_match=True`, `chip0_k1_PCC=0.9999804`, **`total_PCC=0.9999845`** (`max_abs=0.035474`).
+  - Zero-trace allocation audit (`raw/alloc_audit_k1_3.json`): **`max_dram_delta=0, max_l1_delta=0, passed=True`**.
+  - Traced 4-chip full MoE layer speed: **`304.6 µs/layer` (`8.53 ms` for all 28 full MoE layers)**.
+  - Post-run 4-chip dispatch ping (`raw/k1_3_post_ping.log`): **PASS** (`max_err=0.0`).

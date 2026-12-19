@@ -1,0 +1,489 @@
+"""K1 custom MoE kernels for NemoChonk-Nano-95B on Blackhole (single-chip and 1x4 TP=4 mesh).
+
+Components:
+  - shuffle_for_banks: pack [E, K, N] weights into column-major per-bank [E*K, N] BFP8_B WIDTH_SHARDED DRAM tensor
+  - NemoChonkTopKRouting: FP32 score-space sigmoid + bias top-k routing on device (1/2/4/8/16 rows)
+  - NemoChonkBatchedExperts: streamed bank-shuffled w1 (+ fused clamped_relu2 * weight) -> w2 (+ FP32 DEST sum)
+  - K1Buffers: pre-allocated L1 scratch/output buffers so forward allocates ZERO device memory (trace-safe)
+"""
+from __future__ import annotations
+
+import struct
+from pathlib import Path
+from typing import Optional, Tuple
+
+import torch
+import ttnn
+
+from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
+    PerCoreRuntimeArgsDescriptor,
+    UnifiedKernelDescriptor,
+)
+
+_KERNELS = Path(__file__).resolve().parent / "kernels"
+_ROUTING_KERNEL = _KERNELS / "nemochonk_routing.cpp"
+_EXPERTS_KERNEL = _KERNELS / "nemochonk_experts_kernel.cpp"
+_NOC_MAX_BURST = 16384  # Blackhole max NOC burst
+_DOWN_ACCUMULATORS = 4  # FP32 DEST slots in half-sync
+
+
+def _row_ranges(cores) -> ttnn.CoreRangeSet:
+    """Pack cores into row-contiguous rectangular CoreRanges."""
+    ranges = []
+    for core in sorted(cores, key=lambda c: (c.y, c.x)):
+        if ranges and ranges[-1][1] == core.y and ranges[-1][2] + 1 == core.x:
+            ranges[-1][2] = core.x
+        else:
+            ranges.append([core.x, core.y, core.x])
+    return ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(x0, y), ttnn.CoreCoord(x1, y)) for x0, y, x1 in ranges]
+    )
+
+
+def _accessor_args(tensor: ttnn.Tensor) -> list[int]:
+    accessor = ttnn.TensorAccessorArgs(tensor)
+    if accessor.get_common_runtime_args():
+        raise ValueError("K1 accessors require compile-time metadata only")
+    return list(accessor.get_compile_time_args())
+
+
+def _bank_cores(device) -> list:
+    return device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+
+
+def _bank_args(cores) -> tuple[list, list]:
+    bank_ids, vcs = [], []
+    for idx, core in enumerate(cores):
+        vc = idx & 0x3
+        for j in range(idx):
+            if cores[j].y == core.y and (j & 0x3) == (idx & 0x3):
+                vc = (vc + 1) & 0x3
+                break
+        bank_ids.append((core, idx))
+        vcs.append((core, vc))
+    return bank_ids, vcs
+
+
+def _bank_workers(device, bank_cores, splits: int):
+    grid = device.compute_with_storage_grid_size()
+    taken = {(c.x, c.y) for c in bank_cores}
+    workers = []
+    for core in bank_cores:
+        chosen = [core]
+        for x in [*range(core.x + 1, grid.x), *range(core.x - 1, -1, -1)]:
+            if len(chosen) == splits:
+                break
+            if (x, core.y) not in taken:
+                taken.add((x, core.y))
+                chosen.append(ttnn.CoreCoord(x, core.y))
+        if len(chosen) != splits:
+            raise ValueError(f"cannot place {splits} workers beside bank core {core}")
+        workers.append(chosen)
+    return workers
+
+
+def _read_page(block_bytes: int, tile_bytes: int) -> int:
+    page = (_NOC_MAX_BURST // tile_bytes) * tile_bytes
+    while page > tile_bytes and (block_bytes % page) != 0:
+        page -= tile_bytes
+    if block_bytes % page != 0:
+        raise ValueError(f"block_bytes={block_bytes} not divisible by tile_bytes={tile_bytes}")
+    return page
+
+
+def _cb(core_set, index: int, fmt, page_size: int, tiles: int, tile) -> ttnn.CBDescriptor:
+    return ttnn.CBDescriptor(
+        total_size=page_size * tiles,
+        core_ranges=core_set,
+        format_descriptors=[ttnn.CBFormatDescriptor(index, fmt, page_size, tile)],
+    )
+
+
+def _scratch_cb(core_set, index: int, size: int) -> ttnn.CBDescriptor:
+    return ttnn.CBDescriptor(
+        total_size=size,
+        core_ranges=core_set,
+        format_descriptors=[ttnn.CBFormatDescriptor(index, ttnn.bfloat16, size)],
+    )
+
+
+def shuffle_for_banks(weights: torch.Tensor, banks: int = 8) -> torch.Tensor:
+    """Pack [E, K, N] -> [E*K, N] whose WIDTH_SHARDED bank shards store each expert's
+    [K, N/banks] block in column-major tile order (K tiles contiguous per output column)."""
+    e, k, n = weights.shape
+    assert k % 32 == 0 and n % (32 * banks) == 0, f"Bad shape {(e, k, n)} for banks={banks}"
+    kt, per_n_t = k // 32, n // banks // 32
+    tiles = weights.reshape(e, kt, 32, banks, per_n_t, 32).permute(3, 0, 4, 1, 2, 5)
+    tiles = tiles.reshape(banks, e * kt, per_n_t, 32, 32).permute(1, 3, 0, 2, 4)
+    return tiles.reshape(e * k, n).contiguous()
+
+
+def make_dram_bank_sharded_config(device, rows_total: int, cols_total: int) -> ttnn.MemoryConfig:
+    banks = device.dram_grid_size().x
+    assert cols_total % banks == 0
+    dram_grid = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))}
+    )
+    shard_spec = ttnn.ShardSpec(
+        dram_grid, (rows_total, cols_total // banks), ttnn.ShardOrientation.ROW_MAJOR
+    )
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, shard_spec)
+
+
+def to_bank_sharded_bfp8(
+    device,
+    weights_ekn: Optional[torch.Tensor],
+    *,
+    num_experts: int,
+    k_dim: int,
+    n_local: int,
+    mesh_mapper=None,
+    cache_file_name: Optional[str] = None,
+    loader_fn=None,
+) -> ttnn.Tensor:
+    """Upload bank-shuffled [E, K, N_local] (or TP-sharded via mesh_mapper) as DRAM WIDTH_SHARDED BFP8_B."""
+    banks = device.dram_grid_size().x
+    mem_cfg = make_dram_bank_sharded_config(device, num_experts * k_dim, n_local)
+
+    if cache_file_name is not None:
+        cache_path = Path(cache_file_name + ".tensorbin")
+        if cache_path.exists():
+            return ttnn.load_tensor(str(cache_path), device=device)
+
+    if weights_ekn is None:
+        assert loader_fn is not None
+        weights_ekn = loader_fn()
+
+    # If mesh_mapper is provided and weights_ekn is full [E, K, N_full] or [4, E*K, N_local]
+    # callers can pass pre-shuffled per-chip tensor when sharding across dim=0, or single-chip [E, K, N_local].
+    if weights_ekn.ndim == 3:
+        shuffled = shuffle_for_banks(weights_ekn, banks=banks)
+    else:
+        shuffled = weights_ekn
+
+    tt_t = ttnn.from_torch(
+        shuffled,
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=mem_cfg,
+        mesh_mapper=mesh_mapper,
+    )
+    if cache_file_name is not None:
+        Path(cache_file_name).parent.mkdir(parents=True, exist_ok=True)
+        ttnn.dump_tensor(cache_file_name + ".tensorbin", tt_t)
+    return tt_t
+
+
+class _CachedProgram:
+    """Rebuild a ProgramDescriptor only when its tensor buffer addresses or shapes change."""
+
+    def __init__(self) -> None:
+        self.program = None
+        self.signature = None
+
+    def run(self, tensors: list[ttnn.Tensor], build) -> None:
+        sig = tuple((int(t.buffer_address()), tuple(t.padded_shape), str(t.memory_config())) for t in tensors)
+        if self.program is None or sig != self.signature:
+            self.program = build()
+            self.signature = sig
+        ttnn.generic_op(tensors, self.program)
+
+
+class NemoChonkTopKRouting:
+    """On-device FP32 score-space sigmoid+bias top-k routing (1/2/4/8/16 rows).
+
+    Expects pre-computed L1 FP32 tile tensors:
+      keys   [1, 1, rows, E] = sigmoid(logits) + router_biases
+      scores [1, 1, rows, E] = sigmoid(logits)
+    Writes into pre-allocated L1 ROW_MAJOR tensors (zero device allocation):
+      selection [1, 1, 1, width]    UINT16 (ascending union IDs; selection[width-1] = count)
+      weights   [1, 1, rows, width] BF16   (per-row normalized scores * routed_scale)
+    """
+
+    def __init__(
+        self,
+        device,
+        num_experts: int,
+        top_k: int,
+        rows: int = 1,
+        routed_scale: float = 3.16,
+    ) -> None:
+        if rows not in (1, 2, 4, 8, 16):
+            raise ValueError(f"rows must be in (1,2,4,8,16), got {rows}")
+        if not (num_experts % 32 == 0 or num_experts == 16):
+            raise ValueError(f"num_experts must be 16 or multiple of 32, got {num_experts}")
+        self.device = device
+        self.num_experts = num_experts
+        self.top_k = top_k
+        self.rows = rows
+        self.routed_scale = routed_scale
+        self.routed_scale_bits = struct.unpack("<I", struct.pack("<f", float(routed_scale)))[0]
+        self.width = ((rows * top_k + 1 + 31) // 32) * 32
+        grid = device.compute_with_storage_grid_size()
+        self.cores = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(rows)]
+        self._merge_core = device.worker_core_from_logical_core(self.cores[0])
+        self._cache = _CachedProgram()
+
+    def alloc_outputs(self) -> Tuple[ttnn.Tensor, ttnn.Tensor]:
+        selection = ttnn.empty(
+            [1, 1, 1, self.width],
+            dtype=ttnn.uint16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+        weights = ttnn.empty(
+            [1, 1, self.rows, self.width],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+        return selection, weights
+
+    def _build(self, keys, scores, selection, weights):
+        cs = _row_ranges(self.cores)
+        ct_args = [
+            self.num_experts,
+            self.top_k,
+            self.rows,
+            self.width,
+            self.routed_scale_bits,
+        ]
+        for t in (keys, scores, selection, weights):
+            ct_args.extend(_accessor_args(t))
+
+        addrs = [keys.buffer_address(), scores.buffer_address(), selection.buffer_address(), weights.buffer_address()]
+        merge = [self._merge_core.x, self._merge_core.y]
+        tiles = (self.num_experts + 31) // 32
+        row_fp32_bytes = tiles * 128
+        scratch = (
+            2 * row_fp32_bytes
+            + 128
+            + self.rows * 128
+            + (self.rows + 1) * self.width * 2
+            + ((self.num_experts + 31) // 32) * 32
+        )
+        scratch_tiles = (scratch + 2047) // 2048
+        tile = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
+        cb0 = ttnn.CBDescriptor(
+            total_size=scratch_tiles * 2048,
+            core_ranges=cs,
+            format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.bfloat16, 2048, tile)],
+        )
+        kernel = ttnn.KernelDescriptor(
+            kernel_source=str(_ROUTING_KERNEL),
+            core_ranges=cs,
+            compile_time_args=ct_args,
+            runtime_args=[(core, addrs + [row] + merge) for row, core in enumerate(self.cores)],
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        return ttnn.ProgramDescriptor(
+            kernels=[kernel],
+            cbs=[cb0],
+            semaphores=[ttnn.SemaphoreDescriptor(id=0, core_ranges=cs, initial_value=0)],
+        )
+
+    def run(
+        self,
+        keys: ttnn.Tensor,
+        scores: ttnn.Tensor,
+        selection: ttnn.Tensor,
+        weights: ttnn.Tensor,
+    ) -> Tuple[ttnn.Tensor, ttnn.Tensor]:
+        tensors = [keys, scores, selection, weights]
+        self._cache.run(tensors, lambda: self._build(*tensors))
+        return selection, weights
+
+
+class NemoChonkBatchedExperts:
+    """Streamed bank-shuffled w1 (+ fused clamped_relu2 * weight) -> w2 (+ FP32 DEST sum).
+
+    Supports rows in (1, 2, 4, 8, 16) and BFP8_B WIDTH_SHARDED DRAM weights.
+    Zero device allocations inside run() when pre-allocated buffers are supplied.
+    """
+
+    def __init__(
+        self,
+        device,
+        w1_bank: ttnn.Tensor,
+        w2_bank: ttnn.Tensor,
+        *,
+        latent: int,
+        intermediate: int,
+        num_experts: int,
+        top_k: int,
+        rows: int = 1,
+        up_splits: int = 2,
+        down_splits: Optional[int] = None,
+    ) -> None:
+        if rows not in (1, 2, 4, 8, 16):
+            raise ValueError(f"rows must be in (1,2,4,8,16), got {rows}")
+        self.device = device
+        self.w1_bank = w1_bank
+        self.w2_bank = w2_bank
+        self.latent = latent
+        self.intermediate = intermediate
+        self.num_experts = num_experts
+        self.top_k = top_k
+        self.rows = rows
+        self.tile_rows = min(rows, 8)
+        self.row_groups = rows // self.tile_rows
+        self.selected = rows * top_k
+        self.metadata_width = ((self.selected + 1 + 31) // 32) * 32
+
+        bank_cores = _bank_cores(device)
+        banks = device.dram_grid_size().x
+        if len(bank_cores) != banks or latent % (32 * banks) != 0 or intermediate % (32 * banks) != 0:
+            raise ValueError(
+                f"latent={latent}, intermediate={intermediate} must divide evenly into 32*banks ({32*banks})"
+            )
+        self.banks = banks
+        self._bank_cores = bank_cores
+
+        up_cols = intermediate // banks // 32
+        if up_cols > _DOWN_ACCUMULATORS:
+            raise ValueError(f"w1 per-bank cols {up_cols} > 4 FP32 DEST slots")
+
+        down_cols = latent // banks // 32
+        if down_splits is None:
+            down_splits = next(
+                (
+                    s
+                    for s in range(1, down_cols + 1)
+                    if down_cols % s == 0 and (down_cols // s) * self.row_groups <= _DOWN_ACCUMULATORS
+                ),
+                None,
+            )
+        if down_splits is None or down_cols % down_splits != 0 or (down_cols // down_splits) * self.row_groups > _DOWN_ACCUMULATORS:
+            raise ValueError(f"invalid down_splits={down_splits} for down_cols={down_cols}, row_groups={self.row_groups}")
+
+        self.splits = (up_splits, down_splits)
+        self._caches = [_CachedProgram(), _CachedProgram()]
+
+    def alloc_buffers(self) -> Tuple[ttnn.Tensor, ttnn.Tensor]:
+        """Pre-allocate compact intermediate activation and output tensors in L1."""
+        h_compact = ttnn.empty(
+            [1, 1, self.selected * self.row_groups * self.banks, self.intermediate // self.banks * self.tile_rows],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+        out = ttnn.empty(
+            [1, 1, self.rows, self.latent],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+        return h_compact, out
+
+    def _build(self, x, selection, routing, out, resident, fused: bool):
+        splits = self.splits[0 if fused else 1]
+        _, vcs = _bank_args(self._bank_cores)
+        workers = [
+            (row[p], bank, p, (vc + p) & 0x3)
+            for bank, (row, (_, vc)) in enumerate(zip(_bank_workers(self.device, self._bank_cores, splits), vcs))
+            for p in range(splits)
+        ]
+        kt = (self.latent if fused else self.intermediate) // 32
+        per_core_n = (self.intermediate if fused else self.latent) // self.banks // 32
+        cols = per_core_n if fused else per_core_n // splits
+
+        weight_tile = resident.get_tile()
+        weight_bytes = weight_tile.get_tile_size(resident.dtype)
+        block_bytes = kt * cols * weight_bytes
+        page = _read_page(block_bytes, weight_bytes)
+        # Keep L1 CB footprint comfortably under Blackhole's 1.5 MiB L1
+        w_buffers = 3 if fused else (4 if cols > 1 else 6)
+
+        row_tile = ttnn.TileDescriptor(ttnn.Tile([self.tile_rows, 32]))
+        row_bytes = self.tile_rows * 64
+        cs = _row_ranges([core for core, *_ in workers])
+
+        cbs = [
+            _cb(cs, 0, ttnn.bfloat16, row_bytes, (1 if fused else 4) * self.row_groups * kt, row_tile),
+            _cb(cs, 1, resident.dtype, weight_bytes, w_buffers * kt * cols, ttnn.TileDescriptor(weight_tile)),
+            ttnn.CBDescriptor(
+                total_size=self.metadata_width * 2,
+                core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(2, ttnn.uint16, self.metadata_width * 2)],
+            ),
+            _scratch_cb(
+                cs,
+                3,
+                kt * 2 * max(self.rows, 2) * 32 if fused else cols * 2048,
+            ),
+            _cb(cs, 4, ttnn.bfloat16, row_bytes, (2 * cols if fused else cols * self.row_groups), row_tile),
+        ]
+        if fused:
+            cbs.append(
+                ttnn.CBDescriptor(
+                    total_size=self.rows * self.metadata_width * 2,
+                    core_ranges=cs,
+                    format_descriptors=[ttnn.CBFormatDescriptor(5, ttnn.bfloat16, self.rows * self.metadata_width * 2)],
+                )
+            )
+
+        common = [
+            ("k_tiles", kt),
+            ("per_core_n", per_core_n),
+            ("core_cols", cols),
+            ("splits", splits),
+            ("banks", self.banks),
+            ("rows", self.rows),
+            ("tile_rows", self.tile_rows),
+            ("row_groups", self.row_groups),
+            ("selected", self.selected),
+            ("metadata_width", self.metadata_width),
+            ("fused_act", int(fused)),
+            ("inter_tiles", self.intermediate // 32),
+        ]
+        addrs = [t.buffer_address() for t in (x, selection, routing, out)]
+        brisc_ct = []
+        for t in (x, selection, routing, out):
+            brisc_ct.extend(_accessor_args(t))
+
+        kernel = UnifiedKernelDescriptor(
+            kernel_source=str(_EXPERTS_KERNEL),
+            core_ranges=cs,
+            ncrisc_named_compile_time_args=common
+            + [
+                ("weight_addr", resident.buffer_address()),
+                ("weight_page_bytes", page),
+                ("weight_pages", block_bytes // page),
+                ("weight_block_bytes", block_bytes),
+                ("weight_expert_bytes", kt * per_core_n * weight_bytes),
+                ("weight_buffers", w_buffers),
+            ],
+            brisc_compile_time_args=brisc_ct,
+            brisc_named_compile_time_args=common,
+            trisc_named_compile_time_args=common,
+            trisc_compute_config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.LoFi,
+                fp32_dest_acc_en=True,
+                math_approx_mode=False,
+            ),
+            per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
+                ncrisc_args=[(core, [bank, vc, part]) for core, bank, part, vc in workers],
+                brisc_args=[(core, addrs + [bank, part]) for core, bank, part, _ in workers],
+                trisc_args=[(core, [part]) for core, _, part, _ in workers],
+            ),
+        )
+        return ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, cbs=cbs, semaphores=[])
+
+    def run(
+        self,
+        x: ttnn.Tensor,
+        selection: ttnn.Tensor,
+        routing: ttnn.Tensor,
+        h_compact: ttnn.Tensor,
+        out: ttnn.Tensor,
+    ) -> ttnn.Tensor:
+        t1 = [x, selection, routing, h_compact, self.w1_bank]
+        self._caches[0].run(t1, lambda: self._build(x, selection, routing, h_compact, self.w1_bank, True))
+        t2 = [h_compact, selection, routing, out, self.w2_bank]
+        self._caches[1].run(t2, lambda: self._build(h_compact, selection, routing, out, self.w2_bank, False))
+        return out

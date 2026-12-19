@@ -1,0 +1,21 @@
+{
+  "segment_name": "k1_3_full_moe_layer",
+  "code_hash": "d45ad9e66bd579b2aedab5671d1536959ff125ae03c57e4f412628564e39b86c",
+  "allow_l1_scratch": false,
+  "max_dram_delta_per_bank": 0,
+  "max_l1_delta_per_bank": 0,
+  "passed": true,
+  "per_op": [
+    {
+      "op": "k1_3_step",
+      "dram_delta_per_bank": [
+        0
+      ],
+      "l1_delta_per_bank": [
+        0
+      ],
+      "max_dram_delta": 0,
+      "max_l1_delta": 0
+    }
+  ]
+}

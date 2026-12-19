@@ -1,0 +1,57 @@
+{
+  "stage": "K1.1",
+  "dims": {
+    "E": 16,
+    "topk": 2,
+    "latent": 256,
+    "inter": 256
+  },
+  "tests": {
+    "rows_1": {
+      "union_ids": [
+        3,
+        5
+      ],
+      "ref_union": [
+        3,
+        5
+      ],
+      "ids_exact_match": true,
+      "routing_w_max_diff": 0.002966,
+      "output_metrics": {
+        "pcc": 0.999984,
+        "max_abs": 5.174927,
+        "mean_abs": 1.307547,
+        "ref_rms": 132.711197,
+        "tt_rms": 131.231842
+      },
+      "repeat_dram_delta": 0,
+      "pass": true
+    },
+    "rows_2": {
+      "union_ids": [
+        4,
+        5,
+        11
+      ],
+      "ref_union": [
+        4,
+        5,
+        11
+      ],
+      "ids_exact_match": true,
+      "routing_w_max_diff": 0.003495,
+      "output_metrics": {
+        "pcc": 0.9999819,
+        "max_abs": 6.882874,
+        "mean_abs": 1.250875,
+        "ref_rms": 142.531769,
+        "tt_rms": 141.172638
+      },
+      "repeat_dram_delta": 0,
+      "pass": true
+    }
+  },
+  "all_pass": true,
+  "elapsed_s": 5.56
+}
