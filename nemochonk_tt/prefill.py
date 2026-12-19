@@ -279,7 +279,15 @@ def _dsa_chunk_prefill(
     return all_reduce_tp(y_partial)
 
 
-def _moe_chunk_prefill(moe_layer, ffn_in_bf16, shortcut_in_bf16, C: int, rep, k1_prefill_bufs: Optional[dict] = None):
+def _moe_chunk_prefill(
+    moe_layer,
+    ffn_in_bf16,
+    shortcut_in_bf16,
+    C: int,
+    rep,
+    k1_prefill_bufs: Optional[dict] = None,
+    routing_log: Optional[List[List[int]]] = None,
+):
     """Chunked Shortcut MoE prefill for [1, 1, C, 3072] BF16 -> [1, 1, C, 3072] FP32.
     When moe_layer.use_k1 is True: runs K1 (rows=8) directly on device (ZERO host expert loop!).
     Otherwise: falls back to stock grouped-by-expert path.
@@ -324,6 +332,14 @@ def _moe_chunk_prefill(moe_layer, ffn_in_bf16, shortcut_in_bf16, C: int, rep, k1
             z_b = ttnn.slice(z_tt, [0, 0, s0, 0], [1, 1, s0 + B, 768], memory_config=ttnn.L1_MEMORY_CONFIG)
             router_b.run(ks_b, sc_b, k1_prefill_bufs["sel"], k1_prefill_bufs["rw"])
             ks_b.deallocate(True); sc_b.deallocate(True)
+            if routing_log is not None:
+                sel_h = ttnn.to_torch(ttnn.get_device_tensors(k1_prefill_bufs["sel"])[0]).reshape(-1).to(torch.int32)
+                cnt = int(sel_h[-1].item())
+                u_ids = sel_h[:cnt].tolist()
+                rw_h = ttnn.to_torch(ttnn.get_device_tensors(k1_prefill_bufs["rw"])[0])[0, 0, :B, :cnt].float()
+                for r_i in range(min(B, C - s0)):
+                    picked = [u_ids[j] for j in range(cnt) if rw_h[r_i, j].item() > 0.0]
+                    routing_log.append(picked)
             experts_b.run(z_b, k1_prefill_bufs["sel"], k1_prefill_bufs["rw"], k1_prefill_bufs["h"], k1_prefill_bufs["out"])
             z_b.deallocate(True)
             rlat_b = ttnn.all_reduce(
@@ -394,6 +410,7 @@ def prefill_chunked(
     session=None,
     sync_final_device_state: bool = True,
     timers: Optional[dict] = None,
+    routing_log_by_layer: Optional[Dict[int, List[List[int]]]] = None,
 ) -> torch.Tensor:
     """Prefill `token_ids` in chunks of `chunk_size`, updating `states`, and return last-position FP32 logits [262144]."""
     md = model.md
@@ -488,8 +505,10 @@ def prefill_chunked(
                     if timers is not None:
                         timers["dense_4"] += time.perf_counter() - tf0
                 else:
+                    rlog = routing_log_by_layer.setdefault(fi, []) if routing_log_by_layer is not None else None
                     ffn_out = _moe_chunk_prefill(
-                        model.ffns[fi], ffn_in, shortcut_in, C, rep, k1_prefill_bufs=k1_prefill_bufs
+                        model.ffns[fi], ffn_in, shortcut_in, C, rep,
+                        k1_prefill_bufs=k1_prefill_bufs, routing_log=rlog,
                     )
                     shortcut_in.deallocate(True)
                     if timers is not None:

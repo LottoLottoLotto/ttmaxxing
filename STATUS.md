@@ -295,3 +295,14 @@
 - **Prefill speed (explicit host-CPU GDP disclosure, `raw/step5_prefill.json`):**
   - **`1K (1024 tok, C=1024)`:** **`17.16 s (59.7 tok/s)`** — `gdp_host = 13.02 s (75.8%)`, `moe_k1 = 1.93 s` (`10.8×` faster than stock `20.8 s`), `gdp_dev = 0.95 s`, `dsa = 0.73 s`, `lm_head = 0.31 s`.
   - **`8K (8192 tok, C=2048)`:** **`159.63 s (51.3 tok/s)`** — `gdp_host = 106.11 s (66.5%)`, `moe_k1 = 18.05 s`, `dsa = 19.42 s`, `gdp_dev = 9.02 s`.
+
+
+### 2026-12-19 — Step 6a: Long Gates (8K Drift + 2K Free-Run) & Placement Study Part A.4 (`raw/step6a_long_gates.json`, `raw/placement_a4_usage.json`)
+- **Part A.4 Expert Usage (`57,344` token-layer events / `573,440` picks across `code, math, prose, qa`):**
+  - Top-25% (128/512) coverage: **`70.7%`**; Top-50% (256/512) coverage: **`90.0%`**; Cross-category top-25% Jaccard: **`0.329`**; Temporal locality: lag-1 **`33.3%`**, lag-4 **`50.4%`**, lag-16 **`70.1%`**. Appended to `PLACEMENT_STUDY.md`.
+- **Gate 6a.2 (`2,048`-token free-running greedy loop check, `max_seq_len=8192`):**
+  - Generated `2,048` tokens at `17.78 tok/s`; **`32-gram repeat = 0.0000 (max_freq=1)`**, **`16-gram repeat = 0.0010 (max_freq=2)`**; all 32 GDP layers `nan=False, inf=False, max_norm=76.77`.
+- **Gate 6a.1 (`8,192`-token full-stack teacher-forced drift gate, all 32 GDP + 8 DSA layers):**
+  - `460.9 s` (`56.26 ms/tok` flat across depths `512..8192`); all 32 GDP layers bounded (`median_norm 13.75 -> 18.07`, `max_norm 59.91 -> 92.18`, `nan=False`, `inf=False`).
+  - Prefill-vs-decode at depth `1,024` on real text (`seq_8k[:1024]`): **`L0_S_PCC = 0.9999993`**, **`logits_PCC = 0.997623`**, **`top1_eq = True`**.
+- **Next (Lotto approved K2 + K3):** `K2_K3_DESIGN.md` written; starting K2.1 tiny single-chip fused FP32 GDP recurrence kernel.

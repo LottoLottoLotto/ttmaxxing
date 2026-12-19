@@ -1,0 +1,414 @@
+"""Minimal OpenAI-compatible HTTP server for NemoChonk-Nano-95B on 2x P300c (4 Blackhole chips).
+
+Features:
+  - Bound to 127.0.0.1 only (enforced by start_server.sh); one request at a time (strict lock).
+  - DeviceSession lifecycle (clean SIGTERM close, zero allocations under active traces).
+  - K1 custom MoE mega-trace + MTP speculative decode (K=1 greedy default, K=3 sampled default,
+    or K=0 plain M=1 via extra_body={"spec_k": 0}) with exact min_p=0.005 sampling.
+  - Prefix reuse with full 32-layer GDP state snapshot + DSA/MTP KV ownership assertions
+    (toggleable per-request via extra_body={"prefix_reuse": false}).
+  - Reports server-side timings (tokenize, prefill, ttft, decode, cycles, tok/cycle, tok/s,
+    prefix_reused_tokens) in response JSON under `timings`.
+"""
+from __future__ import annotations
+
+import os
+import threading
+import time
+import uuid
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import torch
+import ttnn
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+from nemochonk_tt.lifecycle import DeviceSession
+from nemochonk_tt.model import NemoChonkModelTT
+from nemochonk_tt.mtp import MTPHeadTT
+from nemochonk_tt.ops import rep_mapper
+from nemochonk_tt.spec_runner import NemoChonkSpecRunner
+from nemochonk_tt.spec_sample import filter_logits_to_probs, sample_from_probs, verify_draft_sampled
+from nemochonk_tt.tekken_fast import FastTekkenV15
+
+MODEL_DIR = Path(os.environ.get("NEMOCHONK_MODEL_DIR", "/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview"))
+STOCK_CACHE = os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache")
+K1_CACHE = os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache")
+MAX_SEQ_LEN = int(os.environ.get("NEMOCHONK_MAX_SEQ_LEN", "4096"))
+MODEL_NAME = "NemoChonk-Nano-95B-A7B-Preview"
+EOS_ID = 2
+
+
+@dataclass
+class PrefixSnapshot:
+    owner_tokens: Tuple[int, ...]
+    length: int
+    gdp_S: Dict[int, torch.Tensor]
+    gdp_conv_q: Dict[int, List[torch.Tensor]]
+    gdp_conv_k: Dict[int, List[torch.Tensor]]
+    gdp_conv_v: Dict[int, List[torch.Tensor]]
+    mtp_mask_pt: torch.Tensor
+    last_h_norm: torch.Tensor  # [1, 1, 1, 3072] BF16 at pos = length - 1
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str = ""
+
+
+class ChatCompletionRequest(BaseModel):
+    model: str = MODEL_NAME
+    messages: List[ChatMessage] = Field(default_factory=list)
+    prompt_token_ids: Optional[List[int]] = None
+    max_tokens: int = 512
+    temperature: float = 0.0
+    top_p: float = 1.0
+    min_p: float = 0.005
+    seed: int = 42
+    reasoning_effort: str = "medium"
+    spec_k: Optional[int] = None        # None -> auto (K=1 greedy, K=3 sampled); 0 -> plain M=1
+    prefix_reuse: bool = True
+    stream: bool = False
+
+
+class _ServerState:
+    sess: Optional[DeviceSession] = None
+    model: Optional[NemoChonkModelTT] = None
+    mtp: Optional[MTPHeadTT] = None
+    runner: Optional[NemoChonkSpecRunner] = None
+    tok: Optional[FastTekkenV15] = None
+    lock: threading.Lock = threading.Lock()
+    prefix_snap: Optional[PrefixSnapshot] = None
+    requests_served: int = 0
+    startup_s: float = 0.0
+
+
+S = _ServerState()
+
+
+def _snapshot_prefix(runner: NemoChonkSpecRunner, tokens: List[int]) -> PrefixSnapshot:
+    """Capture all 32 GDP recurrent states + MTP state on host RAM (zero device allocation)."""
+    L = len(tokens)
+    gdp_S: Dict[int, torch.Tensor] = {}
+    gdp_cq: Dict[int, List[torch.Tensor]] = {}
+    gdp_ck: Dict[int, List[torch.Tensor]] = {}
+    gdp_cv: Dict[int, List[torch.Tensor]] = {}
+    for mi in runner.gdp_ids:
+        st = runner.states[mi]
+        gdp_S[mi] = torch.cat([ttnn.to_torch(d)[0].float() for d in ttnn.get_device_tensors(st.S)], dim=0).unsqueeze(0).contiguous()
+        gdp_cq[mi] = [
+            torch.cat([ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(b)], dim=0).reshape(1, 1, 1, 3072).contiguous()
+            for b in st.conv_q
+        ]
+        gdp_ck[mi] = [
+            torch.cat([ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(b)], dim=0).reshape(1, 1, 1, 9216).contiguous()
+            for b in st.conv_k
+        ]
+        gdp_cv[mi] = [
+            torch.cat([ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(b)], dim=0).reshape(1, 1, 1, 4608).contiguous()
+            for b in st.conv_v
+        ]
+    last_h = ttnn.to_torch(ttnn.get_device_tensors(runner.h_norm_m1)[0])[0, 0, :1, :].to(torch.bfloat16).reshape(1, 1, 1, 3072).contiguous()
+    return PrefixSnapshot(
+        owner_tokens=tuple(tokens),
+        length=L,
+        gdp_S=gdp_S,
+        gdp_conv_q=gdp_cq,
+        gdp_conv_k=gdp_ck,
+        gdp_conv_v=gdp_cv,
+        mtp_mask_pt=runner._mtp_mask_pt.clone(),
+        last_h_norm=last_h,
+    )
+
+
+def _restore_prefix(runner: NemoChonkSpecRunner, snap: PrefixSnapshot, new_tokens: List[int]) -> None:
+    """Restore GDP states + DSA/MTP masks with strict ownership assertions (zero device allocation)."""
+    assert len(new_tokens) > snap.length, f"Cannot restore prefix len={snap.length} for prompt len={len(new_tokens)}"
+    assert tuple(new_tokens[: snap.length]) == snap.owner_tokens, "Prefix ownership mismatch!"
+    assert snap.length <= runner.max_seq_len, f"Snapshot len {snap.length} exceeds max_seq_len {runner.max_seq_len}"
+
+    col_m = ttnn.ShardTensor2dMesh(runner.md, runner.md.shape, dims=(None, -1))
+    h_m = ttnn.ShardTensor2dMesh(runner.md, runner.md.shape, dims=(None, 1))
+    for mi in runner.gdp_ids:
+        st = runner.states[mi]
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(snap.gdp_S[mi], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=h_m),
+            st.S,
+        )
+        for i in range(3):
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(snap.gdp_conv_q[mi][i], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_m),
+                st.conv_q[i],
+            )
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(snap.gdp_conv_k[mi][i], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_m),
+                st.conv_k[i],
+            )
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(snap.gdp_conv_v[mi][i], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_m),
+                st.conv_v[i],
+            )
+    for mi in runner.dsa_ids:
+        runner.states[mi].cur_len = snap.length
+    runner._mask_m1_pt.fill_(-1e9)
+    runner._mask_m1_pt[0, 0, 0, : snap.length] = 0.0
+    runner._mtp_mask_pt.copy_(snap.mtp_mask_pt)
+    runner._mtp_mask_pt[0, 0, 0, snap.length - 1 :] = -1e9
+    ttnn.copy_host_to_device_tensor(
+        ttnn.from_torch(snap.last_h_norm, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=runner.rep),
+        runner.mtp_h_in,
+    )
+    ttnn.synchronize_device(runner.md)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    t0 = time.perf_counter()
+    S.tok = FastTekkenV15(MODEL_DIR / "tekken.json")
+    S.sess = DeviceSession(trace_region_size=512 * 1024 * 1024, deadline_s=None)
+    S.sess.__enter__()
+    try:
+        md = S.sess.mesh_device
+        S.model = NemoChonkModelTT(
+            md, MODEL_DIR, cache_dir=STOCK_CACHE, max_seq_len=MAX_SEQ_LEN,
+            session=S.sess, use_k1=True, k1_cache_dir=K1_CACHE,
+        )
+        S.mtp = MTPHeadTT(md, MODEL_DIR, S.model.params, S.model.cfgs, max_seq_len=MAX_SEQ_LEN, k1_cache_dir=K1_CACHE)
+        S.runner = NemoChonkSpecRunner(S.model, S.mtp, S.sess, max_seq_len=MAX_SEQ_LEN, verify_widths=(2, 4))
+        S.startup_s = round(time.perf_counter() - t0, 2)
+        print(f"NemoChonk server READY in {S.startup_s}s (max_seq_len={MAX_SEQ_LEN}).", flush=True)
+        yield
+    finally:
+        print("NemoChonk server shutting down cleanly...", flush=True)
+        if S.runner is not None:
+            S.runner.close()
+        if S.mtp is not None:
+            S.mtp.deallocate()
+        if S.model is not None:
+            S.model.deallocate()
+        if S.sess is not None:
+            S.sess.__exit__(None, None, None)
+
+
+app = FastAPI(title="NemoChonk-Nano-95B Server", lifespan=lifespan)
+
+
+@app.get("/health")
+def health() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "model": MODEL_NAME,
+        "max_seq_len": MAX_SEQ_LEN,
+        "startup_s": S.startup_s,
+        "requests_served": S.requests_served,
+        "prefix_cache_len": S.prefix_snap.length if S.prefix_snap is not None else 0,
+    }
+
+
+@app.get("/v1/models")
+def list_models() -> Dict[str, Any]:
+    return {
+        "object": "list",
+        "data": [{"id": MODEL_NAME, "object": "model", "owned_by": "local"}],
+    }
+
+
+@app.post("/v1/chat/completions")
+def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
+    if req.stream:
+        raise HTTPException(status_code=400, detail="Streaming SSE not implemented in minimal server; set stream=false.")
+    if S.runner is None or S.tok is None:
+        raise HTTPException(status_code=503, detail="Server not initialized.")
+
+    t_req0 = time.perf_counter()
+    if req.prompt_token_ids is not None:
+        prompt_ids = [int(x) for x in req.prompt_token_ids]
+    else:
+        if not req.messages:
+            raise HTTPException(status_code=400, detail="Provide either messages or prompt_token_ids.")
+        prompt_ids = S.tok.format_chat([m.model_dump() for m in req.messages], reasoning_effort=req.reasoning_effort)
+    t_tok_s = time.perf_counter() - t_req0
+
+    if len(prompt_ids) + req.max_tokens > MAX_SEQ_LEN:
+        raise HTTPException(
+            status_code=400,
+            detail=f"prompt ({len(prompt_ids)}) + max_tokens ({req.max_tokens}) exceeds MAX_SEQ_LEN={MAX_SEQ_LEN}.",
+        )
+    if len(prompt_ids) < 2:
+        raise HTTPException(status_code=400, detail="Prompt must have at least 2 tokens.")
+
+    sampled = req.temperature > 0.0
+    if req.spec_k is None:
+        K = 3 if sampled else 1
+    else:
+        K = int(req.spec_k)
+        if K not in (0, 1, 2, 3):
+            raise HTTPException(status_code=400, detail="spec_k must be in {0, 1, 2, 3}.")
+
+    with S.lock:
+        runner = S.runner
+        gen = torch.Generator().manual_seed(req.seed)
+        reused = 0
+        t_pre0 = time.perf_counter()
+
+        # Check prefix reuse (exact snapshot match with strict ownership assertion)
+        snap = S.prefix_snap
+        if (
+            req.prefix_reuse
+            and snap is not None
+            and len(prompt_ids) > snap.length
+            and tuple(prompt_ids[: snap.length]) == snap.owner_tokens
+        ):
+            _restore_prefix(runner, snap, prompt_ids)
+            reused = snap.length
+            # Feed the boundary MTP step for pos = reused - 1 using prompt_ids[reused]
+            if K > 0:
+                runner.step_mtp(prompt_ids[reused], reused - 1)
+        else:
+            runner.reset_states()
+            reused = 0
+
+        # Prefill suffix [reused .. len(prompt_ids) - 1] via traced M=1 (zero trace release/alloc!)
+        cur_tok = -1
+        last_lg = None
+        snap_point = len(prompt_ids) - 1  # snapshot right before final prompt token
+        for pos in range(reused, len(prompt_ids)):
+            is_last = (pos == len(prompt_ids) - 1)
+            cur_tok, last_lg = runner.step_m1(prompt_ids[pos], pos, return_logits=(is_last and sampled))
+            if pos == snap_point - 1:
+                # Save reusable prefix snapshot for future multi-turn or repeated-prefix requests
+                S.prefix_snap = _snapshot_prefix(runner, prompt_ids[:snap_point])
+            if not is_last and K > 0:
+                runner._set_mtp_h_from_m1()
+                runner.step_mtp(prompt_ids[pos + 1], pos)
+        t_pre_s = time.perf_counter() - t_pre0
+
+        if sampled:
+            p0 = filter_logits_to_probs(last_lg, temperature=req.temperature, top_p=req.top_p, min_p=req.min_p)
+            cur_tok = sample_from_probs(p0, gen)
+
+        ttft_s = time.perf_counter() - t_req0
+        generated: List[int] = [cur_tok]
+        cur_pos = len(prompt_ids)
+        cycles = 0
+        acc_hist: Dict[int, int] = {i: 0 for i in range(K + 1)} if K > 0 else {}
+
+        t_dec0 = time.perf_counter()
+        if cur_tok != EOS_ID and req.max_tokens > 1:
+            if K == 0:
+                # Plain M=1 decode
+                while len(generated) < req.max_tokens and generated[-1] != EOS_ID:
+                    nxt, lg = runner.step_m1(cur_tok, cur_pos, return_logits=sampled)
+                    if sampled:
+                        p = filter_logits_to_probs(lg, temperature=req.temperature, top_p=req.top_p, min_p=req.min_p)
+                        nxt = sample_from_probs(p, gen)
+                    generated.append(nxt)
+                    cur_tok = nxt
+                    cur_pos += 1
+                    cycles += 1
+            else:
+                M = 2 if K == 1 else 4
+                runner._set_mtp_h_from_m1()
+                while len(generated) < req.max_tokens and generated[-1] != EOS_ID:
+                    drafts: List[int] = []
+                    d_in = cur_tok
+                    for d_i in range(K):
+                        d_tok = runner.step_mtp(d_in, cur_pos - 1 + d_i)
+                        drafts.append(d_tok)
+                        if d_i + 1 < K:
+                            runner._chain_mtp_h()
+                            d_in = d_tok
+
+                    v_in = [cur_tok] + drafts
+                    while len(v_in) < M:
+                        v_in.append(EOS_ID)
+                    top1s, v_logits = runner.step_verify_M(v_in, cur_pos, M, return_logits=sampled)
+
+                    if not sampled:
+                        n_acc = 0
+                        for d_i in range(K):
+                            if top1s[d_i] == drafts[d_i]:
+                                n_acc += 1
+                            else:
+                                break
+                        committed = drafts[:n_acc] + [top1s[n_acc]]
+                    else:
+                        committed, n_acc = verify_draft_sampled(
+                            drafts, v_logits[: K + 1], gen,
+                            temperature=req.temperature, top_p=req.top_p, min_p=req.min_p,
+                        )
+                    acc_hist[n_acc] += 1
+                    cycles += 1
+
+                    if n_acc < M - 1:
+                        runner.rollback_gdp(n_acc)
+
+                    stop = False
+                    for tok_i in committed:
+                        generated.append(tok_i)
+                        if tok_i == EOS_ID or len(generated) >= req.max_tokens:
+                            stop = True
+                            break
+                    if stop:
+                        break
+
+                    runner._mtp_mask_pt[0, 0, 0, cur_pos + n_acc :] = -1e9
+                    runner._set_mtp_h_from_verify(M, n_acc)
+                    cur_tok = committed[-1]
+                    cur_pos += n_acc + 1
+
+        t_dec_s = time.perf_counter() - t_dec0
+        S.requests_served += 1
+
+    # Split thinking vs final answer and decode text
+    think_ids, final_ids = S.tok.split_thinking_and_final(generated)
+    content_full = S.tok.decode(generated, skip_special_tokens=True)
+    reasoning_text = S.tok.decode(think_ids, skip_special_tokens=True)
+    final_text = S.tok.decode(final_ids, skip_special_tokens=True)
+    n_gen = len(generated)
+    n_dec = max(n_gen - 1, 0)
+    total_s = time.perf_counter() - t_req0
+
+    return {
+        "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": MODEL_NAME,
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": final_text if final_ids else content_full,
+                    "reasoning_content": reasoning_text,
+                },
+                "finish_reason": "stop" if (generated and generated[-1] == EOS_ID) else "length",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": len(prompt_ids),
+            "completion_tokens": n_gen,
+            "thinking_tokens": len(think_ids),
+            "final_tokens": len(final_ids),
+            "total_tokens": len(prompt_ids) + n_gen,
+            "prefix_reused_tokens": reused,
+        },
+        "token_ids": generated,
+        "timings": {
+            "spec_k": K,
+            "sampled": sampled,
+            "tokenize_ms": round(t_tok_s * 1000.0, 2),
+            "prefill_ms": round(t_pre_s * 1000.0, 2),
+            "ttft_ms": round(ttft_s * 1000.0, 2),
+            "decode_ms": round(t_dec_s * 1000.0, 2),
+            "total_ms": round(total_s * 1000.0, 2),
+            "cycles": cycles,
+            "tok_per_cycle": round(n_dec / max(cycles, 1), 3) if cycles else 0.0,
+            "accepted_hist": acc_hist,
+            "decode_tok_s": round(n_dec / t_dec_s, 2) if t_dec_s > 0 and n_dec > 0 else 0.0,
+            "wall_gen_tok_s": round(n_gen / max(t_dec_s, 1e-6), 2) if t_dec_s > 0 else 0.0,
+        },
+    }

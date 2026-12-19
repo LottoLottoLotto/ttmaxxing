@@ -109,3 +109,23 @@ Sources: `/home/ttuser/work/models-meta/qwen38-flash-next-fp8/{config.json,model
 | **P3: Pruned-256 Exact BFP8_B 100% Resident (TP=4)** | **100% on-chip** (`59.8 GiB` BFP8_B = `14.9 GiB/chip`) | `~15 GiB` (`3.8 GiB/chip`) + MTP (`0.7 GiB/chip`) | `~10–20 GiB` (PLE + embed) | **`~19.4 GiB/chip`** (`11.6 GiB/chip` free!) | **`0 ms/tok` PCIe misses!** | Exact BFP8_B on all 256 Coder experts, zero host-expert complexity; trades general-domain pruned experts for zero quant loss. |
 
 - **Recommendation for Qwen3.8-Flash-Next on `tt-quietbox` (`inference`):** **P1 (all 512 experts 100% resident in BFP4_B, TP=4, ~20 GiB/chip)** is uniquely enabled by having 4 Blackhole chips (`124 GiB` vs P150's `31 GiB`) — zero expert pruning AND zero PCIe expert misses! If FP8-level precision is required, **P2 (80/20 tiered BFP8_B)** is the fallback.
+
+
+---
+
+## Part A.4 — Measured Expert Usage Statistics (`raw/placement_a4_usage.json`)
+
+Captured from exact on-device K1 routing across 4 distinct prompt categories (`code`, `math`, `prose`, `qa`, `512` tokens each = `2,048` tokens × `28` MoE layers = **`57,344` token-layer routing events = `573,440` expert selections**):
+
+| Metric (across 28 MoE layers) | Mean | Min (layer) | Max (layer) | Placement Implication |
+|---|---|---|---|---|
+| **Hottest 25% of experts (128 / 512) coverage** | **`70.7%`** | (see raw JSON) | (see raw JSON) | Strong skew: a 128-expert device cache covers ~71% of picks |
+| **Hottest 50% of experts (256 / 512) coverage** | **`90.0%`** | (see raw JSON) | (see raw JSON) | 256 resident experts cover 90% of traffic; remaining 256 are cold tail (10%) |
+| **Cross-category Jaccard of top-25% (`code/math/prose/qa`)** | **`0.329`** | — | — | Hot set shifts materially by domain -> dynamic LRU/LFU cache beats static pruning |
+| **Temporal locality: reuse from `t-1` (lag 1)** | **`33.3%`** | — | — | 1/3 of experts repeat on the immediately next token |
+| **Temporal locality: reuse within last 4 tokens (lag 4)** | **`50.4%`** | — | — | Half of routed experts repeat within an MTP-3 (`M=4`) verify window! |
+| **Temporal locality: reuse within last 16 tokens (lag 16)** | **`70.1%`** | — | — | High short-window locality -> small DRAM/L1 expert cache absorbs >70% of misses |
+
+**Takeaway for host-offload models (e.g., Qwen3.8-Flash-Next BF16 / larger MoEs):**
+- Keeping the hottest 50% of experts resident in device DRAM (dynamic LRU/LFU) captures **90.0%** of selections, leaving only **10%** (1.0 expert/layer/token) to fetch over PCIe (`23.53 GB/s` agg = `~134 µs` per 3.15 MB BF16 expert or `~34 µs` per 0.8 MB BFP4 expert).
+- For `Qwen3.8-Flash-Next-FP8` specifically, however, **all 512 experts fit 100% resident on our 4 Blackhole chips in `BFP4_B`** (`63.3 GiB = 15.8 GiB/chip`), eliminating PCIe offload entirely.
