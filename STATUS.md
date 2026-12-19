@@ -83,3 +83,19 @@
   - **Greedy decode (48 tokens, all 32 GDP + 8 DSA states carried):** **`12/12` exact token match** vs N0 CPU reference (`"I need respond to user: What is capital of France? Answer in one short sentence. I'll respond \"The capital of France is Paris.\" One short sentence. Ensure no extra. I have huge identity instructions irrelevant. Respond concise."`).
   - **Baseline untraced speed (pre-optimization):** `297.87 ms/tok` (`3.36 tok/s`).
 - Clean close, empty `pids`, `therm_trip = 0`.
+
+
+## 2026-12-19 14:19Z — N3 Step 2: `pos=64` DSA Split-K Bug Found & Fixed + 4 Model-Card Example Prompts PASS to EOS (4 chips, STOCK ttnn)
+- **Bug found on first N3 examples run (`raw/n3_examples.log`):** all 4 prompts generated coherent tokens up to position `63`, then degenerated immediately at position `64` (`block_size=64`).
+- **Bisection (`test_n2_3_pos64_bisect.py`, `raw/n2_3_pos64_bisect.log`, exit `0`):**
+  - `paged_update_cache` is exact (`PCC = 1.0, max_abs = 0.0` at both `pos=63` and `pos=64`).
+  - `paged_scaled_dot_product_attention_decode` with `CoreCoord(4, 1)`, `k_chunk_size=64`, `head_dim=256` corrupts output at `pos >= 64` (`PCC` drops `0.99983` at `pos=63` → `0.2179` at `pos=64`, split-K reduction bug).
+  - Our unified stock-op FP32 MQA path (`use_paged_sdpa_if_short=False`) holds `PCC = 0.99985–0.99989` across `pos = 62, 63, 64, 65, 95` with zero split-K bug.
+- **Re-run with fixed FP32 MQA (`test_n3_examples.py`, `raw/n3_examples_fixed.log`, `raw/n3_examples.json`, exit `0`):**
+  - **Warm NVMe tensor-cache load (all 95B text weights):** **`15.83 s`**.
+  - **`4/4` prompts hit `EOS=2` cleanly** with complete `[THINK] ... [/THINK] <answer>` turns (saved in `raw/n3_examples.json` for future GPU comparison per N0(iii)):
+    1. `card_primes_greedy` (`"How many primes are there below 100?"`, greedy): `205` tok, `hit_eos=True`, lists all 25 primes → `"There are **25 prime numbers** below 100."`
+    2. `card_primes_sampled` (model card `T=1.0, top_p=1.0, min_p=0.005`, seed 42): `152` tok, `hit_eos=True`, lists all 25 primes → `"There are **25 prime numbers** below 100."`
+    3. `factual_france_greedy`: `54` tok, `hit_eos=True` → `"The capital of France is Paris."`
+    4. `code_palindrome_greedy`: `248` tok, `hit_eos=True` → clean `is_palindrome(s)` using `casefold()` + `isalnum()`.
+- Clean close, empty `pids`, `therm_trip = 0`.

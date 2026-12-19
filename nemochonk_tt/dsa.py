@@ -161,7 +161,7 @@ class DSALayerTT:
         tot_sc.deallocate(True)
         return sc_host
 
-    def forward_decode_step(self, x_bf16, state: DSAStateTT, use_paged_sdpa_if_short: bool = True, return_debug: bool = False):
+    def forward_decode_step(self, x_bf16, state: DSAStateTT, use_paged_sdpa_if_short: bool = False, return_debug: bool = False):
         """Single-token DSA step for x_bf16 [1, 1, 1, 3072] BF16 TILE_LAYOUT. Returns [1, 1, 1, 3072] FP32."""
         cfg = self.cfgs["hifi4_fp32"]
         rep = rep_mapper(self.md)
