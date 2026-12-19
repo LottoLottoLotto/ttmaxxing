@@ -272,3 +272,26 @@
 | **MTP `K=3` (winner sampled)** | **4** | **149.7** | **2.629** (`2.94–3.27` sampled) | 17.56 | **18.39–18.81** | **3/3 exact** |
 
 - **Limiter identified:** MTP acceptance is strong (`77%` at `K=1`, `2.63–3.27 tok/cyc` at `K=3`) and K1 MoE scales sub-linearly (`1.91 -> 3.21 -> 4.99 ms`), but stock-op sequential GDP recurrence (32 layers) adds `~27 ms/row` to multi-row verify (K3 in `CUSTOM_KERNEL_OPTIONS.md`).
+
+
+### 2026-12-19 — Placement Study (Parts A.1–A.3, B, C, D) (`PLACEMENT_STUDY.md`)
+- Measured host & device plumbing on `tt-quietbox` (`raw/placement_a2_cpu.json`, `raw/placement_a1_a3_plumbing.json`) and fetched metadata-only (`config.json` + `safetensors.index.json`) for `Qwen3.8-Flash-Next-FP8` (`~/work/models-meta/`):
+  - **PCIe H2D:** 1-chip `6.42–7.01 GB/s`, 4-chip simultaneous **`23.53 GB/s` agg (`5.88 GB/s/chip`)**; unpinned D2H `~1.9 GB/s`.
+  - **Host CPU (16T):** RAM copy `24.33 GB/s` R+W; 1 expert pair (`768×4096×768`) `5.05 ms` (`740×` slower than K1); GDP recurrence `0.125 ms/tok/layer` (`4.0 ms/32L`); router top-10 `7.6 µs`; dense `min_p` 262K `22.53 ms` (fixed to `<0.3 ms` via sparse `sample_from_probs`).
+  - **CCL `1×4` Ring `all_reduce`:** `6–256 KB` latency-bound `51.3–59.5 µs` (`1L` `2–4 µs` faster than `2L`), `4 MB` bandwidth-bound `149.1 µs (28.13 GB/s)` on `2L`.
+  - **Qwen3.8-Flash-Next-FP8 sizing:** `48` layers (`36` GDN + `12` QSA), `hidden=2560`, `512` experts (`top_k=10`, `moe_inter=640`, SwiGLU), `185.5 GB` FP8. All 512 unpruned experts fit 100% resident on our 4 Blackhole chips in `BFP4_B` (`63.3 GiB = 15.8 GiB/chip`, total `~20 GiB/chip` with `~11 GiB/chip` free).
+  - Wrote `/home/ttuser/work/nemochonk/PLACEMENT_STUDY.md` (Parts A.1–A.3, B, C, D). Part A.4 (expert usage statistics over >=50K routed tokens) will be appended after Step 6a.
+
+### 2026-12-19 — Step 5: Chunked Prefill with K1 MoE (`raw/step5_prefill.json`, `raw/step5_verify.json`)
+- **Implementation (`nemochonk_tt/prefill.py`):** Plugged K1 `rows=8` into `_moe_chunk_prefill`, fixed `pos0 < 2048 < pos1` sparse DSA straddle bug, raised error if `pos1 > paged_kv_cap`, matched decode FP32 Q projection in `_dsa_chunk_prefill`, added explicit `gdp_host` vs `gdp_dev` timers. **Hybrid disclosure:** GDP conv1d + 3× Householder recurrence runs on host CPU (16 threads, FP32); all projections, norms, wide-residual, dense FFN, and K1 MoE run on the 4 Blackhole chips.
+- **Zero-trace / allocator safety:** Untraced prefill runs with 0 active traces (`0` `allocator.cpp:110` warnings across all runs).
+- **Correctness gates:**
+  - **Gate 5.1 (`T=16`, `C=16` vs CPU FP32 ref):** `PCC = 0.9989602`, `top1 = True`, `top5_exact = True`, `greedy_12_handoff = 12/12`; `pre(C=16)` vs `M=1` decode `PCC = 0.9995914`, `top1 = 34 == 34` (`raw/step5_det.log`).
+  - **Gate 5.2 (Benign needle `len=2504`, `C=1024`, non-tile-multiple tail `456`, sparse DSA `>2048`):** Retrieved `"Archival note: The favorite book title of the archival committee is ORBITAL-VELVET-9412."` verbatim (`raw/step5_verify.json`, `50.51 s / 49.6 tok/s`, `gdp_host = 29.86 s / 59.1%`).
+  - **Gate 5.3 (`256-tok` prefill-vs-decode + unit checks):**
+    - Layer-0 GDP state `S` prefill vs decode: **`PCC = 0.9999993`**, `max_abs = 0.001086`.
+    - Identical-input unit checks at `C=256` vs `M=1`: `_gdp_chunk_prefill` `PCC = 0.9999913`, `_dsa_chunk_prefill` `PCC = 0.9996984`, `_moe_chunk_prefill` `PCC = 0.9999892` (row 0) / `0.9999887` (row 255).
+    - Full-stack `256-tok` chat prompt ending with `[/INST]` (`p256_inst`, `raw/step5_det2.log`): `pre(C=256)` vs `M=1` `PCC = 0.967912`, `rms_ratio = 1.0002`, `top1 = 34 == 34`; `pre(C=16)` vs `M=1` `PCC = 0.978184`, `top1 = 34 == 34`. Mid-sentence repetitive haystack (`p256` ending on `' wings'`) showed larger MoE routing cascade (`PCC = 0.72` pre-vs-dec) from tiny host-vs-device FP32 GDP/matmul rounding across 28 MoE layers (Handoff Lesson 5.5).
+- **Prefill speed (explicit host-CPU GDP disclosure, `raw/step5_prefill.json`):**
+  - **`1K (1024 tok, C=1024)`:** **`17.16 s (59.7 tok/s)`** — `gdp_host = 13.02 s (75.8%)`, `moe_k1 = 1.93 s` (`10.8×` faster than stock `20.8 s`), `gdp_dev = 0.95 s`, `dsa = 0.73 s`, `lm_head = 0.31 s`.
+  - **`8K (8192 tok, C=2048)`:** **`159.63 s (51.3 tok/s)`** — `gdp_host = 106.11 s (66.5%)`, `moe_k1 = 18.05 s`, `dsa = 19.42 s`, `gdp_dev = 9.02 s`.

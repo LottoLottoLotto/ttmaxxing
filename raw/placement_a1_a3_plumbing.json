@@ -1,0 +1,113 @@
+{
+  "single_chip_device0": {
+    "1MB": {
+      "bytes": 1048576,
+      "h2d_ms": 0.163,
+      "h2d_GB_s": 6.424,
+      "d2h_ms": 0.228,
+      "d2h_GB_s": 4.59
+    },
+    "16MB": {
+      "bytes": 16777216,
+      "h2d_ms": 2.395,
+      "h2d_GB_s": 7.005,
+      "d2h_ms": 8.543,
+      "d2h_GB_s": 1.964
+    },
+    "256MB": {
+      "bytes": 268435456,
+      "h2d_ms": 40.095,
+      "h2d_GB_s": 6.695,
+      "d2h_ms": 147.263,
+      "d2h_GB_s": 1.823
+    },
+    "1GB": {
+      "bytes": 1073741824,
+      "h2d_ms": 158.679,
+      "h2d_GB_s": 6.767,
+      "d2h_ms": 554.707,
+      "d2h_GB_s": 1.936
+    }
+  },
+  "all_4_chips_simultaneous": {
+    "1MB": {
+      "bytes_per_chip": 1048576,
+      "total_bytes_4chips": 4194304,
+      "h2d_ms": 0.331,
+      "h2d_agg_GB_s": 12.659,
+      "h2d_per_chip_GB_s": 3.165,
+      "d2h_ms": 0.95,
+      "d2h_agg_GB_s": 4.417
+    },
+    "16MB": {
+      "bytes_per_chip": 16777216,
+      "total_bytes_4chips": 67108864,
+      "h2d_ms": 2.852,
+      "h2d_agg_GB_s": 23.529,
+      "h2d_per_chip_GB_s": 5.882,
+      "d2h_ms": 28.279,
+      "d2h_agg_GB_s": 2.373
+    },
+    "256MB": {
+      "bytes_per_chip": 268435456,
+      "total_bytes_4chips": 1073741824,
+      "h2d_ms": 48.888,
+      "h2d_agg_GB_s": 21.963,
+      "h2d_per_chip_GB_s": 5.491,
+      "d2h_ms": 577.83,
+      "d2h_agg_GB_s": 1.858
+    },
+    "1GB": {
+      "bytes_per_chip": 1073741824,
+      "total_bytes_4chips": 4294967296,
+      "h2d_ms": 184.631,
+      "h2d_agg_GB_s": 23.262,
+      "h2d_per_chip_GB_s": 5.816,
+      "d2h_ms": 2281.558,
+      "d2h_agg_GB_s": 1.882
+    }
+  },
+  "ccl_ring_1x4": {
+    "all_reduce_6KB_1x3072_bf16_1L": {
+      "bytes": 6144,
+      "us": 51.27,
+      "eff_GB_s": 0.12
+    },
+    "all_reduce_6KB_1x3072_bf16_2L": {
+      "bytes": 6144,
+      "us": 55.89,
+      "eff_GB_s": 0.11
+    },
+    "all_reduce_12KB_1x3072_fp32_1L": {
+      "bytes": 12288,
+      "us": 57.73,
+      "eff_GB_s": 0.213
+    },
+    "all_reduce_12KB_1x3072_fp32_2L": {
+      "bytes": 12288,
+      "us": 59.48,
+      "eff_GB_s": 0.207
+    },
+    "all_reduce_256KB_32x4096_bf16_1L": {
+      "bytes": 262144,
+      "us": 54.5,
+      "eff_GB_s": 4.81
+    },
+    "all_reduce_256KB_32x4096_bf16_2L": {
+      "bytes": 262144,
+      "us": 57.73,
+      "eff_GB_s": 4.541
+    },
+    "all_reduce_4MB_512x4096_bf16_1L": {
+      "bytes": 4194304,
+      "us": 217.89,
+      "eff_GB_s": 19.25
+    },
+    "all_reduce_4MB_512x4096_bf16_2L": {
+      "bytes": 4194304,
+      "us": 149.08,
+      "eff_GB_s": 28.134
+    }
+  },
+  "elapsed_s": 37.11
+}

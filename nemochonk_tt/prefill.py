@@ -68,8 +68,10 @@ def _gdp_chunk_prefill(
     C: int,
     rep,
     write_device_state: bool = True,
+    timers: Optional[dict] = None,
 ):
     """Chunked GDP prefill for x_bf16 [1, 1, C, 3072] BF16 -> returns [1, 1, C, 3072] FP32 on device."""
+    t_dev0 = time.perf_counter()
     cfg = gdp_layer.cfgs["hifi4_fp32"]
     H = gdp_layer.H_total  # 24
     Dk = gdp_layer.Dk      # 128
@@ -84,6 +86,9 @@ def _gdp_chunk_prefill(
     qkvg_shards = [ttnn.to_torch(d)[0, 0, :C, :].float() for d in ttnn.get_device_tensors(qkvg)]
     db_shards = [ttnn.to_torch(d)[0, 0, :C, :].float() for d in ttnn.get_device_tensors(db)]
     qkvg.deallocate(True); db.deallocate(True)
+    t_host0 = time.perf_counter()
+    if timers is not None:
+        timers["gdp_dev"] = timers.get("gdp_dev", 0.0) + (t_host0 - t_dev0)
 
     q_lin = torch.cat([s[:, 0:768] for s in qkvg_shards], dim=-1)          # [C, 3072]
     k_lin = torch.cat([s[:, 768:3072] for s in qkvg_shards], dim=-1)       # [C, 9216]
@@ -147,6 +152,9 @@ def _gdp_chunk_prefill(
     gated = outs.reshape(C, H * Dv) * F.silu(gate_lin)
     gh = gated.view(C, H, Dv)
     normed = (gh * torch.rsqrt((gh * gh).mean(dim=-1, keepdim=True) + gdp_layer.norm_eps) * gdp_layer._host_o_norm_w.unsqueeze(0)).reshape(1, 1, C, H * Dv)
+    t_dev1 = time.perf_counter()
+    if timers is not None:
+        timers["gdp_host"] = timers.get("gdp_host", 0.0) + (t_dev1 - t_host0)
 
     if write_device_state:
         # Sync final conv_q/k/v[-3:] and S back into device state_tt so traced decode resumes seamlessly!
@@ -162,7 +170,10 @@ def _gdp_chunk_prefill(
     normed_tt = ttnn.from_torch(normed.to(torch.bfloat16), device=gdp_layer.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_m)
     y_partial = ttnn.linear(normed_tt, gdp_layer.wo, dtype=ttnn.float32, compute_kernel_config=cfg)
     normed_tt.deallocate(True)
-    return all_reduce_tp(y_partial)
+    out_tt = all_reduce_tp(y_partial)
+    if timers is not None:
+        timers["gdp_dev"] = timers.get("gdp_dev", 0.0) + (time.perf_counter() - t_dev1)
+    return out_tt
 
 
 def _dsa_chunk_prefill(
@@ -178,8 +189,8 @@ def _dsa_chunk_prefill(
     pos0 = state_tt.cur_len
     pos1 = pos0 + C
 
-    # 1. Batched Q, K, V projections on device
-    q_tt = ttnn.linear(x_bf16, dsa_layer.wq, dtype=ttnn.bfloat16, compute_kernel_config=cfg)  # [1, 1, C, 1024]/chip
+    # 1. Batched Q (FP32 to match decode), K, V projections on device
+    q_tt = ttnn.linear(x_bf16, dsa_layer.wq, dtype=ttnn.float32, compute_kernel_config=cfg)  # [1, 1, C, 1024]/chip
     k_tt = ttnn.linear(x_bf16, dsa_layer.wk, dtype=ttnn.bfloat16, compute_kernel_config=cfg)  # [1, 1, C, 256]
     v_tt = ttnn.linear(x_bf16, dsa_layer.wv, dtype=ttnn.bfloat16, compute_kernel_config=cfg)  # [1, 1, C, 256]
 
@@ -229,25 +240,35 @@ def _dsa_chunk_prefill(
         q_pos = torch.arange(pos0, pos1).unsqueeze(1)
         k_pos = torch.arange(0, pos1).unsqueeze(0)
         tot_sc = tot_sc.masked_fill(k_pos > q_pos, float("-inf"))
-        sel = torch.topk(tot_sc, k=dsa_layer.topk, dim=-1).indices  # [C, 2048]
         kf = state_tt.k_flat_host[:pos1].float()
         vf = state_tt.v_flat_host[:pos1].float()
         o_list = []
         for i in range(C):
-            ks = kf[sel[i]]  # [2048, 256]
-            vs = vf[sel[i]]
+            valid_len = pos0 + i + 1
+            if valid_len <= dsa_layer.topk:
+                ks = kf[:valid_len]
+                vs = vf[:valid_len]
+            else:
+                sel_i = torch.topk(tot_sc[i, :valid_len], k=dsa_layer.topk, dim=-1).indices
+                ks = kf[sel_i]
+                vs = vf[sel_i]
             sc_i = torch.einsum("hd,sd->hs", q_h[i], ks) * dsa_layer.scale
             pr_i = torch.softmax(sc_i, dim=-1)
             o_list.append(torch.einsum("hs,sd->hd", pr_i, vs).reshape(4096))
         o_h = torch.stack(o_list, dim=0).reshape(1, 1, C, 4096)
 
     state_tt.cur_len = pos1
-    if write_paged_kv and pos1 <= state_tt.k_cache_paged.shape[0] * state_tt.block_size:
-        # Sync flat KV into device paged KV cache blocks (1 copy per chunk!)
+    if write_paged_kv:
         nb = state_tt.k_cache_paged.shape[0]
         bs = state_tt.block_size
-        k_p = state_tt.k_flat_host[: nb * bs].reshape(nb, 1, bs, 256)
-        v_p = state_tt.v_flat_host[: nb * bs].reshape(nb, 1, bs, 256)
+        cap = nb * bs
+        if pos1 > cap:
+            raise ValueError(
+                f"DSA prefill pos1={pos1} exceeds paged KV cache capacity {cap}; "
+                f"initialize model/runner with max_seq_len >= {pos1}."
+            )
+        k_p = state_tt.k_flat_host[:cap].reshape(nb, 1, bs, 256)
+        v_p = state_tt.v_flat_host[:cap].reshape(nb, 1, bs, 256)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(k_p, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep), state_tt.k_cache_paged)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(v_p, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep), state_tt.v_cache_paged)
 
@@ -258,9 +279,10 @@ def _dsa_chunk_prefill(
     return all_reduce_tp(y_partial)
 
 
-def _moe_chunk_prefill(moe_layer, ffn_in_bf16, shortcut_in_bf16, C: int, rep):
+def _moe_chunk_prefill(moe_layer, ffn_in_bf16, shortcut_in_bf16, C: int, rep, k1_prefill_bufs: Optional[dict] = None):
     """Chunked Shortcut MoE prefill for [1, 1, C, 3072] BF16 -> [1, 1, C, 3072] FP32.
-    Groups tokens by unique active expert across the chunk (P150 lesson #6).
+    When moe_layer.use_k1 is True: runs K1 (rows=8) directly on device (ZERO host expert loop!).
+    Otherwise: falls back to stock grouped-by-expert path.
     """
     cfg = moe_layer.cfgs["hifi4_fp32"]
 
@@ -274,11 +296,63 @@ def _moe_chunk_prefill(moe_layer, ffn_in_bf16, shortcut_in_bf16, C: int, rep):
 
     # 2. Batched router + latent down_proj on all C tokens
     rl_tt = ttnn.linear(shortcut_in_bf16, moe_layer.gate_w, dtype=ttnn.float32, compute_kernel_config=cfg)
+    z_tt = ttnn.linear(shortcut_in_bf16, moe_layer.down_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+
+    if moe_layer.use_k1:
+        B = 8
+        router_b, experts_b = moe_layer.get_k1_for_rows(B)
+        assert k1_prefill_bufs is not None
+        scores_all = ttnn.sigmoid(rl_tt)
+        rl_tt.deallocate(True)
+        keys_all = ttnn.add(scores_all, moe_layer.router_biases_tt)
+
+        # Pad C up to multiple of B=8 if needed (handles non-tile-multiple tail chunks cleanly!)
+        rem = C % B
+        C_pad = C + (B - rem if rem else 0)
+        if rem:
+            pad_z = ttnn.pad(z_tt, [(0, 0), (0, 0), (0, B - rem), (0, 0)], 0.0)
+            z_tt.deallocate(True); z_tt = pad_z
+            pad_s = ttnn.pad(scores_all, [(0, 0), (0, 0), (0, B - rem), (0, 0)], 0.0)
+            scores_all.deallocate(True); scores_all = pad_s
+            pad_k = ttnn.pad(keys_all, [(0, 0), (0, 0), (0, B - rem), (0, 0)], 0.0)
+            keys_all.deallocate(True); keys_all = pad_k
+
+        out_blocks = []
+        for s0 in range(0, C_pad, B):
+            ks_b = ttnn.slice(keys_all, [0, 0, s0, 0], [1, 1, s0 + B, 512], memory_config=ttnn.L1_MEMORY_CONFIG)
+            sc_b = ttnn.slice(scores_all, [0, 0, s0, 0], [1, 1, s0 + B, 512], memory_config=ttnn.L1_MEMORY_CONFIG)
+            z_b = ttnn.slice(z_tt, [0, 0, s0, 0], [1, 1, s0 + B, 768], memory_config=ttnn.L1_MEMORY_CONFIG)
+            router_b.run(ks_b, sc_b, k1_prefill_bufs["sel"], k1_prefill_bufs["rw"])
+            ks_b.deallocate(True); sc_b.deallocate(True)
+            experts_b.run(z_b, k1_prefill_bufs["sel"], k1_prefill_bufs["rw"], k1_prefill_bufs["h"], k1_prefill_bufs["out"])
+            z_b.deallocate(True)
+            rlat_b = ttnn.all_reduce(
+                k1_prefill_bufs["out"], cluster_axis=1, num_links=2, topology=ttnn.Topology.Ring, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+            out_blocks.append(rlat_b)
+        scores_all.deallocate(True); keys_all.deallocate(True); z_tt.deallocate(True)
+
+        rlat_pad = ttnn.concat(out_blocks, dim=2) if len(out_blocks) > 1 else out_blocks[0]
+        if len(out_blocks) > 1:
+            for ob in out_blocks:
+                ob.deallocate(True)
+        if rem:
+            rlat_tt = ttnn.slice(rlat_pad, [0, 0, 0, 0], [1, 1, C, 768])
+            rlat_pad.deallocate(True)
+        else:
+            rlat_tt = rlat_pad
+
+        rlat_n = exact_rmsnorm(rlat_tt, moe_layer.routed_norm_w, moe_layer.norm_eps, out_dtype=ttnn.bfloat16)
+        rlat_tt.deallocate(True)
+        routed_out = ttnn.linear(rlat_n, moe_layer.up_proj, dtype=ttnn.float32, compute_kernel_config=cfg)
+        rlat_n.deallocate(True)
+        out = ttnn.add(routed_out, shared_out)
+        routed_out.deallocate(True); shared_out.deallocate(True)
+        return out
+
     r_logits = ttnn.to_torch(ttnn.get_device_tensors(rl_tt)[0])[0, 0, :C, :].float()
     rl_tt.deallocate(True)
     topk_ids, topk_weights = sigmoid_bias_topk(r_logits, moe_layer.router_biases, topk=moe_layer.topk, routed_scale=moe_layer.routed_scale)
-
-    z_tt = ttnn.linear(shortcut_in_bf16, moe_layer.down_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
     z_host = ttnn.to_torch(ttnn.get_device_tensors(z_tt)[0])[0, 0, :C, :].to(torch.bfloat16)
     z_tt.deallocate(True)
 
@@ -330,8 +404,18 @@ def prefill_chunked(
         if blk.mixer_type == "M":
             states[blk.mixer_idx]._host_S = None
 
+    k1_prefill_bufs = None
+    if getattr(model, "use_k1", False):
+        from nemochonk_tt.moe import ShortcutMoETT
+        first_moe = next(m for m in model.ffns.values() if isinstance(m, ShortcutMoETT))
+        r8, e8 = first_moe.get_k1_for_rows(8)
+        sel_b, rw_b = r8.alloc_outputs()
+        h_b, out_b = e8.alloc_buffers()
+        k1_prefill_bufs = {"sel": sel_b, "rw": rw_b, "h": h_b, "out": out_b}
+
     last_logits = None
-    for start in range(0, T, chunk_size):
+    try:
+      for start in range(0, T, chunk_size):
         if session is not None:
             session.check_health(f"prefill_chunk_{start}")
         end = min(start + chunk_size, T)
@@ -369,6 +453,7 @@ def prefill_chunked(
                 mixer_out = _gdp_chunk_prefill(
                     model.mixers[mi], attn_in, states[mi], C, rep,
                     write_device_state=(is_last_chunk and sync_final_device_state),
+                    timers=timers,
                 )
                 if timers is not None:
                     timers["gdp_32"] += time.perf_counter() - tm0
@@ -403,7 +488,9 @@ def prefill_chunked(
                     if timers is not None:
                         timers["dense_4"] += time.perf_counter() - tf0
                 else:
-                    ffn_out = _moe_chunk_prefill(model.ffns[fi], ffn_in, shortcut_in, C, rep)
+                    ffn_out = _moe_chunk_prefill(
+                        model.ffns[fi], ffn_in, shortcut_in, C, rep, k1_prefill_bufs=k1_prefill_bufs
+                    )
                     shortcut_in.deallocate(True)
                     if timers is not None:
                         timers["moe_28"] += time.perf_counter() - tf0
@@ -437,5 +524,9 @@ def prefill_chunked(
         else:
             for s in streams:
                 s.deallocate(True)
+    finally:
+        if k1_prefill_bufs is not None:
+            for t in k1_prefill_bufs.values():
+                t.deallocate(True)
 
     return last_logits
