@@ -374,13 +374,15 @@ class NemoChonkK1MegaRunner:
             "out": out_buf,
         }
 
-        # Pre-allocated K2 GDP scratch buffers (shared across all 32 GDP layers, zero alloc under trace)
+        # Pre-allocated K2/D3 GDP L1 scratch buffers (shared across all 32 GDP layers, zero alloc under trace)
         self.use_k2 = True
+        self.use_d3_gdp = True
         self.k2_bufs = {
-            "q_c": ttnn.from_torch(torch.zeros((1, 6, 1, 128), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
-            "k_c": ttnn.from_torch(torch.zeros((1, 6, 3, 128), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
-            "v_c": ttnn.from_torch(torch.zeros((1, 6, 3, 64), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
-            "k2_out": ttnn.from_torch(torch.zeros((1, 6, 1, 64), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+            "q_c": ttnn.empty([1, 6, 1, 128], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+            "k_c": ttnn.empty([1, 6, 3, 128], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+            "v_c": ttnn.empty([1, 6, 3, 64], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+            "k2_out": ttnn.empty([1, 6, 1, 64], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+            "d3_norm": ttnn.empty([1, 1, 1, 384], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
         }
 
         # Pre-allocated D2 fused wide-residual + exact FP32 RMSNorm kernels & L1 output buffers
@@ -448,7 +450,9 @@ class NemoChonkK1MegaRunner:
                     pending_delta = None
 
                 if blk.mixer_type == "M":
-                    if self.use_k2:
+                    if self.use_d3_gdp:
+                        mixer_out = m.mixers[mi].forward_d3_inplace(self.d2_in0, self.states[mi], 1, self.k2_bufs, save_snaps=False)
+                    elif self.use_k2:
                         mixer_out = m.mixers[mi].forward_k2_k3_inplace(self.d2_in0, self.states[mi], 1, self.k2_bufs, save_snaps=False)
                     else:
                         mixer_out = m.mixers[mi].forward_step_inplace(self.d2_in0, self.states[mi])

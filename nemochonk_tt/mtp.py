@@ -408,11 +408,15 @@ class MTPHeadTT:
         )
         h_out.deallocate(True)
         ttnn.copy(lg_sh, logits_out_buf)
-        am = ttnn.argmax(lg_sh, dim=-1, keepdim=True)
-        mv = ttnn.max(lg_sh, dim=-1, keepdim=True)
-        lg_sh.deallocate(True)
-        ttnn.copy(am, argmax_idx_buf); am.deallocate(True)
-        ttnn.copy(mv, argmax_val_buf); mv.deallocate(True)
+        if "am_k" in k1_bufs and "mtp_am_out" in k1_bufs:
+            k1_bufs["am_k"].run(lg_sh, k1_bufs["mtp_am_out"])
+            lg_sh.deallocate(False)
+        else:
+            am = ttnn.argmax(lg_sh, dim=-1, keepdim=True)
+            mv = ttnn.max(lg_sh, dim=-1, keepdim=True)
+            lg_sh.deallocate(True)
+            ttnn.copy(am, argmax_idx_buf); am.deallocate(True)
+            ttnn.copy(mv, argmax_val_buf); mv.deallocate(True)
 
     def deallocate(self):
         for t in (

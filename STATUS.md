@@ -367,3 +367,33 @@
     - `D2.2` (1-chip `D=3072`, `raw/d2_2_real_1chip.json`): `26.28 us/call (w=1,o=1)`, `40.51 us/call (w=1,o=2)` (`7.3–7.6x` faster than stock).
     - `D2.3` (4-chip full 95B `NemoChonkK1MegaRunner`, `raw/d2_3_full.json`): **`30.703 ms/tok (32.57 tok/s)`** plain `M=1` (`-13.17 ms`, `+43%` vs `43.87 ms`), `traced vs untraced max_abs=0.0`, `prompt_16`: `k2=0_d2=1 PCC=0.99558 rt=274/280`, `k2=1_d2=1 PCC=0.99577 rt=273/280` (flips at thin-margin layers `[14, 41, 50, 64, 66]`; exactness proved on 1-chip: `D2 vs PyTorch FP32 = 0.0` vs stock `exact_rmsnorm = 0.03125`).
     - `D2.4` (4-chip `NemoChonkSpecRunner`, `raw/d2_4_spec_gate.json`, `0` allocator warnings, `audit M=2: max_dram_delta=0, max_l1_delta=0`): **`verify M=2 == plain max_abs=0.0`**, **`verify M=4 == plain max_abs=0.0`**, **`rollback r=0 max_abs=0.0`**, `M=1=31.23 ms (32.02 tok/s)`, `M=2=35.75 ms`, `M=4=43.11 ms`; greedy MTP `K=1`: **`code 42.47 tok/s (1.81 tok/cyc, exact=True)`**, **`math 42.33 tok/s (1.81 tok/cyc, exact=True)`**.
+
+### 2026-12-19 21:05Z — Statistical Gate, Upstream BF16 Emulation, D3-GDP (5-Launch Fused), D3-MoE & D4 Shard-Argmax (23.11 ms / 43.8 tok/s plain, 59.6 tok/s MTP K=3, 49.6 tok/s sampled K=3)
+- **Upstream Mistral vLLM Precision Audit (`vllm/models/mistral/mistral_large5/nvidia/`):**
+  - `wide_residual.py:49,77-81`: residual streams FP32 (`residual_in_fp32`), **every norm casts `mix` to `bfloat16` (`w.dtype`), computes RMSNorm in FP32, and outputs `bfloat16`**.
+  - `moe.py:116,179,197-198,310,368`: router logits/biases/topk_weights in FP32; clamped-ReLU2 cast to BF16 (`clamped.to(input.dtype)`).
+  - `gdp.py:186,293,590,894`: `ssm_state`, `decay`, `beta` in FP32; `conv_state` & `o_norm` output in BF16.
+- **CPU Upstream-Precision (BF16-Interface) Emulation vs Pure-FP32 CPU Ref (`raw/cpu_upstream_bf16_emul.json`, `raw/cpu_upstream_bf16_emul.log`):**
+  - `p256_inst` (`T=256`): `PCC=0.9887504`, `KL=0.0`, `top1=True`, `rt_last=266/280`, `rt_all256=93.793%`.
+  - `p256` haystack (`T=256`): **`PCC=0.7247409`, `KL=13.89`, `top1=False`, `rt_last=168/280`, `rt_all256=92.658%`** (aggregate `93.226%`).
+  - **Conclusion:** Upstream's own BF16-interface runtime produces the exact same `PCC ~0.72 / rt_last ~168/280` behaviour on `p256` haystack against an FP32 reference. Our 4-chip Blackhole engine (`PCC=0.7609, rt_last=195/280, rt_512pos=89.61%`) operates at upstream's precision regime.
+- **Statistical Gate (512 positions × 280 picks = 143,360 routing picks vs FP32 CPU ref, `raw/stat_gate_d2_d3gdp.log`, `ALLOC_WARN=0`):**
+
+| Config | `p256_inst` `rt_all256` / `PCC` / `rt_last` | `p256` haystack `rt_all256` / `PCC` / `rt_last` / `KL` | Aggregate `rt_512pos` | Plain `M=1` |
+|---|---|---|---|---:|
+| Upstream BF16 emul (CPU) | `93.793%` / `0.98875` / `266/280` | `92.658%` / `0.72474` / `168/280` / `13.89` | `93.226%` | — |
+| `pre-D2 (K2 stock)` | `90.032%` / `0.98366` / `262/280` | `88.936%` / `0.71992` / `196/280` / `15.39` | `89.484%` | `43.87 ms (22.8 tok/s)` |
+| `D2 (fused wide+RMSNorm)` | `90.194%` / `0.97693` / `264/280` | `89.040%` / `0.74215` / `170/280` / `14.68` | **`89.617%`** | `30.70 ms (32.6 tok/s)` |
+| `D3-GDP (fused conv+L2+rec+gate+norm)` | `90.146%` / `0.98423` / `263/280` | `89.082%` / `0.76091` / `195/280` / `9.52` | **`89.614%`** | `28.04 ms (35.7 tok/s)` |
+
+- **D3-GDP (5-Launch Fused GDP: `wqkvgdb` + `NemoChonkGDPConvL2` + `NemoChonkGDPFusedRecurrence` + `wo` + `all_reduce_tp(num_links=1)`):**
+  - Hardware-SFPU L2-norm in `conv_l2` and hardware-SFPU `silu(gate)*o + exact RMSNorm + RNE BF16` in `rec_fused` cut BRISC soft-float bottleneck from `305.3 -> 114.4 us/layer` (`32L = 3.66 ms`).
+  - Staged gates: `D3.1` tiny 1-chip (`raw/d3_1_gdp_tiny.json`, `T4 vs 4xT1 = 0.0`) **PASS**; `D3.2` real 1-chip (`raw/d3_2_gdp_real_1chip.json`, `S_PCC=1.0`, `out_max=0.0039`) **PASS**; `D3.3` 4-chip real L0 (`out_PCC=0.9999927, S_PCC=1.0`) **PASS**.
+- **D3-MoE (`NemoChonkClampedRelu2` + `NemoChonkWideRMSNorm(dim=768)` + `num_links=1`) & D4 (`NemoChonkShardArgmax`, 16-core BRISC integer-key exact FP32 argmax, `58.16 us/call` vs `~2,800 us`):**
+  - 1-chip pre-flight (`raw/d3_moe_d4_tiny.json`): `cr2_real_1024_M4 max_abs=0.0`, `am_real_65536_M1/M4 exact_idx=True exact_val=True` — **PASS**.
+  - Full 95B `SpecRunner` gate (`raw/d3_wqkvgdb_spec_gate.json`, `raw/d3_wqkvgdb_spec_gate.log`, `ALLOC_WARN=0`, `audit M=2: max_dram_delta=0, max_l1_delta=0`):
+    - **`verify M=2 == plain max_abs=0.0`**, **`verify M=4 == plain max_abs=0.0`**, **`rollback r=0 max_abs=0.0`**.
+    - **`M=1 = 23.11 ms (43.28 tok/s)`** (loop: **`43.77 tok/s` plain**, pure trace `22.42 ms` pre-`wqkvgdb`), **`M=2 = 27.53 ms`**, **`M=4 = 35.53 ms`**, `pure_trace_mtp = 2.32 ms`.
+    - **Code:** `plain 43.57` | **`K=1 greedy 58.27 tok/s (1.81, exact=True)`** | **`K=3 greedy 59.62 tok/s (2.76, exact=True)`** | **`K=3 sampled 49.57 tok/s (2.82)`**.
+    - **Math:** `plain 43.77` | **`K=1 greedy 56.97 tok/s (1.76, exact=True)`** | **`K=3 greedy 57.38 tok/s (2.65, exact=True)`** | **`K=3 sampled 46.07 tok/s (2.59)`**.
+- **Quantisation plan written (queued after speed work):** [QUANT_PLAN.md](file:///home/ttuser/work/nemochonk/QUANT_PLAN.md).

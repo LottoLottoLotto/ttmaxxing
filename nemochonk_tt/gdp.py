@@ -17,7 +17,13 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import ttnn
 
-from nemochonk_tt.k2_gdp import NemoChonkGDPConv, NemoChonkGDPRecurrence, pack_conv_weights_for_k2
+from nemochonk_tt.k2_gdp import (
+    NemoChonkGDPConv,
+    NemoChonkGDPConvL2,
+    NemoChonkGDPFusedRecurrence,
+    NemoChonkGDPRecurrence,
+    pack_conv_weights_for_k2,
+)
 from nemochonk_tt.ops import (
     all_reduce_tp,
     col_mapper,
@@ -166,9 +172,15 @@ class GDPLayerTT:
         )
         self.wqkvg = to_weight_tile(mesh_device, wqkvg_h, shard="col", dtype=ttnn.bfloat16)
         self.w_db = to_weight_tile(mesh_device, w_db_h, shard="col", dtype=ttnn.bfloat16)
+        wqkvgdb_h = torch.cat(
+            [torch.cat([wqkvg_h[c * 4608 : (c + 1) * 4608], w_db_h[c * 64 : (c + 1) * 64]], dim=0) for c in range(4)],
+            dim=0,
+        )
+        self.wqkvgdb = to_weight_tile(mesh_device, wqkvgdb_h, shard="col", dtype=ttnn.bfloat16)
         self.wo = to_weight_tile(mesh_device, store.get(f"{p}.wo.weight"), shard="row", dtype=ttnn.bfloat16)
         self.pc_qkvg = make_1d_mcast_cfg(3072, 4608)
         self.pc_db = make_1d_mcast_cfg(3072, 64)
+        self.pc_qkvgdb = make_1d_mcast_cfg(3072, 4672)
         self.pc_wo = make_1d_mcast_cfg(384, 3072)
 
         # Conv1d weights [C, 4] -> 4 tensors of [1, 1, 1, C/4] FP32
@@ -182,9 +194,23 @@ class GDPLayerTT:
         self.neg_exp_A = _shard_1d_to_heads_fp32(mesh_device, neg_exp_A, tp=4)
         self.dt_bias = _shard_1d_to_heads_fp32(mesh_device, dt_bias, tp=4)
 
+        # D3-GDP packed per-chip [1, 1, 32, 32] FP32 db_params (row 0 = dt_bias[0..5], row 1 = neg_exp_A[0..5])
+        dbp_full = torch.zeros((1, 4, 32, 32), dtype=torch.float32)
+        for c in range(4):
+            dbp_full[0, c, 0, : self.H] = dt_bias[c * self.H : (c + 1) * self.H]
+            dbp_full[0, c, 1, : self.H] = neg_exp_A[c * self.H : (c + 1) * self.H]
+        mapper_h = ttnn.ShardTensor2dMesh(mesh_device, mesh_device.shape, dims=(None, 1))
+        self.db_params_tt = ttnn.from_torch(
+            dbp_full,
+            device=mesh_device,
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=mapper_h,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
         # o_norm weight [1536] -> per-chip [1, 6, 1, 64] FP32
         o_norm_w = store.get(f"{p}.o_norm.weight").float().reshape(1, self.H_total, 1, self.Dv)
-        mapper_h = ttnn.ShardTensor2dMesh(mesh_device, mesh_device.shape, dims=(None, 1))
         self.o_norm_w = ttnn.from_torch(
             o_norm_w,
             device=mesh_device,
@@ -210,6 +236,28 @@ class GDPLayerTT:
         )
         self._k2_kernels: dict[tuple[int, bool], NemoChonkGDPRecurrence] = {}
         self._k2_conv_kernels: dict[tuple[int, bool], NemoChonkGDPConv] = {}
+        self._d3_conv_kernels: dict[tuple[int, bool], NemoChonkGDPConvL2] = {}
+        self._d3_rec_kernels: dict[tuple[int, bool], NemoChonkGDPFusedRecurrence] = {}
+
+    def get_d3_conv(self, steps: int, save_snaps: bool = False) -> NemoChonkGDPConvL2:
+        key = (steps, bool(save_snaps and steps > 1))
+        if key not in self._d3_conv_kernels:
+            self._d3_conv_kernels[key] = NemoChonkGDPConvL2(
+                self.md, num_heads=self.H, dk=self.Dk, dv=self.Dv, nh=self.Nh,
+                steps=steps, save_snaps=key[1], q_scale=self.q_scale, l2_eps=1e-6,
+                qkvg_col_tiles=146,
+            )
+        return self._d3_conv_kernels[key]
+
+    def get_d3_rec(self, steps: int, save_snaps: bool = False) -> NemoChonkGDPFusedRecurrence:
+        key = (steps, bool(save_snaps and steps > 1))
+        if key not in self._d3_rec_kernels:
+            self._d3_rec_kernels[key] = NemoChonkGDPFusedRecurrence(
+                self.md, num_heads=self.H, dk=self.Dk, dv=self.Dv, nh=self.Nh,
+                steps=steps, save_snaps=key[1], norm_eps=self.norm_eps,
+                qkvg_col_tiles=146, db_col_tile0=144,
+            )
+        return self._d3_rec_kernels[key]
 
     def get_k2(self, steps: int, save_snaps: bool = False) -> NemoChonkGDPRecurrence:
         key = (steps, bool(save_snaps and steps > 1))
@@ -760,8 +808,45 @@ class GDPLayerTT:
         normed_all.deallocate(False)
         return all_reduce_tp(yp, memory_config=mem_act)
 
+    def forward_d3_inplace(
+        self,
+        x_bf16,
+        state: GDPStateTT,
+        M: int,
+        bufs: dict,
+        save_snaps: bool = False,
+        snaps_S=None,
+        snaps_conv=None,
+        ar_links: int = 1,
+    ):
+        """D3-GDP: 5-launch fully fused FP32 GDP forward (wqkvgdb + conv_l2 + rec_fused + wo + ar1!)."""
+        cfg = self.cfgs["hifi4_fp32"]
+        is_small = M <= 32
+        pc_qkvgdb = self.pc_qkvgdb if is_small else None
+        pc_wo = self.pc_wo if is_small else None
+        mem_act = ttnn.L1_MEMORY_CONFIG if is_small else ttnn.DRAM_MEMORY_CONFIG
+
+        qkvgdb = ttnn.linear(x_bf16, self.wqkvgdb, dtype=ttnn.float32, program_config=pc_qkvgdb, memory_config=mem_act, compute_kernel_config=cfg)
+
+        # 1. Fused Conv1d + SiLU + Hardware-SFPU L2-Norm -> L1 (q_c, k_c, v_c)
+        self.get_d3_conv(M, save_snaps=save_snaps).run(
+            qkvgdb, self.conv_w_k2, state.conv_packed,
+            bufs["q_c"], bufs["k_c"], bufs["v_c"], snaps_conv,
+        )
+
+        # 2. Fused 3-HH Recurrence + Decay/Beta + Hardware-SFPU SiLU(gate)*o + Exact RMSNorm -> L1 BF16 normed_all
+        self.get_d3_rec(M, save_snaps=save_snaps).run(
+            bufs["q_c"], bufs["k_c"], bufs["v_c"], qkvgdb, self.db_params_tt, qkvgdb, self.o_norm_w,
+            state.S, bufs["d3_norm"], snaps_S,
+        )
+        qkvgdb.deallocate(False)
+
+        # 3. Output projection + TP all-reduce
+        yp = ttnn.linear(bufs["d3_norm"], self.wo, dtype=ttnn.float32, program_config=pc_wo, memory_config=mem_act, compute_kernel_config=cfg)
+        return all_reduce_tp(yp, num_links=ar_links if is_small else 2, memory_config=mem_act)
+
     def deallocate(self):
-        for t in (self.wqkvg, self.w_db, self.wo, self.neg_exp_A, self.dt_bias, self.o_norm_w, self.conv_w_k2):
+        for t in (self.wqkvg, self.w_db, self.wqkvgdb, self.wo, self.neg_exp_A, self.dt_bias, self.db_params_tt, self.o_norm_w, self.conv_w_k2):
             t.deallocate(True)
         for lst in (self.q_conv, self.k_conv, self.v_conv):
             for t in lst:

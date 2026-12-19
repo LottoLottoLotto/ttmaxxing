@@ -1,0 +1,28 @@
+{
+  "stage": "D2.4 SpecRunner gate (K2+D2, L1 streams, RNE typecast_tile)",
+  "verify_m2_max_abs": 0.0,
+  "verify_m4_max_abs": 0.0,
+  "rollback_max_abs": 0.0,
+  "timing_ms": {
+    "m1_ms": 28.038,
+    "m1_tok_s": 35.67,
+    "verify_m2_ms": 33.559,
+    "verify_m4_ms": 43.424
+  },
+  "spec_checks": {
+    "code": {
+      "n_tok": 128,
+      "exact": true,
+      "plain_tok_s": 36.09,
+      "spec_k1_tok_s": 44.49,
+      "tok_per_cyc": 1.814
+    },
+    "math": {
+      "n_tok": 128,
+      "exact": true,
+      "plain_tok_s": 36.05,
+      "spec_k1_tok_s": 43.88,
+      "tok_per_cyc": 1.789
+    }
+  }
+}

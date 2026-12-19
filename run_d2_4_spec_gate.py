@@ -130,15 +130,29 @@ def main():
             st = sr.generate_mtp(ids, K=1, max_new_tokens=128, eos_id=2, sampled=False)
             spec_toks = st["tokens"]
             exact = (plain_toks == spec_toks)
+            st3 = sr.generate_mtp(ids, K=3, max_new_tokens=128, eos_id=2, sampled=False)
+            exact3 = (plain_toks == st3["tokens"])
+            st3_s = sr.generate_mtp(ids, K=3, max_new_tokens=128, eos_id=2, sampled=True, temperature=1.0, top_p=1.0, min_p=0.005, seed=42)
             spec_checks[name] = {
                 "n_tok": len(plain_toks),
-                "exact": exact,
+                "exact_k1": exact,
+                "exact_k3": exact3,
                 "plain_tok_s": round(len(plain_toks) / t_p, 2),
                 "spec_k1_tok_s": round(st["tok_per_s"], 2),
-                "tok_per_cyc": round(st["tok_per_cycle"], 3),
+                "k1_tok_per_cyc": round(st["tok_per_cycle"], 3),
+                "spec_k3_tok_s": round(st3["tok_per_s"], 2),
+                "k3_tok_per_cyc": round(st3["tok_per_cycle"], 3),
+                "sampled_k3_tok_s": round(st3_s["tok_per_s"], 2),
+                "sampled_k3_tok_per_cyc": round(st3_s["tok_per_cycle"], 3),
             }
-            print(f"[spec {name}] n={len(plain_toks)} exact={exact} plain={len(plain_toks)/t_p:.2f} tok/s spec_k1={st['tok_per_s']:.2f} tok/s ({st['tok_per_cycle']:.2f} tok/cyc)", flush=True)
-            assert exact, f"Spec greedy mismatch on {name}!"
+            print(
+                f"[spec {name}] n={len(plain_toks)} exact_k1={exact} exact_k3={exact3} "
+                f"plain={len(plain_toks)/t_p:.2f} k1={st['tok_per_s']:.2f} ({st['tok_per_cycle']:.2f}) "
+                f"k3={st3['tok_per_s']:.2f} ({st3['tok_per_cycle']:.2f}) "
+                f"samp_k3={st3_s['tok_per_s']:.2f} ({st3_s['tok_per_cycle']:.2f})",
+                flush=True,
+            )
+            assert exact and exact3, f"Spec greedy mismatch on {name}!"
 
         results["spec_checks"] = spec_checks
         sr.close()

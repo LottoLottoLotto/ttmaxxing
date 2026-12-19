@@ -1,0 +1,162 @@
+"""D3-MoE & D4 Fused Ops:
+  - NemoChonkClampedRelu2: 1-launch hardware-SFPU FP32 relu(clamp*tanh(x/clamp))^2 -> RNE BF16
+  - NemoChonkShardArgmax: 16-core BRISC-only exact FP32 shard argmax (65,536 logits -> 64 B [idx, val])
+"""
+from __future__ import annotations
+
+import struct
+from pathlib import Path
+
+import ttnn
+
+from nemochonk_tt.k1_moe import _CachedProgram
+
+_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
+_CR2_READER = _KERNELS_DIR / "nemochonk_clamped_relu2_reader.cpp"
+_CR2_COMPUTE = _KERNELS_DIR / "nemochonk_clamped_relu2_compute.cpp"
+_CR2_WRITER = _KERNELS_DIR / "nemochonk_clamped_relu2_writer.cpp"
+_ARGMAX_KERNEL = _KERNELS_DIR / "nemochonk_shard_argmax.cpp"
+
+_FP32_TILE_BYTES = 4096
+_BF16_TILE_BYTES = 2048
+
+
+def _f32_bits(x: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", float(x)))[0]
+
+
+def _is_dram(t: ttnn.Tensor) -> int:
+    return 1 if t.memory_config().buffer_type == ttnn.BufferType.DRAM else 0
+
+
+class NemoChonkClampedRelu2:
+    """Fused 1-launch FP32 clamped squared-ReLU -> RNE BF16 for [1, 1, M<=32, dim] tensors."""
+
+    def __init__(self, device, *, dim: int = 1024, clamp_scale: float = 16.0, grid_x: int = 8, grid_y: int = 4):
+        assert dim % 32 == 0
+        total_tiles = dim // 32
+        num_cores = grid_x * grid_y
+        assert total_tiles % num_cores == 0, f"dim/32={total_tiles} must divide by {num_cores}"
+        self.device = device
+        self.dim = dim
+        self.tiles_per_core = total_tiles // num_cores
+        self.inv_clamp_bits = _f32_bits(1.0 / float(clamp_scale))
+        self.clamp_bits = _f32_bits(float(clamp_scale))
+        self.cores = [ttnn.CoreCoord(x, y) for y in range(grid_y) for x in range(grid_x)]
+        self.core_range_set = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))]
+        )
+        self._cache = _CachedProgram()
+
+    def _build(self, x_in, out_bf16):
+        cs = self.core_range_set
+        nt = self.tiles_per_core
+        tile32 = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
+        cbs = [
+            ttnn.CBDescriptor(
+                total_size=nt * _FP32_TILE_BYTES, core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.float32, _FP32_TILE_BYTES, tile32)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=2 * _FP32_TILE_BYTES, core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.float32, _FP32_TILE_BYTES, tile32)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=nt * _BF16_TILE_BYTES, core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(16, ttnn.bfloat16, _BF16_TILE_BYTES, tile32)],
+            ),
+        ]
+        reader = ttnn.KernelDescriptor(
+            kernel_source=str(_CR2_READER),
+            core_ranges=cs,
+            compile_time_args=[nt, _is_dram(x_in)],
+            runtime_args=[(c, [cid, x_in.buffer_address(), self.inv_clamp_bits, self.clamp_bits]) for cid, c in enumerate(self.cores)],
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        comp_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            dst_full_sync_en=False,
+        )
+        comp_cfg.unpack_to_dest_mode = [
+            ttnn.UnpackToDestMode.UnpackToDestFp32 if i in (0, 1) else ttnn.UnpackToDestMode.Default
+            for i in range(64)
+        ]
+        compute = ttnn.KernelDescriptor(
+            kernel_source=str(_CR2_COMPUTE),
+            core_ranges=cs,
+            compile_time_args=[nt],
+            runtime_args=[],
+            config=comp_cfg,
+        )
+        writer = ttnn.KernelDescriptor(
+            kernel_source=str(_CR2_WRITER),
+            core_ranges=cs,
+            compile_time_args=[nt, _is_dram(out_bf16)],
+            runtime_args=[(c, [cid, out_bf16.buffer_address()]) for cid, c in enumerate(self.cores)],
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        return ttnn.ProgramDescriptor(kernels=[reader, compute, writer], cbs=cbs)
+
+    def run(self, x_in: ttnn.Tensor, out_bf16: ttnn.Tensor) -> ttnn.Tensor:
+        tensors = [x_in, out_bf16]
+        self._cache.run(tensors, lambda: self._build(*tensors))
+        return out_bf16
+
+
+class NemoChonkShardArgmax:
+    """D4: 16-core exact FP32 shard argmax for [1, 1, M<=4, vocab_shard] -> [1, 1, 1, 16] uint32 L1."""
+
+    def __init__(self, device, *, vocab_shard: int = 65536, rows: int = 1, grid_x: int = 8, grid_y: int = 2):
+        assert vocab_shard % 32 == 0 and 1 <= rows <= 4
+        total_tiles = vocab_shard // 32
+        num_cores = grid_x * grid_y
+        assert total_tiles % num_cores == 0
+        self.device = device
+        self.vocab_shard = vocab_shard
+        self.rows = rows
+        self.num_cores = num_cores
+        self.tiles_per_core = total_tiles // num_cores
+        self.cores = [ttnn.CoreCoord(x, y) for y in range(grid_y) for x in range(grid_x)]
+        self.core_range_set = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))]
+        )
+        c0_noc = device.worker_core_from_logical_core(ttnn.CoreCoord(0, 0))
+        self.red_x, self.red_y = int(c0_noc.x), int(c0_noc.y)
+        self._cache = _CachedProgram()
+
+    def _build(self, lg_sh, out_u32):
+        cs = self.core_range_set
+        tile32 = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
+        cbs = [
+            ttnn.CBDescriptor(
+                total_size=2 * _FP32_TILE_BYTES, core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.float32, _FP32_TILE_BYTES, tile32)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=_FP32_TILE_BYTES, core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.float32, _FP32_TILE_BYTES, tile32)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=_FP32_TILE_BYTES, core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(2, ttnn.float32, _FP32_TILE_BYTES, tile32)],
+            ),
+        ]
+        sems = [ttnn.SemaphoreDescriptor(id=0, core_type=ttnn.CoreType.WORKER, core_ranges=cs, initial_value=0)]
+        k = ttnn.KernelDescriptor(
+            kernel_source=str(_ARGMAX_KERNEL),
+            core_ranges=cs,
+            compile_time_args=[self.tiles_per_core, self.rows, self.num_cores, _is_dram(lg_sh), _is_dram(out_u32)],
+            runtime_args=[
+                (c, [cid, self.red_x, self.red_y, lg_sh.buffer_address(), out_u32.buffer_address()])
+                for cid, c in enumerate(self.cores)
+            ],
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        return ttnn.ProgramDescriptor(kernels=[k], cbs=cbs, semaphores=sems)
+
+    def run(self, lg_sh: ttnn.Tensor, out_u32: ttnn.Tensor) -> ttnn.Tensor:
+        tensors = [lg_sh, out_u32]
+        self._cache.run(tensors, lambda: self._build(*tensors))
+        return out_u32

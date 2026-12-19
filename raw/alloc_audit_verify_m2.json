@@ -1,6 +1,6 @@
 {
   "segment_name": "spec_verify_m2",
-  "code_hash": "f3bd04ef9d3f4a63f4608fb700eb12d28f7a6294f539de94c873bd2535e33d7d",
+  "code_hash": "f83c4be19767405172790c37ecfa721a79dcb8acf922e7b4e3e41fa18084897f",
   "allow_l1_scratch": false,
   "max_dram_delta_per_bank": 0,
   "max_l1_delta_per_bank": 0,

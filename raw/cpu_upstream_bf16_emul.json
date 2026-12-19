@@ -1,0 +1,32 @@
+{
+  "stage": "CPU upstream-precision (Mistral vLLM BF16-interface) emulation vs FP32 ref",
+  "p256_inst": {
+    "T": 256,
+    "bf16_emul_s": 90.2,
+    "logits_pcc": 0.9887504,
+    "logits_max_abs": 1.55485,
+    "kl": -0.0,
+    "top1_match": true,
+    "rt_last": "266/280",
+    "rt_all256_pct": 93.793,
+    "first_flip_last": {
+      "layer": 36,
+      "overlap": 9
+    }
+  },
+  "p256": {
+    "T": 256,
+    "bf16_emul_s": 88.9,
+    "logits_pcc": 0.7247409,
+    "logits_max_abs": 16.10729,
+    "kl": 13.891728,
+    "top1_match": false,
+    "rt_last": "168/280",
+    "rt_all256_pct": 92.658,
+    "first_flip_last": {
+      "layer": 14,
+      "overlap": 9
+    }
+  },
+  "total_s": 179.1
+}

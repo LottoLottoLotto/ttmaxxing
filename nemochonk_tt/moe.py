@@ -50,18 +50,23 @@ class DenseFFNTT:
         self.pc_w1 = make_1d_mcast_cfg(3072, 3072)
         self.pc_w2 = make_1d_mcast_cfg(3072, 3072)
 
-    def forward(self, x_bf16):
+    def forward(self, x_bf16, cr2_k=None, cr2_out=None):
         cfg = self.cfgs["hifi4_fp32"]
         is_small = x_bf16.shape[2] <= 32
         pc1 = self.pc_w1 if is_small else None
         pc2 = self.pc_w2 if is_small else None
         mem = ttnn.L1_MEMORY_CONFIG if is_small else ttnn.DRAM_MEMORY_CONFIG
         h = ttnn.linear(x_bf16, self.w1, dtype=ttnn.float32, program_config=pc1, memory_config=mem, compute_kernel_config=cfg)
-        a = clamped_relu2_tt(h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
-        h.deallocate(True)
-        y_partial = ttnn.linear(a, self.w2, dtype=ttnn.float32, program_config=pc2, memory_config=mem, compute_kernel_config=cfg)
-        a.deallocate(True)
-        return all_reduce_tp(y_partial, memory_config=mem)
+        if is_small and cr2_k is not None and cr2_out is not None:
+            cr2_k.run(h, cr2_out)
+            h.deallocate(False)
+            y_partial = ttnn.linear(cr2_out, self.w2, dtype=ttnn.float32, program_config=pc2, memory_config=mem, compute_kernel_config=cfg)
+        else:
+            a = clamped_relu2_tt(h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
+            h.deallocate(True)
+            y_partial = ttnn.linear(a, self.w2, dtype=ttnn.float32, program_config=pc2, memory_config=mem, compute_kernel_config=cfg)
+            a.deallocate(True)
+        return all_reduce_tp(y_partial, num_links=1 if is_small else 2, memory_config=mem)
 
     def deallocate(self):
         self.w1.deallocate(True)
@@ -357,11 +362,16 @@ class ShortcutMoETT:
 
         # 1. Shared expert on ffn_in
         sh_h = ttnn.linear(ffn_in_bf16, self.sh_w1, dtype=ttnn.float32, program_config=self.pc_sh1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        sh_a = clamped_relu2_tt(sh_h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
-        sh_h.deallocate(True)
-        sh_p = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        sh_a.deallocate(True)
-        sh_out = all_reduce_tp(sh_p, memory_config=ttnn.L1_MEMORY_CONFIG)
+        if "cr2_k" in k1_bufs:
+            k1_bufs["cr2_k"].run(sh_h, k1_bufs["sh_a"])
+            sh_h.deallocate(False)
+            sh_p = ttnn.linear(k1_bufs["sh_a"], self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        else:
+            sh_a = clamped_relu2_tt(sh_h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
+            sh_h.deallocate(True)
+            sh_p = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            sh_a.deallocate(True)
+        sh_out = all_reduce_tp(sh_p, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG)
 
         # 2. On-device FP32 router + K1 streamed 512-expert w1/clamped_relu2/w2
         lg = ttnn.linear(shortcut_in_bf16, self.gate_w, dtype=ttnn.float32, program_config=self.pc_gate, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
@@ -376,12 +386,19 @@ class ShortcutMoETT:
 
         # 3. All-reduce K1 partial -> exact FP32 routed_norm -> up_proj + shared_out
         routed_lat = ttnn.all_reduce(
-            k1_bufs["out"], cluster_axis=1, num_links=2, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
+            k1_bufs["out"], cluster_axis=1, num_links=1, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
         )
-        routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
-        routed_lat.deallocate(True)
-        routed_out = ttnn.linear(routed_lat_n, self.up_proj, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        routed_lat_n.deallocate(True)
+        if "rnorm_k" in k1_bufs:
+            rl_f = ttnn.typecast(routed_lat, ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
+            routed_lat.deallocate(True)
+            k1_bufs["rnorm_k"].run([rl_f, rl_f, rl_f], self.routed_norm_w, k1_bufs["r_norm"], (1.0, 0.0, 0.0))
+            rl_f.deallocate(False)
+            routed_out = ttnn.linear(k1_bufs["r_norm"], self.up_proj, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        else:
+            routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
+            routed_lat.deallocate(True)
+            routed_out = ttnn.linear(routed_lat_n, self.up_proj, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            routed_lat_n.deallocate(True)
 
         out = ttnn.add(routed_out, sh_out, memory_config=ttnn.L1_MEMORY_CONFIG)
         routed_out.deallocate(True)
@@ -407,11 +424,16 @@ class ShortcutMoETT:
         router_m, experts_m = self.get_k1_for_rows(M)
 
         sh_h = ttnn.linear(ffn_in_bf16, self.sh_w1, dtype=ttnn.float32, program_config=self.pc_sh1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        sh_a = clamped_relu2_tt(sh_h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
-        sh_h.deallocate(True)
-        sh_p = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        sh_a.deallocate(True)
-        sh_out = all_reduce_tp(sh_p, memory_config=ttnn.L1_MEMORY_CONFIG)
+        if "cr2_k" in k1_bufs:
+            k1_bufs["cr2_k"].run(sh_h, k1_bufs["sh_a"])
+            sh_h.deallocate(False)
+            sh_p = ttnn.linear(k1_bufs["sh_a"], self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        else:
+            sh_a = clamped_relu2_tt(sh_h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
+            sh_h.deallocate(True)
+            sh_p = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            sh_a.deallocate(True)
+        sh_out = all_reduce_tp(sh_p, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG)
 
         lg = ttnn.linear(shortcut_in_bf16, self.gate_w, dtype=ttnn.float32, program_config=self.pc_gate, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         ttnn.sigmoid(lg, output_tensor=k1_bufs["scores"])
@@ -424,12 +446,19 @@ class ShortcutMoETT:
         lat.deallocate(True)
 
         routed_lat = ttnn.all_reduce(
-            k1_bufs["out"], cluster_axis=1, num_links=2, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
+            k1_bufs["out"], cluster_axis=1, num_links=1, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
         )
-        routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
-        routed_lat.deallocate(True)
-        routed_out = ttnn.linear(routed_lat_n, self.up_proj, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        routed_lat_n.deallocate(True)
+        if "rnorm_k" in k1_bufs:
+            rl_f = ttnn.typecast(routed_lat, ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
+            routed_lat.deallocate(True)
+            k1_bufs["rnorm_k"].run([rl_f, rl_f, rl_f], self.routed_norm_w, k1_bufs["r_norm"], (1.0, 0.0, 0.0))
+            rl_f.deallocate(False)
+            routed_out = ttnn.linear(k1_bufs["r_norm"], self.up_proj, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        else:
+            routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
+            routed_lat.deallocate(True)
+            routed_out = ttnn.linear(routed_lat_n, self.up_proj, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            routed_lat_n.deallocate(True)
 
         out = ttnn.add(routed_out, sh_out, memory_config=ttnn.L1_MEMORY_CONFIG)
         routed_out.deallocate(True)

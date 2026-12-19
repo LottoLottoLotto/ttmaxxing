@@ -1,0 +1,10 @@
+{
+  "stage": "D3.2 real 1-chip (H=6, Dk=128, Dv=64, T=4 & T=1 traced)",
+  "out_vs_ref_pcc": 0.999998,
+  "out_vs_ref_max": 0.003906,
+  "S_vs_ref_pcc": 1.0,
+  "S_vs_ref_max": 0.000226,
+  "snaps_vs_ref_pcc": 1.000001,
+  "traced_conv_plus_rec_us_per_layer": 114.44,
+  "projected_32L_conv_rec_ms": 3.66
+}

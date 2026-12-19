@@ -1,0 +1,54 @@
+{
+  "stage": "D3-MoE ClampedRelu2 + D4 ShardArgmax 1-chip pre-flight",
+  "cr2_tiny_256": {
+    "pcc": 1.0,
+    "max_abs": 0.0
+  },
+  "cr2_real_1024_M4": {
+    "pcc": 0.9999986,
+    "max_abs": 0.0
+  },
+  "am_tiny_1024_M4": {
+    "exact_idx": true,
+    "exact_val": true,
+    "got_idx": [
+      452,
+      722,
+      418,
+      491
+    ],
+    "ref_idx": [
+      452,
+      722,
+      418,
+      491
+    ]
+  },
+  "am_real_65536_M1": {
+    "exact_idx": true,
+    "exact_val": true,
+    "got_idx": [
+      2489
+    ],
+    "ref_idx": [
+      2489
+    ]
+  },
+  "am_real_65536_M1_traced_us": 58.16,
+  "am_real_65536_M4": {
+    "exact_idx": true,
+    "exact_val": true,
+    "got_idx": [
+      2489,
+      53468,
+      14543,
+      53257
+    ],
+    "ref_idx": [
+      2489,
+      53468,
+      14543,
+      53257
+    ]
+  }
+}

@@ -10,6 +10,7 @@ under active traces:
 """
 from __future__ import annotations
 
+import struct
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -18,6 +19,7 @@ import torch
 import ttnn
 
 from nemochonk_tt.d2_wide import NemoChonkWideRMSNorm
+from nemochonk_tt.d3_ops import NemoChonkClampedRelu2, NemoChonkShardArgmax
 from nemochonk_tt.gdp import GDPStateTT
 from nemochonk_tt.lifecycle import TraceAllocationAuditor
 from nemochonk_tt.model import NemoChonkModelTT
@@ -76,10 +78,17 @@ class NemoChonkSpecRunner:
         self.logits_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 262144), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_mapper(self.md))
         self.am_idx_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.am_val_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self.am_out_m1 = ttnn.empty([1, 1, 1, 16], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)
+        self.am_k: Dict[int, NemoChonkShardArgmax] = {
+            M: NemoChonkShardArgmax(self.md, vocab_shard=65536, rows=M, grid_x=8, grid_y=2)
+            for M in (1, *self.verify_widths)
+        }
 
-        # Shared K1 L1 buffers per row width (1, 2, 4)
+        # Shared K1 + D3-MoE L1 buffers per row width (1, 2, 4)
         first_moe = next(m for m in model.ffns.values() if isinstance(m, ShortcutMoETT))
         self.k1_bufs: Dict[int, dict] = {}
+        self.cr2_dense_k: Dict[int, NemoChonkClampedRelu2] = {}
+        self.cr2_dense_out: Dict[int, ttnn.Tensor] = {}
         for M in (1, *self.verify_widths):
             r_m, e_m = first_moe.get_k1_for_rows(M)
             sel_b, rw_b = r_m.alloc_outputs()
@@ -88,7 +97,13 @@ class NemoChonkSpecRunner:
                 "scores": ttnn.empty([1, 1, M, first_moe.num_experts], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
                 "keys": ttnn.empty([1, 1, M, first_moe.num_experts], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
                 "sel": sel_b, "rw": rw_b, "h": h_b, "out": out_b,
+                "cr2_k": NemoChonkClampedRelu2(self.md, dim=1024, clamp_scale=first_moe.clamp_scale, grid_x=8, grid_y=4),
+                "sh_a": ttnn.empty([1, 1, M, 1024], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "rnorm_k": NemoChonkWideRMSNorm(self.md, dim=768, rows=M, do_write=False, num_outs=1, eps=model.norm_eps, grid_x=8, grid_y=3),
+                "r_norm": ttnn.empty([1, 1, M, 768], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
             }
+            self.cr2_dense_k[M] = NemoChonkClampedRelu2(self.md, dim=3072, clamp_scale=first_moe.clamp_scale, grid_x=8, grid_y=4)
+            self.cr2_dense_out[M] = ttnn.empty([1, 1, M, 3072], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)
 
         # Pre-allocate per-width verify buffers
         self.vbufs: Dict[int, dict] = {}
@@ -113,6 +128,7 @@ class NemoChonkSpecRunner:
                 "logits": ttnn.from_torch(torch.zeros((1, 1, M, 262144), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_mapper(self.md)),
                 "am_idx": ttnn.from_torch(torch.zeros((1, 1, M, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep),
                 "am_val": ttnn.from_torch(torch.zeros((1, 1, M, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+                "am_out": ttnn.empty([1, 1, 1, 16], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
             }
 
         # Pre-allocate MTP buffers
@@ -125,16 +141,21 @@ class NemoChonkSpecRunner:
         self.mtp_logits = ttnn.from_torch(torch.zeros((1, 1, 1, 262144), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_mapper(self.md))
         self.mtp_am_idx = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.mtp_am_val = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self.mtp_am_out = ttnn.empty([1, 1, 1, 16], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)
+        self.k1_bufs[1]["am_k"] = self.am_k[1]
+        self.k1_bufs[1]["mtp_am_out"] = self.mtp_am_out
 
-        # Pre-allocated K2 GDP scratch buffers per width M (shared across all 32 GDP layers)
+        # Pre-allocated K2/D3 GDP L1 scratch buffers per width M (shared across all 32 GDP layers)
         self.use_k2 = True
+        self.use_d3_gdp = True
         self.k2_bufs: Dict[int, dict] = {}
         for M in (1, *self.verify_widths):
             self.k2_bufs[M] = {
-                "q_c": ttnn.from_torch(torch.zeros((1, 6, M, 128), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
-                "k_c": ttnn.from_torch(torch.zeros((1, 6, M * 3, 128), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
-                "v_c": ttnn.from_torch(torch.zeros((1, 6, M * 3, 64), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
-                "k2_out": ttnn.from_torch(torch.zeros((1, 6, M, 64), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+                "q_c": ttnn.empty([1, 6, M, 128], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "k_c": ttnn.empty([1, 6, M * 3, 128], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "v_c": ttnn.empty([1, 6, M * 3, 64], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "k2_out": ttnn.empty([1, 6, M, 64], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "d3_norm": ttnn.empty([1, 1, M, 384], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
             }
         # K2 snapshot tensors per GDP layer for verify rollback (row r in 0..max_M-2)
         n_snaps = max(self.max_M - 1, 1)
@@ -207,7 +228,9 @@ class NemoChonkSpecRunner:
                     pending_delta = None
 
                 if blk.mixer_type == "M":
-                    if self.use_k2:
+                    if self.use_d3_gdp:
+                        mixer_out = m.mixers[mi].forward_d3_inplace(in0, self.states[mi], 1, self.k2_bufs[1], save_snaps=False)
+                    elif self.use_k2:
                         mixer_out = m.mixers[mi].forward_k2_k3_inplace(in0, self.states[mi], 1, self.k2_bufs[1], save_snaps=False)
                     else:
                         mixer_out = m.mixers[mi].forward_step_inplace(in0, self.states[mi])
@@ -222,7 +245,7 @@ class NemoChonkSpecRunner:
                     )
                     mixer_out.deallocate(False)
                     if blk.ffn_type == "-":
-                        ffn_out = m.ffns[fi].forward(in0)
+                        ffn_out = m.ffns[fi].forward(in0, cr2_k=self.cr2_dense_k[1], cr2_out=self.cr2_dense_out[1])
                     else:
                         ffn_out = m.ffns[fi].forward_k1_inplace(in0, in1, self.k1_bufs[1])
                     pending_delta = ffn_out
@@ -292,11 +315,8 @@ class NemoChonkSpecRunner:
             )
             h_norm.deallocate(True)
         ttnn.copy(lg_sh, self.logits_m1)
-        am = ttnn.argmax(lg_sh, dim=-1, keepdim=True)
-        mv = ttnn.max(lg_sh, dim=-1, keepdim=True)
-        lg_sh.deallocate(True)
-        ttnn.copy(am, self.am_idx_m1); am.deallocate(True)
-        ttnn.copy(mv, self.am_val_m1); mv.deallocate(True)
+        self.am_k[1].run(lg_sh, self.am_out_m1)
+        lg_sh.deallocate(False)
 
     def _run_verify_M_graph(self, M: int):
         m = self.model
@@ -338,7 +358,12 @@ class NemoChonkSpecRunner:
                     pending_delta = None
 
                 if blk.mixer_type == "M":
-                    if self.use_k2:
+                    if self.use_d3_gdp:
+                        mixer_out = m.mixers[mi].forward_d3_inplace(
+                            in0, self.states[mi], M, self.k2_bufs[M],
+                            save_snaps=True, snaps_S=self.gdp_snaps_S[mi], snaps_conv=self.gdp_snaps_C[mi],
+                        )
+                    elif self.use_k2:
                         mixer_out = m.mixers[mi].forward_k2_k3_inplace(
                             in0, self.states[mi], M, self.k2_bufs[M],
                             save_snaps=True, snaps_S=self.gdp_snaps_S[mi], snaps_conv=self.gdp_snaps_C[mi],
@@ -356,7 +381,7 @@ class NemoChonkSpecRunner:
                     )
                     mixer_out.deallocate(False)
                     if blk.ffn_type == "-":
-                        ffn_out = m.ffns[fi].forward(in0)
+                        ffn_out = m.ffns[fi].forward(in0, cr2_k=self.cr2_dense_k[M], cr2_out=self.cr2_dense_out[M])
                     else:
                         ffn_out = m.ffns[fi].forward_k1_verify_M_inplace(in0, in1, M, self.k1_bufs[M])
                     pending_delta = ffn_out
@@ -429,11 +454,8 @@ class NemoChonkSpecRunner:
             )
             h_norm.deallocate(True)
         ttnn.copy(lg_sh, vb["logits"])
-        am = ttnn.argmax(lg_sh, dim=-1, keepdim=True)
-        mv = ttnn.max(lg_sh, dim=-1, keepdim=True)
-        lg_sh.deallocate(True)
-        ttnn.copy(am, vb["am_idx"]); am.deallocate(True)
-        ttnn.copy(mv, vb["am_val"]); mv.deallocate(True)
+        self.am_k[M].run(lg_sh, vb["am_out"])
+        lg_sh.deallocate(False)
 
     def _run_mtp_graph(self):
         self.mtp.forward_step_inplace(
@@ -446,9 +468,9 @@ class NemoChonkSpecRunner:
             st = self.states[mi]
             if self.use_k2:
                 s_r = ttnn.slice(self.gdp_snaps_S[mi], [r, 0, 0, 0], [r + 1, 6, 128, 64])
-                ttnn.copy(s_r, st.S); s_r.deallocate(True)
+                ttnn.copy(s_r, st.S); s_r.deallocate(False)
                 c_r = ttnn.slice(self.gdp_snaps_C[mi], [r, 0, 0, 0], [r + 1, 6, 96, 32])
-                ttnn.copy(c_r, st.conv_packed); c_r.deallocate(True)
+                ttnn.copy(c_r, st.conv_packed); c_r.deallocate(False)
             else:
                 sn = self.gdp_snaps[mi][r]
                 ttnn.copy(sn.S, st.S)
@@ -540,10 +562,15 @@ class NemoChonkSpecRunner:
             logits = torch.cat(shards, dim=-1)
             return int(logits.argmax().item()), logits
 
-        idxs = [int(ttnn.to_torch(d).reshape(-1)[0].item()) for d in ttnn.get_device_tensors(self.am_idx_m1)]
-        vals = [float(ttnn.to_torch(d).reshape(-1)[0].item()) for d in ttnn.get_device_tensors(self.am_val_m1)]
-        best_c = max(range(4), key=lambda c: vals[c])
-        return best_c * 65536 + idxs[best_c], None
+        best_tok, best_val = 0, float("-inf")
+        for c, d in enumerate(ttnn.get_device_tensors(self.am_out_m1)):
+            raw = ttnn.to_torch(d).reshape(-1).to(torch.int64)
+            idx_c = int(raw[0].item())
+            val_c = struct.unpack("<f", struct.pack("<I", int(raw[1].item()) & 0xFFFFFFFF))[0]
+            if val_c > best_val:
+                best_val = val_c
+                best_tok = c * 65536 + idx_c
+        return best_tok, None
 
     def step_verify_M(
         self,
@@ -572,12 +599,17 @@ class NemoChonkSpecRunner:
             top1s = [int(logits[r].argmax().item()) for r in range(M)]
             return top1s, logits
 
-        idxs_all = [ttnn.to_torch(d).reshape(-1)[:M].tolist() for d in ttnn.get_device_tensors(vb["am_idx"])]
-        vals_all = [ttnn.to_torch(d).reshape(-1)[:M].tolist() for d in ttnn.get_device_tensors(vb["am_val"])]
+        raws = [ttnn.to_torch(d).reshape(-1).to(torch.int64).tolist() for d in ttnn.get_device_tensors(vb["am_out"])]
         top1s = []
         for r in range(M):
-            best_c = max(range(4), key=lambda c: vals_all[c][r])
-            top1s.append(best_c * 65536 + int(idxs_all[best_c][r]))
+            best_tok, best_val = 0, float("-inf")
+            for c in range(4):
+                idx_c = int(raws[c][2 * r])
+                val_c = struct.unpack("<f", struct.pack("<I", int(raws[c][2 * r + 1]) & 0xFFFFFFFF))[0]
+                if val_c > best_val:
+                    best_val = val_c
+                    best_tok = c * 65536 + idx_c
+            top1s.append(best_tok)
         return top1s, None
 
     def rollback_gdp(self, row_idx: int):
@@ -613,10 +645,15 @@ class NemoChonkSpecRunner:
 
         ttnn.execute_trace(self.md, self.sess.get_trace_id("mtp_step"), cq_id=0, blocking=False)
 
-        idxs = [int(ttnn.to_torch(d).reshape(-1)[0].item()) for d in ttnn.get_device_tensors(self.mtp_am_idx)]
-        vals = [float(ttnn.to_torch(d).reshape(-1)[0].item()) for d in ttnn.get_device_tensors(self.mtp_am_val)]
-        best_c = max(range(4), key=lambda c: vals[c])
-        return best_c * 65536 + idxs[best_c]
+        best_tok, best_val = 0, float("-inf")
+        for c, d in enumerate(ttnn.get_device_tensors(self.mtp_am_out)):
+            raw = ttnn.to_torch(d).reshape(-1).to(torch.int64)
+            idx_c = int(raw[0].item())
+            val_c = struct.unpack("<f", struct.pack("<I", int(raw[1].item()) & 0xFFFFFFFF))[0]
+            if val_c > best_val:
+                best_val = val_c
+                best_tok = c * 65536 + idx_c
+        return best_tok
 
     def generate_mtp(
         self,
@@ -746,7 +783,8 @@ class NemoChonkSpecRunner:
             s.deallocate(True)
         for kb in self.k1_bufs.values():
             for t in kb.values():
-                t.deallocate(True)
+                if hasattr(t, "deallocate"):
+                    t.deallocate(True)
         for kb2 in self.k2_bufs.values():
             for t in kb2.values():
                 t.deallocate(True)
