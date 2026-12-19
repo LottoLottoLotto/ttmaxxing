@@ -1,0 +1,55 @@
+{
+  "stage": "K2-Conv preflight",
+  "tiny": {
+    "32x_T1_vs_ref": {
+      "q": {
+        "pcc": 1.0,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "rms_ratio": 1.0
+      },
+      "k": {
+        "pcc": 1.0,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "rms_ratio": 1.0
+      },
+      "v": {
+        "pcc": 1.0,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "rms_ratio": 1.0
+      }
+    },
+    "T4_vs_seq_T1": {
+      "q_max": 0.0,
+      "k_max": 0.0,
+      "v_max": 0.0,
+      "snaps_max": 0.0
+    },
+    "T32_vs_seq_T1": {
+      "q_max": 0.0,
+      "k_max": 0.0,
+      "v_max": 0.0
+    }
+  },
+  "real_speed_us": {
+    "T1": {
+      "us_per_layer": 18.73,
+      "ms_32_layers": 0.599
+    },
+    "T2": {
+      "us_per_layer": 26.43,
+      "ms_32_layers": 0.846
+    },
+    "T4": {
+      "us_per_layer": 41.31,
+      "ms_32_layers": 1.322
+    },
+    "T1024": {
+      "us_per_layer": 7312.58,
+      "ms_32_layers": 234.002
+    }
+  },
+  "elapsed_s": 5.26
+}

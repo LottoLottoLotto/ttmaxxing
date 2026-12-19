@@ -315,7 +315,7 @@ class MTPHeadTT:
 
         # 1. Embedding + megatron input norms + mtp_linear
         emb_sh = ttnn.embedding(tok_id_buf, self.emb_w, layout=ttnn.TILE_LAYOUT)
-        emb_4d = ttnn.reshape(emb_sh, (1, 1, 1, 768)); emb_sh.deallocate(True)
+        emb_4d = ttnn.reshape(emb_sh, (1, 1, 1, 768)); emb_sh.deallocate(False)
         emb_bf16 = all_gather_tp(emb_4d, dim=3)
         e_norm = exact_rmsnorm(emb_bf16, self.norm_e_w, self.eps, out_dtype=ttnn.bfloat16)
         emb_bf16.deallocate(True)
@@ -344,7 +344,7 @@ class MTPHeadTT:
         ttnn.experimental.paged_update_cache(self.v_cache_paged, v_sh, update_idxs_tensor=pos_buf, page_table=self.page_table)
         k_sh.deallocate(True); v_sh.deallocate(True)
 
-        q_4h = ttnn.reshape(q_flat, (1, 1, self.n_heads_local, self.head_dim)); q_flat.deallocate(True)
+        q_4h = ttnn.reshape(q_flat, (1, 1, self.n_heads_local, self.head_dim)); q_flat.deallocate(False)
         max_len = self.k_cache_paged.shape[0] * self.block_size
         k2 = ttnn.reshape(self.k_cache_paged, (1, 1, max_len, self.head_dim))
         v2 = ttnn.reshape(self.v_cache_paged, (1, 1, max_len, self.head_dim))
@@ -357,7 +357,7 @@ class MTPHeadTT:
         o_4h_f = ttnn.matmul(pr, v2, dtype=ttnn.float32, compute_kernel_config=cfg)
         pr.deallocate(True)
         o_4h = ttnn.typecast(o_4h_f, ttnn.bfloat16); o_4h_f.deallocate(True)
-        o_flat = ttnn.reshape(o_4h, (1, 1, 1, self.n_heads_local * self.head_dim)); o_4h.deallocate(True)
+        o_flat = ttnn.reshape(o_4h, (1, 1, 1, self.n_heads_local * self.head_dim)); o_4h.deallocate(False)
         y_p = ttnn.linear(o_flat, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         o_flat.deallocate(True)
         attn_out = all_reduce_tp(y_p, memory_config=ttnn.L1_MEMORY_CONFIG)

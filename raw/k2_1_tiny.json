@@ -1,0 +1,88 @@
+{
+  "stage": "K2.1",
+  "dims": {
+    "H": 2,
+    "Dk": 64,
+    "Dv": 64,
+    "Nh": 3
+  },
+  "tests": {
+    "seq_32x_T1_vs_ref": {
+      "out": {
+        "pcc": 0.9999994,
+        "max_abs": 0.00021,
+        "mean_abs": 3.3e-05,
+        "rms_ratio": 0.998201
+      },
+      "S": {
+        "pcc": 0.9999994,
+        "max_abs": 0.001474,
+        "mean_abs": 0.000205,
+        "rms_ratio": 0.999213
+      }
+    },
+    "T2_verify": {
+      "out_vs_seq_T1": {
+        "pcc": 1.0,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "rms_ratio": 1.0
+      },
+      "S_vs_seq_T1": {
+        "pcc": 1.0,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "rms_ratio": 1.0
+      },
+      "out_vs_ref": {
+        "pcc": 0.9999996,
+        "max_abs": 8.2e-05,
+        "mean_abs": 1.9e-05,
+        "rms_ratio": 0.998635
+      },
+      "snaps_max_abs_vs_seq_T1": 0.0
+    },
+    "T4_verify": {
+      "out_vs_seq_T1": {
+        "pcc": 1.0,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "rms_ratio": 1.0
+      },
+      "S_vs_seq_T1": {
+        "pcc": 1.0,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "rms_ratio": 1.0
+      },
+      "out_vs_ref": {
+        "pcc": 0.9999995,
+        "max_abs": 9.8e-05,
+        "mean_abs": 2e-05,
+        "rms_ratio": 0.998545
+      },
+      "snaps_max_abs_vs_seq_T1": 0.0
+    },
+    "T32_chunk": {
+      "out_vs_seq_T1": {
+        "pcc": 1.0,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "rms_ratio": 1.0
+      },
+      "S_vs_seq_T1": {
+        "pcc": 1.0,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "rms_ratio": 1.0
+      },
+      "out_vs_ref": {
+        "pcc": 0.9999994,
+        "max_abs": 0.00021,
+        "mean_abs": 3.3e-05,
+        "rms_ratio": 0.998201
+      }
+    }
+  },
+  "elapsed_s": 3.31
+}

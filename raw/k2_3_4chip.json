@@ -1,0 +1,76 @@
+{
+  "stage": "K2.3 (fused conv + recurrence)",
+  "layer": "layers.0 (H=24 TP=4)",
+  "gates": {
+    "M1_4steps_vs_ref": {
+      "out": {
+        "pcc": 0.9999947,
+        "max_abs": 0.000599,
+        "mean_abs": 7.4e-05,
+        "rms_ratio": 0.995426
+      },
+      "S": {
+        "pcc": 0.9999997,
+        "max_abs": 5e-05,
+        "mean_abs": 1e-06,
+        "rms_ratio": 0.998797
+      }
+    },
+    "M2_verify_vs_M1": {
+      "out": {
+        "pcc": 1.0,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "rms_ratio": 1.0
+      },
+      "S_max": 0.0,
+      "C_max": 0.0,
+      "snaps_S_max": 0.0,
+      "snaps_C_max": 0.0
+    },
+    "M4_verify_vs_M1": {
+      "out": {
+        "pcc": 1.0,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "rms_ratio": 1.0
+      },
+      "S_max": 0.0,
+      "C_max": 0.0,
+      "snaps_S_max": 0.0,
+      "snaps_C_max": 0.0
+    }
+  },
+  "audit": {
+    "M1": {
+      "passed": true,
+      "max_dram_delta": 0,
+      "max_l1_delta": 0
+    },
+    "M2": {
+      "passed": true,
+      "max_dram_delta": 0,
+      "max_l1_delta": 0
+    },
+    "M4": {
+      "passed": true,
+      "max_dram_delta": 0,
+      "max_l1_delta": 0
+    }
+  },
+  "speed_us": {
+    "M1": {
+      "us_per_layer": 383.9,
+      "ms_32_layers": 12.28
+    },
+    "M2": {
+      "us_per_layer": 424.5,
+      "ms_32_layers": 13.58
+    },
+    "M4": {
+      "us_per_layer": 506.5,
+      "ms_32_layers": 16.21
+    }
+  },
+  "elapsed_s": 5.71
+}

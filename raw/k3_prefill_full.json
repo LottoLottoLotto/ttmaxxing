@@ -1,0 +1,125 @@
+{
+  "stage": "K3 (100% device-side GDP chunked prefill)",
+  "gate_k3_1_short16": {
+    "pcc": 0.9998286,
+    "max_abs": 0.228982,
+    "mean_abs": 0.026282,
+    "rms_ratio": 1.000792,
+    "top1_match": true,
+    "top5_exact": true,
+    "greedy_12_handoff": "12/12"
+  },
+  "gate_k3_2_handoff_256": {
+    "logits_pre_vs_dec": {
+      "pcc": 0.9744326,
+      "max_abs": 2.779617,
+      "mean_abs": 0.372551,
+      "rms_ratio": 1.053937
+    },
+    "top1_eq": true,
+    "L0_S_pre_vs_dec": {
+      "pcc": 0.9999997,
+      "max_abs": 0.000757,
+      "mean_abs": 1e-05,
+      "rms_ratio": 1.000044
+    },
+    "L0_conv_pre_vs_dec": {
+      "pcc": 1.0,
+      "max_abs": 0.00743,
+      "mean_abs": 0.000187,
+      "rms_ratio": 1.0
+    },
+    "handoff_64_tf_top1_match": "55/64"
+  },
+  "gate_k3_3_handoff_1024": {
+    "logits_pre_vs_dec": {
+      "pcc": 0.9988867,
+      "max_abs": 0.553367,
+      "mean_abs": 0.066175,
+      "rms_ratio": 1.003847
+    },
+    "top1_eq": true,
+    "L0_S_pre_vs_dec": {
+      "pcc": 0.9999998,
+      "max_abs": 0.001155,
+      "mean_abs": 1e-05,
+      "rms_ratio": 0.999969
+    }
+  },
+  "gate_k3_4_needle_2504": {
+    "prompt_len": 2504,
+    "prefill_s": 10.222,
+    "prefill_tok_s": 244.96,
+    "gdp_host_s": 0.0,
+    "timers_s": {
+      "embed": 0.125,
+      "wide_norm": 0.218,
+      "gdp_32": 0.275,
+      "gdp_host": 0.0,
+      "gdp_dev": 0.275,
+      "dsa_8": 4.643,
+      "dense_4": 0.007,
+      "moe_28": 4.898,
+      "lm_head": 0.055
+    },
+    "needle_found": true,
+    "decoded_text": "[THINK]I need respond only title. Should inspect user content. It repeats archive notes and one \"Archival note: The favorite book title of the archival committee is ORBITAL-VELVET-9412.\" Question according note favorite book title. Respond only title: ORBITAL-VELVET-9412. Should have no extra. Ensure exact.[/THINK]ORBITAL-VELVET-9412</s>"
+  },
+  "bench_prefill": {
+    "1K": {
+      "seq_len": 1024,
+      "chunk_size": 1024,
+      "total_s": 3.609,
+      "tok_per_s": 283.75,
+      "gdp_host_s": 0.0,
+      "timers_s": {
+        "embed": 0.0,
+        "wide_norm": 0.071,
+        "gdp_32": 0.082,
+        "gdp_host": 0.0,
+        "gdp_dev": 0.082,
+        "dsa_8": 1.345,
+        "dense_4": 0.002,
+        "moe_28": 1.993,
+        "lm_head": 0.115
+      }
+    },
+    "8K": {
+      "seq_len": 8192,
+      "chunk_size": 2048,
+      "total_s": 42.769,
+      "tok_per_s": 191.54,
+      "gdp_host_s": 0.0,
+      "timers_s": {
+        "embed": 0.015,
+        "wide_norm": 0.303,
+        "gdp_32": 0.451,
+        "gdp_host": 0.0,
+        "gdp_dev": 0.451,
+        "dsa_8": 23.533,
+        "dense_4": 0.01,
+        "moe_28": 18.244,
+        "lm_head": 0.211
+      }
+    },
+    "32K": {
+      "seq_len": 32768,
+      "chunk_size": 2048,
+      "total_s": 212.073,
+      "tok_per_s": 154.51,
+      "gdp_host_s": 0.0,
+      "timers_s": {
+        "embed": 0.008,
+        "wide_norm": 1.188,
+        "gdp_32": 1.229,
+        "gdp_host": 0.0,
+        "gdp_dev": 1.228,
+        "dsa_8": 136.654,
+        "dense_4": 0.03,
+        "moe_28": 72.742,
+        "lm_head": 0.216
+      }
+    }
+  },
+  "elapsed_s": 382.93
+}

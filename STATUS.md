@@ -306,3 +306,42 @@
   - `460.9 s` (`56.26 ms/tok` flat across depths `512..8192`); all 32 GDP layers bounded (`median_norm 13.75 -> 18.07`, `max_norm 59.91 -> 92.18`, `nan=False`, `inf=False`).
   - Prefill-vs-decode at depth `1,024` on real text (`seq_8k[:1024]`): **`L0_S_PCC = 0.9999993`**, **`logits_PCC = 0.997623`**, **`top1_eq = True`**.
 - **Next (Lotto approved K2 + K3):** `K2_K3_DESIGN.md` written; starting K2.1 tiny single-chip fused FP32 GDP recurrence kernel.
+
+
+### 2026-12-19 — K2 (Fused FP32 GDP Recurrence + Conv1d) & K3 (Device-Side Chunked GDP Prefill) + Prefill/Decode 3-Way Audit (0/3 resets used)
+- **Files:** `nemochonk_tt/kernels/nemochonk_gdp_{reader,compute,writer}.cpp`, `nemochonk_tt/kernels/nemochonk_gdp_conv_{reader,compute,writer}.cpp`, `nemochonk_tt/k2_gdp.py`, `nemochonk_tt/gdp.py` (`forward_k2_k3_inplace`), `nemochonk_tt/traced_runner.py`, `nemochonk_tt/spec_runner.py`, `nemochonk_tt/prefill.py` (`use_k3=True`), `server/{app.py,start_server.sh,stop_server.sh}`, `bench_server.py`.
+- **Staged K2 Verification (zero hangs, `0` `allocator.cpp:110` warnings, post-ping PASS after each stage):**
+  - **K2.1 (`raw/k2_1_tiny.json`):** 1-chip tiny `H=2, Dk=64, Dv=64, Nh=3`: `32× T=1 vs Ref` `out_PCC=0.9999994, S_PCC=0.9999994`; `T=2, T=4 (with snaps), T=32` vs seq `T=1` **`max_abs = 0.0`**.
+  - **K2.2 (`raw/k2_2_real_1chip.json`):** 1-chip real `H=6, Dk=128, Dv=64, Nh=3`: `T=2, T=4` `max_abs=0.0`; `8,192`-tok single-layer drift vs Ref `out_PCC=0.9999988, S_PCC=0.9999990, any_nan=False` (`0.826 s`); traced speed `42.96 µs/L` (`T=1`), `74.69 µs/L` (`T=2`), `139.71 µs/L` (`T=4`).
+  - **K2-Conv preflight (`raw/k2_conv_preflight.json`):** 1-chip tiny `32× T=1 vs PyTorch FP32` `q/k/v PCC=1.0, max_abs=0.0`; `T=4, T=32` `max_abs=0.0`; real speed `18.73 µs/L` (`T=1`).
+  - **K2.3 (`raw/k2_3_4chip.json`):** 4-chip `layers.0` (`H=24` TP=4): `M=1 vs Ref` `out_PCC=0.9999947, S_PCC=0.9999997` (slightly more accurate than stock `0.9999946`); `M=2, M=4` vs seq `M=1` **`out/S/C/snaps max_abs = 0.0`**; zero-trace audit PASS (`0` DRAM/L1 delta); traced full GDP layer `383.9 µs/L (12.28 ms/32L)` (`M=1`), `424.5 µs/L (13.58 ms/32L)` (`M=2`), `506.5 µs/L (16.21 ms/32L)` (`M=4`).
+- **K2.4 Full-Model Results & Open Reviewer Caveat (`raw/k2_4_full.json`, `raw/k2_4_step_budget.json`, `raw/k2_k3_remaining_gates.json`):**
+  - **Zero-trace audit `M=2`:** `max_dram_delta=0, max_l1_delta=0, passed=True`.
+  - **Bit-exactness:** Traced vs untraced `K2` `max_abs=0.0, PCC=1.0`; Verify `M=2` & `M=4` vs seq `M=1` (full `262,144` vocab) `max_abs=0.0, PCC=1.0`; GDP rollback `max_abs=0.0, PCC=1.0`.
+  - **K2 `prompt_16` accuracy caveat (NOT YET ACCEPTED AS DEFAULT — accuracy reported beside speed):**
+    - Fixed broken `routing_last` -> `last_token_routing` key in `run_k2_4_routing_and_budget.py` (with loud `assert len(ref_routing) == 28`).
+    - On `prompt_16`: stock GDP gets `PCC=0.9998224, max_abs=0.1991, routing=279/280 (exact 27/28)` vs K2 `PCC=0.9984268, max_abs=0.5239, routing=277/280 (exact 25/28)`, `KL=0.000000, top1=True, top5=True, greedy12=12/12`.
+    - Root cause located: on `L0`, K2 is actually slightly *closer* to exact FP32 host than stock (`out PCC 0.9999940` vs `0.9999937`, `S PCC 0.9999995` vs `0.9999994`, `K2 vs stock S PCC 0.9999999`, `mean_abs 3.0e-6`, because K2 does `S*=exp_g` and `S+=upd` in true 32-bit FP32 SFPU). Across 50 layers, that tiny perturbation flips a thin router margin at `layer 50` (`margin(10-11)=0.002189` in stock: `#10=207: 0.28527` vs `#11=27: 0.28309`), cascading to one flip at `layer 64` (`160 <-> 466`).
+    - Widened `4 prompts × 128` teacher-forced tokens (`14,336` layer-token events = `143,360` picks, `raw/k2_k3_remaining_gates.json`): K2 vs stock `4/4 top1_match=True`, `96.91%` routing picks agreement (`95.22%–98.81%`), last-logit PCC `0.9648–0.9990`.
+    - `4/4` model-card prompts to `EOS=2` on traced K2 `M=1` (`max_seq_len=8192`): `4/4 hit_eos=True`, `21.69 tok/s`.
+    - **8,192-token full-stack drift gate on traced K2 `M=1` (`raw/k2_k3_remaining_gates.json`):** `377.96 s` (`46.14 ms/tok` flat across `512..8192`), all 32 GDP layers bounded (`S_norm med 4.68 -> 5.23`, `max 37.09 -> 44.05`, `any_nan=False, any_inf=False, passed=True`).
+  - **Post-K2 Measured Speed (offline harness; 9/9 greedy runs 100% exact == plain `M=1`; server-path benchmark pending in Step 6b):**
+    - Plain `M=1` (`max_seq_len=2048`): **`43.87 ms/tok (22.79 tok/s)`** (vs `53.8 ms / 18.6 tok/s` pre-K2).
+    - Greedy `K=1 (M=2, 55.8 ms/cyc)`: **`34.13 tok/s` code (`1.90 t/cyc`), `32.86` math, `28.15` prose** (`3/3` exact == plain).
+    - Greedy `K=3 (M=4, 76.5 ms/cyc)`: **`39.25 tok/s` code (`3.00 t/cyc`), `35.45` math (`2.71`), `26.84` prose (`2.06`)** (`3/3` exact == plain).
+    - Sampled `K=3` (`T=1.0, top_p=1.0, min_p=0.005`, `86.8 ms/cyc`): **`31.07 tok/s` code (`2.68`), `30.55` math (`2.66`), `22.03` prose (`1.92`)**.
+  - **Post-K2 Plain `M=1` Step Budget (`raw/k2_4_step_budget.json`, measured `43.70 ms`):** `gdp_32L=12.34 ms (28.2%)`, `wide_read_norm_101=11.85 ms (27.1%)`, `moe_k1_28L=8.52 ms (19.5%)`, `wide_write_72=5.30 ms (12.1%)`, `embed_lm_argmax=4.35 ms (10.0%)`, `dsa_8L=2.00 ms (4.6%)`, `dense_4L=0.69 ms (1.6%)` (sum `45.05 ms`, `-1.35 ms` trace overlap).
+- **Prefill/Decode Consistency 3-Way Audit (`raw/audit_3way_256.json`, `raw/k2_k3_remaining_gates.json`) — PASS against pre-stated criterion (`prefill-vs-ref (1-PCC) <= 2.0 * decode-vs-ref (1-PCC)`):**
+  - `p256_inst` (`T=256`): `prefill(K3) vs ref PCC=0.9812054` (`1-PCC=1.88e-2`, `top1=34==34`, `266/280` last-pos routing, `91.96%` all-256) vs `decode(K2) vs ref PCC=0.9861499` (`1-PCC=1.39e-2`, `top1=34==34`, `266/280`, `90.27%`), `err_ratio=1.36x <= 2.0` (**PASS**).
+  - `p256` (haystack, `T=256`): `prefill(K3) vs ref PCC=0.9040532` (`227/280`, `91.00%`) is **closer** to FP32 CPU ref than `decode(K2) vs ref PCC=0.7779619` (`180/280`, `89.16%`), `err_ratio=0.43x <= 2.0` (**PASS**). Both track ref to `0.99999+` through block 6 until first MoE routing flips at ultra-thin margins (`1.4e-5` at layer 14 for prefill; `5.06e-4` at layer 18 for decode).
+  - Item 4 (`K1 rows=8 vs rows=1` on `layers.5`): **`max_abs = [0.0]*8, pcc_min = 1.0000000`** (bit-exact).
+  - Item 3 (behavioural check, 4 chat prompts `300–456` tok, 128 greedy toks after K3 prefill vs token-by-token K2 decode): `chat_code_300` identical for 99 toks (`first_div=99`, `k3_margin=0.0179`), `chat_qa_320` identical for 49 toks (`first_div=49`, `k3_margin=0.0312`), `chat_math_300` identical for 21 toks (`dec_margin=0.0667`), `chat_summary_380` `first_div=4` (all 4 coherent on-task turns).
+- **Root-Cause Bug Caught & Fixed (`reshape` + `deallocate(True)` Aliasing):**
+  - First K3 run failed `needle_2504` at `chunk_size=1024` (`found=False`, `S0_PCC=0.93`). Bisected to `emb_4d = ttnn.reshape(emb_sh, (1, 1, C, 768)); emb_sh.deallocate(True)` in `prefill.py` (and `traced_runner.py`, `spec_runner.py`, `mtp.py`, `gdp.py`): `ttnn.reshape` returns a zero-copy view when last-two dims match, so `deallocate(True)` force-freed `emb_4d`'s DRAM buffer before `all_gather_tp` read it, causing `all_gather_tp` to overwrite 416/1024 rows on itself. Fixed all 39 `reshape` + `deallocate(True)` sites to `deallocate(False)`.
+- **Re-Gated K3 Full Device-Side GDP Prefill (`raw/k3_prefill_full.json`, `0` allocator warnings, post-ping PASS):**
+  - **Disclosure:** GDP conv1d + 3× Householder recurrence is **100% on-device via K3 (`gdp_host_s = 0.0`)**; DSA prefill attention (`dsa_8`) still gathers Q/K/V to host CPU (`37%` of 1K, `55%` of 8K, `64%` of 32K).
+  - `K3.1 T=16 vs Ref`: `PCC=0.9998286, top1=True, top5_exact=True, greedy_12_handoff=12/12`.
+  - `K3.2 T=256 pre-vs-dec`: `L0_S_PCC=0.9999997 (max=7.57e-4), L0_conv_PCC=1.0, lg_PCC=0.9744, top1_eq=True`.
+  - `K3.3 T=1024 pre-vs-dec`: `L0_S_PCC=0.9999998 (max=1.15e-3), lg_PCC=0.9988867, top1_eq=True`.
+  - `K3.4 Needle-2504 (ORBITAL-VELVET-9412, sparse DSA > 2048, non-tile tail 456)`: **`needle_found=True`** verbatim (`10.22 s / 245.0 tok/s`, `gdp_host_s=0.0`, vs `50.5 s / 49.6 tok/s` pre-K3 — **5× faster**; repeat runs bit-exact `lg_PCC=1.0, S0_PCC=1.0`).
+  - **K3 Prefill Speed (`gdp_host_s = 0.0`):** **1K (`C=1024`):** `3.609 s (283.75 tok/s)` | **8K (`C=2048`):** `42.769 s (191.54 tok/s)` | **32K (`C=2048`):** `212.073 s (154.51 tok/s)`.

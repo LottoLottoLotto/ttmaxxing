@@ -1,0 +1,310 @@
+"""K2/K3: Fused True-FP32 GDP Recurrence Kernel (T=1 decode, T=2/4 verify with snapshots, T=C chunked prefill).
+
+Uses 1 Tensix core per local head (rectangular Hx1 core range: (0,0)..(H-1,0)).
+All state S updates (decay and 3x Householder) stay in 32-bit IEEE FP32 inside L1 SRAM across all T steps.
+Zero device allocations inside run() when output & snapshot buffers are pre-allocated.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+import ttnn
+
+from nemochonk_tt.k1_moe import _CachedProgram
+
+_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
+_READER_KERNEL = _KERNELS_DIR / "nemochonk_gdp_reader.cpp"
+_COMPUTE_KERNEL = _KERNELS_DIR / "nemochonk_gdp_compute.cpp"
+_WRITER_KERNEL = _KERNELS_DIR / "nemochonk_gdp_writer.cpp"
+_CONV_READER_KERNEL = _KERNELS_DIR / "nemochonk_gdp_conv_reader.cpp"
+_CONV_COMPUTE_KERNEL = _KERNELS_DIR / "nemochonk_gdp_conv_compute.cpp"
+_CONV_WRITER_KERNEL = _KERNELS_DIR / "nemochonk_gdp_conv_writer.cpp"
+
+_FP32_TILE_BYTES = 4096
+
+
+def _is_dram(t: ttnn.Tensor) -> int:
+    return 1 if t.memory_config().buffer_type == ttnn.BufferType.DRAM else 0
+
+
+class NemoChonkGDPRecurrence:
+    """Fused FP32 3-Householder GDP recurrence for T steps on H local heads (1 core/head)."""
+
+    def __init__(
+        self,
+        device,
+        *,
+        num_heads: int = 6,
+        dk: int = 128,
+        dv: int = 64,
+        nh: int = 3,
+        steps: int = 1,
+        save_snaps: bool = False,
+    ):
+        assert dk % 32 == 0 and dv % 32 == 0
+        assert nh == 3, "NemoChonk GDP uses num_householder=3"
+        assert num_heads >= 1 and num_heads <= 11
+        self.device = device
+        self.num_heads = num_heads
+        self.dk = dk
+        self.dv = dv
+        self.dk_tiles = dk // 32
+        self.dv_tiles = dv // 32
+        self.s_tiles = self.dk_tiles * self.dv_tiles
+        self.nh = nh
+        self.steps = steps
+        self.save_snaps = bool(save_snaps and steps > 1)
+        self.cores = [ttnn.CoreCoord(h, 0) for h in range(num_heads)]
+        self.core_range_set = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_heads - 1, 0))]
+        )
+        self._cache = _CachedProgram()
+
+    def _build(self, q, k, v, exp_g, beta, state_S, out, snaps_S):
+        cs = self.core_range_set
+        dkt = self.dk_tiles
+        dvt = self.dv_tiles
+        st = self.s_tiles
+        nh = self.nh
+        T = self.steps
+        save = 1 if self.save_snaps else 0
+
+        tile32 = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
+
+        def _cb(idx: int, pages: int) -> ttnn.CBDescriptor:
+            return ttnn.CBDescriptor(
+                total_size=pages * _FP32_TILE_BYTES,
+                core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(idx, ttnn.float32, _FP32_TILE_BYTES, tile32)],
+            )
+
+        cbs = [
+            _cb(0, st),             # cb_S_in
+            _cb(1, 2 * dkt),        # cb_q (double-buffered)
+            _cb(2, nh * dkt),       # cb_k
+            _cb(3, nh * dvt),       # cb_v
+            _cb(4, 2),              # cb_g (double-buffered)
+            _cb(5, nh),             # cb_beta
+            _cb(16, st),            # cb_S_a
+            _cb(17, st),            # cb_S_b
+            _cb(18, dvt),           # cb_vpred
+            _cb(19, dvt),           # cb_delta
+            _cb(20, dkt),           # cb_kt
+            _cb(21, st),            # cb_upd
+            _cb(23, st),            # cb_S_mm (Default unpack for matmul_tiles)
+            _cb(24, 2 * dvt),       # cb_out (double-buffered)
+            _cb(25, st),            # cb_S_out
+            _cb(26, dvt),           # cb_ostage (writer L1 tile staging)
+        ]
+
+        r_ct = [dkt, dvt, nh, T, _is_dram(q), _is_dram(k), _is_dram(v), _is_dram(exp_g), _is_dram(beta), _is_dram(state_S)]
+        r_addrs = [q.buffer_address(), k.buffer_address(), v.buffer_address(), exp_g.buffer_address(), beta.buffer_address(), state_S.buffer_address()]
+        reader = ttnn.KernelDescriptor(
+            kernel_source=str(_READER_KERNEL),
+            core_ranges=cs,
+            compile_time_args=r_ct,
+            runtime_args=[(core, [h] + r_addrs) for h, core in enumerate(self.cores)],
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+
+        # UnpackToDestFp32 on ALL pure-SFPU/copy_tile CBs (keeps all 23 bits of FP32 mantissa in state S!)
+        # Matmul operand CBs (1, 2, 19, 20, 23) stay Default.
+        fp32_dest_cbs = {0, 3, 4, 5, 16, 17, 18, 21}
+        unpack_modes = [
+            ttnn.UnpackToDestMode.UnpackToDestFp32 if i in fp32_dest_cbs else ttnn.UnpackToDestMode.Default
+            for i in range(64)
+        ]
+        comp_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            dst_full_sync_en=False,
+        )
+        comp_cfg.unpack_to_dest_mode = unpack_modes
+        compute = ttnn.KernelDescriptor(
+            kernel_source=str(_COMPUTE_KERNEL),
+            core_ranges=cs,
+            compile_time_args=[dkt, dvt, nh, T, save],
+            runtime_args=[],
+            config=comp_cfg,
+        )
+
+        w_ct = [dkt, dvt, T, save, _is_dram(out), _is_dram(state_S), _is_dram(snaps_S)]
+        w_addrs = [out.buffer_address(), state_S.buffer_address(), snaps_S.buffer_address()]
+        writer = ttnn.KernelDescriptor(
+            kernel_source=str(_WRITER_KERNEL),
+            core_ranges=cs,
+            compile_time_args=w_ct,
+            runtime_args=[(core, [h, self.num_heads] + w_addrs) for h, core in enumerate(self.cores)],
+            config=ttnn.WriterConfigDescriptor(),
+        )
+
+        return ttnn.ProgramDescriptor(kernels=[reader, compute, writer], cbs=cbs)
+
+    def run(
+        self,
+        q: ttnn.Tensor,
+        k: ttnn.Tensor,
+        v: ttnn.Tensor,
+        exp_g: ttnn.Tensor,
+        beta: ttnn.Tensor,
+        state_S: ttnn.Tensor,
+        out: ttnn.Tensor,
+        snaps_S: Optional[ttnn.Tensor] = None,
+    ) -> ttnn.Tensor:
+        snap_arg = snaps_S if snaps_S is not None else state_S
+        tensors = [q, k, v, exp_g, beta, state_S, out, snap_arg]
+        self._cache.run(tensors, lambda: self._build(*tensors))
+        return out
+
+
+def pack_conv_weights_for_k2(
+    q_cw: "torch.Tensor",
+    k_cw: "torch.Tensor",
+    v_cw: "torch.Tensor",
+    num_heads_total: int = 24,
+    dk: int = 128,
+    dv: int = 64,
+    nh: int = 3,
+) -> "torch.Tensor":
+    """Pack [C, 4] q/k/v conv weights into [1, H_total, 128, 32] FP32 (4 tiles per head, rows 0..21)."""
+    import torch
+
+    dkt = dk // 32
+    dvt = dv // 32
+    assert dkt + nh * dkt + nh * dvt <= 32
+    # q_cw: [H*dk, 4], k_cw: [H*nh*dk, 4], v_cw: [H*nh*dv, 4]
+    qh = q_cw.float().view(num_heads_total, dkt, 32, 4)
+    kh = k_cw.float().view(num_heads_total, nh * dkt, 32, 4)
+    vh = v_cw.float().view(num_heads_total, nh * dvt, 32, 4)
+    out = torch.zeros((1, num_heads_total, 4, 32, 32), dtype=torch.float32)
+    r0 = 0
+    r1 = dkt
+    r2 = r1 + nh * dkt
+    r3 = r2 + nh * dvt
+    for tap in range(4):
+        out[0, :, tap, r0:r1, :] = qh[:, :, :, tap]
+        out[0, :, tap, r1:r2, :] = kh[:, :, :, tap]
+        out[0, :, tap, r2:r3, :] = vh[:, :, :, tap]
+    return out.reshape(1, num_heads_total, 128, 32).contiguous()
+
+
+class NemoChonkGDPConv:
+    """Fused FP32 causal conv1d (k=4) + SiLU for (q, k[0..2], v[0..2]) on H local heads (1 core/head)."""
+
+    def __init__(
+        self,
+        device,
+        *,
+        num_heads: int = 6,
+        dk: int = 128,
+        dv: int = 64,
+        nh: int = 3,
+        steps: int = 1,
+        save_snaps: bool = False,
+    ):
+        assert dk % 32 == 0 and dv % 32 == 0
+        self.device = device
+        self.num_heads = num_heads
+        self.dk_tiles = dk // 32
+        self.dv_tiles = dv // 32
+        self.nh = nh
+        self.steps = steps
+        self.save_snaps = bool(save_snaps and steps > 1)
+        # qkvg columns: H*dk + H*nh*dk + H*nh*dv + H*dv (gate)
+        self.qkvg_nt = num_heads * ((1 + nh) * self.dk_tiles + (1 + nh) * self.dv_tiles)
+        self.cores = [ttnn.CoreCoord(h, 0) for h in range(num_heads)]
+        self.core_range_set = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_heads - 1, 0))]
+        )
+        self._cache = _CachedProgram()
+
+    def _build(self, qkvg, conv_w, conv_state, q_c, k_c, v_c, conv_snaps):
+        cs = self.core_range_set
+        dkt = self.dk_tiles
+        dvt = self.dv_tiles
+        nh = self.nh
+        T = self.steps
+        save = 1 if self.save_snaps else 0
+
+        tile32 = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
+
+        def _cb(idx: int, pages: int) -> ttnn.CBDescriptor:
+            return ttnn.CBDescriptor(
+                total_size=pages * _FP32_TILE_BYTES,
+                core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(idx, ttnn.float32, _FP32_TILE_BYTES, tile32)],
+            )
+
+        cbs = [
+            _cb(0, 4),          # cb_w
+            _cb(1, 3),          # cb_st_in
+            _cb(2, 2),          # cb_x (double-buffered)
+            _cb(16, 1),         # cb_b0
+            _cb(17, 1),         # cb_b1
+            _cb(18, 1),         # cb_b2
+            _cb(19, 1),         # cb_tmp
+            _cb(24, 2),         # cb_y (double-buffered)
+            _cb(25, 3),         # cb_st_out
+            _cb(26, dkt),       # q_stg
+            _cb(27, dkt),       # k_stg
+            _cb(28, dvt),       # v_stg
+        ]
+
+        r_ct = [self.num_heads, dkt, dvt, nh, T, self.qkvg_nt, _is_dram(qkvg), _is_dram(conv_w), _is_dram(conv_state)]
+        r_addrs = [qkvg.buffer_address(), conv_w.buffer_address(), conv_state.buffer_address()]
+        reader = ttnn.KernelDescriptor(
+            kernel_source=str(_CONV_READER_KERNEL),
+            core_ranges=cs,
+            compile_time_args=r_ct,
+            runtime_args=[(core, [h] + r_addrs) for h, core in enumerate(self.cores)],
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+
+        # ALL compute CBs are pure FP32 SFPU (UnpackToDestFp32 -> exact 23-bit mantissa!)
+        fp32_dest_cbs = {0, 1, 2, 16, 17, 18, 19}
+        comp_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            dst_full_sync_en=False,
+        )
+        comp_cfg.unpack_to_dest_mode = [
+            ttnn.UnpackToDestMode.UnpackToDestFp32 if i in fp32_dest_cbs else ttnn.UnpackToDestMode.Default
+            for i in range(64)
+        ]
+        compute = ttnn.KernelDescriptor(
+            kernel_source=str(_CONV_COMPUTE_KERNEL),
+            core_ranges=cs,
+            compile_time_args=[T, save],
+            runtime_args=[],
+            config=comp_cfg,
+        )
+
+        w_ct = [dkt, dvt, nh, T, save, _is_dram(q_c), _is_dram(k_c), _is_dram(v_c), _is_dram(conv_state), _is_dram(conv_snaps)]
+        w_addrs = [q_c.buffer_address(), k_c.buffer_address(), v_c.buffer_address(), conv_state.buffer_address(), conv_snaps.buffer_address()]
+        writer = ttnn.KernelDescriptor(
+            kernel_source=str(_CONV_WRITER_KERNEL),
+            core_ranges=cs,
+            compile_time_args=w_ct,
+            runtime_args=[(core, [h, self.num_heads] + w_addrs) for h, core in enumerate(self.cores)],
+            config=ttnn.WriterConfigDescriptor(),
+        )
+
+        return ttnn.ProgramDescriptor(kernels=[reader, compute, writer], cbs=cbs)
+
+    def run(
+        self,
+        qkvg: ttnn.Tensor,
+        conv_w: ttnn.Tensor,
+        conv_state: ttnn.Tensor,
+        q_c: ttnn.Tensor,
+        k_c: ttnn.Tensor,
+        v_c: ttnn.Tensor,
+        conv_snaps: Optional[ttnn.Tensor] = None,
+    ):
+        snap_arg = conv_snaps if conv_snaps is not None else conv_state
+        tensors = [qkvg, conv_w, conv_state, q_c, k_c, v_c, snap_arg]
+        self._cache.run(tensors, lambda: self._build(*tensors))
+        return q_c, k_c, v_c

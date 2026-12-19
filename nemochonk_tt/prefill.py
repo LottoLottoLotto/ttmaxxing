@@ -411,8 +411,11 @@ def prefill_chunked(
     sync_final_device_state: bool = True,
     timers: Optional[dict] = None,
     routing_log_by_layer: Optional[Dict[int, List[List[int]]]] = None,
+    use_k3: bool = True,
 ) -> torch.Tensor:
-    """Prefill `token_ids` in chunks of `chunk_size`, updating `states`, and return last-position FP32 logits [262144]."""
+    """Prefill `token_ids` in chunks of `chunk_size`, updating `states`, and return last-position FP32 logits [262144].
+    When use_k3=True (default): GDP conv1d + 3x Householder recurrence runs 100% on-device via K3 (zero host CPU!).
+    """
     md = model.md
     rep = rep_mapper(md)
     T = len(token_ids)
@@ -420,6 +423,17 @@ def prefill_chunked(
     for blk in model.blocks:
         if blk.mixer_type == "M":
             states[blk.mixer_idx]._host_S = None
+
+    k3_bufs_cache: Dict[int, dict] = {}
+    def _get_k3_bufs(C_cur: int) -> dict:
+        if C_cur not in k3_bufs_cache:
+            k3_bufs_cache[C_cur] = {
+                "q_c": ttnn.from_torch(torch.zeros((1, 6, C_cur, 128), dtype=torch.float32), device=md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
+                "k_c": ttnn.from_torch(torch.zeros((1, 6, C_cur * 3, 128), dtype=torch.float32), device=md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
+                "v_c": ttnn.from_torch(torch.zeros((1, 6, C_cur * 3, 64), dtype=torch.float32), device=md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
+                "k2_out": ttnn.from_torch(torch.zeros((1, 6, C_cur, 64), dtype=torch.float32), device=md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
+            }
+        return k3_bufs_cache[C_cur]
 
     k1_prefill_bufs = None
     if getattr(model, "use_k1", False):
@@ -443,7 +457,7 @@ def prefill_chunked(
         ids_tt = ttnn.from_torch(torch.tensor([token_ids[start:end]], dtype=torch.int32), device=md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
         emb_sh = ttnn.embedding(ids_tt, model.emb_w, layout=ttnn.TILE_LAYOUT)
         ids_tt.deallocate(True)
-        emb_4d = ttnn.reshape(emb_sh, (1, 1, C, 768)); emb_sh.deallocate(True)
+        emb_4d = ttnn.reshape(emb_sh, (1, 1, C, 768)); emb_sh.deallocate(False)
         emb_bf16 = all_gather_tp(emb_4d, dim=3)
         emb_fp32 = ttnn.typecast(emb_bf16, ttnn.float32); emb_bf16.deallocate(True)
         streams = [emb_fp32, ttnn.clone(emb_fp32), ttnn.clone(emb_fp32)]
@@ -467,11 +481,18 @@ def prefill_chunked(
 
             tm0 = time.perf_counter()
             if blk.mixer_type == "M":
-                mixer_out = _gdp_chunk_prefill(
-                    model.mixers[mi], attn_in, states[mi], C, rep,
-                    write_device_state=(is_last_chunk and sync_final_device_state),
-                    timers=timers,
-                )
+                if use_k3:
+                    mixer_out = model.mixers[mi].forward_k2_k3_inplace(
+                        attn_in, states[mi], C, _get_k3_bufs(C), save_snaps=False
+                    )
+                    if timers is not None:
+                        timers["gdp_dev"] = timers.get("gdp_dev", 0.0) + (time.perf_counter() - tm0)
+                else:
+                    mixer_out = _gdp_chunk_prefill(
+                        model.mixers[mi], attn_in, states[mi], C, rep,
+                        write_device_state=(is_last_chunk and sync_final_device_state),
+                        timers=timers,
+                    )
                 if timers is not None:
                     timers["gdp_32"] += time.perf_counter() - tm0
             else:
@@ -546,6 +567,9 @@ def prefill_chunked(
     finally:
         if k1_prefill_bufs is not None:
             for t in k1_prefill_bufs.values():
+                t.deallocate(True)
+        for bd in k3_bufs_cache.values():
+            for t in bd.values():
                 t.deallocate(True)
 
     return last_logits

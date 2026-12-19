@@ -129,3 +129,37 @@ Captured from exact on-device K1 routing across 4 distinct prompt categories (`c
 **Takeaway for host-offload models (e.g., Qwen3.8-Flash-Next BF16 / larger MoEs):**
 - Keeping the hottest 50% of experts resident in device DRAM (dynamic LRU/LFU) captures **90.0%** of selections, leaving only **10%** (1.0 expert/layer/token) to fetch over PCIe (`23.53 GB/s` agg = `~134 µs` per 3.15 MB BF16 expert or `~34 µs` per 0.8 MB BFP4 expert).
 - For `Qwen3.8-Flash-Next-FP8` specifically, however, **all 512 experts fit 100% resident on our 4 Blackhole chips in `BFP4_B`** (`63.3 GiB = 15.8 GiB/chip`), eliminating PCIe offload entirely.
+
+
+---
+
+## Addendum (Reviewer Audit): Lossy BFP4 Disclosure & Hot-Set Break-Even Arithmetic
+
+### 1. Qwen3.8-Flash-Next-FP8: Lossy `FP8 -> BFP4_B` vs Exact-Format Offload
+- **Explicit lossiness disclosure:** The official `Qwen3.8-Flash-Next-FP8` checkpoint stores its 512 routed experts (`48` layers × `512` experts × `3 × 2560 × 640` SwiGLU = `120.80B` expert params) in **FP8 E4M3** (3-bit mantissa + 4-bit exponent + per-block scale). Converting FP8 E4M3 weights into Blackhole **`BFP4_B`** (3-bit mantissa + shared 8-bit exponent per 16 elements) is **LOSSY** (shared exponent per 16 elements drops per-element dynamic range; unlike NemoChonk's MXFP4, FP8 E4M3 is NOT provably exact in BFP4_B).
+  - **Analogy only (UNVERIFIED for Qwen3.8-Flash-Next):** On NemoChonk's MXFP4 weights, converting to `BFP4_B` measured `~1e-2` per-layer error and required `BFP8_B` (`7-bit` mantissa) for `100.0%` exactness; on Glimmer's BF16 weights, `BFP4_B` MLP dropped full-model PCC below the BFP8 floor. The actual accuracy cost of `FP8 -> BFP4_B` on `Qwen3.8-Flash-Next-FP8` is **UNVERIFIED** and must be measured on CPU/1-layer before adopting.
+- **Comparison of Resident Lossy vs Exact-Format Offload on 4 Blackhole Chips (`124.0 GiB` allocatable, `~15 GiB` non-expert + KV/state -> `~109 GiB` available for experts):**
+
+| Option | Expert Format | Expert Footprint (Total / Per-Chip) | Fits 100% Resident? | Exactness vs FP8 Checkpoint |
+|---|---|---|---|---|
+| **Option 1 (Resident, Lossy)** | `BFP4_B` (4.5 b/w) | `63.3 GiB` / `15.8 GiB` | **Yes** (`~11 GiB/chip` free) | **LOSSY** (UNVERIFIED accuracy cost) |
+| **Option 2 (Exact-ish, Offload)** | `BFP8_B` (8.5 b/w) | `119.5 GiB` / `29.9 GiB` | **No** (exceeds `109 GiB` budget by `~10.5 GiB` -> `~91%` resident / `~9%` in host RAM!) | Near-exact (7-bit mantissa > FP8's 3-bit, shared exp/16; UNVERIFIED) |
+| **Option 3 (Exact, Offload)** | `BF16` (16 b/w) | `225.0 GiB` / `56.3 GiB` | **No** (`~48%` = `248/512` experts resident in `109 GiB`, `52%` in host RAM) | **100% Exact** (BF16 contains FP8 E4M3 exactly) |
+
+### 2. Break-Even Arithmetic for a Device-Resident Hot Set (Using Measured Numbers)
+Using our measured `tt-quietbox` numbers (`raw/placement_a1_a3_plumbing.json`, `raw/placement_a2_cpu.json`, `raw/placement_a4_usage.json`):
+- **PCIe H2D (all 4 chips simultaneous):** `23.53 GB/s` aggregate (**`5.88 GB/s/chip`**).
+- **Host CPU expert compute (16T, 1 NemoChonk expert `768×4096×768`):** **`5.05 ms`** (`~4.5 ms` for a Qwen3.8 SwiGLU expert `2560×640×3` = `4.92M` params).
+- **K1 device expert compute (`BFP8_B`, 10 experts/layer):** `68.2 µs/layer` = **`~6.8 µs/expert`**.
+- **Measured expert skew (`57,344` events):** hottest **25% (`128/512`)** cover **`70.7%`** of picks; hottest **50% (`256/512`)** cover **`90.0%`**; lag-1 reuse is **`33.3%`**.
+
+**Break-even per cold-expert miss (Qwen3.8 SwiGLU expert = `4.92M` params):**
+- **PCIe fetch to device (TP=4 -> `1.23M` params/chip):**
+  - In `BFP8_B` (`1.31 MB/chip`): `1.31 MB / 5.88 GB/s = 0.223 ms` (`223 µs`) + `6.8 µs` K1 compute = **`0.230 ms/miss`**!
+  - In `BF16` (`2.46 MB/chip`): `2.46 MB / 5.88 GB/s = 0.418 ms` (`418 µs`) + `~14 µs` compute = **`0.432 ms/miss`**!
+- **Compute cold miss on host CPU instead of PCIe fetch:** **`~4.5–5.05 ms/miss`** -> **`10×–20× SLOWER` than PCIe H2D fetch + device compute!** (CPU compute only breaks even if `>= 10–20` misses can be hidden strictly in parallel behind device work of `>= 5 ms`, which does not hold within a single `~0.5–1.0 ms` layer!).
+- **Decode cost of a 50% resident hot set (`256/512` experts -> `90.0%` hit rate, `1.0` miss/layer out of `10` active experts) on Qwen3.8 (`48` layers):**
+  - `BFP8_B` hot set (`91%` resident = `~466/512` experts -> `~98%+` hit rate, `<= 0.2` misses/layer): `48 × 0.2 × 0.23 ms = 2.2 ms/token` total PCIe miss overhead!
+  - `BF16` 50% resident hot set (`256/512` experts -> `90.0%` hit rate, `1.0` miss/layer): `48 × 1.0 × 0.43 ms = 20.6 ms/token` PCIe miss overhead (vs `~100 ms` if 100% streamed, or `~216 ms` if computed on CPU!).
+  - **25% resident hot set (`128/512` experts -> `70.7%` hit rate, `2.93` misses/layer):** `48 × 2.93 × 0.43 ms = 60.5 ms/token` (`BF16`) or `32.3 ms/token` (`BFP8_B`).
+  - **Conclusion:** On `tt-quietbox`, **PCIe fetch-to-device beats host-CPU expert matmul by `10×–20×` per miss**, and a **50%–91% device-resident dynamic LRU hot set in `BFP8_B`** keeps exact-ish Qwen3.8-Flash-Next-FP8 PCIe miss overhead down to **`~2–10 ms/token`**, avoiding lossy `BFP4_B` unless `BFP4_B` passes accuracy gates.

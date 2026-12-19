@@ -1,0 +1,51 @@
+{
+  "stage": "K2.4 routing + K1 r8 vs r1 + budget",
+  "k1_rows8_vs_rows1": {
+    "row_max_abs": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "row_pccs": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "max_overall": 0.0
+  },
+  "prompt16_k2": {
+    "pcc": 0.9984268,
+    "max_abs": 0.523927,
+    "mean_abs": 0.072469,
+    "rms_ratio": 1.002606,
+    "routing_overlap": "0/280",
+    "exact_layers": "0/28",
+    "diff_layers": {}
+  },
+  "prompt16_stock_gdp": {
+    "pcc": 0.9998224,
+    "max_abs": 0.199072,
+    "mean_abs": 0.029924,
+    "rms_ratio": 0.999203,
+    "routing_overlap": "0/280",
+    "exact_layers": "0/28",
+    "diff_layers": {}
+  },
+  "k2_traced_vs_untraced": {
+    "pcc": 1.0,
+    "max_abs": 0.0,
+    "mean_abs": 0.0,
+    "rms_ratio": 1.0
+  },
+  "elapsed_s": 50.25
+}

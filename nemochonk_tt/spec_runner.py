@@ -117,18 +117,40 @@ class NemoChonkSpecRunner:
         self.mtp_am_idx = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.mtp_am_val = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
 
+        # Pre-allocated K2 GDP scratch buffers per width M (shared across all 32 GDP layers)
+        self.use_k2 = True
+        self.k2_bufs: Dict[int, dict] = {}
+        for M in (1, *self.verify_widths):
+            self.k2_bufs[M] = {
+                "q_c": ttnn.from_torch(torch.zeros((1, 6, M, 128), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+                "k_c": ttnn.from_torch(torch.zeros((1, 6, M * 3, 128), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+                "v_c": ttnn.from_torch(torch.zeros((1, 6, M * 3, 64), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+                "k2_out": ttnn.from_torch(torch.zeros((1, 6, M, 64), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+            }
+        # K2 snapshot tensors per GDP layer for verify rollback (row r in 0..max_M-2)
+        n_snaps = max(self.max_M - 1, 1)
+        self.gdp_snaps_S: Dict[int, object] = {
+            mi: ttnn.from_torch(torch.zeros((n_snaps, 6, 128, 64), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+            for mi in self.gdp_ids
+        }
+        self.gdp_snaps_C: Dict[int, object] = {
+            mi: ttnn.from_torch(torch.zeros((n_snaps, 6, 96, 32), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+            for mi in self.gdp_ids
+        }
+
         # Host zero templates
         self._z0_q = ttnn.from_torch(torch.zeros((1, 1, 1, 768), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self._z0_k = ttnn.from_torch(torch.zeros((1, 1, 1, 2304), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self._z0_v = ttnn.from_torch(torch.zeros((1, 1, 1, 1152), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self._z0_S = ttnn.from_torch(torch.zeros((1, 6, 128, 64), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self._z0_cp = ttnn.from_torch(torch.zeros((1, 6, 96, 32), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
 
         self._compile_all_traces()
 
     def _run_m1_graph(self):
         m = self.model
         emb_sh = ttnn.embedding(self.tok_m1, m.emb_w, layout=ttnn.TILE_LAYOUT)
-        emb_4d = ttnn.reshape(emb_sh, (1, 1, 1, 768)); emb_sh.deallocate(True)
+        emb_4d = ttnn.reshape(emb_sh, (1, 1, 1, 768)); emb_sh.deallocate(False)
         emb_bf16 = all_gather_tp(emb_4d, dim=3)
         emb_fp32 = ttnn.typecast(emb_bf16, ttnn.float32); emb_bf16.deallocate(True)
         for i in range(3):
@@ -149,7 +171,10 @@ class NemoChonkSpecRunner:
                 sc_read.deallocate(True)
 
             if blk.mixer_type == "M":
-                mixer_out = m.mixers[mi].forward_step_inplace(attn_in, self.states[mi])
+                if self.use_k2:
+                    mixer_out = m.mixers[mi].forward_k2_k3_inplace(attn_in, self.states[mi], 1, self.k2_bufs[1], save_snaps=False)
+                else:
+                    mixer_out = m.mixers[mi].forward_step_inplace(attn_in, self.states[mi])
             else:
                 mixer_out = m.mixers[mi].forward_decode_inplace(attn_in, self.states[mi], self.pos_m1, self.mask_m1)
             attn_in.deallocate(True)
@@ -193,7 +218,7 @@ class NemoChonkSpecRunner:
         m = self.model
         vb = self.vbufs[M]
         emb_sh = ttnn.embedding(vb["toks"], m.emb_w, layout=ttnn.TILE_LAYOUT)
-        emb_4d = ttnn.reshape(emb_sh, (1, 1, M, 768)); emb_sh.deallocate(True)
+        emb_4d = ttnn.reshape(emb_sh, (1, 1, M, 768)); emb_sh.deallocate(False)
         emb_bf16 = all_gather_tp(emb_4d, dim=3)
         emb_fp32 = ttnn.typecast(emb_bf16, ttnn.float32); emb_bf16.deallocate(True)
         for i in range(3):
@@ -214,7 +239,13 @@ class NemoChonkSpecRunner:
                 sc_read.deallocate(True)
 
             if blk.mixer_type == "M":
-                mixer_out = m.mixers[mi].forward_verify_M_inplace(attn_in, self.states[mi], M, self.gdp_snaps[mi])
+                if self.use_k2:
+                    mixer_out = m.mixers[mi].forward_k2_k3_inplace(
+                        attn_in, self.states[mi], M, self.k2_bufs[M],
+                        save_snaps=True, snaps_S=self.gdp_snaps_S[mi], snaps_conv=self.gdp_snaps_C[mi],
+                    )
+                else:
+                    mixer_out = m.mixers[mi].forward_verify_M_inplace(attn_in, self.states[mi], M, self.gdp_snaps[mi])
             else:
                 mixer_out = m.mixers[mi].forward_verify_M_inplace(attn_in, self.states[mi], M, vb["pos_list"], vb["mask"])
             attn_in.deallocate(True)
@@ -263,12 +294,18 @@ class NemoChonkSpecRunner:
     def _run_rollback_graph(self, r: int):
         for mi in self.gdp_ids:
             st = self.states[mi]
-            sn = self.gdp_snaps[mi][r]
-            ttnn.copy(sn.S, st.S)
-            for c_i in range(3):
-                ttnn.copy(sn.conv_q[c_i], st.conv_q[c_i])
-                ttnn.copy(sn.conv_k[c_i], st.conv_k[c_i])
-                ttnn.copy(sn.conv_v[c_i], st.conv_v[c_i])
+            if self.use_k2:
+                s_r = ttnn.slice(self.gdp_snaps_S[mi], [r, 0, 0, 0], [r + 1, 6, 128, 64])
+                ttnn.copy(s_r, st.S); s_r.deallocate(True)
+                c_r = ttnn.slice(self.gdp_snaps_C[mi], [r, 0, 0, 0], [r + 1, 6, 96, 32])
+                ttnn.copy(c_r, st.conv_packed); c_r.deallocate(True)
+            else:
+                sn = self.gdp_snaps[mi][r]
+                ttnn.copy(sn.S, st.S)
+                for c_i in range(3):
+                    ttnn.copy(sn.conv_q[c_i], st.conv_q[c_i])
+                    ttnn.copy(sn.conv_k[c_i], st.conv_k[c_i])
+                    ttnn.copy(sn.conv_v[c_i], st.conv_v[c_i])
 
     def _compile_all_traces(self):
         t0 = time.perf_counter()
@@ -324,6 +361,8 @@ class NemoChonkSpecRunner:
             for b in st.conv_v:
                 ttnn.copy_host_to_device_tensor(self._z0_v, b)
             ttnn.copy_host_to_device_tensor(self._z0_S, st.S)
+            if st.conv_packed is not None:
+                ttnn.copy_host_to_device_tensor(self._z0_cp, st.conv_packed)
         for mi in self.dsa_ids:
             self.states[mi].cur_len = 0
         self._mask_m1_pt.fill_(-1e9)
@@ -558,6 +597,11 @@ class NemoChonkSpecRunner:
         for kb in self.k1_bufs.values():
             for t in kb.values():
                 t.deallocate(True)
+        for kb2 in self.k2_bufs.values():
+            for t in kb2.values():
+                t.deallocate(True)
+        for t in (*self.gdp_snaps_S.values(), *self.gdp_snaps_C.values()):
+            t.deallocate(True)
         for vb in self.vbufs.values():
             for k in ("toks", "mask", "h_norm", "logits", "am_idx", "am_val"):
                 vb[k].deallocate(True)

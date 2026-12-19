@@ -1,0 +1,79 @@
+{
+  "stage": "K2.2",
+  "dims": {
+    "H": 6,
+    "Dk": 128,
+    "Dv": 64,
+    "Nh": 3
+  },
+  "gates": {
+    "T2_vs_seq_T1": {
+      "out_max": 0.0,
+      "S_max": 0.0,
+      "snaps_max": 0.0
+    },
+    "T4_vs_seq_T1": {
+      "out_max": 0.0,
+      "S_max": 0.0,
+      "snaps_max": 0.0
+    },
+    "T256_vs_ref": {
+      "out": {
+        "pcc": 0.9999991,
+        "max_abs": 0.000245,
+        "mean_abs": 2.6e-05,
+        "rms_ratio": 0.998273
+      },
+      "S": {
+        "pcc": 0.999999,
+        "max_abs": 0.001986,
+        "mean_abs": 0.000203,
+        "rms_ratio": 0.999384
+      }
+    },
+    "drift_8192_vs_ref": {
+      "out": {
+        "pcc": 0.9999988,
+        "max_abs": 0.000313,
+        "mean_abs": 2.8e-05,
+        "rms_ratio": 0.998391
+      },
+      "S": {
+        "pcc": 0.999999,
+        "max_abs": 0.002357,
+        "mean_abs": 0.000214,
+        "rms_ratio": 0.999411
+      },
+      "any_nan": false,
+      "elapsed_s": 0.826
+    }
+  },
+  "speed_us": {
+    "T1_decode": {
+      "us_per_layer": 42.96,
+      "ms_32_layers": 1.375,
+      "us_per_tok_layer": 42.96
+    },
+    "T2_verify": {
+      "us_per_layer": 74.69,
+      "ms_32_layers": 2.39,
+      "us_per_tok_layer": 37.34
+    },
+    "T4_verify": {
+      "us_per_layer": 139.71,
+      "ms_32_layers": 4.471,
+      "us_per_tok_layer": 34.93
+    },
+    "T256_chunk": {
+      "us_per_layer": 8222.24,
+      "ms_32_layers": 263.112,
+      "us_per_tok_layer": 32.12
+    },
+    "T1024_chunk": {
+      "us_per_layer": 32868.41,
+      "ms_32_layers": 1051.789,
+      "us_per_tok_layer": 32.1
+    }
+  },
+  "elapsed_s": 5.6
+}

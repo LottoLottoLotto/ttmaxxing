@@ -141,7 +141,7 @@ class NemoChonkTracedRunner:
     def _run_embed(self):
         m = self.model
         emb_sh = ttnn.embedding(self.tok_id_buf, m.emb_w, layout=ttnn.TILE_LAYOUT)
-        emb_4d = ttnn.reshape(emb_sh, (1, 1, 1, 768)); emb_sh.deallocate(True)
+        emb_4d = ttnn.reshape(emb_sh, (1, 1, 1, 768)); emb_sh.deallocate(False)
         emb_bf16 = all_gather_tp(emb_4d, dim=3)
         emb_fp32 = ttnn.typecast(emb_bf16, ttnn.float32); emb_bf16.deallocate(True)
         for i in range(3):
@@ -226,6 +226,8 @@ class NemoChonkTracedRunner:
                 for b in st.conv_v:
                     ttnn.copy_host_to_device_tensor(self._z0_v, b)
                 ttnn.copy_host_to_device_tensor(self._z0_S, st.S)
+                if st.conv_packed is not None and hasattr(self, "_z0_cp"):
+                    ttnn.copy_host_to_device_tensor(self._z0_cp, st.conv_packed)
             else:
                 st.cur_len = 0
         ttnn.synchronize_device(self.md)
@@ -370,11 +372,21 @@ class NemoChonkK1MegaRunner:
             "out": out_buf,
         }
 
+        # Pre-allocated K2 GDP scratch buffers (shared across all 32 GDP layers, zero alloc under trace)
+        self.use_k2 = True
+        self.k2_bufs = {
+            "q_c": ttnn.from_torch(torch.zeros((1, 6, 1, 128), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+            "k_c": ttnn.from_torch(torch.zeros((1, 6, 3, 128), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+            "v_c": ttnn.from_torch(torch.zeros((1, 6, 3, 64), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+            "k2_out": ttnn.from_torch(torch.zeros((1, 6, 1, 64), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+        }
+
         # Host zero templates for zero-allocation state reset
         self._z0_q = ttnn.from_torch(torch.zeros((1, 1, 1, 768), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self._z0_k = ttnn.from_torch(torch.zeros((1, 1, 1, 2304), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self._z0_v = ttnn.from_torch(torch.zeros((1, 1, 1, 1152), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self._z0_S = ttnn.from_torch(torch.zeros((1, 6, 128, 64), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self._z0_cp = ttnn.from_torch(torch.zeros((1, 6, 96, 32), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
 
         self.mega_trace_name = "nemo_k1_mega"
         self.audit_report: Optional[dict] = None
@@ -388,7 +400,7 @@ class NemoChonkK1MegaRunner:
         m = self.model
         # 1. Embedding -> 3 FP32 wide-residual streams
         emb_sh = ttnn.embedding(self.tok_id_buf, m.emb_w, layout=ttnn.TILE_LAYOUT)
-        emb_4d = ttnn.reshape(emb_sh, (1, 1, 1, 768)); emb_sh.deallocate(True)
+        emb_4d = ttnn.reshape(emb_sh, (1, 1, 1, 768)); emb_sh.deallocate(False)
         emb_bf16 = all_gather_tp(emb_4d, dim=3)
         emb_fp32 = ttnn.typecast(emb_bf16, ttnn.float32); emb_bf16.deallocate(True)
         for i in range(3):
@@ -410,7 +422,10 @@ class NemoChonkK1MegaRunner:
                 sc_read.deallocate(True)
 
             if blk.mixer_type == "M":
-                mixer_out = m.mixers[mi].forward_step_inplace(attn_in, self.states[mi])
+                if self.use_k2:
+                    mixer_out = m.mixers[mi].forward_k2_k3_inplace(attn_in, self.states[mi], 1, self.k2_bufs, save_snaps=False)
+                else:
+                    mixer_out = m.mixers[mi].forward_step_inplace(attn_in, self.states[mi])
             else:
                 mixer_out = m.mixers[mi].forward_decode_inplace(attn_in, self.states[mi], self.pos_buf, self.mask_buf)
             attn_in.deallocate(True)
@@ -504,6 +519,8 @@ class NemoChonkK1MegaRunner:
                 for b in st.conv_v:
                     ttnn.copy_host_to_device_tensor(self._z0_v, b)
                 ttnn.copy_host_to_device_tensor(self._z0_S, st.S)
+                if st.conv_packed is not None and hasattr(self, "_z0_cp"):
+                    ttnn.copy_host_to_device_tensor(self._z0_cp, st.conv_packed)
             else:
                 st.cur_len = 0
         self._mask_pt.fill_(-1e9)
@@ -551,7 +568,7 @@ class NemoChonkK1MegaRunner:
         for t in (
             self.tok_id_buf, self.pos_buf, self.mask_buf,
             self.logits_buf, self.argmax_idx_buf, self.argmax_val_buf,
-            *self.k1_bufs.values(),
+            *self.k1_bufs.values(), *self.k2_bufs.values(),
         ):
             t.deallocate(True)
         for s in self.streams_buf:

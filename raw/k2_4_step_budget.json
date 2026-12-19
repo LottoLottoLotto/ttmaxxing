@@ -1,0 +1,24 @@
+{
+  "stage": "K2.4 plain M=1 traced step budget",
+  "per_op_us": {
+    "gdp_1L_us": 385.7,
+    "dsa_1L_us": 250.0,
+    "moe_k1_1L_us": 304.4,
+    "dense_1L_us": 173.0,
+    "wide_read_norm_1_us": 117.3,
+    "wide_write_1_us": 73.7,
+    "embed_lm_argmax_us": 4347.9
+  },
+  "budget_ms": {
+    "gdp_32L_ms": 12.34,
+    "dsa_8L_ms": 2.0,
+    "moe_k1_28L_ms": 8.52,
+    "dense_4L_ms": 0.69,
+    "wide_read_norm_101_ms": 11.85,
+    "wide_write_72_ms": 5.3,
+    "embed_lm_argmax_ms": 4.35,
+    "sum_components_ms": 45.05,
+    "measured_full_step_ms": 43.7,
+    "host_and_residual_ms": -1.35
+  }
+}

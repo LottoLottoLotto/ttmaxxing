@@ -50,6 +50,7 @@ class PrefixSnapshot:
     gdp_conv_q: Dict[int, List[torch.Tensor]]
     gdp_conv_k: Dict[int, List[torch.Tensor]]
     gdp_conv_v: Dict[int, List[torch.Tensor]]
+    gdp_conv_packed: Dict[int, torch.Tensor]
     mtp_mask_pt: torch.Tensor
     last_h_norm: torch.Tensor  # [1, 1, 1, 3072] BF16 at pos = length - 1
 
@@ -96,9 +97,11 @@ def _snapshot_prefix(runner: NemoChonkSpecRunner, tokens: List[int]) -> PrefixSn
     gdp_cq: Dict[int, List[torch.Tensor]] = {}
     gdp_ck: Dict[int, List[torch.Tensor]] = {}
     gdp_cv: Dict[int, List[torch.Tensor]] = {}
+    gdp_cp: Dict[int, torch.Tensor] = {}
     for mi in runner.gdp_ids:
         st = runner.states[mi]
         gdp_S[mi] = torch.cat([ttnn.to_torch(d)[0].float() for d in ttnn.get_device_tensors(st.S)], dim=0).unsqueeze(0).contiguous()
+        gdp_cp[mi] = torch.cat([ttnn.to_torch(d)[0].float() for d in ttnn.get_device_tensors(st.conv_packed)], dim=0).unsqueeze(0).contiguous()
         gdp_cq[mi] = [
             torch.cat([ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(b)], dim=0).reshape(1, 1, 1, 3072).contiguous()
             for b in st.conv_q
@@ -119,6 +122,7 @@ def _snapshot_prefix(runner: NemoChonkSpecRunner, tokens: List[int]) -> PrefixSn
         gdp_conv_q=gdp_cq,
         gdp_conv_k=gdp_ck,
         gdp_conv_v=gdp_cv,
+        gdp_conv_packed=gdp_cp,
         mtp_mask_pt=runner._mtp_mask_pt.clone(),
         last_h_norm=last_h,
     )
@@ -138,6 +142,11 @@ def _restore_prefix(runner: NemoChonkSpecRunner, snap: PrefixSnapshot, new_token
             ttnn.from_torch(snap.gdp_S[mi], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=h_m),
             st.S,
         )
+        if st.conv_packed is not None and mi in snap.gdp_conv_packed:
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(snap.gdp_conv_packed[mi], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=h_m),
+                st.conv_packed,
+            )
         for i in range(3):
             ttnn.copy_host_to_device_tensor(
                 ttnn.from_torch(snap.gdp_conv_q[mi][i], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_m),
@@ -176,7 +185,11 @@ async def lifespan(app: FastAPI):
             md, MODEL_DIR, cache_dir=STOCK_CACHE, max_seq_len=MAX_SEQ_LEN,
             session=S.sess, use_k1=True, k1_cache_dir=K1_CACHE,
         )
-        S.mtp = MTPHeadTT(md, MODEL_DIR, S.model.params, S.model.cfgs, max_seq_len=MAX_SEQ_LEN, k1_cache_dir=K1_CACHE)
+        S.mtp = MTPHeadTT(
+            md, S.model.store, S.model.params, S.model.cfgs,
+            S.model.emb_w, S.model.lm_head_w, S.model.pc_lm_head,
+            max_seq_len=MAX_SEQ_LEN, k1_cache_dir=K1_CACHE,
+        )
         S.runner = NemoChonkSpecRunner(S.model, S.mtp, S.sess, max_seq_len=MAX_SEQ_LEN, verify_widths=(2, 4))
         S.startup_s = round(time.perf_counter() - t0, 2)
         print(f"NemoChonk server READY in {S.startup_s}s (max_seq_len={MAX_SEQ_LEN}).", flush=True)

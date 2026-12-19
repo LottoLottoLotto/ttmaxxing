@@ -1,0 +1,187 @@
+{
+  "stage": "K2.4 remaining gates + Audit Item 3",
+  "audit_item3_behavioural": [
+    {
+      "name": "chat_code_300",
+      "prompt_len": 312,
+      "k3_gen_len": 128,
+      "dec_gen_len": 128,
+      "exact_match_128": false,
+      "first_divergence_pos": 99,
+      "k3_top2_margin_at_div": 0.0179,
+      "dec_top2_margin_at_div": 0.1621,
+      "k3_text_preview": "[THINK]I need respond to user. Should carefully review spec. User wants concise Python module implementing LRUCache get put O(1) using OrderedDict. Should probably have code only or brief. Should consider capacity validation, get missing re",
+      "dec_text_preview": "[THINK]I need respond to user. Should carefully review spec. User wants concise Python module implementing LRUCache get put O(1) using OrderedDict. Should probably have code only or brief. Should consider capacity validation, get missing re"
+    },
+    {
+      "name": "chat_math_300",
+      "prompt_len": 300,
+      "k3_gen_len": 128,
+      "dec_gen_len": 128,
+      "exact_match_128": false,
+      "first_divergence_pos": 21,
+      "k3_top2_margin_at_div": 0.111,
+      "dec_top2_margin_at_div": 0.0667,
+      "k3_text_preview": "[THINK]I need solve step by step. Should be careful. 7^100 mod13. Fermat 7^12 \u22611 mod13 since gcd. 100 = 12*8 +4, so 7^100 \u22617^4. 7^2=49\u226110 (or -3), 7^4\u226110^2=100\u22619 (since 91+9). Remainder 9. Could also note 7^3? 343 mod13=5? 13*26=338 remaind",
+      "dec_text_preview": "[THINK]I need solve step by step. Should be careful. 7^100 mod13. Fermat little: 7^12 \u22611 mod13 since gcd(7,13)=1. 100 = 12*8 +4 (96+4). So 7^100 \u22617^4 mod13. 7^2=49\u226149-39=10\u2261-3. 7^4\u226110^2=100\u2261100-91=9. Or (-3)^2=9. Remainder 9. Should show ea"
+    },
+    {
+      "name": "chat_summary_380",
+      "prompt_len": 430,
+      "k3_gen_len": 128,
+      "dec_gen_len": 128,
+      "exact_match_128": false,
+      "first_divergence_pos": 4,
+      "k3_top2_margin_at_div": 2.4209,
+      "dec_top2_margin_at_div": 2.9355,
+      "k3_text_preview": "[THINK]I need respond to user request. Should read excerpt repeated 4 times. Summarize three main findings bullet points. Should be concise. Should identify:\n- Q3 2026 telemetry cluster processed 14.2B events across four regional nodes; lat",
+      "dec_text_preview": "[THINK]I need respond exactly three concise bullet points summarizing findings. Should parse. Repeated text four times. Should have three main findings: cluster processed 14.2B events across four regional nodes in Q3 2026; latency spikes >9"
+    },
+    {
+      "name": "chat_qa_320",
+      "prompt_len": 456,
+      "k3_gen_len": 128,
+      "dec_gen_len": 128,
+      "exact_match_128": false,
+      "first_divergence_pos": 49,
+      "k3_top2_margin_at_div": 0.0312,
+      "dec_top2_margin_at_div": 0.2069,
+      "k3_text_preview": "[THINK]I need respond strictly based on notes. Should parse: NemoChonk-Nano-95B uses 32 Gated Delta Product layers (GDP), 8 DeepSeek Sparse Attention layers (DSA), 4 dense FFN layers, and 28 Shortcut MoE layers. Question asks how many GDP l",
+      "dec_text_preview": "[THINK]I need respond strictly based on notes. Should parse: NemoChonk-Nano-95B uses 32 Gated Delta Product layers (GDP), 8 DeepSeek Sparse Attention layers (DSA), 4 dense FFN, 28 Shortcut MoE layers. Question how many GDP, DSA, MoE layers "
+    }
+  ],
+  "k2_vs_stock_4x128": {
+    "total_layer_token_events": 14336,
+    "total_picks": 143360,
+    "routing_picks_match_pct": 96.9127,
+    "exact_10of10_layers_pct": 78.1529,
+    "per_prompt": [
+      {
+        "prompt": "chat_code_300",
+        "n_tokens": 128,
+        "last_logits_pcc": 0.9959685,
+        "last_logits_max_abs": 1.577427,
+        "top1_match": true,
+        "routing_picks_pct": 95.2176,
+        "exact_10of10_layers_pct": 69.3359
+      },
+      {
+        "prompt": "chat_math_300",
+        "n_tokens": 128,
+        "last_logits_pcc": 0.9647771,
+        "last_logits_max_abs": 4.413414,
+        "top1_match": true,
+        "routing_picks_pct": 95.4883,
+        "exact_10of10_layers_pct": 72.0703
+      },
+      {
+        "prompt": "chat_summary_380",
+        "n_tokens": 128,
+        "last_logits_pcc": 0.9958799,
+        "last_logits_max_abs": 1.145672,
+        "top1_match": true,
+        "routing_picks_pct": 98.8114,
+        "exact_10of10_layers_pct": 88.6161
+      },
+      {
+        "prompt": "chat_qa_320",
+        "n_tokens": 128,
+        "last_logits_pcc": 0.9990298,
+        "last_logits_max_abs": 0.675719,
+        "top1_match": true,
+        "routing_picks_pct": 98.1334,
+        "exact_10of10_layers_pct": 82.5893
+      }
+    ]
+  },
+  "model_card_4_prompts": [
+    {
+      "name": "card_primes_greedy",
+      "prompt_len": 24,
+      "gen_tokens": 208,
+      "hit_eos": true,
+      "decode_tok_s": 21.69,
+      "text_preview": "[THINK]I need respond to user simple math: How many primes below 100? Should compute 25. Perhaps list or concise explanation. Make sure below 100 primes: 2,3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59,61,67,71,73,79,83,89,97 = 25. Respond \""
+    },
+    {
+      "name": "card_primes_sampled",
+      "prompt_len": 24,
+      "gen_tokens": 208,
+      "hit_eos": true,
+      "decode_tok_s": 21.69,
+      "text_preview": "[THINK]I need respond to user simple math: How many primes below 100? Should compute 25. Perhaps list or concise explanation. Make sure below 100 primes: 2,3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59,61,67,71,73,79,83,89,97 = 25. Respond \""
+    },
+    {
+      "name": "factual_france_greedy",
+      "prompt_len": 28,
+      "gen_tokens": 54,
+      "hit_eos": true,
+      "decode_tok_s": 21.68,
+      "text_preview": "[THINK]I need respond to user simple question capital France one short sentence. I'll respond \"The capital of France is Paris.\" Ensure one short sentence. No need extra. I have huge token budget but simple. Respond only.[/THINK]The capital "
+    },
+    {
+      "name": "code_palindrome_greedy",
+      "prompt_len": 38,
+      "gen_tokens": 254,
+      "hit_eos": true,
+      "decode_tok_s": 21.69,
+      "text_preview": "[THINK]I need respond to user: \"Write a Python function to check if a string is a palindrome, ignoring spaces and punctuation. Keep it concise.\"\n\nI'll produce concise Python function. Should consider ignoring spaces and punctuation. Could u"
+    }
+  ],
+  "drift_8192_k2": {
+    "total_tokens": 8192,
+    "total_s": 377.96,
+    "mean_ms_per_tok": 46.14,
+    "any_nan": false,
+    "any_inf": false,
+    "checkpoints": [
+      {
+        "pos": 512,
+        "ms_per_tok": 46.16,
+        "S_norm_min": 1.579,
+        "S_norm_med": 4.683,
+        "S_norm_max": 37.089,
+        "any_nan": false,
+        "any_inf": false
+      },
+      {
+        "pos": 1024,
+        "ms_per_tok": 46.09,
+        "S_norm_min": 1.67,
+        "S_norm_med": 5.277,
+        "S_norm_max": 41.049,
+        "any_nan": false,
+        "any_inf": false
+      },
+      {
+        "pos": 2048,
+        "ms_per_tok": 46.13,
+        "S_norm_min": 1.511,
+        "S_norm_med": 5.304,
+        "S_norm_max": 43.046,
+        "any_nan": false,
+        "any_inf": false
+      },
+      {
+        "pos": 4096,
+        "ms_per_tok": 46.13,
+        "S_norm_min": 1.524,
+        "S_norm_med": 5.178,
+        "S_norm_max": 44.101,
+        "any_nan": false,
+        "any_inf": false
+      },
+      {
+        "pos": 8192,
+        "ms_per_tok": 46.14,
+        "S_norm_min": 1.661,
+        "S_norm_med": 5.226,
+        "S_norm_max": 44.052,
+        "any_nan": false,
+        "any_inf": false
+      }
+    ],
+    "passed": true
+  },
+  "elapsed_s": 854.02
+}
