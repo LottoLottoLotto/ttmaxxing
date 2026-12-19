@@ -42,6 +42,8 @@ void kernel_main() {
     constexpr bool s2_dram = get_compile_time_arg_val(7) == 1;
     constexpr bool out0_dram = get_compile_time_arg_val(8) == 1;
     constexpr bool out1_dram = get_compile_time_arg_val(9) == 1;
+    constexpr bool kOutFp32 = get_compile_time_arg_val(10) == 1;
+    constexpr uint32_t kOutTileBytes = kOutFp32 ? kFp32TileBytes : kBf16TileBytes;
 
     const uint32_t cid = get_arg_val<uint32_t>(0);
     const uint32_t red_x = get_arg_val<uint32_t>(1);
@@ -62,8 +64,8 @@ void kernel_main() {
     const auto s0_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<s0_dram>(), s0_addr, kFp32TileBytes);
     const auto s1_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<s1_dram>(), s1_addr, kFp32TileBytes);
     const auto s2_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<s2_dram>(), s2_addr, kFp32TileBytes);
-    const auto o0_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<out0_dram>(), out0_addr, kBf16TileBytes);
-    const auto o1_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<out1_dram>(), out1_addr, kBf16TileBytes);
+    const auto o0_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<out0_dram>(), out0_addr, kOutTileBytes);
+    const auto o1_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<out1_dram>(), out1_addr, kOutTileBytes);
 
     const uint32_t sem_reduce_addr = get_semaphore(0);
     const uint32_t sem_bcast_addr = get_semaphore(1);
@@ -163,15 +165,15 @@ void kernel_main() {
             noc_async_write_barrier();
         }
 
-        // Write BF16 output tiles
+        // Write output tiles (FP32 or BF16)
         const uint32_t out_cb = (o == 0) ? 24u : 25u;
         cb_wait_front(out_cb, kTilesPerCore);
         const uint32_t out_src = get_read_ptr(out_cb);
         for (uint32_t i = 0; i < kTilesPerCore; ++i) {
             if (o == 0) {
-                noc_async_write(out_src + i * kBf16TileBytes, get_noc_addr(tile0 + i, o0_acc), kBf16TileBytes);
+                noc_async_write(out_src + i * kOutTileBytes, get_noc_addr(tile0 + i, o0_acc), kOutTileBytes);
             } else {
-                noc_async_write(out_src + i * kBf16TileBytes, get_noc_addr(tile0 + i, o1_acc), kBf16TileBytes);
+                noc_async_write(out_src + i * kOutTileBytes, get_noc_addr(tile0 + i, o1_acc), kOutTileBytes);
             }
         }
         noc_async_write_barrier();

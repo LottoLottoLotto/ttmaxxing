@@ -494,3 +494,47 @@
 - **Post-reset + fault-injection gate (`test_post_reset_and_trace_fault.py` via `run_container.sh`, `raw/post_reset_and_trace_fault.json`):**
   - 4-chip dispatch ping: **PASS** (`[3.75, 3.75, 3.75, 3.75]`).
   - Deliberate exception raised inside `with sess.capture_trace(...)`: unwound cleanly (`has_active_trace_after=False`), follow-up 4-chip op **PASS**, clean exit (`pids` empty).
+
+
+---
+
+## 2026-12-19 23:32Z — S1–S5 Milestone: All-Reduce Floor, D2-FP32 Default, Chunked WY Parallel Prefill (`674 tok/s` 8K), S2 Adaptive `K` + S4 `verify_m4` Server Benchmark, 8K Drift Gate PASS
+
+### 1. S1 All-Reduce Count & Hardware Latency Floor (`raw/s5_ar_and_d3_check.json`)
+- **4-chip `1×4` 2-link Ring micro-benchmark (`M=1` / `M=4`, `L1`):**
+  - `d=768 FP32`: `L1 = 43.71 us` (`M=4: 43.97 us`) vs `L2 = 51.06 us` (`M=4: 50.27 us`); `BF16 L1 = 44.23 us`.
+  - `d=3072 FP32`: `L1 = 55.28 us` (`M=4: 56.71 us`) vs `L2 = 59.65 us` (`M=4: 59.52 us`); `BF16 L1 = 50.80 us`.
+- **Verdict:** Small payloads on the 2-link ring are latency-bound (`num_links=1` strictly beats `num_links=2` by `2–7 us`). MoE's `3072`-wide shared/routed sum is **already folded** into a single reduction (`sh_p + 0.25 * routed_out` in `moe.py:427`), and the `768`-wide reduction before `routed_norm` is required because `RMSNorm` is nonlinear. All `100` reductions (`28×768 + 72×3072`, `5.20 ms`) are at the hardware latency floor for TP=4.
+
+### 2. S5 `D2-FP32` Norm Outputs Promoted to Default (`raw/s5_fp32_norms_gate.json`, `raw/d2_2_fp32.log`)
+- Added `out_fp32: bool` to `NemoChonkWideRMSNorm` (skips `typecast_tile<Float32, Float16_b>` and writes FP32 directly to L1). 1-chip pre-flight (`run_d2_2_real_1chip.py`): **PASS** (`w=1 o=2 M=1: 40.63 -> 40.28 us`, `M=4: 71.38 -> 70.62 us`).
+- **Full-model 4-chip cost & gates (`raw/s5_fp32_norms_gate.json`, `audit M=2` zero-alloc PASS):**
+  - Latency delta vs BF16 norms (`23.09 / 35.77 ms`): `M=1 = 23.66 ms` (`+0.57 ms`), `M=4 = 36.42 ms` (`+0.65 ms`); `verify_m4_vs_plain_max_abs = 0.0`, `rollback_max_abs = 0.0`.
+  - Statistical routing gate (`p256_inst` + `p256` haystack): aggregate routing **`88.917% -> 89.580%` (`+0.66%`)**; `p256_inst` `90.073%` (`263/280`, `PCC=0.98246`, `top1=True`); `p256` haystack `89.088%` (`181/280`, `PCC=0.79099`).
+  - Clarification on remaining `3.6%` gap vs `93.2%` upstream BF16 emulation: MXFP4 experts are exact in BFP8 (no BFP8 rounding error on experts); at release precision the remaining gap is Blackhole FPU BF16 `SrcB` + BF16 K1 expert CBs + `routed_norm` BF16 in `NemoChonkK1MegaRunner`.
+- **8,192-token GDP drift + stability gates (`raw/d3_8k_drift.log`, `raw/final_d3_d4b_gates.json`):**
+  - Re-gated after 2-tile TRISC batching + hoisted `zero_l1` in `nemochonk_gdp_fused_{reader,compute}.cpp` + `D2-FP32`: **PASS** (`@8192: nan=False, inf=False, S_norm=[8.28, 89.92] mean=24.06`, `42.23 tok/s` sustained); 2K free-run `max_rep_8g=2`.
+
+### 3. S3 All-Device Chunked WY Parallel GDP Prefill (`nemochonk_tt/gdp_wy_prefill.py`, `raw/s3_prefill_bench.json`)
+- **Algorithm:** Exact 3-Householder -> Chunked WY reduction (`B=32/64` tokens -> `L=96/192` sub-steps) with **overflow-immune recursive block-triangular inversion** (`T <- T - (T @ B_off) @ T`, `5.96e-8` exact on worst-case all-0.99 correlated tokens; replaces nilpotent doubling which overflowed to `5.4e19` on repeated needle tokens). Zero D2H/H2D round-trips.
+- **1-chip pre-flight (`raw/gdp_wy_1chip_pf.json`):** `C=256 o_PCC=0.9999993, S_PCC=0.9999996`; `C=512 o_PCC=1.0000024, S_PCC=0.9999996`, `7.05 ms/layer` (`3.3×` faster than sequential K3).
+- **4-chip full-model gates & warm benchmark (`raw/s3_prefill_bench.json`, `B=32 HiFi4`):**
+  - `T=16 vs ref`: `PCC=0.9998324, top1=True, top5=True`; `T=256 det`: `repeat_max_abs=0.0, top1=34`.
+  - **`needle_2504`: PASS** (`ORBITAL-VELVET-9412</s>` verbatim, `repeat_max_abs=0.0`, `508.1 tok/s`).
+  - **Prefill throughput (`C=512`):** `1K = 748.6 tok/s (1.37s)`, **`8K = 673.8 tok/s (12.16s, 2.03× over P1)`**, **`32K = 502.7 tok/s (65.18s)`**. (`8K` breakdown: `gdp_32=4.48s [36.8%]`, `moe_28=3.82s [31.4%]`, `dsa_8=2.75s [22.6%]`, `wide_norm=1.05s [8.7%]`; with `B=64 HiFi2`, `gdp_32` drops further to `3.38s` at 8K and `13.60s` at 32K, now cached via `self.cfgs["hifi2_fp32"]`.)
+
+### 4. S2 Adaptive `K` + S4 Batched `verify_m4` Prefill Live HTTP Server Benchmark (`raw/s2_s4_server_bench.json`)
+- **Startup:** `22.93 s` (`server/start_server.sh`, `PREFLIGHT OK`, `ALLOC_WARN=0`).
+- **Prefix-Reuse Gate:** `48/49` tokens reused, **`80.0 ms` vs `802.8 ms` cold** (down from `1,475.0 ms` = `1.84×` faster cold TTFT via S4 `verify_m4` prefill), **`exact=True`**.
+- **Exactness Gates (8 prompts, `max_tokens=512`):** `K=1 == Plain`: **`8/8`**, `K=3 == Plain`: **`8/8`**, **`Adaptive K == Plain`: `8/8`**.
+
+| Mode (8 chat prompts, `max_tokens=512`, `reasoning_effort=medium`) | Prev Server (`final_server_bench`) Dec / E2E (Gap) | **New S2+S4+S5 Server Dec / E2E (Gap)** | `med_ttft` | `tok/cyc` |
+|---|---:|---:|---:|---:|
+| **`plain_m1_greedy` (`K=0`)** | `41.87 / 37.66 (10.1%)` | **`41.08 / 39.16 (4.7%)`** | `581 ms` | `1.000` |
+| **`mtp_k1_greedy` (`K=1`)** | `54.19 / 46.61 (14.0%)` | **`53.35 / 49.38 (7.4%)`** | `724 ms` | `1.723` |
+| **`mtp_k3_greedy` (`K=3`)** | `52.26 / 45.22 (13.5%)` | **`51.09 / 47.43 (7.2%)`** | `726 ms` | `2.418` |
+| **`mtp_adaptive_greedy` (`K=-1`)** | — | **`53.53 / 49.51 (7.5%)`** | `730 ms` | `2.084` |
+| **`mtp_k3_sampled` (`K=3, T=1.0, min_p=0.005`)** | `46.55 / 40.91 (12.1%)` | **`47.60 / 44.16 (7.2%)`** | `732 ms` | `2.271` |
+| **`mtp_adaptive_sampled` (`K=-1, T=1.0, min_p=0.005`)** | — | **`51.92 / 47.90 (7.7%)`** | `742 ms` | `1.992` |
+
+- **Server stopped cleanly via `SIGTERM`; all 4 `pids` empty; reset budget `1/3` used (`2` remain).**

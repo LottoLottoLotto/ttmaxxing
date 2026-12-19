@@ -9,7 +9,7 @@
       "o0_max": 0.0,
       "o1_pcc": null,
       "S_min_pcc": 1.0,
-      "us_per_call": 28.01
+      "us_per_call": 17.4
     },
     {
       "do_write": false,
@@ -19,7 +19,7 @@
       "o0_max": 0.0,
       "o1_pcc": null,
       "S_min_pcc": 1.0,
-      "us_per_call": 31.14
+      "us_per_call": 31.8
     },
     {
       "do_write": true,
@@ -29,7 +29,7 @@
       "o0_max": 0.0,
       "o1_pcc": null,
       "S_min_pcc": 1.0,
-      "us_per_call": 26.28
+      "us_per_call": 26.61
     },
     {
       "do_write": true,
@@ -39,7 +39,7 @@
       "o0_max": 0.0,
       "o1_pcc": null,
       "S_min_pcc": 1.0,
-      "us_per_call": 42.97
+      "us_per_call": 43.29
     },
     {
       "do_write": true,
@@ -49,7 +49,7 @@
       "o0_max": 0.0,
       "o1_pcc": 1.0,
       "S_min_pcc": 1.0,
-      "us_per_call": 40.51
+      "us_per_call": 40.63
     },
     {
       "do_write": true,
@@ -59,9 +59,69 @@
       "o0_max": 0.0,
       "o1_pcc": 1.0,
       "S_min_pcc": 1.0,
-      "us_per_call": 70.01
+      "us_per_call": 71.38
+    },
+    {
+      "do_write": false,
+      "num_outs": 1,
+      "M": 1,
+      "o0_pcc": 0.9999987,
+      "o0_max": 0.015517,
+      "o1_pcc": null,
+      "S_min_pcc": 1.0,
+      "us_per_call": 17.5
+    },
+    {
+      "do_write": false,
+      "num_outs": 1,
+      "M": 4,
+      "o0_pcc": 0.9999987,
+      "o0_max": 0.015585,
+      "o1_pcc": null,
+      "S_min_pcc": 1.0,
+      "us_per_call": 31.62
+    },
+    {
+      "do_write": true,
+      "num_outs": 1,
+      "M": 1,
+      "o0_pcc": 0.9999987,
+      "o0_max": 0.014754,
+      "o1_pcc": null,
+      "S_min_pcc": 1.0,
+      "us_per_call": 26.65
+    },
+    {
+      "do_write": true,
+      "num_outs": 1,
+      "M": 4,
+      "o0_pcc": 0.9999986,
+      "o0_max": 0.028509,
+      "o1_pcc": null,
+      "S_min_pcc": 1.0,
+      "us_per_call": 42.91
+    },
+    {
+      "do_write": true,
+      "num_outs": 2,
+      "M": 1,
+      "o0_pcc": 0.9999986,
+      "o0_max": 0.015594,
+      "o1_pcc": 0.9999986,
+      "S_min_pcc": 1.0,
+      "us_per_call": 40.28
+    },
+    {
+      "do_write": true,
+      "num_outs": 2,
+      "M": 4,
+      "o0_pcc": 0.9999986,
+      "o0_max": 0.021062,
+      "o1_pcc": 0.9999986,
+      "S_min_pcc": 1.0,
+      "us_per_call": 70.62
     }
   ],
-  "elapsed_s": 5.28,
+  "elapsed_s": 6.56,
   "passed": true
 }

@@ -101,11 +101,14 @@ inline void read_mix_and_sq(
 }
 
 // Scale cb_x by cb_inv (1 tile) and norm_w (w_cb) -> pack BF16 into out_cb
+template <bool kOutFp32>
 inline void apply_inv_and_w(uint32_t w_cb, uint32_t out_cb, uint32_t n_tiles) {
     cb_wait_front(cb_inv, 1);
     cb_wait_front(w_cb, n_tiles);
     cb_reserve_back(out_cb, n_tiles);
-    pack_reconfig_data_format(cb_x, out_cb);
+    if constexpr (!kOutFp32) {
+        pack_reconfig_data_format(cb_x, out_cb);
+    }
     for (uint32_t i = 0; i < n_tiles; ++i) {
         tile_regs_acquire();
         copy_tile_to_dst_init_short(cb_x);   copy_tile(cb_x, i, 0);
@@ -113,14 +116,18 @@ inline void apply_inv_and_w(uint32_t w_cb, uint32_t out_cb, uint32_t n_tiles) {
         mul_binary_tile_init();              mul_binary_tile(0, 1, 0);
         copy_tile_to_dst_init_short(w_cb);   copy_tile(w_cb, i, 1);
         mul_binary_tile_init();              mul_binary_tile(0, 1, 0);
-        typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
-        typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(0);
+        if constexpr (!kOutFp32) {
+            typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
+            typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(0);
+        }
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, out_cb, i);
         tile_regs_release();
     }
-    pack_reconfig_data_format(out_cb, cb_x);
+    if constexpr (!kOutFp32) {
+        pack_reconfig_data_format(out_cb, cb_x);
+    }
     cb_push_back(out_cb, n_tiles);
     cb_pop_front(cb_inv, 1);
     cb_pop_front(w_cb, n_tiles);
@@ -132,6 +139,7 @@ void kernel_main() {
     constexpr uint32_t kTilesPerCore = get_compile_time_arg_val(0);
     constexpr uint32_t kDoWrite = get_compile_time_arg_val(1);
     constexpr uint32_t kNumOuts = get_compile_time_arg_val(2);
+    constexpr bool kOutFp32 = get_compile_time_arg_val(3) == 1;
     constexpr uint32_t kNumScalars = (kDoWrite ? 6u : 0u) + (kNumOuts == 2u ? 6u : 3u);
 
     init_sfpu(cb_s0, cb_x);
@@ -161,14 +169,14 @@ void kernel_main() {
         r0_base = 6;
     }
 
-    // Output 0: read-mix + sq_sum -> wait inv_rms -> scale*w0 -> BF16 out0
+    // Output 0: read-mix + sq_sum -> wait inv_rms -> scale*w0 -> out0
     read_mix_and_sq(cur_s0, cur_s1, cur_s2, r0_base, kTilesPerCore);
-    apply_inv_and_w(cb_w0, cb_out0, kTilesPerCore);
+    apply_inv_and_w<kOutFp32>(cb_w0, cb_out0, kTilesPerCore);
 
-    // Optional Output 1 (shortcut_in): read-mix + sq_sum -> wait inv_rms -> scale*w1 -> BF16 out1
+    // Optional Output 1 (shortcut_in): read-mix + sq_sum -> wait inv_rms -> scale*w1 -> out1
     if constexpr (kNumOuts == 2u) {
         read_mix_and_sq(cur_s0, cur_s1, cur_s2, r0_base + 3, kTilesPerCore);
-        apply_inv_and_w(cb_w1, cb_out1, kTilesPerCore);
+        apply_inv_and_w<kOutFp32>(cb_w1, cb_out1, kTilesPerCore);
     }
 
     if constexpr (kDoWrite == 0u) {

@@ -385,11 +385,11 @@ class NemoChonkK1MegaRunner:
 
         # Pre-allocated D2 fused wide-residual + exact FP32 RMSNorm kernels & L1 output buffers
         self.use_d2 = True
-        self.d2_r1 = NemoChonkWideRMSNorm(self.md, dim=3072, rows=1, do_write=False, num_outs=1, eps=model.norm_eps)
-        self.d2_w1 = NemoChonkWideRMSNorm(self.md, dim=3072, rows=1, do_write=True, num_outs=1, eps=model.norm_eps)
-        self.d2_w2 = NemoChonkWideRMSNorm(self.md, dim=3072, rows=1, do_write=True, num_outs=2, eps=model.norm_eps)
-        self.d2_in0 = ttnn.empty([1, 1, 1, 3072], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)
-        self.d2_in1 = ttnn.empty([1, 1, 1, 3072], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)
+        self.d2_r1 = NemoChonkWideRMSNorm(self.md, dim=3072, rows=1, do_write=False, num_outs=1, eps=model.norm_eps, out_fp32=True)
+        self.d2_w1 = NemoChonkWideRMSNorm(self.md, dim=3072, rows=1, do_write=True, num_outs=1, eps=model.norm_eps, out_fp32=True)
+        self.d2_w2 = NemoChonkWideRMSNorm(self.md, dim=3072, rows=1, do_write=True, num_outs=2, eps=model.norm_eps, out_fp32=True)
+        self.d2_in0 = ttnn.empty([1, 1, 1, 3072], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)
+        self.d2_in1 = ttnn.empty([1, 1, 1, 3072], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)
 
         # Host zero templates for zero-allocation state reset
         self._z0_q = ttnn.from_torch(torch.zeros((1, 1, 1, 768), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)

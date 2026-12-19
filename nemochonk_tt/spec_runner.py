@@ -82,7 +82,7 @@ class NemoChonkSpecRunner:
             )
             for _ in range(3)
         ]
-        self.h_norm_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 3072), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self.h_norm_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 3072), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.logits_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 262144), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_mapper(self.md))
         self.am_idx_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.am_val_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
@@ -112,8 +112,8 @@ class NemoChonkSpecRunner:
                 "sel": sel_b, "rw": rw_b, "h": h_b, "out": out_b,
                 "cr2_k": NemoChonkClampedRelu2(self.md, dim=1024, clamp_scale=first_moe.clamp_scale, grid_x=8, grid_y=4),
                 "sh_a": ttnn.empty([1, 1, M, 1024], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
-                "rnorm_k": NemoChonkWideRMSNorm(self.md, dim=768, rows=M, do_write=False, num_outs=1, eps=model.norm_eps, grid_x=8, grid_y=3),
-                "r_norm": ttnn.empty([1, 1, M, 768], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "rnorm_k": NemoChonkWideRMSNorm(self.md, dim=768, rows=M, do_write=False, num_outs=1, eps=model.norm_eps, grid_x=8, grid_y=3, out_fp32=True),
+                "r_norm": ttnn.empty([1, 1, M, 768], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
             }
             self.cr2_dense_k[M] = NemoChonkClampedRelu2(self.md, dim=3072, clamp_scale=first_moe.clamp_scale, grid_x=8, grid_y=4)
             self.cr2_dense_out[M] = ttnn.empty([1, 1, M, 3072], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)
@@ -143,7 +143,7 @@ class NemoChonkSpecRunner:
                     )
                     for _ in range(3)
                 ],
-                "h_norm": ttnn.from_torch(torch.zeros((1, 1, M, 3072), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+                "h_norm": ttnn.from_torch(torch.zeros((1, 1, M, 3072), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
                 "logits": ttnn.from_torch(torch.zeros((1, 1, M, 262144), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_mapper(self.md)),
                 "am_idx": ttnn.from_torch(torch.zeros((1, 1, M, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep),
                 "am_val": ttnn.from_torch(torch.zeros((1, 1, M, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
@@ -194,11 +194,11 @@ class NemoChonkSpecRunner:
         self.d2_k: Dict[int, dict] = {}
         for M in (1, *self.verify_widths):
             self.d2_k[M] = {
-                "r1": NemoChonkWideRMSNorm(self.md, dim=3072, rows=M, do_write=False, num_outs=1, eps=model.norm_eps),
-                "w1": NemoChonkWideRMSNorm(self.md, dim=3072, rows=M, do_write=True, num_outs=1, eps=model.norm_eps),
-                "w2": NemoChonkWideRMSNorm(self.md, dim=3072, rows=M, do_write=True, num_outs=2, eps=model.norm_eps),
-                "in0": ttnn.empty([1, 1, M, 3072], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
-                "in1": ttnn.empty([1, 1, M, 3072], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "r1": NemoChonkWideRMSNorm(self.md, dim=3072, rows=M, do_write=False, num_outs=1, eps=model.norm_eps, out_fp32=True),
+                "w1": NemoChonkWideRMSNorm(self.md, dim=3072, rows=M, do_write=True, num_outs=1, eps=model.norm_eps, out_fp32=True),
+                "w2": NemoChonkWideRMSNorm(self.md, dim=3072, rows=M, do_write=True, num_outs=2, eps=model.norm_eps, out_fp32=True),
+                "in0": ttnn.empty([1, 1, M, 3072], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "in1": ttnn.empty([1, 1, M, 3072], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
             }
 
         # Host zero templates

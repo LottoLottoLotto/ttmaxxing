@@ -50,6 +50,7 @@ class NemoChonkWideRMSNorm:
         eps: float = 1e-5,
         grid_x: int = 8,
         grid_y: int = 4,
+        out_fp32: bool = False,
     ):
         assert dim % 32 == 0
         total_tiles = dim // 32
@@ -70,6 +71,7 @@ class NemoChonkWideRMSNorm:
         self.num_cores = num_cores
         self.grid_x = grid_x
         self.grid_y = grid_y
+        self.out_fp32 = bool(out_fp32)
 
         self.cores = [ttnn.CoreCoord(x, y) for y in range(grid_y) for x in range(grid_x)]
         self.core_range_set = ttnn.CoreRangeSet(
@@ -125,7 +127,7 @@ class NemoChonkWideRMSNorm:
             _cb_f32(20, 1),       # cb_sq
             _cb_f32(21, 1),       # cb_gather (BRISC scratch)
             _cb_f32(22, 1),       # cb_inv_src (BRISC scratch)
-            _cb_bf16(24, nt),     # cb_out0
+            _cb_f32(24, nt) if self.out_fp32 else _cb_bf16(24, nt),  # cb_out0
         ]
         if do_w:
             cbs.extend([
@@ -137,7 +139,7 @@ class NemoChonkWideRMSNorm:
         if no == 2:
             cbs.extend([
                 _cb_f32(5, nt),   # cb_w1
-                _cb_bf16(25, nt), # cb_out1
+                _cb_f32(25, nt) if self.out_fp32 else _cb_bf16(25, nt),  # cb_out1
             ])
 
         sems = [
@@ -179,7 +181,7 @@ class NemoChonkWideRMSNorm:
         compute = ttnn.KernelDescriptor(
             kernel_source=str(_COMPUTE),
             core_ranges=cs,
-            compile_time_args=[nt, do_w, no],
+            compile_time_args=[nt, do_w, no, 1 if self.out_fp32 else 0],
             runtime_args=[],
             config=comp_cfg,
         )
@@ -187,6 +189,7 @@ class NemoChonkWideRMSNorm:
         w_ct = [
             nt, do_w, no, M, self.num_cores,
             _is_dram(s0), _is_dram(s1), _is_dram(s2), _is_dram(out0), _is_dram(out1),
+            1 if self.out_fp32 else 0,
         ]
         w_common = [
             self.red_x, self.red_y,

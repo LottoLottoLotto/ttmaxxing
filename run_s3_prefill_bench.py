@@ -111,7 +111,7 @@ def main():
             runner.reset_states()
             t0 = time.perf_counter()
             lg_b = prefill_chunked(
-                model, seq, runner.states, chunk_size=1024, session=sess,
+                model, seq, runner.states, chunk_size=512, session=sess,
                 sync_final_device_state=sync_kv, timers=timers, use_k3=True,
             )
             ttnn.synchronize_device(md)

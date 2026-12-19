@@ -52,7 +52,10 @@ def main():
         r0 = [0.45, 0.72, 0.28]
         r1 = [0.81, 0.19, 0.63]
 
-        for do_write, num_outs in [(False, 1), (True, 1), (True, 2)]:
+        for out_fp32 in (False, True):
+          out_dt_pt = torch.float32 if out_fp32 else torch.bfloat16
+          out_dt_tt = ttnn.float32 if out_fp32 else ttnn.bfloat16
+          for do_write, num_outs in [(False, 1), (True, 1), (True, 2)]:
             for M in (1, 4):
                 torch.manual_seed(200 + M + (10 if do_write else 0) + num_outs)
                 s_pt = [torch.randn((1, 1, M, D), dtype=torch.float32) * 1.5 for _ in range(3)]
@@ -63,10 +66,10 @@ def main():
 
                 s_tt = [ttnn.from_torch(x, device=dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG) for x in s_pt]
                 d_tt = ttnn.from_torch(d_pt, device=dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
-                o0_tt = ttnn.from_torch(torch.zeros((1, 1, M, D), dtype=torch.bfloat16), device=dev, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
-                o1_tt = ttnn.from_torch(torch.zeros((1, 1, M, D), dtype=torch.bfloat16), device=dev, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
+                o0_tt = ttnn.from_torch(torch.zeros((1, 1, M, D), dtype=out_dt_pt), device=dev, dtype=out_dt_tt, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
+                o1_tt = ttnn.from_torch(torch.zeros((1, 1, M, D), dtype=out_dt_pt), device=dev, dtype=out_dt_tt, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
 
-                k = NemoChonkWideRMSNorm(dev, dim=D, rows=M, do_write=do_write, num_outs=num_outs)
+                k = NemoChonkWideRMSNorm(dev, dim=D, rows=M, do_write=do_write, num_outs=num_outs, out_fp32=out_fp32)
                 kw = dict(
                     delta=d_tt if do_write else None,
                     write_facs=(ws, rets) if do_write else None,

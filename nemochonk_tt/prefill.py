@@ -190,6 +190,7 @@ def _dsa_chunk_prefill(
     to exact CPU MQA.
     """
     cfg = dsa_layer.cfgs["hifi4_fp32"]
+    cfg_pf = dsa_layer.cfgs["hifi2_fp32"] if C >= 64 else cfg
     pos0 = state_tt.cur_len
     pos1 = pos0 + C
     use_dev_dsa = (C % 32 == 0) and (pos0 % 32 == 0)
@@ -279,7 +280,7 @@ def _dsa_chunk_prefill(
             tot_sc_tt = None
             for h_i in range(4):
                 iq_h = ttnn.slice(iq_tt, [0, 0, 0, h_i * hd_idx], [1, 1, C, (h_i + 1) * hd_idx])
-                sc_raw = ttnn.matmul(iq_h, ikT, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+                sc_raw = ttnn.matmul(iq_h, ikT, dtype=ttnn.bfloat16, compute_kernel_config=cfg_pf)
                 iq_h.deallocate(True)
                 sc_r = ttnn.relu(sc_raw)
                 sc_raw.deallocate(True)
@@ -427,7 +428,7 @@ def _moe_chunk_prefill(
     When moe_layer.use_k1 is True: runs K1 (rows=8) directly on device (ZERO host expert loop!).
     Otherwise: falls back to stock grouped-by-expert path.
     """
-    cfg = moe_layer.cfgs["hifi4_fp32"]
+    cfg = moe_layer.cfgs["hifi2_fp32"] if C >= 64 else moe_layer.cfgs["hifi4_fp32"]
 
     # 1. Batched shared expert on all C tokens
     sh_h = ttnn.linear(ffn_in_bf16, moe_layer.sh_w1, dtype=ttnn.float32, compute_kernel_config=cfg)

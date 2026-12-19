@@ -1,0 +1,21 @@
+{
+  "stage": "GDP WY Chunked Parallel Prefill 1-chip pre-flight",
+  "cases": {
+    "C256": {
+      "o_pcc": 0.9999988,
+      "o_max_abs": 0.012871,
+      "S_pcc": 0.9999999,
+      "S_max_abs": 0.001397,
+      "ms_per_layer": 4.05,
+      "proj_8k_32L_s": 4.15
+    },
+    "C512": {
+      "o_pcc": 1.0000023,
+      "o_max_abs": 0.013668,
+      "S_pcc": 0.9999993,
+      "S_max_abs": 0.001665,
+      "ms_per_layer": 7.05,
+      "proj_8k_32L_s": 3.61
+    }
+  }
+}

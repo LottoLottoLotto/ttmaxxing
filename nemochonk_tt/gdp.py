@@ -779,7 +779,6 @@ class GDPLayerTT:
         dpb = ttnn.add(d_hm, self.dt_bias); d_hm.deallocate(False)
         sp = ttnn.softplus(dpb); dpb.deallocate(False)
         g_m = ttnn.mul(self.neg_exp_A, sp); sp.deallocate(False)
-        exp_g_hm = ttnn.exp(g_m, fast_and_approximate_mode=False); g_m.deallocate(False)
 
         beta_M = ttnn.slice(db, [0, 0, 0, 32], [1, 1, M, 32 + self.H * self.Nh])
         db.deallocate(False)
@@ -788,12 +787,27 @@ class GDPLayerTT:
         b_hm3 = ttnn.transpose(b_m3, 1, 2); b_m3.deallocate(False)
         b_all_M = ttnn.reshape(b_hm3, (1, self.H, M * self.Nh, 1)); b_hm3.deallocate(False)
 
-        # 4. Fused FP32 3-Householder recurrence + readout for all M rows in 1 launch!
-        self.get_k2(M, save_snaps=save_snaps).run(
-            q_n, k_n, bufs["v_c"], exp_g_hm, b_all_M, state.S, bufs["k2_out"], snaps_S,
-        )
-        q_n.deallocate(False); k_n.deallocate(False)
-        exp_g_hm.deallocate(False); b_all_M.deallocate(False)
+        # 4. Fused FP32 3-Householder recurrence + readout (or Chunked WY Parallel for M >= 64!)
+        if (not save_snaps) and M >= 64 and (M % 32 == 0):
+            from nemochonk_tt.gdp_wy_prefill import gdp_wy_recurrence_pure_device
+            wy_B = 64 if (M >= 512 and M % 64 == 0) else 32
+            wy_cfg = self.cfgs["hifi2_fp32"]
+            o_wy = gdp_wy_recurrence_pure_device(
+                q_n, k_n, bufs["v_c"], g_m, b_all_M, state.S, wy_cfg,
+                H_local=self.H, Dk=self.Dk, Dv=self.Dv, B=wy_B, Nh=self.Nh,
+                rep_mapper=ttnn.ReplicateTensorToMesh(self.md),
+            )
+            ttnn.copy(o_wy, bufs["k2_out"])
+            o_wy.deallocate(True)
+            q_n.deallocate(False); k_n.deallocate(False)
+            g_m.deallocate(False); b_all_M.deallocate(False)
+        else:
+            exp_g_hm = ttnn.exp(g_m, fast_and_approximate_mode=False); g_m.deallocate(False)
+            self.get_k2(M, save_snaps=save_snaps).run(
+                q_n, k_n, bufs["v_c"], exp_g_hm, b_all_M, state.S, bufs["k2_out"], snaps_S,
+            )
+            q_n.deallocate(False); k_n.deallocate(False)
+            exp_g_hm.deallocate(False); b_all_M.deallocate(False)
 
         # 5. RMSNormGated + wo + all_reduce
         o_mh = ttnn.transpose(bufs["k2_out"], 1, 2)
