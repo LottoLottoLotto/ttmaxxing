@@ -118,8 +118,12 @@ def main():
         for b in range(N_B):
             th = ttnn.from_torch(torch.tensor([[gen_ids[-1]]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=runner.rep)
             ph = ttnn.from_torch(torch.tensor([cur_pos], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=runner.rep)
+            mh_pt = torch.full((1, 1, 1, runner.max_seq_len), -1e9, dtype=torch.float32)
+            mh_pt[0, 0, 0, : cur_pos + 1] = 0.0
+            mh = ttnn.from_torch(mh_pt, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=runner.rep)
             ttnn.copy_host_to_device_tensor(th, runner.tok_id_buf)
             ttnn.copy_host_to_device_tensor(ph, runner.pos_buf)
+            ttnn.copy_host_to_device_tensor(mh, runner.mask_buf)
             for k, fi in enumerate(runner.moe_layer_ids):
                 ttnn.synchronize_device(sess.mesh_device)
                 ta = time.perf_counter()

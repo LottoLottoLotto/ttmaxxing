@@ -46,6 +46,7 @@ class NemoChonkTracedRunner:
         # Pre-allocate ALL persistent DRAM buffers before ANY trace capture
         self.tok_id_buf = ttnn.from_torch(torch.zeros((1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.pos_buf = ttnn.from_torch(torch.zeros((1,), dtype=torch.int32), device=self.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        self.mask_buf = ttnn.from_torch(torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.streams_buf = [
             ttnn.from_torch(torch.zeros((1, 1, 1, 3072), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
             for _ in range(3)
@@ -54,7 +55,7 @@ class NemoChonkTracedRunner:
         self.r_logits_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 512), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.z_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 768), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.acc_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 768), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
-        self.w_moe_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 10), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self.w_moe_buf = ttnn.from_torch(torch.zeros((1, 1, 10, 1), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.logits_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 262144), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_mapper(self.md))
         self.argmax_idx_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.argmax_val_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
@@ -88,7 +89,7 @@ class NemoChonkTracedRunner:
         if blk.mixer_type == "M":
             mixer_out = m.mixers[mi].forward_step_inplace(attn_in, self.states[mi])
         else:
-            mixer_out = m.mixers[mi].forward_decode_inplace(attn_in, self.states[mi], self.pos_buf)
+            mixer_out = m.mixers[mi].forward_decode_inplace(attn_in, self.states[mi], self.pos_buf, self.mask_buf)
         attn_in.deallocate(True)
 
         ws, rets = m.attn_write_facs[mi]
@@ -218,11 +219,15 @@ class NemoChonkTracedRunner:
         record_routing: bool = False,
     ) -> Tuple[int, Optional[torch.Tensor], Dict[int, List[int]]]:
         """Execute one full 72-sublayer token step using the 29 captured traces + 28 dynamic L1 MoE steps."""
-        # Upload scalar token_id and pos into pre-allocated buffers (zero device allocation)
+        # Upload scalar token_id, pos, and causal mask into pre-allocated buffers (zero device allocation)
         th = ttnn.from_torch(torch.tensor([[token_id]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         ph = ttnn.from_torch(torch.tensor([pos], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        mh_pt = torch.full((1, 1, 1, self.max_seq_len), -1e9, dtype=torch.float32)
+        mh_pt[0, 0, 0, : pos + 1] = 0.0
+        mh = ttnn.from_torch(mh_pt, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         ttnn.copy_host_to_device_tensor(th, self.tok_id_buf)
         ttnn.copy_host_to_device_tensor(ph, self.pos_buf)
+        ttnn.copy_host_to_device_tensor(mh, self.mask_buf)
 
         routing: Dict[int, List[int]] = {}
         for k, fi in enumerate(self.moe_layer_ids):
@@ -252,7 +257,7 @@ class NemoChonkTracedRunner:
     def close(self):
         self.sess.release_all_traces()
         for t in (
-            self.tok_id_buf, self.pos_buf, self.shared_out_buf, self.r_logits_buf,
+            self.tok_id_buf, self.pos_buf, self.mask_buf, self.shared_out_buf, self.r_logits_buf,
             self.z_buf, self.acc_buf, self.w_moe_buf, self.logits_buf, self.argmax_idx_buf, self.argmax_val_buf,
         ):
             t.deallocate(True)

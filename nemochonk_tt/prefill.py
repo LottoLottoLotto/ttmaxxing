@@ -1,0 +1,441 @@
+"""Chunked Prefill Engine for NemoChonk-Nano-95B on 2x P300c (4 chips, 100% STOCK ttnn ops).
+
+Key design (applying P150 lessons #6, #13, #14):
+  - Batches all projections, norms, wide_residual, dense FFN, shared experts, and router across chunk C (e.g. 256).
+  - GDP (32 layers): batched projections on device -> exact FP32 conv1d + L2-norm + 3x Householder recurrence
+    in host L2 cache (~3-4 ms/layer for C=256!) -> writes final conv_q/k/v[-3:] and S directly back into
+    device GDPStateTT so traced decode resumes seamlessly with zero drift!
+  - DSA (8 layers): batched Q/K/V/idx_K projections on device -> dense causal attention for depth <= 2048
+    (P150 lesson #13) and top-2048 sparse indexer for depth > 2048 -> populates device paged KV cache
+    so traced decode resumes seamlessly!
+  - Shortcut MoE (28 layers): batched shared expert + router + down/up_proj on device; routed experts grouped
+    by unique active expert across the chunk (P150 lesson #6: at most 512 weight reads per chunk instead of 10*C).
+"""
+from __future__ import annotations
+
+import time
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import torch.nn.functional as F
+import ttnn
+
+from nemochonk_ref import sigmoid_bias_topk
+from nemochonk_tt.model import NemoChonkModelTT
+from nemochonk_tt.ops import (
+    all_gather_tp,
+    all_reduce_tp,
+    clamped_relu2_tt,
+    exact_rmsnorm,
+    rep_mapper,
+    wide_read_tt,
+    wide_write_tt,
+)
+
+
+@torch.jit.script
+def _gdp_recurrence_fp32(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    exp_g: torch.Tensor,
+    beta: torch.Tensor,
+    S: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compiled FP32 3-Householder GDP recurrence over chunk C (zero Python loop overhead)."""
+    C = q.shape[0]
+    H = q.shape[1]
+    Dv = v.shape[3]
+    outs = torch.empty((C, H, Dv), dtype=torch.float32)
+    for t in range(C):
+        S = S * exp_g[t].view(H, 1, 1)
+        kt = k[t]
+        vt = v[t]
+        bt = beta[t]
+        for hh in range(3):
+            kh = kt[:, hh, :]
+            v_pred = torch.bmm(kh.unsqueeze(1), S).squeeze(1)
+            delta = bt[:, hh].unsqueeze(-1) * (vt[:, hh, :] - v_pred)
+            S = S + torch.bmm(kh.unsqueeze(2), delta.unsqueeze(1))
+        outs[t] = torch.bmm(q[t].unsqueeze(1), S).squeeze(1)
+    return outs, S
+
+
+def _gdp_chunk_prefill(
+    gdp_layer,
+    x_bf16,
+    state_tt,
+    C: int,
+    rep,
+    write_device_state: bool = True,
+):
+    """Chunked GDP prefill for x_bf16 [1, 1, C, 3072] BF16 -> returns [1, 1, C, 3072] FP32 on device."""
+    cfg = gdp_layer.cfgs["hifi4_fp32"]
+    H = gdp_layer.H_total  # 24
+    Dk = gdp_layer.Dk      # 128
+    Dv = gdp_layer.Dv      # 64
+    Nh = gdp_layer.Nh      # 3
+
+    # 1. Batched projections on all 4 chips (2 launches for all C tokens!)
+    qkvg = ttnn.linear(x_bf16, gdp_layer.wqkvg, dtype=ttnn.float32, compute_kernel_config=cfg)  # [1, 1, C, 4608]/chip
+    db = ttnn.linear(x_bf16, gdp_layer.w_db, dtype=ttnn.float32, compute_kernel_config=cfg)     # [1, 1, C, 64]/chip
+
+    # Gather 4 chip shards to host for exact FP32 conv1d + 3x Householder recurrence
+    qkvg_shards = [ttnn.to_torch(d)[0, 0, :C, :].float() for d in ttnn.get_device_tensors(qkvg)]
+    db_shards = [ttnn.to_torch(d)[0, 0, :C, :].float() for d in ttnn.get_device_tensors(db)]
+    qkvg.deallocate(True); db.deallocate(True)
+
+    q_lin = torch.cat([s[:, 0:768] for s in qkvg_shards], dim=-1)          # [C, 3072]
+    k_lin = torch.cat([s[:, 768:3072] for s in qkvg_shards], dim=-1)       # [C, 9216]
+    v_lin = torch.cat([s[:, 3072:4224] for s in qkvg_shards], dim=-1)      # [C, 4608]
+    gate_lin = torch.cat([s[:, 4224:4608] for s in qkvg_shards], dim=-1)   # [C, 1536]
+    decay_lin = torch.cat([s[:, 0:6] for s in db_shards], dim=-1)          # [C, 24]
+    beta_lin = torch.cat([s[:, 32:50] for s in db_shards], dim=-1)         # [C, 72]
+
+    # Read current conv buffers & S state from device (or host mirror on state_tt)
+    if not hasattr(state_tt, "_host_S") or state_tt._host_S is None:
+        state_tt._host_conv_q = torch.cat(
+            [torch.stack([ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(b)], dim=0).reshape(-1)
+             for b in state_tt.conv_q],
+            dim=0,
+        ).reshape(3, 3072)
+        state_tt._host_conv_k = torch.cat(
+            [torch.stack([ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(b)], dim=0).reshape(-1)
+             for b in state_tt.conv_k],
+            dim=0,
+        ).reshape(3, 9216)
+        state_tt._host_conv_v = torch.cat(
+            [torch.stack([ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(b)], dim=0).reshape(-1)
+             for b in state_tt.conv_v],
+            dim=0,
+        ).reshape(3, 4608)
+        state_tt._host_S = torch.cat(
+            [ttnn.to_torch(d)[0].float() for d in ttnn.get_device_tensors(state_tt.S)], dim=0
+        )  # [24, 128, 64]
+
+    # Cache conv/decay/o_norm host weights on gdp_layer once
+    if not hasattr(gdp_layer, "_host_q_cw"):
+        def _gather_cw(cw_list):
+            cols = [torch.cat([ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(w)], dim=0) for w in cw_list]
+            return torch.stack(cols, dim=1)  # [C_tot, 4]
+        gdp_layer._host_q_cw = _gather_cw(gdp_layer.q_conv)
+        gdp_layer._host_k_cw = _gather_cw(gdp_layer.k_conv)
+        gdp_layer._host_v_cw = _gather_cw(gdp_layer.v_conv)
+        gdp_layer._host_neg_exp_A = torch.cat([ttnn.to_torch(d)[0, :, 0, 0].float() for d in ttnn.get_device_tensors(gdp_layer.neg_exp_A)], dim=0)
+        gdp_layer._host_dt_bias = torch.cat([ttnn.to_torch(d)[0, :, 0, 0].float() for d in ttnn.get_device_tensors(gdp_layer.dt_bias)], dim=0)
+        gdp_layer._host_o_norm_w = torch.cat([ttnn.to_torch(d)[0, :, 0, :].float() for d in ttnn.get_device_tensors(gdp_layer.o_norm_w)], dim=0)
+
+    def _conv1d_cpu(x_in, w_ck, prev3):
+        seq = torch.cat([prev3, x_in], dim=0)
+        out = F.conv1d(seq.T.unsqueeze(0), w_ck.unsqueeze(1), groups=x_in.shape[1]).squeeze(0).T
+        return F.silu(out), seq[-3:].clone()
+
+    q_c, state_tt._host_conv_q = _conv1d_cpu(q_lin, gdp_layer._host_q_cw, state_tt._host_conv_q)
+    k_c, state_tt._host_conv_k = _conv1d_cpu(k_lin, gdp_layer._host_k_cw, state_tt._host_conv_k)
+    v_c, state_tt._host_conv_v = _conv1d_cpu(v_lin, gdp_layer._host_v_cw, state_tt._host_conv_v)
+
+    q = F.normalize(q_c.view(C, H, Dk), p=2, dim=-1, eps=1e-6) * (Dk ** -0.5)
+    k = F.normalize(k_c.view(C, H, Nh, Dk), p=2, dim=-1, eps=1e-6)
+    v = v_c.view(C, H, Nh, Dv)
+    exp_g = torch.exp(gdp_layer._host_neg_exp_A.unsqueeze(0) * F.softplus(decay_lin + gdp_layer._host_dt_bias.unsqueeze(0)))  # [C, 24]
+    beta = torch.sigmoid(beta_lin.view(C, H, Nh))  # [C, 24, 3]
+
+    outs, S = _gdp_recurrence_fp32(q, k, v, exp_g, beta, state_tt._host_S)
+    state_tt._host_S = S
+
+    # RMSNormGated (gate first, then per-head RMSNorm) -> upload [1, 1, C, 1536] col-sharded -> wo + all_reduce!
+    gated = outs.reshape(C, H * Dv) * F.silu(gate_lin)
+    gh = gated.view(C, H, Dv)
+    normed = (gh * torch.rsqrt((gh * gh).mean(dim=-1, keepdim=True) + gdp_layer.norm_eps) * gdp_layer._host_o_norm_w.unsqueeze(0)).reshape(1, 1, C, H * Dv)
+
+    if write_device_state:
+        # Sync final conv_q/k/v[-3:] and S back into device state_tt so traced decode resumes seamlessly!
+        col_m = ttnn.ShardTensor2dMesh(gdp_layer.md, gdp_layer.md.shape, dims=(None, -1))
+        h_m = ttnn.ShardTensor2dMesh(gdp_layer.md, gdp_layer.md.shape, dims=(None, 1))
+        for i in range(3):
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(state_tt._host_conv_q[i : i + 1].reshape(1, 1, 1, 3072), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_m), state_tt.conv_q[i])
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(state_tt._host_conv_k[i : i + 1].reshape(1, 1, 1, 9216), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_m), state_tt.conv_k[i])
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(state_tt._host_conv_v[i : i + 1].reshape(1, 1, 1, 4608), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_m), state_tt.conv_v[i])
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(S.unsqueeze(0), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=h_m), state_tt.S)
+
+    col_m = ttnn.ShardTensor2dMesh(gdp_layer.md, gdp_layer.md.shape, dims=(None, -1))
+    normed_tt = ttnn.from_torch(normed.to(torch.bfloat16), device=gdp_layer.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_m)
+    y_partial = ttnn.linear(normed_tt, gdp_layer.wo, dtype=ttnn.float32, compute_kernel_config=cfg)
+    normed_tt.deallocate(True)
+    return all_reduce_tp(y_partial)
+
+
+def _dsa_chunk_prefill(
+    dsa_layer,
+    x_bf16,
+    state_tt,
+    C: int,
+    rep,
+    write_paged_kv: bool = True,
+):
+    """Chunked DSA prefill for x_bf16 [1, 1, C, 3072] BF16 -> returns [1, 1, C, 3072] FP32 on device."""
+    cfg = dsa_layer.cfgs["hifi4_fp32"]
+    pos0 = state_tt.cur_len
+    pos1 = pos0 + C
+
+    # 1. Batched Q, K, V projections on device
+    q_tt = ttnn.linear(x_bf16, dsa_layer.wq, dtype=ttnn.bfloat16, compute_kernel_config=cfg)  # [1, 1, C, 1024]/chip
+    k_tt = ttnn.linear(x_bf16, dsa_layer.wk, dtype=ttnn.bfloat16, compute_kernel_config=cfg)  # [1, 1, C, 256]
+    v_tt = ttnn.linear(x_bf16, dsa_layer.wv, dtype=ttnn.bfloat16, compute_kernel_config=cfg)  # [1, 1, C, 256]
+
+    k_h = ttnn.to_torch(ttnn.get_device_tensors(k_tt)[0])[0, 0, :C, :].to(torch.bfloat16)
+    v_h = ttnn.to_torch(ttnn.get_device_tensors(v_tt)[0])[0, 0, :C, :].to(torch.bfloat16)
+    k_tt.deallocate(True); v_tt.deallocate(True)
+    state_tt.k_flat_host[pos0:pos1] = k_h
+    state_tt.v_flat_host[pos0:pos1] = v_h
+
+    # Indexer K cache update (only needed if total seq may exceed 2048)
+    if state_tt.idx_k_cache is not None and state_tt.idx_k_cache.shape[0] >= pos1:
+        ik_tt = dsa_layer.compute_indexer_k(x_bf16)
+        state_tt.idx_k_cache[pos0:pos1] = ttnn.to_torch(ttnn.get_device_tensors(ik_tt)[0])[0, 0, :C, :].float()
+        ik_tt.deallocate(True)
+
+    # Gather Q shards [C, 16, 256] and compute exact causal dense/sparse MQA
+    q_h = torch.cat([ttnn.to_torch(d)[0, 0, :C, :].float() for d in ttnn.get_device_tensors(q_tt)], dim=-1).view(C, 16, 256)
+    q_tt.deallocate(True)
+
+    if pos1 <= dsa_layer.topk:
+        # Dense causal MQA over [0..pos1] (P150 lesson #13: dense when <= 2048!)
+        kf = state_tt.k_flat_host[:pos1].float()  # [pos1, 256]
+        vf = state_tt.v_flat_host[:pos1].float()  # [pos1, 256]
+        # scores: [16, C, pos1]
+        scores = torch.einsum("chd,sd->hcs", q_h, kf) * dsa_layer.scale
+        # Causal mask: query i (at global pos pos0+i) attends to s <= pos0+i
+        q_pos = torch.arange(pos0, pos1).unsqueeze(1)
+        k_pos = torch.arange(0, pos1).unsqueeze(0)
+        scores = scores.masked_fill((k_pos > q_pos).unsqueeze(0), float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        o_h = torch.einsum("hcs,sd->chd", probs, vf).reshape(1, 1, C, 4096)
+    else:
+        # Sparse top-2048 indexer for chunk tokens at depth > 2048
+        qn_tt = ttnn.linear(x_bf16, dsa_layer.idx_w_proj, dtype=ttnn.float32, compute_kernel_config=cfg)
+        iw_h = ttnn.to_torch(ttnn.get_device_tensors(qn_tt)[0])[0, 0, :C, :4].float()
+        qn_tt.deallocate(True)
+        from nemochonk_tt.ops import exact_layernorm
+        q_in_n = exact_layernorm(x_bf16, dsa_layer.idx_q_norm_w, dsa_layer.idx_q_norm_b, dsa_layer.idx_norm_eps, out_dtype=ttnn.bfloat16)
+        iq_tt = ttnn.linear(q_in_n, dsa_layer.idx_wq_b, dtype=ttnn.float32, compute_kernel_config=cfg)
+        q_in_n.deallocate(True)
+        iq_h = ttnn.to_torch(ttnn.get_device_tensors(iq_tt)[0])[0, 0, :C, :].float().view(C, 4, dsa_layer.idx_head_dim)
+        iq_tt.deallocate(True)
+        ik_all = state_tt.idx_k_cache[:pos1]  # [pos1, 128]
+        # Batched indexer score [C, pos1]
+        isc = F.relu(torch.einsum("chd,sd->chs", iq_h, ik_all))
+        tot_sc = torch.einsum("ch,chs->cs", iw_h, isc)
+        q_pos = torch.arange(pos0, pos1).unsqueeze(1)
+        k_pos = torch.arange(0, pos1).unsqueeze(0)
+        tot_sc = tot_sc.masked_fill(k_pos > q_pos, float("-inf"))
+        sel = torch.topk(tot_sc, k=dsa_layer.topk, dim=-1).indices  # [C, 2048]
+        kf = state_tt.k_flat_host[:pos1].float()
+        vf = state_tt.v_flat_host[:pos1].float()
+        o_list = []
+        for i in range(C):
+            ks = kf[sel[i]]  # [2048, 256]
+            vs = vf[sel[i]]
+            sc_i = torch.einsum("hd,sd->hs", q_h[i], ks) * dsa_layer.scale
+            pr_i = torch.softmax(sc_i, dim=-1)
+            o_list.append(torch.einsum("hs,sd->hd", pr_i, vs).reshape(4096))
+        o_h = torch.stack(o_list, dim=0).reshape(1, 1, C, 4096)
+
+    state_tt.cur_len = pos1
+    if write_paged_kv and pos1 <= state_tt.k_cache_paged.shape[0] * state_tt.block_size:
+        # Sync flat KV into device paged KV cache blocks (1 copy per chunk!)
+        nb = state_tt.k_cache_paged.shape[0]
+        bs = state_tt.block_size
+        k_p = state_tt.k_flat_host[: nb * bs].reshape(nb, 1, bs, 256)
+        v_p = state_tt.v_flat_host[: nb * bs].reshape(nb, 1, bs, 256)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(k_p, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep), state_tt.k_cache_paged)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(v_p, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep), state_tt.v_cache_paged)
+
+    col_m = ttnn.ShardTensor2dMesh(dsa_layer.md, dsa_layer.md.shape, dims=(None, -1))
+    o_tt = ttnn.from_torch(o_h.to(torch.bfloat16), device=dsa_layer.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_m)
+    y_partial = ttnn.linear(o_tt, dsa_layer.wo, dtype=ttnn.float32, compute_kernel_config=cfg)
+    o_tt.deallocate(True)
+    return all_reduce_tp(y_partial)
+
+
+def _moe_chunk_prefill(moe_layer, ffn_in_bf16, shortcut_in_bf16, C: int, rep):
+    """Chunked Shortcut MoE prefill for [1, 1, C, 3072] BF16 -> [1, 1, C, 3072] FP32.
+    Groups tokens by unique active expert across the chunk (P150 lesson #6).
+    """
+    cfg = moe_layer.cfgs["hifi4_fp32"]
+
+    # 1. Batched shared expert on all C tokens
+    sh_h = ttnn.linear(ffn_in_bf16, moe_layer.sh_w1, dtype=ttnn.float32, compute_kernel_config=cfg)
+    sh_a = clamped_relu2_tt(sh_h, clamp_scale=moe_layer.clamp_scale, out_dtype=ttnn.bfloat16)
+    sh_h.deallocate(True)
+    sh_p = ttnn.linear(sh_a, moe_layer.sh_w2, dtype=ttnn.float32, compute_kernel_config=cfg)
+    sh_a.deallocate(True)
+    shared_out = all_reduce_tp(sh_p)
+
+    # 2. Batched router + latent down_proj on all C tokens
+    rl_tt = ttnn.linear(shortcut_in_bf16, moe_layer.gate_w, dtype=ttnn.float32, compute_kernel_config=cfg)
+    r_logits = ttnn.to_torch(ttnn.get_device_tensors(rl_tt)[0])[0, 0, :C, :].float()
+    rl_tt.deallocate(True)
+    topk_ids, topk_weights = sigmoid_bias_topk(r_logits, moe_layer.router_biases, topk=moe_layer.topk, routed_scale=moe_layer.routed_scale)
+
+    z_tt = ttnn.linear(shortcut_in_bf16, moe_layer.down_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+    z_host = ttnn.to_torch(ttnn.get_device_tensors(z_tt)[0])[0, 0, :C, :].to(torch.bfloat16)
+    z_tt.deallocate(True)
+
+    # 3. Group tokens by unique active expert across chunk C -> 1 batched w1+act+w2 per active expert!
+    routed_lat_host = torch.zeros((C, 768), dtype=torch.float32)
+    unique_e = topk_ids.unique().tolist()
+    for e_id in unique_e:
+        tok_idxs, k_idxs = torch.where(topk_ids == e_id)
+        n_e = int(tok_idxs.numel())
+        ze_tt = ttnn.from_torch(z_host[tok_idxs].reshape(1, 1, n_e, 768), device=moe_layer.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
+        eh = ttnn.linear(ze_tt, moe_layer.exp_w1[e_id], dtype=ttnn.float32, compute_kernel_config=cfg)
+        ze_tt.deallocate(True)
+        ea = clamped_relu2_tt(eh, clamp_scale=moe_layer.clamp_scale, out_dtype=ttnn.bfloat16)
+        eh.deallocate(True)
+        ey_p = ttnn.linear(ea, moe_layer.exp_w2[e_id], dtype=ttnn.float32, compute_kernel_config=cfg)
+        ea.deallocate(True)
+        # Sum 4 TP partial shards on host (tiny: n_e x 768) and scatter-add with routing weights!
+        ey_sum = sum(ttnn.to_torch(d)[0, 0, :n_e, :].float() for d in ttnn.get_device_tensors(ey_p))
+        ey_p.deallocate(True)
+        w_e = topk_weights[tok_idxs, k_idxs].unsqueeze(-1)
+        routed_lat_host.index_add_(0, tok_idxs, ey_sum * w_e)
+
+    # 4. Upload routed_lat [1, 1, C, 768] -> routed_expert_norm -> up_proj + shared_out
+    rlat_tt = ttnn.from_torch(routed_lat_host.reshape(1, 1, C, 768), device=moe_layer.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
+    rlat_n = exact_rmsnorm(rlat_tt, moe_layer.routed_norm_w, moe_layer.norm_eps, out_dtype=ttnn.bfloat16)
+    rlat_tt.deallocate(True)
+    routed_out = ttnn.linear(rlat_n, moe_layer.up_proj, dtype=ttnn.float32, compute_kernel_config=cfg)
+    rlat_n.deallocate(True)
+    out = ttnn.add(routed_out, shared_out)
+    routed_out.deallocate(True); shared_out.deallocate(True)
+    return out
+
+
+def prefill_chunked(
+    model: NemoChonkModelTT,
+    token_ids: List[int],
+    states: Dict[int, object],
+    chunk_size: int = 256,
+    session=None,
+    sync_final_device_state: bool = True,
+    timers: Optional[dict] = None,
+) -> torch.Tensor:
+    """Prefill `token_ids` in chunks of `chunk_size`, updating `states`, and return last-position FP32 logits [262144]."""
+    md = model.md
+    rep = rep_mapper(md)
+    T = len(token_ids)
+    # Clear any stale host mirrors on GDP states at pos 0
+    for blk in model.blocks:
+        if blk.mixer_type == "M":
+            states[blk.mixer_idx]._host_S = None
+
+    last_logits = None
+    for start in range(0, T, chunk_size):
+        if session is not None:
+            session.check_health(f"prefill_chunk_{start}")
+        end = min(start + chunk_size, T)
+        C = end - start
+        is_last_chunk = end == T
+
+        t0 = time.perf_counter()
+        ids_tt = ttnn.from_torch(torch.tensor([token_ids[start:end]], dtype=torch.int32), device=md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
+        emb_sh = ttnn.embedding(ids_tt, model.emb_w, layout=ttnn.TILE_LAYOUT)
+        ids_tt.deallocate(True)
+        emb_4d = ttnn.reshape(emb_sh, (1, 1, C, 768)); emb_sh.deallocate(True)
+        emb_bf16 = all_gather_tp(emb_4d, dim=3)
+        emb_fp32 = ttnn.typecast(emb_bf16, ttnn.float32); emb_bf16.deallocate(True)
+        streams = [emb_fp32, ttnn.clone(emb_fp32), ttnn.clone(emb_fp32)]
+        if timers is not None:
+            timers["embed"] += time.perf_counter() - t0
+
+        for blk in model.blocks:
+            mi = blk.mixer_idx
+            tw0 = time.perf_counter()
+            a_read = wide_read_tt(streams, model.attn_read_facs[mi])
+            attn_in = exact_rmsnorm(a_read, model.attn_norm_w[mi], model.norm_eps, out_dtype=ttnn.bfloat16)
+            a_read.deallocate(True)
+            shortcut_in = None
+            if blk.ffn_type == "E":
+                fi = blk.ffn_idx
+                sc_read = wide_read_tt(streams, model.sc_read_facs[fi])
+                shortcut_in = exact_rmsnorm(sc_read, model.sc_norm_w[fi], model.norm_eps, out_dtype=ttnn.bfloat16)
+                sc_read.deallocate(True)
+            if timers is not None:
+                timers["wide_norm"] += time.perf_counter() - tw0
+
+            tm0 = time.perf_counter()
+            if blk.mixer_type == "M":
+                mixer_out = _gdp_chunk_prefill(
+                    model.mixers[mi], attn_in, states[mi], C, rep,
+                    write_device_state=(is_last_chunk and sync_final_device_state),
+                )
+                if timers is not None:
+                    timers["gdp_32"] += time.perf_counter() - tm0
+            else:
+                mixer_out = _dsa_chunk_prefill(
+                    model.mixers[mi], attn_in, states[mi], C, rep,
+                    write_paged_kv=(is_last_chunk and sync_final_device_state),
+                )
+                if timers is not None:
+                    timers["dsa_8"] += time.perf_counter() - tm0
+            attn_in.deallocate(True)
+
+            tw1 = time.perf_counter()
+            ws, rets = model.attn_write_facs[mi]
+            streams = wide_write_tt(streams, mixer_out, ws, rets)
+            mixer_out.deallocate(True)
+            if timers is not None:
+                timers["wide_norm"] += time.perf_counter() - tw1
+
+            if blk.ffn_idx is not None:
+                fi = blk.ffn_idx
+                tw2 = time.perf_counter()
+                f_read = wide_read_tt(streams, model.ffn_read_facs[fi])
+                ffn_in = exact_rmsnorm(f_read, model.ffn_norm_w[fi], model.norm_eps, out_dtype=ttnn.bfloat16)
+                f_read.deallocate(True)
+                if timers is not None:
+                    timers["wide_norm"] += time.perf_counter() - tw2
+
+                tf0 = time.perf_counter()
+                if blk.ffn_type == "-":
+                    ffn_out = model.ffns[fi].forward(ffn_in)
+                    if timers is not None:
+                        timers["dense_4"] += time.perf_counter() - tf0
+                else:
+                    ffn_out = _moe_chunk_prefill(model.ffns[fi], ffn_in, shortcut_in, C, rep)
+                    shortcut_in.deallocate(True)
+                    if timers is not None:
+                        timers["moe_28"] += time.perf_counter() - tf0
+                ffn_in.deallocate(True)
+
+                tw3 = time.perf_counter()
+                ws_f, rets_f = model.ffn_write_facs[fi]
+                streams = wide_write_tt(streams, ffn_out, ws_f, rets_f)
+                ffn_out.deallocate(True)
+                if timers is not None:
+                    timers["wide_norm"] += time.perf_counter() - tw3
+
+        if is_last_chunk:
+            tl0 = time.perf_counter()
+            # Slice last token [C-1 : C] from each stream for LM head
+            last_s = [ttnn.slice(s, [0, 0, C - 1, 0], [1, 1, C, 3072]) for s in streams]
+            for s in streams:
+                s.deallocate(True)
+            h_read = wide_read_tt(last_s, model.readout_facs)
+            for s in last_s:
+                s.deallocate(True)
+            h_norm = exact_rmsnorm(h_read, model.final_norm_w, model.norm_eps, out_dtype=ttnn.bfloat16)
+            h_read.deallocate(True)
+            lg_sh = ttnn.linear(h_norm, model.lm_head_w, dtype=ttnn.float32, program_config=model.pc_lm_head, compute_kernel_config=model.cfgs["hifi4_fp32"])
+            h_norm.deallocate(True)
+            shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(lg_sh)]
+            lg_sh.deallocate(True)
+            last_logits = torch.cat(shards, dim=-1)
+            if timers is not None:
+                timers["lm_head"] += time.perf_counter() - tl0
+        else:
+            for s in streams:
+                s.deallocate(True)
+
+    return last_logits

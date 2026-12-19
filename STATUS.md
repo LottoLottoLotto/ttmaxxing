@@ -171,3 +171,18 @@
   - **Gates:** `PCC = 0.99721`, `KL = 0.0`, **`top1_match = True`**, **`top5_exact_order = True`**, **`276/280 (98.57%)` routing** (`25/28` exact-set layers), **`12/12` exact greedy match**, **`4/4` model-card prompts hit `EOS = 2` cleanly**.
   - **Stock-ops decode plateau reached:** `static_traces_29 = 55.16 ms` + `dynamic_moe_28 = 46.35 ms` + `argmax_readback = 2.45 ms`. Further plain-decode reduction requires custom fused GDP/MoE kernels (listed in `P150_LESSONS_APPLIED.md` for Lotto); moving to **N4B (Prefill)** and **N4C (MTP Speculation)**.
 - Clean close, empty `pids`, `therm_trip = 0`.
+
+
+## 2026-12-19 15:34Z — HANG #5 (NemoChonk #1): `n4a_lever7_concat_fp32dsa` (`a17d2b38e323`) — STOPPED ALL CARD WORK FOR REVIEWER RECOVERY
+- **Container:** `a17d2b38e323` (`nemochonk_n4a_lever7_concat_fp32dsa_681557`), started `15:27:15Z`, watchdog `SIGTERM` sent at `15:33:15Z` (container left untouched; NO `SIGKILL`, NO reset attempted).
+- **What ran:** `test_n4a_traced_gate.py` with Lever 7 (`Concat-MoE`: `ttnn.concat` of 10 BFP8 expert weights `[1, 1, 768, 10240]` = `8.3 MiB` DRAM allocation between 29 active traces, plus traced FP32 MQA).
+- **Exact failure signature (`docker logs`):**
+  ```
+  NemoChonkTracedRunner: captured 29 traces in 1.07s.
+  2026-12-19 15:27:37.554 | warning  |           Metal | Allocating device buffers is unsafe due to the existence of an active trace. These buffers may be corrupted once a trace is executed. (allocator.cpp:110)
+  ```
+- **Why the tiny pre-flight (`test_n4a_concat_trace_preflight.py`, 20/20 PASS) missed it:** At tiny dims (`10 × 128 × 128 = 160 KB`), the DRAM `concat` buffer did not collide with the trace's DRAM scratch addresses; at full 95B model scale (`8.3 MiB` `w1_cat` + `w2_cat` across 29 active traces), the DRAM allocation collided with active trace memory (`allocator.cpp:110`) and hung on token 0.
+- **Root-cause fix once recovered:** **NEVER allocate DRAM buffers (including `ttnn.concat` of expert weights!) while traces are active.** Either:
+  1. Pre-allocate `w1_cat_buf` (`[1, 1, 768, 10240]` BFP8) and `w2_cat_buf` (`[1, 1, 10240, 768]` BFP8) BEFORE trace capture and pass `output_tensor=w1_cat_buf` to `ttnn.concat`, OR
+  2. Keep the L1-only MoE path (which had zero DRAM allocations and ran cleanly in Lever 4/5/6).
+- **Card work STOPPED** awaiting reviewer recovery and Lotto's decision.

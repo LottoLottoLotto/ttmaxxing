@@ -97,6 +97,8 @@ class ShortcutMoETT:
         self.pc_up = make_1d_mcast_cfg(768, 3072)
         self.pc_ew1 = make_1d_mcast_cfg(768, 1024)
         self.pc_ew2 = make_1d_mcast_cfg(1024, 768)
+        self.pc_ew1_cat = make_1d_mcast_cfg(768, 10240)
+        self.pc_ew2_cat = make_1d_mcast_cfg(10240, 768)
 
         # 512 routed experts: decode MXFP4 -> exact FP32 -> upload as BFP8_B (100.0% bit-exact!) TP=4
         self.exp_w1: List = []
@@ -201,41 +203,38 @@ class ShortcutMoETT:
         z.deallocate(True)
 
     def run_dynamic_experts_batched(self, z_buf, r_logits_buf, acc_buf, w_moe_buf, rep) -> List[int]:
-        """Dynamic 10-of-512 BFP8_B expert step in L1: batched clamped_relu2 + matmul-weighted reduce (33 ops vs 89)."""
+        """11-op Concat-MoE (Finding 3): concat 10 BFP8 w1->[768,10240], 1 linear, 1 clamped_relu2,
+        mul weights, concat 10 BFP8 w2->[10240,768], 1 linear (computes all 10 experts + weighted sum!).
+        """
         cfg = self.cfgs["hifi4_fp32"]
         r_logits = ttnn.to_torch(ttnn.get_device_tensors(r_logits_buf)[0])[0, 0, :1, :].float()
         topk_ids, topk_weights = sigmoid_bias_topk(r_logits, self.router_biases, topk=self.topk, routed_scale=self.routed_scale)
         ids_list = topk_ids[0].tolist()
 
-        # Upload 10 routing weights into pre-allocated [1, 1, 1, 10] FP32 buffer
-        w_host = ttnn.from_torch(topk_weights.reshape(1, 1, 1, self.topk).float(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
+        # Upload 10 routing weights into pre-allocated [1, 1, 10, 1] BF16 buffer
+        w_host = ttnn.from_torch(topk_weights.reshape(1, 1, self.topk, 1).to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
         ttnn.copy_host_to_device_tensor(w_host, w_moe_buf)
 
-        # 10 w1 projections in L1 -> concat [1, 1, 10, 1024] -> ONE batched clamped_relu2!
-        eh_list = [
-            ttnn.linear(z_buf, self.exp_w1[e_id], dtype=ttnn.float32, program_config=self.pc_ew1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-            for e_id in ids_list
-        ]
-        eh_cat = ttnn.concat(eh_list, dim=2, memory_config=ttnn.L1_MEMORY_CONFIG)
-        for t in eh_list:
-            t.deallocate(True)
-        ea_cat = clamped_relu2_tt(eh_cat, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
-        eh_cat.deallocate(True)
+        # 1. Concat 10 w1 -> [1, 1, 768, 10240] + 1 linear + 1 clamped_relu2
+        w1_cat = ttnn.concat([self.exp_w1[e_id] for e_id in ids_list], dim=3)
+        eh = ttnn.linear(z_buf, w1_cat, dtype=ttnn.float32, program_config=self.pc_ew1_cat, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        w1_cat.deallocate(True)
+        ea = clamped_relu2_tt(eh, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
+        eh.deallocate(True)
 
-        # 10 w2 projections in L1 -> concat [1, 1, 10, 768] -> ONE matmul weighted reduce!
-        ey_list = []
-        for idx_k, e_id in enumerate(ids_list):
-            ea_k = ttnn.slice(ea_cat, [0, 0, idx_k, 0], [1, 1, idx_k + 1, 1024], memory_config=ttnn.L1_MEMORY_CONFIG)
-            ey = ttnn.linear(ea_k, self.exp_w2[e_id], dtype=ttnn.float32, program_config=self.pc_ew2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-            ea_k.deallocate(True)
-            ey_list.append(ey)
-        ea_cat.deallocate(True)
+        # 2. Scale by routing weights BEFORE w2, then concat 10 w2 -> [1, 1, 10240, 768] + 1 linear (sums all 10!)
+        ea_10 = ttnn.reshape(ea, (1, 1, self.topk, 1024))
+        ea.deallocate(True)
+        ea_w = ttnn.mul(ea_10, w_moe_buf, memory_config=ttnn.L1_MEMORY_CONFIG)
+        ea_10.deallocate(True)
+        ea_flat = ttnn.reshape(ea_w, (1, 1, 1, self.topk * 1024))
+        ea_w.deallocate(True)
 
-        ey_cat = ttnn.concat(ey_list, dim=2, memory_config=ttnn.L1_MEMORY_CONFIG)
-        for t in ey_list:
-            t.deallocate(True)
-        acc = ttnn.matmul(w_moe_buf, ey_cat, dtype=ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        ey_cat.deallocate(True)
+        w2_cat = ttnn.concat([self.exp_w2[e_id] for e_id in ids_list], dim=2)
+        acc = ttnn.linear(ea_flat, w2_cat, dtype=ttnn.float32, program_config=self.pc_ew2_cat, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        ea_flat.deallocate(True)
+        w2_cat.deallocate(True)
+
         ttnn.copy(acc, acc_buf)
         acc.deallocate(True)
         return ids_list
