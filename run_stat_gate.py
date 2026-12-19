@@ -124,7 +124,7 @@ def main():
                 ttnn.synchronize_device(md)
                 norms = []
                 has_nan, has_inf = False, False
-                for mi in r.gdp_ids:
+                for mi in [blk.mixer_idx for blk in m.blocks if blk.mixer_type == "M"]:
                     s_t = torch.cat([ttnn.to_torch(d).float() for d in ttnn.get_device_tensors(r.states[mi].S)], dim=1)
                     if torch.isnan(s_t).any(): has_nan = True
                     if torch.isinf(s_t).any(): has_inf = True

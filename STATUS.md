@@ -397,3 +397,56 @@
     - **Code:** `plain 43.57` | **`K=1 greedy 58.27 tok/s (1.81, exact=True)`** | **`K=3 greedy 59.62 tok/s (2.76, exact=True)`** | **`K=3 sampled 49.57 tok/s (2.82)`**.
     - **Math:** `plain 43.77` | **`K=1 greedy 56.97 tok/s (1.76, exact=True)`** | **`K=3 greedy 57.38 tok/s (2.65, exact=True)`** | **`K=3 sampled 46.07 tok/s (2.59)`**.
 - **Quantisation plan written (queued after speed work):** [QUANT_PLAN.md](file:///home/ttuser/work/nemochonk/QUANT_PLAN.md).
+
+---
+
+## 2026-12-19 21:50Z — D4b Exact On-Device `min_p`, P1 Prefill (`331.8 tok/s` at 8K), Final Stability Gates, & Live HTTP Server Benchmark
+
+### 1. Measured 23.1 ms `M=1` Decode Step Budget (`raw/d3_step_budget.json`)
+- **Full `step_m1`:** `23.13 ms` (`43.24 tok/s`); **Pure traces:** `M1 = 21.77 ms`, `M2 = 25.76 ms`, `M4 = 33.30 ms`, `MTP = 2.31 ms`.
+- Per-component traced breakdown (sums to `22.77 ms` vs `21.78 ms` pure trace):
+  - `gdp_32x`: `261.5 us × 32 = 8.37 ms (38.4%)`
+  - `moe_28x`: `278.3 us × 28 = 7.79 ms (35.8%)`
+  - `d2_wide_73x`: `46 × 32.3 us (1.49 ms) + 27 × 46.5 us (1.26 ms) = 2.75 ms (12.6%)`
+  - `dsa_8x`: `246.5 us × 8 = 1.97 ms (9.0%)`
+  - `lm_argmax_1x`: `1.18 ms (5.4%)`
+  - `dense_4x`: `177.4 us × 4 = 0.71 ms (3.3%)`
+  - Host H2D/D2H (`tok`, `pos`, `am_out`): `~1.4 ms`.
+
+### 2. D4b On-Device Exact `min_p` Candidate Filter + On-Device Causal Masks + `num_links=1`
+- **Kernel:** `nemochonk_tt/kernels/nemochonk_shard_minp.cpp` (`NemoChonkShardMinPFilter` in `d3_ops.py`): 16-core BRISC 2-pass exact FP32 shard argmax + survivor collector (`val >= shard_max - 5.5`), emitting `[1, 1, M, 256]` uint32 (`4 KB/chip` vs `1 MB/chip` full logits). Non-winning chips (`chip_max < global_max - 5.5`) are skipped so background shards never trigger spurious overflow fallbacks; automatic exact dense fallback if any surviving shard exceeds 126 candidates or `T * (-ln(min_p)) > 5.5`.
+- **1-chip pre-flight (`raw/d4b_minp_tiny.json`):** `tiny_512_M4` & `real_65536_M4` **PASS** (`0.447 ms` for 4×65,536 logits vs `~10.6 ms` host D2H+CPU softmax; exact survivor sets + overflow detection verified). CPU distribution check: `TV(p_sparse, p_dense) = 5.49e-8` (FP32 machine epsilon).
+- **4-chip `SpecRunner` gate (`raw/d4b_fix_spec_gate.json`, `ALLOC_WARN=0`):**
+  - `audit M=2`: `max_dram_delta=0, max_l1_delta=0, passed=True`.
+  - `verify M=2 == plain`: `max_abs = 0.00000000`; `verify M=4 == plain`: `max_abs = 0.00000000`; `rollback r=0`: `max_abs = 0.00000000`.
+  - `sampled_k3` (`T=1.0, top_p=1.0, min_p=0.005`): Code **`49.57 -> 61.96 tok/s`** (`+25%`, `2.89 tok/cyc`, meets `>= 60 tok/s` target); Math **`46.07 -> 56.73 tok/s`** (`+23%`, `2.65 tok/cyc`).
+  - Also moved `M=1/M=2/M=4/MTP` causal masks on-device (`_arange` + 4B `pos_f`), switched `dsa.py`/`mtp.py` to `num_links=1`, fused `up_proj_q4` in `moe.py`/`mtp.py`, and removed the dead `mtp_logits` copy.
+
+### 3. P1 Prefill Upgrade (`raw/p1_preflight.json`, `raw/p1_prefill_gate_v2.json`)
+- **1-chip pre-flight:** `K1 rows=16` (`PCC=0.999729, 0.502 ms/call`) + on-device tiled FP32 DSA `256×2560` (`PCC=0.9999971, 0.952 ms/call`).
+- **4-chip P1 gate (`prefill.py`: `K3` GDP + on-device 2048-block online FP32 DSA with BF16 `ROW_MAJOR -> ttnn.tilize` mask + `K1 rows=16` MoE):**
+  - `T=16 vs CPU FP32 ref`: `PCC = 0.9998324, top1=True, top5=True`.
+  - `T=256` repeat determinism: `max_abs = 0.00000000`.
+  - **`needle_2504` (sparse DSA > 2048):** **`PASS`** (`ORBITAL-VELVET-9412</s>` verbatim, `repeat_max_abs = 0.00000000`).
+  - **`1K` prefill:** `375.8 tok/s` (`2.73 s`).
+  - **`8K` prefill:** **`331.8 tok/s` (`24.69 s`, `1.73×` faster than `191.5 tok/s / 42.8 s`)** — breakdown: `dsa_8 = 10.98 s` (was `23.5 s`), `moe_28 = 9.51 s` (was `18.2 s`), `wide_norm = 2.08 s`, `gdp_32 = 1.99 s`, `dense_4 = 0.06 s`. (Note: hitting `>= 1,000 tok/s` at 8K will require porting P150 `GroupedExperts` to cut `moe_28` from `9.5 s -> ~2 s` and further optimizing the `dsa_8` indexer/mask path.)
+
+### 4. Final Stability & Correctness Gates (`raw/final_d3_d4b_gates.json`, `ALLOC_WARN=0`)
+- **8,192-token full-stack D3-GDP drift gate:** **PASS** — `nan=False, inf=False` across all 32 GDP layers; `S_norm` mean flat (`19.33 @1K -> 22.13 @2K -> 23.24 @4K -> 24.06 @8K`), `189.8 s` (`43.16 tok/s` sustained over 8,192 steps).
+- **4/4 model-card prompts:** `4/4` `k3_exact=True` vs plain (`capital 64.2`, `math 64.9`, `code 62.8`, `haiku 52.1 tok/s`).
+- **2K free-running generation (sampled default):** `1,900` tokens, `max_repeated_8gram = 3` (no degenerate loop).
+
+### 5. Headline: Live HTTP Server Benchmark (`raw/final_server_bench.json`, `server/start_server.sh` -> `bench_server_final.py` -> `stop_server.sh`, `ALLOC_WARN=0`)
+- **Startup:** `22.81 s` (`4096` max seq, `D2 + D3-GDP + D3-MoE + D4 + D4b` traces captured, `audit M=2` passed).
+- **Prefix-Reuse Gate:** `48/49` tokens reused, `prefill = 80.0 ms` vs `1,475.0 ms` (`18.4×`), **`exact = True`**.
+- **Exactness Gates (8 prompts, up to 512 tokens):** `K=1 greedy == Plain M=1`: **`8/8` (`100%`)**; `K=3 greedy == Plain M=1`: **`8/8` (`100%`)**.
+
+| Mode (8 chat prompts, `max_tokens=512`, `reasoning_effort=medium`) | Step 6b Baseline (Dec / E2E) | **Final D3+D4b (Dec / E2E)** | Speedup | Peak Prompt | `tok/cyc` |
+|---|---:|---:|---:|---:|---:|
+| **`plain_m1_greedy` (`K=0`)** | `22.58 / 20.69 tok/s` | **`41.87 / 37.66 tok/s`** | **`1.85×`** | `41.92 tok/s` | `1.000` |
+| **`mtp_k1_greedy` (`K=1`)** | `31.11 / 28.08 tok/s` | **`54.19 / 46.61 tok/s`** | **`1.74×`** | `57.58 tok/s` | `1.728` |
+| **`mtp_k3_greedy` (`K=3`)** | — | **`52.26 / 45.22 tok/s`** | — | **`63.35 tok/s`** | `2.454` |
+| **`mtp_k3_sampled` (`K=3, T=1.0, min_p=0.005`)** | `29.26 / 26.64 tok/s` | **`46.55 / 40.91 tok/s`** | **`1.59×`** | **`57.55 tok/s`** | `2.206` |
+
+- **Reset budget:** `0 / 3` used. Server stopped cleanly via `SIGTERM`; all 4 `/proc/driver/tenstorrent/{0..3}/pids` empty.
+- **Next (queued per Lotto):** Quantisation work per `QUANT_PLAN.md` (MXFP4 -> BFP4/BFP8 mixed formats + BF16 -> BFP8 dense/GDP weights, which directly halves the `28.7 MB` `wqkvgdb` BF16 read to push plain decode below `20 ms / >= 50 tok/s`) and P150-style `GroupedExperts` prefill.

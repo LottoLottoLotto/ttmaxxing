@@ -1,0 +1,38 @@
+{
+  "stage": "D2.4 SpecRunner gate (K2+D2, L1 streams, RNE typecast_tile)",
+  "verify_m2_max_abs": 0.0,
+  "verify_m4_max_abs": 0.0,
+  "rollback_max_abs": 0.0,
+  "timing_ms": {
+    "m1_ms": 23.159,
+    "m1_tok_s": 43.18,
+    "verify_m2_ms": 27.73,
+    "verify_m4_ms": 35.727
+  },
+  "spec_checks": {
+    "code": {
+      "n_tok": 128,
+      "exact_k1": true,
+      "exact_k3": true,
+      "plain_tok_s": 43.61,
+      "spec_k1_tok_s": 58.03,
+      "k1_tok_per_cyc": 1.814,
+      "spec_k3_tok_s": 59.84,
+      "k3_tok_per_cyc": 2.761,
+      "sampled_k3_tok_s": 51.44,
+      "sampled_k3_tok_per_cyc": 2.761
+    },
+    "math": {
+      "n_tok": 128,
+      "exact_k1": true,
+      "exact_k3": true,
+      "plain_tok_s": 43.65,
+      "spec_k1_tok_s": 57.2,
+      "k1_tok_per_cyc": 1.789,
+      "spec_k3_tok_s": 57.22,
+      "k3_tok_per_cyc": 2.646,
+      "sampled_k3_tok_s": 50.69,
+      "sampled_k3_tok_per_cyc": 2.86
+    }
+  }
+}

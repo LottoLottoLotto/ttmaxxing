@@ -12,6 +12,7 @@ Features:
 """
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -31,7 +32,12 @@ from nemochonk_tt.model import NemoChonkModelTT
 from nemochonk_tt.mtp import MTPHeadTT
 from nemochonk_tt.ops import rep_mapper
 from nemochonk_tt.spec_runner import NemoChonkSpecRunner
-from nemochonk_tt.spec_sample import filter_logits_to_probs, sample_from_probs, verify_draft_sampled
+from nemochonk_tt.spec_sample import (
+    filter_logits_to_probs,
+    sample_from_probs,
+    verify_draft_sampled,
+    verify_draft_sampled_sparse,
+)
 from nemochonk_tt.tekken_fast import FastTekkenV15
 
 MODEL_DIR = Path(os.environ.get("NEMOCHONK_MODEL_DIR", "/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview"))
@@ -342,7 +348,16 @@ def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
                     v_in = [cur_tok] + drafts
                     while len(v_in) < M:
                         v_in.append(EOS_ID)
-                    top1s, v_logits = runner.step_verify_M(v_in, cur_pos, M, return_logits=sampled)
+                    use_fast_minp = (
+                        sampled
+                        and (req.min_p > 0.0)
+                        and (req.temperature > 0.0)
+                        and (req.temperature * (-math.log(req.min_p)) <= runner._minp_margin)
+                    )
+                    if use_fast_minp:
+                        top1s, v_payload = runner.step_verify_M(v_in, cur_pos, M, return_minp=True)
+                    else:
+                        top1s, v_logits = runner.step_verify_M(v_in, cur_pos, M, return_logits=sampled)
 
                     if not sampled:
                         n_acc = 0
@@ -352,9 +367,15 @@ def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
                             else:
                                 break
                         committed = drafts[:n_acc] + [top1s[n_acc]]
+                    elif use_fast_minp and v_payload[0] == "sparse":
+                        committed, n_acc = verify_draft_sampled_sparse(
+                            drafts, v_payload[1][: K + 1], gen,
+                            temperature=req.temperature, top_p=req.top_p, min_p=req.min_p,
+                        )
                     else:
+                        lg_dense = v_payload[1] if use_fast_minp else v_logits
                         committed, n_acc = verify_draft_sampled(
-                            drafts, v_logits[: K + 1], gen,
+                            drafts, lg_dense[: K + 1], gen,
                             temperature=req.temperature, top_p=req.top_p, min_p=req.min_p,
                         )
                     acc_hist[n_acc] += 1

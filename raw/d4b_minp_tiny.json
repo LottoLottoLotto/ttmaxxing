@@ -1,0 +1,71 @@
+{
+  "stage": "D4b NemoChonkShardMinPFilter 1-chip pre-flight",
+  "tiny_512_M4": {
+    "pass": true,
+    "avg_us": 28.8,
+    "rows": [
+      {
+        "r": 0,
+        "cnt": 7,
+        "ref_cnt": 7,
+        "ovf": 0,
+        "exact": true
+      },
+      {
+        "r": 1,
+        "cnt": 14,
+        "ref_cnt": 14,
+        "ovf": 0,
+        "exact": true
+      },
+      {
+        "r": 2,
+        "cnt": 21,
+        "ref_cnt": 21,
+        "ovf": 0,
+        "exact": true
+      },
+      {
+        "r": 3,
+        "cnt": 126,
+        "ref_cnt": 150,
+        "ovf": 1,
+        "ovf_ok": true
+      }
+    ]
+  },
+  "real_65536_M4": {
+    "pass": true,
+    "avg_us": 447.0,
+    "rows": [
+      {
+        "r": 0,
+        "cnt": 7,
+        "ref_cnt": 7,
+        "ovf": 0,
+        "exact": true
+      },
+      {
+        "r": 1,
+        "cnt": 14,
+        "ref_cnt": 14,
+        "ovf": 0,
+        "exact": true
+      },
+      {
+        "r": 2,
+        "cnt": 21,
+        "ref_cnt": 21,
+        "ovf": 0,
+        "exact": true
+      },
+      {
+        "r": 3,
+        "cnt": 126,
+        "ref_cnt": 150,
+        "ovf": 1,
+        "ovf_ok": true
+      }
+    ]
+  }
+}

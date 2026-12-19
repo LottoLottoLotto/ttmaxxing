@@ -1,0 +1,56 @@
+{
+  "stage": "P1 (on-device DSA + K1 rows=16 + K3 GDP)",
+  "t16_vs_ref": {
+    "pcc": 0.9998324,
+    "max_abs": 0.230141,
+    "mean_abs": 0.025029,
+    "rms_ratio": 1.001944,
+    "top1_match": true,
+    "top5_exact": true
+  },
+  "t256_det": {
+    "max_abs_repeat": 0.0,
+    "top1": 34
+  },
+  "needle_2504": {
+    "pass": true,
+    "prefill_s": 8.476,
+    "tok_s": 295.4,
+    "repeat_max_abs": 0.0,
+    "decoded": "[THINK]I need respond only title. Should inspect user content. It repeats archive notes and one \"Archival note: The favorite book title of the archival committee is ORBITAL-VELVET-9412.\" Question according note favorite book title. Respond only title: ORBITAL-VELVET-9412. Should have no extra. Ensure exact.[/THINK]ORBITAL-VELVET-9412</s>"
+  },
+  "bench_prefill": {
+    "1K": {
+      "tokens": 1024,
+      "total_s": 2.725,
+      "tok_s": 375.8,
+      "top1": 78010,
+      "timers_s": {
+        "embed": 0.002,
+        "wide_norm": 0.259,
+        "gdp_32": 0.247,
+        "gdp_dev": 0.246,
+        "dsa_8": 1.025,
+        "dense_4": 0.007,
+        "moe_28": 1.148,
+        "lm_head": 0.034
+      }
+    },
+    "8K": {
+      "tokens": 8192,
+      "total_s": 24.689,
+      "tok_s": 331.8,
+      "top1": 63474,
+      "timers_s": {
+        "embed": 0.013,
+        "wide_norm": 2.084,
+        "gdp_32": 1.993,
+        "gdp_dev": 1.993,
+        "dsa_8": 10.977,
+        "dense_4": 0.055,
+        "moe_28": 9.512,
+        "lm_head": 0.035
+      }
+    }
+  }
+}

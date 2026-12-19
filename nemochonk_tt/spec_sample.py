@@ -114,6 +114,92 @@ def verify_draft_sampled(
     return committed, K
 
 
+def filter_sparse_to_probs(
+    cand_ids: List[int],
+    cand_vals: List[float],
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    min_p: float = 0.005,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact min_p (+ top_p) filtering over a guaranteed superset of min_p survivors (D4b).
+    Returns (ids_tensor [N], probs_tensor [N]) summing to 1.0.
+    Mathematically identical to full-vocab filter_logits_to_probs because exp((l_i - l_max)/T) >= min_p
+    is independent of excluded tokens and renormalization divides out the full partition function.
+    """
+    ids_t = torch.tensor(cand_ids, dtype=torch.int64)
+    vals_t = torch.tensor(cand_vals, dtype=torch.float32)
+    if temperature <= 0.0:
+        b = int(vals_t.argmax().item())
+        return ids_t[b : b + 1], torch.tensor([1.0], dtype=torch.float32)
+    scaled = vals_t / float(temperature)
+    scaled = scaled - scaled.max()
+    probs = torch.exp(scaled)
+    if min_p > 0.0:
+        thresh = probs.max() * float(min_p)
+        keep = probs >= thresh
+        ids_t = ids_t[keep]
+        probs = probs[keep]
+    probs = probs / probs.sum()
+    if 0.0 < top_p < 1.0 and probs.numel() > 1:
+        sp, si = torch.sort(probs, descending=True)
+        cum = torch.cumsum(sp, dim=-1)
+        remove = (cum - sp) > float(top_p)
+        remove[0] = False
+        keep = ~remove
+        ids_t = ids_t[si[keep]]
+        probs = sp[keep]
+        probs = probs / probs.sum()
+    return ids_t, probs
+
+
+def verify_draft_sampled_sparse(
+    draft_tokens: List[int],
+    sparse_rows: List[Tuple[List[int], List[float]]],
+    gen: torch.Generator,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    min_p: float = 0.005,
+) -> Tuple[List[int], int]:
+    """Distribution-exact speculative verification from D4b sparse candidate rows."""
+    K = len(draft_tokens)
+    committed: List[int] = []
+    for i in range(K):
+        ids_t, p_t = filter_sparse_to_probs(
+            sparse_rows[i][0], sparse_rows[i][1], temperature=temperature, top_p=top_p, min_p=min_p
+        )
+        d_i = int(draft_tokens[i])
+        match = (ids_t == d_i).nonzero(as_tuple=False)
+        p_d = float(p_t[match[0, 0]].item()) if match.numel() > 0 else 0.0
+        u = float(torch.rand((), generator=gen).item())
+        if u < p_d:
+            committed.append(d_i)
+        else:
+            if p_d >= 1.0 - 1e-12:
+                committed.append(d_i)
+                return committed, i + 1
+            res = p_t.clone()
+            if match.numel() > 0:
+                res[match[0, 0]] = 0.0
+            rsum = float(res.sum().item())
+            if rsum <= 0.0:
+                committed.append(int(ids_t[int(p_t.argmax().item())].item()))
+            else:
+                res = res / rsum
+                idx = int(torch.multinomial(res, num_samples=1, generator=gen).item())
+                committed.append(int(ids_t[idx].item()))
+            return committed, i
+
+    ids_b, p_b = filter_sparse_to_probs(
+        sparse_rows[K][0], sparse_rows[K][1], temperature=temperature, top_p=top_p, min_p=min_p
+    )
+    if ids_b.numel() == 1:
+        committed.append(int(ids_b[0].item()))
+    else:
+        idx = int(torch.multinomial(p_b, num_samples=1, generator=gen).item())
+        committed.append(int(ids_b[idx].item()))
+    return committed, K
+
+
 def run_cpu_self_test() -> dict:
     """Verify exactness on 50,000 draws (chi-square + TV) AND verify planted-bug detection."""
     import math

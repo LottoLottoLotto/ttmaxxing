@@ -1,0 +1,38 @@
+{
+  "full_m1_ms": 23.213,
+  "pure_m1_ms": 21.778,
+  "pure_m2_ms": 25.755,
+  "pure_m4_ms": 33.301,
+  "pure_mtp_ms": 2.301,
+  "components": {
+    "d2_wide_w1_46x": {
+      "per_us": 32.3,
+      "total_ms": 1.49
+    },
+    "d2_wide_w2_27x": {
+      "per_us": 46.5,
+      "total_ms": 1.26
+    },
+    "gdp_32x": {
+      "per_us": 261.5,
+      "total_ms": 8.37
+    },
+    "dsa_8x": {
+      "per_us": 246.5,
+      "total_ms": 1.97
+    },
+    "dense_4x": {
+      "per_us": 177.4,
+      "total_ms": 0.71
+    },
+    "moe_28x": {
+      "per_us": 278.3,
+      "total_ms": 7.79
+    },
+    "lm_argmax_1x": {
+      "per_us": 1178.2,
+      "total_ms": 1.18
+    }
+  },
+  "sum_components_ms": 22.77
+}

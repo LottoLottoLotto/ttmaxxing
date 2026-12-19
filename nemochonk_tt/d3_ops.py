@@ -16,6 +16,7 @@ _CR2_READER = _KERNELS_DIR / "nemochonk_clamped_relu2_reader.cpp"
 _CR2_COMPUTE = _KERNELS_DIR / "nemochonk_clamped_relu2_compute.cpp"
 _CR2_WRITER = _KERNELS_DIR / "nemochonk_clamped_relu2_writer.cpp"
 _ARGMAX_KERNEL = _KERNELS_DIR / "nemochonk_shard_argmax.cpp"
+_MINP_KERNEL = _KERNELS_DIR / "nemochonk_shard_minp.cpp"
 
 _FP32_TILE_BYTES = 4096
 _BF16_TILE_BYTES = 2048
@@ -150,6 +151,96 @@ class NemoChonkShardArgmax:
             compile_time_args=[self.tiles_per_core, self.rows, self.num_cores, _is_dram(lg_sh), _is_dram(out_u32)],
             runtime_args=[
                 (c, [cid, self.red_x, self.red_y, lg_sh.buffer_address(), out_u32.buffer_address()])
+                for cid, c in enumerate(self.cores)
+            ],
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        return ttnn.ProgramDescriptor(kernels=[k], cbs=cbs, semaphores=sems)
+
+    def run(self, lg_sh: ttnn.Tensor, out_u32: ttnn.Tensor) -> ttnn.Tensor:
+        tensors = [lg_sh, out_u32]
+        self._cache.run(tensors, lambda: self._build(*tensors))
+        return out_u32
+
+
+class NemoChonkShardMinPFilter:
+    """D4b: 16-core exact FP32 shard argmax + min_p candidate filter for [1, 1, M<=4, vocab_shard].
+    Writes [1, 1, M, 256] uint32 ROW_MAJOR L1 (1024 B/row):
+      row[0]=max_idx, row[1]=max_bits, row[2]=count (<=126), row[3]=overflow,
+      row[4+2*j]=cand_idx, row[4+2*j+1]=cand_bits.
+    """
+
+    def __init__(
+        self,
+        device,
+        *,
+        vocab_shard: int = 65536,
+        rows: int = 1,
+        margin: float = 5.5,
+        grid_x: int = 8,
+        grid_y: int = 2,
+    ):
+        assert vocab_shard % 32 == 0 and 1 <= rows <= 4
+        total_tiles = vocab_shard // 32
+        num_cores = grid_x * grid_y
+        assert total_tiles % num_cores == 0
+        self.device = device
+        self.vocab_shard = vocab_shard
+        self.rows = rows
+        self.margin = float(margin)
+        self.margin_bits = _f32_bits(self.margin)
+        self.num_cores = num_cores
+        self.tiles_per_core = total_tiles // num_cores
+        self.cores = [ttnn.CoreCoord(x, y) for y in range(grid_y) for x in range(grid_x)]
+        self.core_range_set = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))]
+        )
+        noc_coords = [device.worker_core_from_logical_core(c) for c in self.cores]
+        self.red_x, self.red_y = int(noc_coords[0].x), int(noc_coords[0].y)
+        self.worker_noc_flat = []
+        for nc in noc_coords:
+            self.worker_noc_flat.extend([int(nc.x), int(nc.y)])
+        self._cache = _CachedProgram()
+
+    def _build(self, lg_sh, out_u32):
+        cs = self.core_range_set
+        tile32 = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
+        row_bytes = 1024
+        cbs = [
+            ttnn.CBDescriptor(
+                total_size=2 * _FP32_TILE_BYTES, core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.float32, _FP32_TILE_BYTES, tile32)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=_FP32_TILE_BYTES, core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.float32, _FP32_TILE_BYTES, tile32)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=self.rows * row_bytes, core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(2, ttnn.uint32, self.rows * row_bytes)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=self.num_cores * self.rows * row_bytes, core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(3, ttnn.uint32, self.num_cores * self.rows * row_bytes)],
+            ),
+        ]
+        sems = [
+            ttnn.SemaphoreDescriptor(id=0, core_type=ttnn.CoreType.WORKER, core_ranges=cs, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=1, core_type=ttnn.CoreType.WORKER, core_ranges=cs, initial_value=0),
+        ]
+        k = ttnn.KernelDescriptor(
+            kernel_source=str(_MINP_KERNEL),
+            core_ranges=cs,
+            compile_time_args=[
+                self.tiles_per_core, self.rows, self.num_cores,
+                _is_dram(lg_sh), _is_dram(out_u32), self.margin_bits,
+            ],
+            runtime_args=[
+                (
+                    c,
+                    [cid, self.red_x, self.red_y, lg_sh.buffer_address(), out_u32.buffer_address()]
+                    + (self.worker_noc_flat if cid == 0 else []),
+                )
                 for cid, c in enumerate(self.cores)
             ],
             config=ttnn.WriterConfigDescriptor(),

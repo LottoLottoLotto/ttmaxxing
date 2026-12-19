@@ -222,6 +222,7 @@ class MTPHeadTT:
         self.down_proj = to_weight_tile(mesh_device, store.get(f"{p}.routed_expert_down_proj.weight"), shard="rep", dtype=ttnn.bfloat16)
         self.routed_norm_w = to_norm_weight_fp32(mesh_device, store.get(f"{p}.routed_expert_norm.weight"))
         self.up_proj = to_weight_tile(mesh_device, store.get(f"{p}.routed_expert_up_proj.weight"), shard="rep", dtype=ttnn.bfloat16)
+        self.up_proj_q4 = ttnn.mul(self.up_proj, 0.25)
 
         shard_col_mapper = ttnn.ShardTensor2dMesh(mesh_device, dims=(None, 1), mesh_shape=tuple(mesh_device.shape))
         kc1 = f"{k1_cache_dir}/mtp0_k1_w1" if k1_cache_dir else None
@@ -360,7 +361,7 @@ class MTPHeadTT:
         o_flat = ttnn.reshape(o_4h, (1, 1, 1, self.n_heads_local * self.head_dim)); o_4h.deallocate(False)
         y_p = ttnn.linear(o_flat, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         o_flat.deallocate(True)
-        attn_out = all_reduce_tp(y_p, memory_config=ttnn.L1_MEMORY_CONFIG)
+        attn_out = all_reduce_tp(y_p, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG)
 
         res2 = ttnn.add(residual, attn_out, memory_config=ttnn.L1_MEMORY_CONFIG)
         residual.deallocate(True); attn_out.deallocate(True)
@@ -369,10 +370,14 @@ class MTPHeadTT:
         normed_ffn = exact_rmsnorm(res2, self.ffn_norm_w, self.eps, out_dtype=ttnn.bfloat16)
         sh_h = ttnn.linear(normed_ffn, self.sh_w1, dtype=ttnn.float32, program_config=self.pc_sh1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         normed_ffn.deallocate(True)
-        sh_a = clamped_relu2_tt(sh_h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16); sh_h.deallocate(True)
-        sh_p = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        sh_a.deallocate(True)
-        sh_out = all_reduce_tp(sh_p, memory_config=ttnn.L1_MEMORY_CONFIG)
+        if "cr2_k" in k1_bufs:
+            k1_bufs["cr2_k"].run(sh_h, k1_bufs["sh_a"])
+            sh_h.deallocate(False)
+            sh_p = ttnn.linear(k1_bufs["sh_a"], self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        else:
+            sh_a = clamped_relu2_tt(sh_h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16); sh_h.deallocate(True)
+            sh_p = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            sh_a.deallocate(True)
 
         lg = ttnn.linear(routed_in, self.gate_w, dtype=ttnn.float32, program_config=self.pc_gate, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         ttnn.sigmoid(lg, output_tensor=k1_bufs["scores"]); lg.deallocate(True)
@@ -385,15 +390,23 @@ class MTPHeadTT:
         lat.deallocate(True)
 
         routed_lat = ttnn.all_reduce(
-            k1_bufs["out"], cluster_axis=1, num_links=2, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
+            k1_bufs["out"], cluster_axis=1, num_links=1, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
         )
-        routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.eps, out_dtype=ttnn.bfloat16)
-        routed_lat.deallocate(True)
-        routed_out = ttnn.linear(routed_lat_n, self.up_proj, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        routed_lat_n.deallocate(True)
+        if "rnorm_k" in k1_bufs:
+            rl_f = ttnn.typecast(routed_lat, ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
+            routed_lat.deallocate(True)
+            k1_bufs["rnorm_k"].run([rl_f, rl_f, rl_f], self.routed_norm_w, k1_bufs["r_norm"], (1.0, 0.0, 0.0))
+            rl_f.deallocate(False)
+            routed_q4 = ttnn.linear(k1_bufs["r_norm"], self.up_proj_q4, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        else:
+            routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.eps, out_dtype=ttnn.bfloat16)
+            routed_lat.deallocate(True)
+            routed_q4 = ttnn.linear(routed_lat_n, self.up_proj_q4, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            routed_lat_n.deallocate(True)
 
-        ffn_out = ttnn.add(routed_out, sh_out, memory_config=ttnn.L1_MEMORY_CONFIG)
-        routed_out.deallocate(True); sh_out.deallocate(True)
+        comb = ttnn.add(sh_p, routed_q4, memory_config=ttnn.L1_MEMORY_CONFIG)
+        sh_p.deallocate(True); routed_q4.deallocate(True)
+        ffn_out = all_reduce_tp(comb, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG)
         res3 = ttnn.add(res2, ffn_out, memory_config=ttnn.L1_MEMORY_CONFIG)
         res2.deallocate(True); ffn_out.deallocate(True)
 
@@ -407,11 +420,11 @@ class MTPHeadTT:
             program_config=self.pc_lm_head, compute_kernel_config=cfg,
         )
         h_out.deallocate(True)
-        ttnn.copy(lg_sh, logits_out_buf)
         if "am_k" in k1_bufs and "mtp_am_out" in k1_bufs:
             k1_bufs["am_k"].run(lg_sh, k1_bufs["mtp_am_out"])
             lg_sh.deallocate(False)
         else:
+            ttnn.copy(lg_sh, logits_out_buf)
             am = ttnn.argmax(lg_sh, dim=-1, keepdim=True)
             mv = ttnn.max(lg_sh, dim=-1, keepdim=True)
             lg_sh.deallocate(True)
@@ -423,7 +436,7 @@ class MTPHeadTT:
             self.norm_e_w, self.norm_h_w, self.mtp_lin_e, self.mtp_lin_h, self.mtp_norm_w,
             self.attn_norm_w, self.wq, self.wk, self.wv, self.wo,
             self.ffn_norm_w, self.sc_norm_w, self.sh_w1, self.sh_w2, self.gate_w,
-            self.router_biases_tt, self.down_proj, self.routed_norm_w, self.up_proj,
+            self.router_biases_tt, self.down_proj, self.routed_norm_w, self.up_proj, self.up_proj_q4,
             self.w1_bank, self.w2_bank, self.k_cache_paged, self.v_cache_paged, self.page_table,
         ):
             t.deallocate(True)
