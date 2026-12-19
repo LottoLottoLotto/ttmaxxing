@@ -19,6 +19,8 @@ import torch
 import ttnn
 
 from nemochonk_tt.d2_wide import NemoChonkWideRMSNorm
+from nemochonk_tt.d3_ops import NemoChonkClampedRelu2
+from nemochonk_tt.k1_moe import NemoChonkFusedRouter
 from nemochonk_tt.lifecycle import assert_dynamic_segment_audited
 from nemochonk_tt.model import NemoChonkModelTT
 from nemochonk_tt.moe import ShortcutMoETT
@@ -370,6 +372,11 @@ class NemoChonkK1MegaRunner:
             "rw": rw_buf,
             "h": h_buf,
             "out": out_buf,
+            "rf_k": NemoChonkFusedRouter(self.md, num_experts=first_moe.num_experts, latent=768, top_k=first_moe.topk, rows=1, routed_scale=first_moe.routed_scale),
+            "lat": ttnn.empty([1, 1, 1, 768], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+            "su_in": ttnn.empty([1, 1, 1, 1792], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+            "cr2_k": NemoChonkClampedRelu2(self.md, dim=1024, clamp_scale=first_moe.clamp_scale, grid_x=8, grid_y=4, out_fp32=True),
+            "rnorm_k": NemoChonkWideRMSNorm(self.md, dim=768, rows=1, do_write=False, num_outs=1, eps=model.norm_eps, grid_x=8, grid_y=3, out_fp32=True),
         }
 
         # Pre-allocated K2/D3 GDP L1 scratch buffers (shared across all 32 GDP layers, zero alloc under trace)
@@ -651,7 +658,8 @@ class NemoChonkK1MegaRunner:
             self.d2_in0, self.d2_in1,
             *self.k1_bufs.values(), *self.k2_bufs.values(),
         ):
-            t.deallocate(True)
+            if hasattr(t, "deallocate"):
+                t.deallocate(True)
         for s in self.streams_buf:
             s.deallocate(True)
         self.model.free_states(self.states)

@@ -12,6 +12,7 @@
 
 void kernel_main() {
     constexpr uint32_t kTilesPerCore = get_compile_time_arg_val(0);
+    constexpr bool kOutFp32 = get_compile_time_arg_val(1) == 1;
     constexpr uint32_t cb_in = 0;
     constexpr uint32_t cb_sc = 1;
     constexpr uint32_t cb_out = 16;
@@ -31,8 +32,10 @@ void kernel_main() {
         mul_binary_tile_init();             mul_binary_tile(0, 1, 0);
         relu_tile_init();                   relu_tile(0);
         mul_binary_tile_init();             mul_binary_tile(0, 0, 0);
-        typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
-        typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(0);
+        if constexpr (!kOutFp32) {
+            typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
+            typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(0);
+        }
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_out, i);

@@ -21,6 +21,7 @@ import ttnn
 
 from nemochonk_tt.d2_wide import NemoChonkWideRMSNorm
 from nemochonk_tt.d3_ops import NemoChonkClampedRelu2, NemoChonkShardArgmax, NemoChonkShardMinPFilter
+from nemochonk_tt.k1_moe import NemoChonkFusedRouter
 from nemochonk_tt.gdp import GDPStateTT
 from nemochonk_tt.lifecycle import TraceAllocationAuditor
 from nemochonk_tt.model import NemoChonkModelTT
@@ -110,10 +111,11 @@ class NemoChonkSpecRunner:
                 "scores": ttnn.empty([1, 1, M, first_moe.num_experts], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
                 "keys": ttnn.empty([1, 1, M, first_moe.num_experts], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
                 "sel": sel_b, "rw": rw_b, "h": h_b, "out": out_b,
-                "cr2_k": NemoChonkClampedRelu2(self.md, dim=1024, clamp_scale=first_moe.clamp_scale, grid_x=8, grid_y=4),
-                "sh_a": ttnn.empty([1, 1, M, 1024], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "rf_k": NemoChonkFusedRouter(self.md, num_experts=first_moe.num_experts, latent=768, top_k=first_moe.topk, rows=M, routed_scale=first_moe.routed_scale),
+                "lat": ttnn.empty([1, 1, M, 768], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "su_in": ttnn.empty([1, 1, M, 1792], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "cr2_k": NemoChonkClampedRelu2(self.md, dim=1024, clamp_scale=first_moe.clamp_scale, grid_x=8, grid_y=4, out_fp32=True),
                 "rnorm_k": NemoChonkWideRMSNorm(self.md, dim=768, rows=M, do_write=False, num_outs=1, eps=model.norm_eps, grid_x=8, grid_y=3, out_fp32=True),
-                "r_norm": ttnn.empty([1, 1, M, 768], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
             }
             self.cr2_dense_k[M] = NemoChonkClampedRelu2(self.md, dim=3072, clamp_scale=first_moe.clamp_scale, grid_x=8, grid_y=4)
             self.cr2_dense_out[M] = ttnn.empty([1, 1, M, 3072], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)

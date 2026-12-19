@@ -21,6 +21,7 @@ import ttnn
 from nemochonk_ref import decode_mxfp4, sigmoid_bias_topk
 from nemochonk_tt.k1_moe import (
     NemoChonkBatchedExperts,
+    NemoChonkFusedRouter,
     NemoChonkTopKRouting,
     shuffle_for_banks,
     to_bank_sharded_bfp8,
@@ -31,6 +32,7 @@ from nemochonk_tt.ops import (
     exact_rmsnorm,
     make_1d_mcast_cfg,
     rep_mapper,
+    row_mapper,
     to_norm_weight_fp32,
     to_weight_tile,
 )
@@ -100,18 +102,36 @@ class ShortcutMoETT:
 
         p = f"layers.{layer_idx}"
         # Shared expert (BF16 exact, TP=4)
+        sh_w2_raw = store.get(f"{p}.shared_experts.w2.weight")  # [3072, 4096]
         self.sh_w1 = to_weight_tile(mesh_device, store.get(f"{p}.shared_experts.w1.weight"), shard="col", dtype=ttnn.bfloat16)
-        self.sh_w2 = to_weight_tile(mesh_device, store.get(f"{p}.shared_experts.w2.weight"), shard="row", dtype=ttnn.bfloat16)
+        self.sh_w2 = to_weight_tile(mesh_device, sh_w2_raw, shard="row", dtype=ttnn.bfloat16)
 
         # Router (BF16 weight, FP32 logits & bias)
-        self.gate_w = to_weight_tile(mesh_device, store.get(f"{p}.gate.weight"), shard="rep", dtype=ttnn.bfloat16)
+        gate_raw = store.get(f"{p}.gate.weight")  # [512, 3072]
+        self.gate_w = to_weight_tile(mesh_device, gate_raw, shard="rep", dtype=ttnn.bfloat16)
         self.router_biases = store.get(f"{p}.router_biases").float().clone()
 
         # Latent projections & post-routed norm (BF16 / FP32 exact)
-        self.down_proj = to_weight_tile(mesh_device, store.get(f"{p}.routed_expert_down_proj.weight"), shard="rep", dtype=ttnn.bfloat16)
+        down_raw = store.get(f"{p}.routed_expert_down_proj.weight")  # [768, 3072]
+        up_raw = store.get(f"{p}.routed_expert_up_proj.weight")      # [3072, 768]
+        self.down_proj = to_weight_tile(mesh_device, down_raw, shard="rep", dtype=ttnn.bfloat16)
         self.routed_norm_w = to_norm_weight_fp32(mesh_device, store.get(f"{p}.routed_expert_norm.weight"))
-        self.up_proj = to_weight_tile(mesh_device, store.get(f"{p}.routed_expert_up_proj.weight"), shard="rep", dtype=ttnn.bfloat16)
-        self.up_proj_q4 = ttnn.mul(self.up_proj, 0.25)
+        self.up_proj = to_weight_tile(mesh_device, up_raw, shard="rep", dtype=ttnn.bfloat16)
+
+        # S6-MoE stacked weights:
+        #   w_gd [3072, 1280] = [gate_w (512), down_proj (768)] replicated BF16
+        #   w_su [1792, 3072] per chip = [sh_w2_shard (1024), 0.25*up_proj (768)] row-sharded BF16
+        self.w_gd = to_weight_tile(mesh_device, torch.cat([gate_raw, down_raw], dim=0), shard="rep", dtype=ttnn.bfloat16)
+        sh_w2_t = sh_w2_raw.t().to(torch.bfloat16)           # [4096, 3072]
+        up_q4_t = (up_raw.float() * 0.25).t().to(torch.bfloat16)  # [768, 3072]
+        w_su_full = torch.cat([torch.cat([sh_w2_t[c * 1024 : (c + 1) * 1024], up_q4_t], dim=0) for c in range(4)], dim=0)
+        self.w_su = ttnn.from_torch(
+            w_su_full.reshape(1, 1, 4 * 1792, 3072).contiguous(),
+            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+            device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=row_mapper(mesh_device),
+        )
+        self.up_proj_q4 = None
 
         # 11x10 1D-mcast configs for M=1 decode
         self.pc_sh1 = make_1d_mcast_cfg(3072, 1024)
@@ -119,6 +139,8 @@ class ShortcutMoETT:
         self.pc_gate = make_1d_mcast_cfg(3072, 512)
         self.pc_down = make_1d_mcast_cfg(3072, 768)
         self.pc_up = make_1d_mcast_cfg(768, 3072)
+        self.pc_gd = make_1d_mcast_cfg(3072, 1280)
+        self.pc_su = make_1d_mcast_cfg(1792, 3072)
         self.pc_ew1 = make_1d_mcast_cfg(768, 1024)
         self.pc_ew2 = make_1d_mcast_cfg(1024, 768)
         self.pc_ew1_cat = make_1d_mcast_cfg(768, 10240)
@@ -136,6 +158,14 @@ class ShortcutMoETT:
         if use_k1:
             self.router_biases_tt = ttnn.from_torch(
                 self.router_biases.view(1, 1, 1, self.num_experts),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=rep_mapper(mesh_device),
+            )
+            self.router_biases_32_tt = ttnn.from_torch(
+                self.router_biases.view(1, 1, 1, self.num_experts).expand(1, 1, 32, self.num_experts).contiguous(),
                 dtype=ttnn.float32,
                 layout=ttnn.TILE_LAYOUT,
                 device=mesh_device,
@@ -180,7 +210,7 @@ class ShortcutMoETT:
             self.k1_experts = NemoChonkBatchedExperts(
                 mesh_device, self.w1_bank, self.w2_bank,
                 latent=768, intermediate=1024, num_experts=self.num_experts, top_k=self.topk,
-                rows=1, up_splits=2, down_splits=1,
+                rows=1, up_splits=2, down_splits=1, out_fp32=True,
             )
             self._k1_verify: Dict[int, Tuple[NemoChonkTopKRouting, NemoChonkBatchedExperts]] = {
                 1: (self.k1_router, self.k1_experts)
@@ -369,7 +399,7 @@ class ShortcutMoETT:
             e = NemoChonkBatchedExperts(
                 self.md, self.w1_bank, self.w2_bank,
                 latent=768, intermediate=1024, num_experts=self.num_experts, top_k=self.topk,
-                rows=M, up_splits=3 if M > 1 else 2, down_splits=None,
+                rows=M, up_splits=3 if M > 1 else 2, down_splits=None, out_fp32=True,
             )
             self._k1_verify[M] = (r, e)
         return self._k1_verify[M]
@@ -384,20 +414,36 @@ class ShortcutMoETT:
         return self._grouped_experts
 
     def forward_k1_verify_M_inplace(self, ffn_in_bf16, shortcut_in_bf16, M: int, k1_bufs: dict):
-        """Fully on-device M-row K1 ShortcutMoE verify (M in {1, 2, 4}; same 1D-mcast configs as M=1)."""
+        """Fully on-device M-row S6-MoE / K1 ShortcutMoE verify (M in {1, 2, 4}; 10 launches/layer)."""
         cfg = self.cfgs["hifi4_fp32"]
         router_m, experts_m = self.get_k1_for_rows(M)
 
-        sh_h = ttnn.linear(ffn_in_bf16, self.sh_w1, dtype=ttnn.float32, program_config=self.pc_sh1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        if "cr2_k" in k1_bufs:
-            k1_bufs["cr2_k"].run(sh_h, k1_bufs["sh_a"])
+        if "rf_k" in k1_bufs and "su_in" in k1_bufs:
+            # S6-MoE fused path: 10 launches (was 16), zero concat, zero typecast, zero add!
+            sh_h = ttnn.linear(ffn_in_bf16, self.sh_w1, dtype=ttnn.float32, program_config=self.pc_sh1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            k1_bufs["cr2_k"].run(sh_h, k1_bufs["su_in"], out_tile_offset=0)
             sh_h.deallocate(False)
-            sh_p = ttnn.linear(k1_bufs["sh_a"], self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        else:
-            sh_a = clamped_relu2_tt(sh_h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
-            sh_h.deallocate(True)
-            sh_p = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-            sh_a.deallocate(True)
+
+            gd = ttnn.linear(shortcut_in_bf16, self.w_gd, dtype=ttnn.float32, program_config=self.pc_gd, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            k1_bufs["rf_k"].run(gd, self.router_biases_32_tt, k1_bufs["sel"], k1_bufs["rw"], k1_bufs["lat"])
+            gd.deallocate(False)
+
+            experts_m.run(k1_bufs["lat"], k1_bufs["sel"], k1_bufs["rw"], k1_bufs["h"], k1_bufs["out"])
+            routed_lat = ttnn.all_reduce(
+                k1_bufs["out"], cluster_axis=1, num_links=1, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
+            )
+            k1_bufs["rnorm_k"].run([routed_lat, routed_lat, routed_lat], self.routed_norm_w, k1_bufs["su_in"], (1.0, 0.0, 0.0), out0_tile_offset=32)
+            routed_lat.deallocate(False)
+
+            comb = ttnn.linear(k1_bufs["su_in"], self.w_su, dtype=ttnn.float32, program_config=self.pc_su, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            return all_reduce_tp(comb, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
+
+        # Fallback non-S6 path (e.g. traced_runner without su_in)
+        sh_h = ttnn.linear(ffn_in_bf16, self.sh_w1, dtype=ttnn.float32, program_config=self.pc_sh1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        sh_a = clamped_relu2_tt(sh_h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
+        sh_h.deallocate(True)
+        sh_p = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        sh_a.deallocate(True)
 
         lg = ttnn.linear(shortcut_in_bf16, self.gate_w, dtype=ttnn.float32, program_config=self.pc_gate, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         ttnn.sigmoid(lg, output_tensor=k1_bufs["scores"])
@@ -412,31 +458,25 @@ class ShortcutMoETT:
         routed_lat = ttnn.all_reduce(
             k1_bufs["out"], cluster_axis=1, num_links=1, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
         )
-        if "rnorm_k" in k1_bufs:
-            rl_f = ttnn.typecast(routed_lat, ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
-            routed_lat.deallocate(True)
-            k1_bufs["rnorm_k"].run([rl_f, rl_f, rl_f], self.routed_norm_w, k1_bufs["r_norm"], (1.0, 0.0, 0.0))
-            rl_f.deallocate(False)
-            routed_q4 = ttnn.linear(k1_bufs["r_norm"], self.up_proj_q4, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        else:
-            routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
-            routed_lat.deallocate(True)
-            routed_q4 = ttnn.linear(routed_lat_n, self.up_proj_q4, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-            routed_lat_n.deallocate(True)
-
-        # Combine sh_p (partial TP sum) + 0.25*routed_out (replicated) -> ONE single all_reduce_tp!
+        routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
+        routed_lat.deallocate(True)
+        routed_out = ttnn.linear(routed_lat_n, self.up_proj, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        routed_lat_n.deallocate(True)
+        routed_q4 = ttnn.mul(routed_out, 0.25, memory_config=ttnn.L1_MEMORY_CONFIG)
+        routed_out.deallocate(True)
         comb = ttnn.add(sh_p, routed_q4, memory_config=ttnn.L1_MEMORY_CONFIG)
         sh_p.deallocate(True)
         routed_q4.deallocate(True)
         return all_reduce_tp(comb, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
     def deallocate(self):
-        for t in (self.sh_w1, self.sh_w2, self.gate_w, self.down_proj, self.routed_norm_w, self.up_proj, self.up_proj_q4):
-            t.deallocate(True)
+        for t in (self.sh_w1, self.sh_w2, self.gate_w, self.down_proj, self.routed_norm_w, self.up_proj, self.w_gd, self.w_su):
+            if t is not None:
+                t.deallocate(True)
         for t in self.exp_w1:
             t.deallocate(True)
         for t in self.exp_w2:
             t.deallocate(True)
-        for t in (self.w1_bank, self.w2_bank, self.router_biases_tt):
+        for t in (self.w1_bank, self.w2_bank, self.router_biases_tt, getattr(self, "router_biases_32_tt", None)):
             if t is not None:
                 t.deallocate(True)

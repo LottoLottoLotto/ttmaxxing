@@ -110,9 +110,14 @@ void kernel_main() {
     constexpr uint32_t selected = get_named_compile_time_arg_val("selected");
     constexpr uint32_t width = get_named_compile_time_arg_val("metadata_width");
     constexpr bool fused = get_named_compile_time_arg_val("fused_act") != 0;
+    constexpr bool out_fp32 = get_named_compile_time_arg_val("out_fp32") != 0;
     constexpr uint32_t inter_per_bank = get_named_compile_time_arg_val("inter_tiles") / banks;
     constexpr uint32_t row_bytes = tile_rows * 64;
     constexpr uint32_t act_page_bytes = inter_per_bank * row_bytes;
+    constexpr uint32_t out_tile_bytes = out_fp32 ? 4096 : 2048;
+    constexpr uint32_t out_row_bytes = out_fp32 ? (tile_rows * 128) : (tile_rows * 64);
+    constexpr uint32_t out_face_stride = out_fp32 ? 1024 : 512;
+    constexpr uint32_t out_row_stride = out_fp32 ? (tile_rows * 64) : (tile_rows * 32);
 
     static_assert(tile_rows == 1 || tile_rows == 2 || tile_rows == 4 || tile_rows == 8);
     static_assert(rows == groups * tile_rows && groups <= 2);
@@ -168,7 +173,7 @@ void kernel_main() {
     const auto x = TensorAccessor(x_args, get_arg_val<uint32_t>(0), fused ? 2048 : act_page_bytes);
     const auto ids = TensorAccessor(ids_args, get_arg_val<uint32_t>(1), width * 2);
     const auto route = TensorAccessor(route_args, get_arg_val<uint32_t>(2), width * 2);
-    const auto out = TensorAccessor(out_args, get_arg_val<uint32_t>(3), fused ? act_page_bytes : 2048);
+    const auto out = TensorAccessor(out_args, get_arg_val<uint32_t>(3), fused ? act_page_bytes : out_tile_bytes);
 
     cb_reserve_back(cb_index, 1);
     noc_async_read(get_noc_addr(0, ids), get_write_ptr(cb_index), width * 2);
@@ -214,8 +219,8 @@ void kernel_main() {
             }
         }
     } else {
-        for (uint32_t off = 0; off < cols * 2048; off += MEM_ZEROS_SIZE) {
-            const uint32_t chunk = (cols * 2048 - off < MEM_ZEROS_SIZE) ? (cols * 2048 - off) : MEM_ZEROS_SIZE;
+        for (uint32_t off = 0; off < cols * out_tile_bytes; off += MEM_ZEROS_SIZE) {
+            const uint32_t chunk = (cols * out_tile_bytes - off < MEM_ZEROS_SIZE) ? (cols * out_tile_bytes - off) : MEM_ZEROS_SIZE;
             noc_async_read(get_noc_addr(MEM_ZEROS_BASE), scratch + off, chunk);
         }
         noc_async_read_barrier();
@@ -241,15 +246,15 @@ void kernel_main() {
         const uint32_t results = get_read_ptr(cb_out);
         for (uint32_t c = 0; c < cols; ++c) {
             for (uint32_t g = 0; g < groups; ++g) {
-                const uint32_t src = results + (c * groups + g) * row_bytes;
-                const uint64_t dst = get_noc_addr(scratch + c * 2048 + g * tile_rows * 32);
-                noc_async_write(src, dst, row_bytes / 2);
-                noc_async_write(src + row_bytes / 2, dst + 512, row_bytes / 2);
+                const uint32_t src = results + (c * groups + g) * out_row_bytes;
+                const uint64_t dst = get_noc_addr(scratch + c * out_tile_bytes + g * out_row_stride);
+                noc_async_write(src, dst, out_row_bytes / 2);
+                noc_async_write(src + out_row_bytes / 2, dst + out_face_stride, out_row_bytes / 2);
             }
         }
         noc_async_write_barrier();
         for (uint32_t c = 0; c < cols; ++c) {
-            noc_async_write(scratch + c * 2048, get_noc_addr(bank * per_core_n + part * cols + c, out), 2048);
+            noc_async_write(scratch + c * out_tile_bytes, get_noc_addr(bank * per_core_n + part * cols + c, out), out_tile_bytes);
         }
         cb_pop_front(cb_out, cols * groups);
     }

@@ -31,15 +31,16 @@ def _is_dram(t: ttnn.Tensor) -> int:
 
 
 class NemoChonkClampedRelu2:
-    """Fused 1-launch FP32 clamped squared-ReLU -> RNE BF16 for [1, 1, M<=32, dim] tensors."""
+    """Fused 1-launch FP32 clamped squared-ReLU -> RNE BF16 (or FP32) for [1, 1, M<=32, dim] tensors."""
 
-    def __init__(self, device, *, dim: int = 1024, clamp_scale: float = 16.0, grid_x: int = 8, grid_y: int = 4):
+    def __init__(self, device, *, dim: int = 1024, clamp_scale: float = 16.0, grid_x: int = 8, grid_y: int = 4, out_fp32: bool = False):
         assert dim % 32 == 0
         total_tiles = dim // 32
         num_cores = grid_x * grid_y
         assert total_tiles % num_cores == 0, f"dim/32={total_tiles} must divide by {num_cores}"
         self.device = device
         self.dim = dim
+        self.out_fp32 = bool(out_fp32)
         self.tiles_per_core = total_tiles // num_cores
         self.inv_clamp_bits = _f32_bits(1.0 / float(clamp_scale))
         self.clamp_bits = _f32_bits(float(clamp_scale))
@@ -49,10 +50,12 @@ class NemoChonkClampedRelu2:
         )
         self._cache = _CachedProgram()
 
-    def _build(self, x_in, out_bf16):
+    def _build(self, x_in, out_t, out_tile_offset: int = 0):
         cs = self.core_range_set
         nt = self.tiles_per_core
         tile32 = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
+        out_dt = ttnn.float32 if self.out_fp32 else ttnn.bfloat16
+        out_tb = _FP32_TILE_BYTES if self.out_fp32 else _BF16_TILE_BYTES
         cbs = [
             ttnn.CBDescriptor(
                 total_size=nt * _FP32_TILE_BYTES, core_ranges=cs,
@@ -63,8 +66,8 @@ class NemoChonkClampedRelu2:
                 format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.float32, _FP32_TILE_BYTES, tile32)],
             ),
             ttnn.CBDescriptor(
-                total_size=nt * _BF16_TILE_BYTES, core_ranges=cs,
-                format_descriptors=[ttnn.CBFormatDescriptor(16, ttnn.bfloat16, _BF16_TILE_BYTES, tile32)],
+                total_size=nt * out_tb, core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(16, out_dt, out_tb, tile32)],
             ),
         ]
         reader = ttnn.KernelDescriptor(
@@ -87,23 +90,27 @@ class NemoChonkClampedRelu2:
         compute = ttnn.KernelDescriptor(
             kernel_source=str(_CR2_COMPUTE),
             core_ranges=cs,
-            compile_time_args=[nt],
+            compile_time_args=[nt, 1 if self.out_fp32 else 0],
             runtime_args=[],
             config=comp_cfg,
         )
         writer = ttnn.KernelDescriptor(
             kernel_source=str(_CR2_WRITER),
             core_ranges=cs,
-            compile_time_args=[nt, _is_dram(out_bf16)],
-            runtime_args=[(c, [cid, out_bf16.buffer_address()]) for cid, c in enumerate(self.cores)],
+            compile_time_args=[nt, _is_dram(out_t), 1 if self.out_fp32 else 0],
+            runtime_args=[(c, [cid, out_t.buffer_address(), int(out_tile_offset)]) for cid, c in enumerate(self.cores)],
             config=ttnn.WriterConfigDescriptor(),
         )
         return ttnn.ProgramDescriptor(kernels=[reader, compute, writer], cbs=cbs)
 
-    def run(self, x_in: ttnn.Tensor, out_bf16: ttnn.Tensor) -> ttnn.Tensor:
-        tensors = [x_in, out_bf16]
-        self._cache.run(tensors, lambda: self._build(*tensors))
-        return out_bf16
+    def run(self, x_in: ttnn.Tensor, out_t: ttnn.Tensor, out_tile_offset: int = 0) -> ttnn.Tensor:
+        tensors = [x_in, out_t]
+        sig = (tuple((int(t.buffer_address()), tuple(t.padded_shape), str(t.memory_config())) for t in tensors), int(out_tile_offset))
+        if self._cache.program is None or sig != self._cache.signature:
+            self._cache.program = self._build(x_in, out_t, out_tile_offset=out_tile_offset)
+            self._cache.signature = sig
+        ttnn.generic_op(tensors, self._cache.program)
+        return out_t
 
 
 class NemoChonkShardArgmax:

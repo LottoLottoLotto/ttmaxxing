@@ -538,3 +538,11 @@
 | **`mtp_adaptive_sampled` (`K=-1, T=1.0, min_p=0.005`)** | — | **`51.92 / 47.90 (7.7%)`** | `742 ms` | `1.992` |
 
 - **Server stopped cleanly via `SIGTERM`; all 4 `pids` empty; reset budget `1/3` used (`2` remain).**
+
+### 2026-12-19 23:45Z — S6-MoE Decode Fusion (`w_gd` + `NemoChonkFusedRouter` + FP32 `k1_experts` + zero-concat `w_su`)
+- **Pre-flight (`run_s6_moe_1chip_pf.py`, `raw/s6_moe_1chip_pf.json`):** 1-chip `NemoChonkFusedRouter` M=1/M=4 `ids_exact=True, wt_max_abs=0.0, lat_max_abs=0.0`; `NemoChonkBatchedExperts(out_fp32=True)` M=1/M=4 `PCC=0.99971/0.99972`; zero-concat `w_su` M=1/M=4 `PCC=1.0000000/0.9999998`; traced glue `171.12 -> 137.42 us/L` (`-33.71 us/L` at M=1).
+- **4-chip full-model gate (`run_s5_fp32_norms_gate.py`, `raw/s6_moe_full_gate.json`):**
+  - MoE launches cut `16 -> 10` per layer (`-168` launches/token across 28 layers).
+  - Plain M=1: `23.66 -> 22.737 ms` (**`43.98 tok/s`**, `-0.923 ms/tok`); Verify M=4: `36.42 -> 36.295 ms`; `verify_m4 == plain max_abs=0.0`, `rollback max_abs=0.0`, `audit M=2` zero-alloc PASS.
+  - **Accuracy jump** (FP32 `k1_experts` output + FP32 `su_in` into `w_su`): `p256_inst` `90.539% (266/280, PCC=0.9797, top1=True)`; `p256` haystack `89.600% (255/280, PCC=0.9730, top1=True)` (up from `181/280, PCC=0.7910`); aggregate routing **`90.069%`** (up from `89.580%`).
+- **MTP Oracle Bound (from `raw/s2_s4_server_bench.json`, 8 prompts, 3,746 tokens):** Empirical tokens/cycle = `1.727` (`K=1` greedy), `2.423` (`K=3` greedy), `2.276` (`K=3` sampled).

@@ -208,21 +208,41 @@ class MTPHeadTT:
             use_height_and_width_as_shard_shape=True,
         )
 
-        # MTP layer 0 MoE (K1!)
+        # MTP layer 0 MoE (K1 + S6-MoE!)
         self.ffn_norm_w = to_norm_weight_fp32(mesh_device, store.get(f"{p}.ffn_norm.weight"))
         self.sc_norm_w = to_norm_weight_fp32(mesh_device, store.get(f"{p}.shortcut_moe_pre_norm.weight"))
+        sh_w2_raw = store.get(f"{p}.shared_experts.w2.weight")
+        gate_raw = store.get(f"{p}.gate.weight")
+        down_raw = store.get(f"{p}.routed_expert_down_proj.weight")
+        up_raw = store.get(f"{p}.routed_expert_up_proj.weight")
+        rb_raw = store.get(f"{p}.router_biases").float()
         self.sh_w1 = to_weight_tile(mesh_device, store.get(f"{p}.shared_experts.w1.weight"), shard="col", dtype=ttnn.bfloat16)
-        self.sh_w2 = to_weight_tile(mesh_device, store.get(f"{p}.shared_experts.w2.weight"), shard="row", dtype=ttnn.bfloat16)
-        self.gate_w = to_weight_tile(mesh_device, store.get(f"{p}.gate.weight"), shard="rep", dtype=ttnn.bfloat16)
+        self.sh_w2 = to_weight_tile(mesh_device, sh_w2_raw, shard="row", dtype=ttnn.bfloat16)
+        self.gate_w = to_weight_tile(mesh_device, gate_raw, shard="rep", dtype=ttnn.bfloat16)
         self.router_biases_tt = ttnn.from_torch(
-            store.get(f"{p}.router_biases").float().view(1, 1, 1, self.num_experts),
+            rb_raw.view(1, 1, 1, self.num_experts),
             dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
             device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=self.rep,
         )
-        self.down_proj = to_weight_tile(mesh_device, store.get(f"{p}.routed_expert_down_proj.weight"), shard="rep", dtype=ttnn.bfloat16)
+        self.router_biases_32_tt = ttnn.from_torch(
+            rb_raw.view(1, 1, 1, self.num_experts).expand(1, 1, 32, self.num_experts).contiguous(),
+            dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+            device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=self.rep,
+        )
+        self.down_proj = to_weight_tile(mesh_device, down_raw, shard="rep", dtype=ttnn.bfloat16)
         self.routed_norm_w = to_norm_weight_fp32(mesh_device, store.get(f"{p}.routed_expert_norm.weight"))
-        self.up_proj = to_weight_tile(mesh_device, store.get(f"{p}.routed_expert_up_proj.weight"), shard="rep", dtype=ttnn.bfloat16)
+        self.up_proj = to_weight_tile(mesh_device, up_raw, shard="rep", dtype=ttnn.bfloat16)
         self.up_proj_q4 = ttnn.mul(self.up_proj, 0.25)
+        self.w_gd = to_weight_tile(mesh_device, torch.cat([gate_raw, down_raw], dim=0), shard="rep", dtype=ttnn.bfloat16)
+        sh_w2_t = sh_w2_raw.t().to(torch.bfloat16)
+        up_q4_t = (up_raw.float() * 0.25).t().to(torch.bfloat16)
+        w_su_full = torch.cat([torch.cat([sh_w2_t[c * 1024 : (c + 1) * 1024], up_q4_t], dim=0) for c in range(4)], dim=0)
+        self.w_su = ttnn.from_torch(
+            w_su_full.reshape(1, 1, 4 * 1792, 3072).contiguous(),
+            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+            device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=row_mapper(mesh_device),
+        )
 
         shard_col_mapper = ttnn.ShardTensor2dMesh(mesh_device, dims=(None, 1), mesh_shape=tuple(mesh_device.shape))
         kc1 = f"{k1_cache_dir}/mtp0_k1_w1" if k1_cache_dir else None
@@ -258,7 +278,7 @@ class MTPHeadTT:
         self.k1_experts = NemoChonkBatchedExperts(
             mesh_device, self.w1_bank, self.w2_bank,
             latent=768, intermediate=1024, num_experts=self.num_experts, top_k=self.topk,
-            rows=1, up_splits=2, down_splits=1,
+            rows=1, up_splits=2, down_splits=1, out_fp32=True,
         )
 
         # 1D-mcast configs for M=1
@@ -268,6 +288,8 @@ class MTPHeadTT:
         self.pc_wo = make_1d_mcast_cfg(1024, 3072)
         self.pc_sh1 = make_1d_mcast_cfg(3072, 1024)
         self.pc_sh2 = make_1d_mcast_cfg(1024, 3072)
+        self.pc_gd = make_1d_mcast_cfg(3072, 1280)
+        self.pc_su = make_1d_mcast_cfg(1792, 3072)
         self.pc_gate = make_1d_mcast_cfg(3072, 512)
         self.pc_down = make_1d_mcast_cfg(3072, 768)
         self.pc_up = make_1d_mcast_cfg(768, 3072)
@@ -366,47 +388,49 @@ class MTPHeadTT:
         res2 = ttnn.add(residual, attn_out, memory_config=ttnn.L1_MEMORY_CONFIG)
         residual.deallocate(True); attn_out.deallocate(True)
 
-        # 3. MTP K1 MoE layer
+        # 3. MTP S6-MoE / K1 MoE layer
         normed_ffn = exact_rmsnorm(res2, self.ffn_norm_w, self.eps, out_dtype=ttnn.bfloat16)
-        sh_h = ttnn.linear(normed_ffn, self.sh_w1, dtype=ttnn.float32, program_config=self.pc_sh1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        normed_ffn.deallocate(True)
-        if "cr2_k" in k1_bufs:
-            k1_bufs["cr2_k"].run(sh_h, k1_bufs["sh_a"])
+        if "rf_k" in k1_bufs and "su_in" in k1_bufs:
+            sh_h = ttnn.linear(normed_ffn, self.sh_w1, dtype=ttnn.float32, program_config=self.pc_sh1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            normed_ffn.deallocate(True)
+            k1_bufs["cr2_k"].run(sh_h, k1_bufs["su_in"], out_tile_offset=0)
             sh_h.deallocate(False)
-            sh_p = ttnn.linear(k1_bufs["sh_a"], self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            gd = ttnn.linear(routed_in, self.w_gd, dtype=ttnn.float32, program_config=self.pc_gd, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            routed_in.deallocate(True)
+            k1_bufs["rf_k"].run(gd, self.router_biases_32_tt, k1_bufs["sel"], k1_bufs["rw"], k1_bufs["lat"])
+            gd.deallocate(False)
+            self.k1_experts.run(k1_bufs["lat"], k1_bufs["sel"], k1_bufs["rw"], k1_bufs["h"], k1_bufs["out"])
+            routed_lat = ttnn.all_reduce(
+                k1_bufs["out"], cluster_axis=1, num_links=1, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
+            )
+            k1_bufs["rnorm_k"].run([routed_lat, routed_lat, routed_lat], self.routed_norm_w, k1_bufs["su_in"], (1.0, 0.0, 0.0), out0_tile_offset=32)
+            routed_lat.deallocate(False)
+            comb = ttnn.linear(k1_bufs["su_in"], self.w_su, dtype=ttnn.float32, program_config=self.pc_su, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            ffn_out = all_reduce_tp(comb, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
         else:
+            sh_h = ttnn.linear(normed_ffn, self.sh_w1, dtype=ttnn.float32, program_config=self.pc_sh1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            normed_ffn.deallocate(True)
             sh_a = clamped_relu2_tt(sh_h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16); sh_h.deallocate(True)
             sh_p = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
             sh_a.deallocate(True)
-
-        lg = ttnn.linear(routed_in, self.gate_w, dtype=ttnn.float32, program_config=self.pc_gate, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        ttnn.sigmoid(lg, output_tensor=k1_bufs["scores"]); lg.deallocate(True)
-        ttnn.add(k1_bufs["scores"], self.router_biases_tt, output_tensor=k1_bufs["keys"])
-        self.k1_router.run(k1_bufs["keys"], k1_bufs["scores"], k1_bufs["sel"], k1_bufs["rw"])
-
-        lat = ttnn.linear(routed_in, self.down_proj, dtype=ttnn.bfloat16, program_config=self.pc_down, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        routed_in.deallocate(True)
-        self.k1_experts.run(lat, k1_bufs["sel"], k1_bufs["rw"], k1_bufs["h"], k1_bufs["out"])
-        lat.deallocate(True)
-
-        routed_lat = ttnn.all_reduce(
-            k1_bufs["out"], cluster_axis=1, num_links=1, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
-        )
-        if "rnorm_k" in k1_bufs:
-            rl_f = ttnn.typecast(routed_lat, ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
-            routed_lat.deallocate(True)
-            k1_bufs["rnorm_k"].run([rl_f, rl_f, rl_f], self.routed_norm_w, k1_bufs["r_norm"], (1.0, 0.0, 0.0))
-            rl_f.deallocate(False)
-            routed_q4 = ttnn.linear(k1_bufs["r_norm"], self.up_proj_q4, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        else:
+            lg = ttnn.linear(routed_in, self.gate_w, dtype=ttnn.float32, program_config=self.pc_gate, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            ttnn.sigmoid(lg, output_tensor=k1_bufs["scores"]); lg.deallocate(True)
+            ttnn.add(k1_bufs["scores"], self.router_biases_tt, output_tensor=k1_bufs["keys"])
+            self.k1_router.run(k1_bufs["keys"], k1_bufs["scores"], k1_bufs["sel"], k1_bufs["rw"])
+            lat = ttnn.linear(routed_in, self.down_proj, dtype=ttnn.bfloat16, program_config=self.pc_down, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            routed_in.deallocate(True)
+            self.k1_experts.run(lat, k1_bufs["sel"], k1_bufs["rw"], k1_bufs["h"], k1_bufs["out"])
+            lat.deallocate(True)
+            routed_lat = ttnn.all_reduce(
+                k1_bufs["out"], cluster_axis=1, num_links=1, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
+            )
             routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.eps, out_dtype=ttnn.bfloat16)
             routed_lat.deallocate(True)
             routed_q4 = ttnn.linear(routed_lat_n, self.up_proj_q4, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
             routed_lat_n.deallocate(True)
-
-        comb = ttnn.add(sh_p, routed_q4, memory_config=ttnn.L1_MEMORY_CONFIG)
-        sh_p.deallocate(True); routed_q4.deallocate(True)
-        ffn_out = all_reduce_tp(comb, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
+            comb = ttnn.add(sh_p, routed_q4, memory_config=ttnn.L1_MEMORY_CONFIG)
+            sh_p.deallocate(True); routed_q4.deallocate(True)
+            ffn_out = all_reduce_tp(comb, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
         res3 = ttnn.add(res2, ffn_out, memory_config=ttnn.L1_MEMORY_CONFIG)
         res2.deallocate(True); ffn_out.deallocate(True)
 

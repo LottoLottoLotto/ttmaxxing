@@ -59,6 +59,7 @@ void kernel_main() {
     const uint32_t out1_addr = get_arg_val<uint32_t>(11);
     const float inv_dim = bits_to_f32(get_arg_val<uint32_t>(12));
     const float eps = bits_to_f32(get_arg_val<uint32_t>(13));
+    const uint32_t out0_tile_offset = get_arg_val<uint32_t>(14);
 
     const uint32_t tile0 = cid * kTilesPerCore;
     const auto s0_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<s0_dram>(), s0_addr, kFp32TileBytes);
@@ -171,7 +172,7 @@ void kernel_main() {
         const uint32_t out_src = get_read_ptr(out_cb);
         for (uint32_t i = 0; i < kTilesPerCore; ++i) {
             if (o == 0) {
-                noc_async_write(out_src + i * kOutTileBytes, get_noc_addr(tile0 + i, o0_acc), kOutTileBytes);
+                noc_async_write(out_src + i * kOutTileBytes, get_noc_addr(out0_tile_offset + tile0 + i, o0_acc), kOutTileBytes);
             } else {
                 noc_async_write(out_src + i * kOutTileBytes, get_noc_addr(tile0 + i, o1_acc), kOutTileBytes);
             }

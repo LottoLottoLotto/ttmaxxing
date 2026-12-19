@@ -1,0 +1,50 @@
+{
+  "router": {
+    "M1": {
+      "ids_exact": true,
+      "count": 10,
+      "wt_max_abs": 0.0,
+      "lat_max_abs": 0.0
+    },
+    "M4": {
+      "ids_exact": true,
+      "count": 33,
+      "wt_max_abs": 0.0,
+      "lat_max_abs": 0.0
+    }
+  },
+  "experts_fp32": {
+    "M1": {
+      "pcc": 0.9997124075889587,
+      "max_abs": 0.059154629707336426
+    },
+    "M4": {
+      "pcc": 0.9997230172157288,
+      "max_abs": 0.05342000722885132
+    }
+  },
+  "w_su": {
+    "M1": {
+      "pcc": 1.0,
+      "max_abs": 0.011713027954101562
+    },
+    "M4": {
+      "pcc": 0.9999997615814209,
+      "max_abs": 0.01214599609375
+    }
+  },
+  "bench_us": {
+    "M1": {
+      "old_glue_us": 171.12,
+      "new_glue_us": 137.42,
+      "saved_us": 33.71,
+      "saved_28L_ms": 0.94
+    },
+    "M4": {
+      "old_glue_us": 195.85,
+      "new_glue_us": 184.49,
+      "saved_us": 11.36,
+      "saved_28L_ms": 0.32
+    }
+  }
+}

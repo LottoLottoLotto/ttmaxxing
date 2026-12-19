@@ -22,6 +22,9 @@ from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
 
 _KERNELS = Path(__file__).resolve().parent / "kernels"
 _ROUTING_KERNEL = _KERNELS / "nemochonk_routing.cpp"
+_ROUTING_FUSED_READER = _KERNELS / "nemochonk_routing_fused_reader.cpp"
+_ROUTING_FUSED_COMPUTE = _KERNELS / "nemochonk_routing_fused_compute.cpp"
+_ROUTING_FUSED_WRITER = _KERNELS / "nemochonk_routing_fused_writer.cpp"
 _EXPERTS_KERNEL = _KERNELS / "nemochonk_experts_kernel.cpp"
 _NOC_MAX_BURST = 16384  # Blackhole max NOC burst
 _DOWN_ACCUMULATORS = 4  # FP32 DEST slots in half-sync
@@ -312,6 +315,141 @@ class NemoChonkTopKRouting:
         return selection, weights
 
 
+class NemoChonkFusedRouter:
+    """S6-MoE: 1-launch fused sigmoid + bias + exact FP32 top-k routing + latent FP32->BF16 extraction.
+
+    Inputs:
+      gd     [1, 1, rows, 1280] FP32 TILE L1 (tiles 0..15 = gate logits, tiles 16..39 = latent FP32)
+      bias32 [1, 1, 32, 512]    FP32 TILE DRAM (router_biases broadcast across 32 rows)
+    Outputs (pre-allocated L1):
+      selection [1, 1, 1, width]    UINT16 ROW_MAJOR
+      weights   [1, 1, rows, width] BF16   ROW_MAJOR
+      lat_bf16  [1, 1, rows, 768]   BF16   TILE L1
+    """
+
+    def __init__(
+        self,
+        device,
+        num_experts: int = 512,
+        latent: int = 768,
+        top_k: int = 10,
+        rows: int = 1,
+        routed_scale: float = 3.16,
+        num_cores: int = 8,
+    ) -> None:
+        assert rows in (1, 2, 4, 8, 16)
+        assert num_experts % (32 * num_cores) == 0 and latent % (32 * num_cores) == 0
+        self.device = device
+        self.num_experts = num_experts
+        self.latent = latent
+        self.top_k = top_k
+        self.rows = rows
+        self.num_cores = num_cores
+        self.gate_tiles_per_core = (num_experts // 32) // num_cores
+        self.lat_tiles_per_core = (latent // 32) // num_cores
+        self.lat_tile_offset = num_experts // 32
+        self.routed_scale_bits = struct.unpack("<I", struct.pack("<f", float(routed_scale)))[0]
+        self.width = ((rows * top_k + 1 + 31) // 32) * 32
+        grid = device.compute_with_storage_grid_size()
+        self.cores = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(num_cores)]
+        self._merge_core = device.worker_core_from_logical_core(self.cores[0])
+        self._cache = _CachedProgram()
+
+    def _build(self, gd, bias32, selection, weights, lat_bf16):
+        cs = _row_ranges(self.cores)
+        tile32 = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
+        fp32_tb, bf16_tb = 4096, 2048
+        gt = self.gate_tiles_per_core
+        lt = self.lat_tiles_per_core
+        gd_dram = 1 if gd.memory_config().buffer_type == ttnn.BufferType.DRAM else 0
+        bias_dram = 1 if bias32.memory_config().buffer_type == ttnn.BufferType.DRAM else 0
+        lat_dram = 1 if lat_bf16.memory_config().buffer_type == ttnn.BufferType.DRAM else 0
+
+        row_fp32_bytes = (self.num_experts // 32) * 128
+        scratch_bytes = (
+            2 * self.rows * row_fp32_bytes
+            + (self.rows + 1) * self.width * 2
+            + ((self.num_experts + 31) // 32) * 32
+            + 256
+        )
+        scratch_tiles = (scratch_bytes + fp32_tb - 1) // fp32_tb
+
+        cbs = [
+            _cb(cs, 0, ttnn.float32, fp32_tb, gt, tile32),
+            _cb(cs, 1, ttnn.float32, fp32_tb, gt, tile32),
+            _cb(cs, 2, ttnn.float32, fp32_tb, lt, tile32),
+            _cb(cs, 16, ttnn.float32, fp32_tb, gt, tile32),
+            _cb(cs, 17, ttnn.float32, fp32_tb, gt, tile32),
+            _cb(cs, 18, ttnn.bfloat16, bf16_tb, lt, tile32),
+            _cb(cs, 19, ttnn.float32, fp32_tb, scratch_tiles, tile32),
+        ]
+
+        reader = ttnn.KernelDescriptor(
+            kernel_source=str(_ROUTING_FUSED_READER),
+            core_ranges=cs,
+            compile_time_args=[gt, lt, self.lat_tile_offset, gd_dram, bias_dram],
+            runtime_args=[
+                (core, [cid, gd.buffer_address(), bias32.buffer_address()])
+                for cid, core in enumerate(self.cores)
+            ],
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        comp_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            dst_full_sync_en=False,
+        )
+        comp_cfg.unpack_to_dest_mode = [
+            ttnn.UnpackToDestMode.UnpackToDestFp32 if i in (0, 1, 2, 16, 17) else ttnn.UnpackToDestMode.Default
+            for i in range(64)
+        ]
+        compute = ttnn.KernelDescriptor(
+            kernel_source=str(_ROUTING_FUSED_COMPUTE),
+            core_ranges=cs,
+            compile_time_args=[gt, lt],
+            runtime_args=[],
+            config=comp_cfg,
+        )
+        w_ct = [
+            self.num_experts,
+            self.top_k,
+            self.rows,
+            self.width,
+            self.routed_scale_bits,
+            self.num_cores,
+            gt,
+            lt,
+            lat_dram,
+        ]
+        w_ct.extend(_accessor_args(selection))
+        w_ct.extend(_accessor_args(weights))
+        w_common = [
+            self._merge_core.x,
+            self._merge_core.y,
+            selection.buffer_address(),
+            weights.buffer_address(),
+            lat_bf16.buffer_address(),
+        ]
+        writer = ttnn.KernelDescriptor(
+            kernel_source=str(_ROUTING_FUSED_WRITER),
+            core_ranges=cs,
+            compile_time_args=w_ct,
+            runtime_args=[(core, [cid] + w_common) for cid, core in enumerate(self.cores)],
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        return ttnn.ProgramDescriptor(
+            kernels=[reader, compute, writer],
+            cbs=cbs,
+            semaphores=[ttnn.SemaphoreDescriptor(id=0, core_type=ttnn.CoreType.WORKER, core_ranges=cs, initial_value=0)],
+        )
+
+    def run(self, gd, bias32, selection, weights, lat_bf16):
+        tensors = [gd, bias32, selection, weights, lat_bf16]
+        self._cache.run(tensors, lambda: self._build(*tensors))
+        return selection, weights, lat_bf16
+
+
 class NemoChonkBatchedExperts:
     """Streamed bank-shuffled w1 (+ fused clamped_relu2 * weight) -> w2 (+ FP32 DEST sum).
 
@@ -333,6 +471,7 @@ class NemoChonkBatchedExperts:
         up_splits: int = 2,
         down_splits: Optional[int] = None,
         math_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.LoFi,
+        out_fp32: bool = False,
     ) -> None:
         if rows not in (1, 2, 4, 8, 16):
             raise ValueError(f"rows must be in (1,2,4,8,16), got {rows}")
@@ -345,6 +484,7 @@ class NemoChonkBatchedExperts:
         self.top_k = top_k
         self.rows = rows
         self.math_fidelity = math_fidelity
+        self.out_fp32 = bool(out_fp32)
         self.tile_rows = min(rows, 8)
         self.row_groups = rows // self.tile_rows
         self.selected = rows * top_k
@@ -390,7 +530,7 @@ class NemoChonkBatchedExperts:
         )
         out = ttnn.empty(
             [1, 1, self.rows, self.latent],
-            dtype=ttnn.bfloat16,
+            dtype=ttnn.float32 if self.out_fp32 else ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=self.device,
             memory_config=ttnn.L1_MEMORY_CONFIG,
@@ -418,6 +558,10 @@ class NemoChonkBatchedExperts:
 
         row_tile = ttnn.TileDescriptor(ttnn.Tile([self.tile_rows, 32]))
         row_bytes = self.tile_rows * 64
+        use_out_fp32 = (not fused) and self.out_fp32
+        out_dt = ttnn.float32 if use_out_fp32 else ttnn.bfloat16
+        out_row_bytes = self.tile_rows * (128 if use_out_fp32 else 64)
+        out_tile_bytes = 4096 if use_out_fp32 else 2048
         cs = _row_ranges([core for core, *_ in workers])
 
         cbs = [
@@ -431,9 +575,9 @@ class NemoChonkBatchedExperts:
             _scratch_cb(
                 cs,
                 3,
-                kt * 2 * max(self.rows, 2) * 32 if fused else cols * 2048,
+                kt * 2 * max(self.rows, 2) * 32 if fused else cols * out_tile_bytes,
             ),
-            _cb(cs, 4, ttnn.bfloat16, row_bytes, (2 * cols if fused else cols * self.row_groups), row_tile),
+            _cb(cs, 4, out_dt, out_row_bytes, (2 * cols if fused else cols * self.row_groups), row_tile),
         ]
         if fused:
             cbs.append(
@@ -456,6 +600,7 @@ class NemoChonkBatchedExperts:
             ("selected", self.selected),
             ("metadata_width", self.metadata_width),
             ("fused_act", int(fused)),
+            ("out_fp32", int(use_out_fp32)),
             ("inter_tiles", self.intermediate // 32),
         ]
         addrs = [t.buffer_address() for t in (x, selection, routing, out)]

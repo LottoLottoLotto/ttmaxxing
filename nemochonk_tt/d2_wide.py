@@ -92,6 +92,7 @@ class NemoChonkWideRMSNorm:
         self,
         s0, s1, s2, delta, w0, w1, out0, out1,
         scalar_bits: tuple[int, ...],
+        out0_tile_offset: int = 0,
     ):
         cs = self.core_range_set
         nt = self.tiles_per_core
@@ -196,7 +197,7 @@ class NemoChonkWideRMSNorm:
             self.mc_x0, self.mc_y0, self.mc_x1, self.mc_y1,
             s0.buffer_address(), s1.buffer_address(), s2.buffer_address(),
             out0.buffer_address(), out1.buffer_address(),
-            self.inv_dim_bits, self.eps_bits,
+            self.inv_dim_bits, self.eps_bits, int(out0_tile_offset),
         ]
         writer = ttnn.KernelDescriptor(
             kernel_source=str(_WRITER),
@@ -220,6 +221,7 @@ class NemoChonkWideRMSNorm:
         w1: Optional[ttnn.Tensor] = None,
         out1: Optional[ttnn.Tensor] = None,
         r1_facs: Optional[Sequence[float]] = None,
+        out0_tile_offset: int = 0,
     ):
         s0, s1, s2 = streams
         d_arg = delta if delta is not None else s0
@@ -244,14 +246,15 @@ class NemoChonkWideRMSNorm:
 
         scalar_bits = tuple(ret_bits + ws_bits + r0_bits + r1_bits)
         tensors = [s0, s1, s2, d_arg, w0, w1_arg, out0, o1_arg]
-        # Note: key cache on tensors AND scalar_bits!
+        # Note: key cache on tensors, scalar_bits, and out0_tile_offset!
         key = (
             tuple((int(t.buffer_address()), tuple(t.padded_shape), str(t.memory_config())) for t in tensors),
             scalar_bits,
+            int(out0_tile_offset),
         )
         if not hasattr(self, "_prog_map"):
             self._prog_map = {}
         if key not in self._prog_map:
-            self._prog_map[key] = self._build(*tensors, scalar_bits=scalar_bits)
+            self._prog_map[key] = self._build(*tensors, scalar_bits=scalar_bits, out0_tile_offset=out0_tile_offset)
         ttnn.generic_op(tensors, self._prog_map[key])
         return (out0, out1) if self.num_outs == 2 else out0
