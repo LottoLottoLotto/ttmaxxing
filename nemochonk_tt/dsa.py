@@ -1,0 +1,301 @@
+"""Stock-ttnn-only DSA (DeepSeek-style Sparse MQA) layer + Top-2048 Indexer for NemoChonk-Nano-95B (TP=4).
+
+Exact architecture per mistral-nemochonk-vllm (sparse_mqa.py:1-25):
+  - n_heads = 16 (4 Q heads/chip, TP=4), n_kv_heads = 1 (replicated), head_dim = 256, NoPE (no RoPE)
+  - Scale = 1 / sqrt(256) = 0.0625
+  - Indexer (replicated): dim=3072, n_heads=4, head_dim=64, topk=2048, norm_eps=1e-6
+    - idx_k = LayerNorm(Linear(x, indexer.wk), k_norm)
+    - idx_q = Linear(LayerNorm(x, q_input_norm), indexer.wq_b) -> [T, 4, 64]
+    - idx_w = Linear(x, indexer.weights_proj) -> [T, 4]
+    - score(s) = sum_h idx_w[h] * relu(idx_q[h] . idx_k[s])
+    - When cur_len > 2048, attend only to top-2048 tokens by score.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+import torch
+import ttnn
+
+from nemochonk_tt.ops import (
+    all_reduce_tp,
+    exact_layernorm,
+    rep_mapper,
+    to_norm_weight_fp32,
+    to_weight_tile,
+)
+
+
+def _pad_cols_rep(w_2d: torch.Tensor, pad_to: int = 32) -> torch.Tensor:
+    out_dim, in_dim = w_2d.shape
+    if out_dim >= pad_to:
+        return w_2d
+    pad = torch.zeros((pad_to - out_dim, in_dim), dtype=w_2d.dtype)
+    return torch.cat([w_2d, pad], dim=0)
+
+
+@dataclass
+class DSAStateTT:
+    # Paged BF16 KV cache for paged_update_cache + paged_sdpa_decode (cur_len <= 2048)
+    k_cache_paged: object     # [num_blocks, 1, block_size, 256] BF16 TILE
+    v_cache_paged: object     # [num_blocks, 1, block_size, 256] BF16 TILE
+    page_table: object        # [1, num_blocks] int32 ROW_MAJOR
+    # Flat host-mirrored or device caches for indexer & >2048 gather
+    k_flat_host: Optional[torch.Tensor] = None      # [max_seq, 256] BF16 (CPU mirror for fast gather/prefill)
+    v_flat_host: Optional[torch.Tensor] = None      # [max_seq, 256] BF16
+    idx_k_cache: Optional[torch.Tensor] = None      # [cur_len, 64] FP32 (on device or host)
+    cur_len: int = 0
+    block_size: int = 64
+
+    def deallocate(self):
+        self.k_cache_paged.deallocate(True)
+        self.v_cache_paged.deallocate(True)
+        self.page_table.deallocate(True)
+
+
+class DSALayerTT:
+    """Single NemoChonk DSA sparse-MQA layer on 1x4 P300x2 mesh (TP=4, 4 Q heads/chip, 1 KV head replicated)."""
+
+    def __init__(self, mesh_device, store, layer_idx: int, params: dict, cfgs: dict):
+        self.md = mesh_device
+        self.idx = layer_idx
+        self.cfgs = cfgs
+        self.n_heads_total = params["n_heads"]   # 16
+        self.n_heads = self.n_heads_total // 4   # 4
+        self.head_dim = params["head_dim"]       # 256
+        self.scale = self.head_dim ** -0.5
+
+        dsa = params["dsa"]
+        self.idx_n_heads = dsa["n_heads"]        # 4
+        self.idx_head_dim = dsa["head_dim"]      # 64
+        self.topk = dsa["topk"]                  # 2048
+        self.idx_norm_eps = dsa["norm_eps"]      # 1e-6
+
+        p = f"layers.{layer_idx}.attention"
+        self.wq = to_weight_tile(mesh_device, store.get(f"{p}.wq.weight"), shard="col", dtype=ttnn.bfloat16)
+        self.wk = to_weight_tile(mesh_device, store.get(f"{p}.wk.weight"), shard="rep", dtype=ttnn.bfloat16)
+        self.wv = to_weight_tile(mesh_device, store.get(f"{p}.wv.weight"), shard="rep", dtype=ttnn.bfloat16)
+        self.wo = to_weight_tile(mesh_device, store.get(f"{p}.wo.weight"), shard="row", dtype=ttnn.bfloat16)
+
+        ip = f"{p}.indexer"
+        self.idx_wk = to_weight_tile(mesh_device, store.get(f"{ip}.wk.weight"), shard="rep", dtype=ttnn.bfloat16)
+        self.idx_k_norm_w = to_norm_weight_fp32(mesh_device, store.get(f"{ip}.k_norm.weight"))
+        self.idx_k_norm_b = to_norm_weight_fp32(mesh_device, store.get(f"{ip}.k_norm.bias"))
+        self.idx_q_norm_w = to_norm_weight_fp32(mesh_device, store.get(f"{ip}.q_input_norm.weight"))
+        self.idx_q_norm_b = to_norm_weight_fp32(mesh_device, store.get(f"{ip}.q_input_norm.bias"))
+        self.idx_wq_b = to_weight_tile(mesh_device, store.get(f"{ip}.wq_b.weight"), shard="rep", dtype=ttnn.bfloat16)
+        self.idx_w_proj = to_weight_tile(
+            mesh_device, _pad_cols_rep(store.get(f"{ip}.weights_proj.weight"), 32), shard="rep", dtype=ttnn.bfloat16
+        )
+
+    def init_state(self, max_seq_len: int = 4096, block_size: int = 64) -> DSAStateTT:
+        rep = rep_mapper(self.md)
+        num_blocks = (max_seq_len + block_size - 1) // block_size
+        k_paged = ttnn.from_torch(
+            torch.zeros((num_blocks, 1, block_size, self.head_dim), dtype=torch.bfloat16),
+            device=self.md,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=rep,
+        )
+        v_paged = ttnn.from_torch(
+            torch.zeros((num_blocks, 1, block_size, self.head_dim), dtype=torch.bfloat16),
+            device=self.md,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=rep,
+        )
+        pt = ttnn.from_torch(
+            torch.arange(num_blocks, dtype=torch.int32).reshape(1, num_blocks),
+            device=self.md,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=rep,
+        )
+        return DSAStateTT(
+            k_cache_paged=k_paged,
+            v_cache_paged=v_paged,
+            page_table=pt,
+            k_flat_host=torch.zeros((max_seq_len, self.head_dim), dtype=torch.bfloat16),
+            v_flat_host=torch.zeros((max_seq_len, self.head_dim), dtype=torch.bfloat16),
+            idx_k_cache=torch.zeros((max_seq_len, self.idx_head_dim), dtype=torch.float32),
+            cur_len=0,
+            block_size=block_size,
+        )
+
+    def compute_indexer_k(self, x_bf16):
+        """Compute normalized indexer keys [1, 1, T, 64] FP32 on device."""
+        cfg = self.cfgs["hifi4_fp32"]
+        ik = ttnn.linear(x_bf16, self.idx_wk, dtype=ttnn.float32, compute_kernel_config=cfg)
+        ik_n = exact_layernorm(ik, self.idx_k_norm_w, self.idx_k_norm_b, self.idx_norm_eps, out_dtype=ttnn.float32)
+        ik.deallocate(True)
+        return ik_n
+
+    def compute_indexer_scores_step(self, x_bf16, idx_k_all_tt, cur_len: int):
+        """Compute indexer scores for a single query token x_bf16 [1, 1, 1, 3072] against idx_k_all_tt [1, 1, S, 64].
+        Returns FP32 scores tensor [cur_len] on host (tiny: cur_len * 4 bytes).
+        """
+        cfg = self.cfgs["hifi4_fp32"]
+        qn = exact_layernorm(x_bf16, self.idx_q_norm_w, self.idx_q_norm_b, self.idx_norm_eps, out_dtype=ttnn.bfloat16)
+        iq_flat = ttnn.linear(qn, self.idx_wq_b, dtype=ttnn.float32, compute_kernel_config=cfg)  # [1, 1, 1, 256]
+        qn.deallocate(True)
+        iq = ttnn.reshape(iq_flat, (1, 1, self.idx_n_heads, self.idx_head_dim))  # [1, 1, 4, 64]
+        iq_flat.deallocate(True)
+
+        iw_pad = ttnn.linear(x_bf16, self.idx_w_proj, dtype=ttnn.float32, compute_kernel_config=cfg)  # [1, 1, 1, 32]
+        iw = ttnn.slice(iw_pad, [0, 0, 0, 0], [1, 1, 1, self.idx_n_heads])  # [1, 1, 1, 4]
+        iw_pad.deallocate(True)
+
+        # scores_h = relu(iq @ idx_k_all^T) -> [1, 1, 4, S]
+        ik_t = ttnn.transpose(idx_k_all_tt, -2, -1)  # [1, 1, 64, S]
+        raw_sc = ttnn.matmul(iq, ik_t, dtype=ttnn.float32, compute_kernel_config=cfg)  # [1, 1, 4, S]
+        iq.deallocate(True); ik_t.deallocate(True)
+        rel_sc = ttnn.relu(raw_sc)
+        raw_sc.deallocate(True)
+
+        # weighted sum over 4 heads: iw [1, 1, 1, 4] @ rel_sc [1, 1, 4, S] -> [1, 1, 1, S]
+        tot_sc = ttnn.matmul(iw, rel_sc, dtype=ttnn.float32, compute_kernel_config=cfg)
+        iw.deallocate(True); rel_sc.deallocate(True)
+        sc_host = ttnn.to_torch(ttnn.get_device_tensors(tot_sc)[0])[0, 0, 0, :cur_len].float()
+        tot_sc.deallocate(True)
+        return sc_host
+
+    def forward_decode_step(self, x_bf16, state: DSAStateTT, use_paged_sdpa_if_short: bool = True, return_debug: bool = False):
+        """Single-token DSA step for x_bf16 [1, 1, 1, 3072] BF16 TILE_LAYOUT. Returns [1, 1, 1, 3072] FP32."""
+        cfg = self.cfgs["hifi4_fp32"]
+        rep = rep_mapper(self.md)
+        dbg = {}
+        pos = state.cur_len
+        cur_len = pos + 1
+
+        # 1. Q, K, V projections
+        q_flat = ttnn.linear(x_bf16, self.wq, dtype=ttnn.bfloat16, compute_kernel_config=cfg)  # [1, 1, 1, 1024]
+        k_tok = ttnn.linear(x_bf16, self.wk, dtype=ttnn.bfloat16, compute_kernel_config=cfg)   # [1, 1, 1, 256]
+        v_tok = ttnn.linear(x_bf16, self.wv, dtype=ttnn.bfloat16, compute_kernel_config=cfg)   # [1, 1, 1, 256]
+
+        # Update paged KV cache (requires height-sharded [1, 1, 1, 256] on 1 core) + host mirror (for >2048 sparse gather)
+        pos_tt = ttnn.from_torch(
+            torch.tensor([pos], dtype=torch.int32),
+            device=self.md,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=rep,
+        )
+        kv_sh_mem = ttnn.create_sharded_memory_config(
+            shape=(32, self.head_dim),
+            core_grid=ttnn.CoreGrid(x=1, y=1),
+            strategy=ttnn.ShardStrategy.HEIGHT,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+        k_sh = ttnn.to_memory_config(k_tok, kv_sh_mem)
+        v_sh = ttnn.to_memory_config(v_tok, kv_sh_mem)
+        ttnn.experimental.paged_update_cache(state.k_cache_paged, k_sh, update_idxs_tensor=pos_tt, page_table=state.page_table)
+        ttnn.experimental.paged_update_cache(state.v_cache_paged, v_sh, update_idxs_tensor=pos_tt, page_table=state.page_table)
+        k_sh.deallocate(True); v_sh.deallocate(True)
+
+        k_host_row = ttnn.to_torch(ttnn.get_device_tensors(k_tok)[0])[0, 0, 0, :].to(torch.bfloat16)
+        v_host_row = ttnn.to_torch(ttnn.get_device_tensors(v_tok)[0])[0, 0, 0, :].to(torch.bfloat16)
+        state.k_flat_host[pos] = k_host_row
+        state.v_flat_host[pos] = v_host_row
+        k_tok.deallocate(True); v_tok.deallocate(True)
+
+        # Update indexer K cache
+        ik_tok = self.compute_indexer_k(x_bf16)
+        state.idx_k_cache[pos] = ttnn.to_torch(ttnn.get_device_tensors(ik_tok)[0])[0, 0, 0, :].float()
+        ik_tok.deallocate(True)
+
+        q_4h = ttnn.reshape(q_flat, (1, 1, self.n_heads, self.head_dim))  # [1, 1, 4, 256]
+        q_flat.deallocate(True)
+
+        if cur_len <= self.topk and use_paged_sdpa_if_short:
+            # Dense MQA via stock paged_scaled_dot_product_attention_decode
+            sdpa_pc = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=ttnn.CoreCoord(4, 1),
+                q_chunk_size=32,
+                k_chunk_size=64,
+                exp_approx_mode=False,
+            )
+            o_4h = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+                q_4h,
+                state.k_cache_paged,
+                state.v_cache_paged,
+                cur_pos_tensor=pos_tt,
+                page_table_tensor=state.page_table,
+                scale=self.scale,
+                program_config=sdpa_pc,
+                compute_kernel_config=cfg,
+            )  # [1, 1, 4, 256] BF16
+            o_flat = ttnn.reshape(o_4h, (1, 1, 1, self.n_heads * self.head_dim))
+            o_4h.deallocate(True)
+        else:
+            # Sparse top-2048 path (or exact FP32 attention when cur_len <= topk & not using paged_sdpa)
+            if cur_len > self.topk:
+                ik_all_tt = ttnn.from_torch(
+                    state.idx_k_cache[:cur_len].reshape(1, 1, cur_len, self.idx_head_dim),
+                    device=self.md,
+                    dtype=ttnn.float32,
+                    layout=ttnn.TILE_LAYOUT,
+                    mesh_mapper=rep,
+                )
+                sc_host = self.compute_indexer_scores_step(x_bf16, ik_all_tt, cur_len)
+                ik_all_tt.deallocate(True)
+                sel = torch.topk(sc_host, k=self.topk, dim=-1).indices
+                if return_debug:
+                    dbg["indexer_scores"] = sc_host
+                    dbg["topk_indices"] = sel
+                k_sel_h = state.k_flat_host[sel]  # [2048, 256] BF16
+                v_sel_h = state.v_flat_host[sel]  # [2048, 256] BF16
+                sel_len = self.topk
+            else:
+                k_sel_h = state.k_flat_host[:cur_len]
+                v_sel_h = state.v_flat_host[:cur_len]
+                sel_len = cur_len
+
+            # Exact FP32 MQA attention over selected [sel_len, 256]
+            q_fp32 = ttnn.typecast(q_4h, ttnn.float32)  # [1, 1, 4, 256]
+            k_sel_tt = ttnn.from_torch(
+                k_sel_h.reshape(1, 1, sel_len, self.head_dim),
+                device=self.md,
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=rep,
+            )
+            v_sel_tt = ttnn.from_torch(
+                v_sel_h.reshape(1, 1, sel_len, self.head_dim),
+                device=self.md,
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=rep,
+            )
+            k_t = ttnn.transpose(k_sel_tt, -2, -1)  # [1, 1, 256, sel_len]
+            attn_l = ttnn.matmul(q_fp32, k_t, dtype=ttnn.float32, compute_kernel_config=cfg)  # [1, 1, 4, sel_len]
+            q_fp32.deallocate(True); k_sel_tt.deallocate(True); k_t.deallocate(True)
+            attn_s = ttnn.mul(attn_l, self.scale)
+            attn_l.deallocate(True)
+            probs = ttnn.softmax(attn_s, dim=-1)
+            attn_s.deallocate(True)
+            o_4h_f = ttnn.matmul(probs, v_sel_tt, dtype=ttnn.float32, compute_kernel_config=cfg)  # [1, 1, 4, 256]
+            probs.deallocate(True); v_sel_tt.deallocate(True)
+            o_4h_b = ttnn.typecast(o_4h_f, ttnn.bfloat16)
+            o_4h_f.deallocate(True)
+            o_flat = ttnn.reshape(o_4h_b, (1, 1, 1, self.n_heads * self.head_dim))
+            o_4h_b.deallocate(True)
+
+        q_4h.deallocate(True)
+        pos_tt.deallocate(True)
+        state.cur_len = cur_len
+
+        y_partial = ttnn.linear(o_flat, self.wo, dtype=ttnn.float32, compute_kernel_config=cfg)
+        o_flat.deallocate(True)
+        y = all_reduce_tp(y_partial)
+        return (y, dbg) if return_debug else y
+
+    def deallocate(self):
+        for t in (
+            self.wq, self.wk, self.wv, self.wo,
+            self.idx_wk, self.idx_k_norm_w, self.idx_k_norm_b,
+            self.idx_q_norm_w, self.idx_q_norm_b, self.idx_wq_b, self.idx_w_proj,
+        ):
+            t.deallocate(True)

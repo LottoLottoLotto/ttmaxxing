@@ -51,3 +51,13 @@
   - Step 4096: `y PCC = 0.9999953` (`max_abs = 0.0215`), `S PCC = 0.9999993` (`max_abs = 7.33e-4`, `rms_ratio = 0.999919`)
   - `first_16_y PCC = 0.9999945` vs `last_16_y PCC = 0.9999948` — **zero drift across 4,096 tokens** (steady-state untraced `2.86 ms/step` incl. per-token host upload).
 - Clean close, empty `pids`, `therm_trip = 0`.
+
+
+## 2026-12-19 13:37Z — N2.3 DSA Sparse-Attention Layer (`layers.5`) + Top-2048 Indexer (4 chips, STOCK ttnn)
+- **Script / Command:** `/home/ttuser/work/nemochonk/run_container.sh n2_3_dsa_indexer 240 test_n2_dsa.py` (exit `0`, `8.55 s` device run; raw: `raw/n2_3_dsa_indexer.json`, `raw/n2_3_dsa_indexer.log`, `raw/n2_3_dsa_indexer_telemetry.txt`).
+- **Comparison vs `nemochonk_ref.py` (reference status: `UNVALIDATED`), real `layers.5` BF16 weights (`TP=4`, 4 Q heads/chip, 1 KV head replicated, `head_dim=256`, `nope`, indexer `4×128`):**
+  - `short_T64_paged_sdpa` (`T=64 <= 2048`, `paged_update_cache` + `paged_scaled_dot_product_attention_decode`): `PCC = 0.9998386`, `max_abs = 0.038455`, `mean_abs = 0.003866`, `rms_ratio = 0.995052`.
+  - `long_T2500_indexer_scores` (`T=2500 > topk=2048`): `PCC = 0.9999958`, `max_abs = 0.027539`, `mean_abs = 0.004581`, `rms_ratio = 0.998543`.
+  - `long_T2500_topk_overlap`: **`2047/2048 (99.95%)`**.
+  - `long_T2500_output` (top-2048 sparse FP32 MQA + `wo` + `all_reduce`): `PCC = 0.9998273`, `max_abs = 0.008703`, `mean_abs = 0.001431`, `rms_ratio = 0.993067`.
+- Clean close, empty `pids`, `therm_trip = 0`.
