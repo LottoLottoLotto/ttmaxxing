@@ -1,0 +1,43 @@
+{
+  "stage": "D2.3 full 95B 4-chip (RNE typecast_tile + L1 streams_buf)",
+  "k2=0_d2=1": {
+    "pcc": 0.9955806,
+    "max_abs": 0.830074,
+    "mean_abs": 0.147532,
+    "top1_match": true,
+    "top5_exact": true,
+    "routing_overlap": "274/280",
+    "exact_layers": "23/28",
+    "flips": [
+      14,
+      41,
+      50,
+      64,
+      66
+    ]
+  },
+  "k2=1_d2=1": {
+    "pcc": 0.9957653,
+    "max_abs": 0.802022,
+    "mean_abs": 0.128527,
+    "top1_match": true,
+    "top5_exact": true,
+    "routing_overlap": "273/280",
+    "exact_layers": "22/28",
+    "flips": [
+      14,
+      16,
+      41,
+      50,
+      64,
+      66
+    ]
+  },
+  "capture_s": 0.38,
+  "audit_all_zero": null,
+  "traced_vs_untraced_max_abs": 0.0,
+  "bench_traced_64": {
+    "ms_tok": 30.703,
+    "tok_s": 32.57
+  }
+}

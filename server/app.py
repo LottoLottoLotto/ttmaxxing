@@ -177,8 +177,12 @@ def _restore_prefix(runner: NemoChonkSpecRunner, snap: PrefixSnapshot, new_token
 async def lifespan(app: FastAPI):
     t0 = time.perf_counter()
     S.tok = FastTekkenV15(MODEL_DIR / "tekken.json")
+    import signal
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
     S.sess = DeviceSession(trace_region_size=512 * 1024 * 1024, deadline_s=None)
     S.sess.__enter__()
+    # Preserve uvicorn's SIGTERM handler so `stop_server.sh` (SIGTERM) triggers FastAPI lifespan shutdown cleanly
+    signal.signal(signal.SIGTERM, prev_sigterm)
     try:
         md = S.sess.mesh_device
         S.model = NemoChonkModelTT(

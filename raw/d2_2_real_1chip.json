@@ -1,0 +1,67 @@
+{
+  "stage": "D2.2 (1-chip real D=3072)",
+  "cases": [
+    {
+      "do_write": false,
+      "num_outs": 1,
+      "M": 1,
+      "o0_pcc": 1.0,
+      "o0_max": 0.0,
+      "o1_pcc": null,
+      "S_min_pcc": 1.0,
+      "us_per_call": 28.01
+    },
+    {
+      "do_write": false,
+      "num_outs": 1,
+      "M": 4,
+      "o0_pcc": 1.0,
+      "o0_max": 0.0,
+      "o1_pcc": null,
+      "S_min_pcc": 1.0,
+      "us_per_call": 31.14
+    },
+    {
+      "do_write": true,
+      "num_outs": 1,
+      "M": 1,
+      "o0_pcc": 1.0,
+      "o0_max": 0.0,
+      "o1_pcc": null,
+      "S_min_pcc": 1.0,
+      "us_per_call": 26.28
+    },
+    {
+      "do_write": true,
+      "num_outs": 1,
+      "M": 4,
+      "o0_pcc": 1.0,
+      "o0_max": 0.0,
+      "o1_pcc": null,
+      "S_min_pcc": 1.0,
+      "us_per_call": 42.97
+    },
+    {
+      "do_write": true,
+      "num_outs": 2,
+      "M": 1,
+      "o0_pcc": 1.0,
+      "o0_max": 0.0,
+      "o1_pcc": 1.0,
+      "S_min_pcc": 1.0,
+      "us_per_call": 40.51
+    },
+    {
+      "do_write": true,
+      "num_outs": 2,
+      "M": 4,
+      "o0_pcc": 1.0,
+      "o0_max": 0.0,
+      "o1_pcc": 1.0,
+      "S_min_pcc": 1.0,
+      "us_per_call": 70.01
+    }
+  ],
+  "elapsed_s": 5.28,
+  "passed": true
+}

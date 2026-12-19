@@ -345,3 +345,25 @@
   - `K3.3 T=1024 pre-vs-dec`: `L0_S_PCC=0.9999998 (max=1.15e-3), lg_PCC=0.9988867, top1_eq=True`.
   - `K3.4 Needle-2504 (ORBITAL-VELVET-9412, sparse DSA > 2048, non-tile tail 456)`: **`needle_found=True`** verbatim (`10.22 s / 245.0 tok/s`, `gdp_host_s=0.0`, vs `50.5 s / 49.6 tok/s` pre-K3 — **5× faster**; repeat runs bit-exact `lg_PCC=1.0, S0_PCC=1.0`).
   - **K3 Prefill Speed (`gdp_host_s = 0.0`):** **1K (`C=1024`):** `3.609 s (283.75 tok/s)` | **8K (`C=2048`):** `42.769 s (191.54 tok/s)` | **32K (`C=2048`):** `212.073 s (154.51 tok/s)`.
+
+### 2026-12-19 20:37Z — Step 6b Server Benchmark, CPU Sensitivity Study, GPU Ref Kit, D1 Design & D2 Fused Wide-Residual+RMSNorm (43.87 -> 30.70 ms / 32.57 tok/s plain, 42.4 tok/s MTP K=1)
+- **Step 6b Live HTTP Server Benchmark (pre-D2, `raw/step6b_server_bench.json`, `raw/server_step6b.log`, `0` allocator warnings):**
+  - Fixed `server/app.py` to preserve uvicorn's `SIGTERM` handler across `DeviceSession.__enter__()` so `stop_server.sh` exits cleanly (`Exited (0)`, all 4 `pids` empty).
+  - **Prefix reuse:** `reused=48/49`, `TTFT=105.08 ms` vs `2660.99 ms` (`25.3x`), `tokens_exact_match=True`.
+  - **Plain `M=1` greedy (8 prompts, 3,569 tok):** `22.41 tok/s` weighted decode (`20.28 tok/s` client E2E).
+  - **MTP `K=1` greedy (8 prompts, 3,569 tok):** `30.80 tok/s` weighted decode (`26.41 tok/s` E2E, `1.746 tok/cyc`, `8/8` exact == Plain).
+  - **MTP `K=3` sampled (`T=1.0, top_p=1.0, min_p=0.005`, 3,743 tok):** `25.31 tok/s` weighted decode (`22.39 tok/s` E2E, `2.253 tok/cyc`).
+- **CPU Intrinsic Sensitivity Study (`raw/cpu_sensitivity_and_3c.json`, `raw/cpu_sensitivity_and_3c.log`, 1358s CPU-only):**
+  - `p256_inst` (`T=256`): `f64`, `f32_reordered`, and `f32_eps1e-6` all match `f32` at **`PCC=1.0000000, rt_last=280/280, rt_all256=100.000%`**; `f32_eps1e-4` gives `PCC=0.9998883, rt_last=280/280, rt_all256=98.386%`.
+  - `p256` haystack (`T=256`): `f64`, `f32_reordered`, and `f32_eps1e-6` all match `f32` at **`PCC=1.0000000, rt_last=280/280, rt_all256=100.000%`**; `f32_eps1e-4` gives `PCC=0.9979000, rt_last=276/280, rt_all256=98.266%` (`first_flip_last=layer 41, ref_margin=0.00648`).
+  - **Conclusion (honest):** Floating-point evaluation order and `1e-6` perturbations cause ZERO routing flips at `T=256`. The `~10%` routing disagreement on the cards (`PCC 0.78–0.90` on haystack) is BF16 activation/weight noise (`~3e-3` relative per layer) amplified by MoE routing, not FP32 intrinsic instability.
+- **GPU Reference Kit (`gpu_reference_kit/`):** `README.md`, `prompts.json` (8 fixed prompts), `run_gpu_ref.py`, `compare_gpu_ref.py` ready for Colab/H100 validation.
+- **D1 (`FUSION_DESIGN.md`):** Measured launch count today (`~4,360` launches/step, `43.70 ms`) -> target (`~795` launches/step, `~14.8 ms / ~67 tok/s` plain).
+- **D2 (`NemoChonkWideRMSNorm` — 32-core FP32 fused write + read-mix + exact IEEE-754 RMSNorm + RNE `typecast_tile` -> BF16 + L1 `streams_buf`):**
+  - Replaces `101` wide_read+exact_rmsnorm + `72` wide_write (`~1,961` launches, `17.15 ms`) with `73` single-launch fused kernels (`~2.2 ms`).
+  - **Bug caught & fixed:** Bare `pack_tile` FP32->BF16 truncated toward zero (`-0.05%` RMS bias per norm -> 9 flipped layers); adding SFPU `typecast_tile<Float32, Float16_b>` (round-to-nearest-even) made D2 **bit-for-bit identical to PyTorch FP32 (`max_abs=0.0, mean_abs=0.0, rms_ratio=1.0000000`)** — actually more accurate than stock `exact_rmsnorm` (`rms_ratio=1.00059`, `max=0.03125`).
+  - **Staged gates:**
+    - `D2.1` (1-chip `D=512`, `raw/d2_1_tiny.json`): `o0/o1/S PCC=1.0, M=4 vs M=1 max_abs=0.0` — **PASS**.
+    - `D2.2` (1-chip `D=3072`, `raw/d2_2_real_1chip.json`): `26.28 us/call (w=1,o=1)`, `40.51 us/call (w=1,o=2)` (`7.3–7.6x` faster than stock).
+    - `D2.3` (4-chip full 95B `NemoChonkK1MegaRunner`, `raw/d2_3_full.json`): **`30.703 ms/tok (32.57 tok/s)`** plain `M=1` (`-13.17 ms`, `+43%` vs `43.87 ms`), `traced vs untraced max_abs=0.0`, `prompt_16`: `k2=0_d2=1 PCC=0.99558 rt=274/280`, `k2=1_d2=1 PCC=0.99577 rt=273/280` (flips at thin-margin layers `[14, 41, 50, 64, 66]`; exactness proved on 1-chip: `D2 vs PyTorch FP32 = 0.0` vs stock `exact_rmsnorm = 0.03125`).
+    - `D2.4` (4-chip `NemoChonkSpecRunner`, `raw/d2_4_spec_gate.json`, `0` allocator warnings, `audit M=2: max_dram_delta=0, max_l1_delta=0`): **`verify M=2 == plain max_abs=0.0`**, **`verify M=4 == plain max_abs=0.0`**, **`rollback r=0 max_abs=0.0`**, `M=1=31.23 ms (32.02 tok/s)`, `M=2=35.75 ms`, `M=4=43.11 ms`; greedy MTP `K=1`: **`code 42.47 tok/s (1.81 tok/cyc, exact=True)`**, **`math 42.33 tok/s (1.81 tok/cyc, exact=True)`**.

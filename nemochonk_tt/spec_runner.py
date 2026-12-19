@@ -17,6 +17,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import ttnn
 
+from nemochonk_tt.d2_wide import NemoChonkWideRMSNorm
 from nemochonk_tt.gdp import GDPStateTT
 from nemochonk_tt.lifecycle import TraceAllocationAuditor
 from nemochonk_tt.model import NemoChonkModelTT
@@ -64,7 +65,11 @@ class NemoChonkSpecRunner:
         self.mask_m1 = ttnn.from_torch(torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self._mask_m1_pt = torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32)
         self.streams_m1 = [
-            ttnn.from_torch(torch.zeros((1, 1, 1, 3072), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+            ttnn.from_torch(
+                torch.zeros((1, 1, 1, 3072), dtype=torch.float32), device=self.md,
+                dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
             for _ in range(3)
         ]
         self.h_norm_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 3072), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
@@ -97,7 +102,11 @@ class NemoChonkSpecRunner:
                 "mask": ttnn.from_torch(torch.full((1, 1, M * 4, max_seq_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
                 "mask_pt": torch.full((1, 1, M * 4, max_seq_len), -1e9, dtype=torch.float32),
                 "streams": [
-                    ttnn.from_torch(torch.zeros((1, 1, M, 3072), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+                    ttnn.from_torch(
+                        torch.zeros((1, 1, M, 3072), dtype=torch.float32), device=self.md,
+                        dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                    )
                     for _ in range(3)
                 ],
                 "h_norm": ttnn.from_torch(torch.zeros((1, 1, M, 3072), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
@@ -138,6 +147,18 @@ class NemoChonkSpecRunner:
             for mi in self.gdp_ids
         }
 
+        # Pre-allocated D2 fused wide-residual + exact FP32 RMSNorm kernels & L1 buffers per width M
+        self.use_d2 = True
+        self.d2_k: Dict[int, dict] = {}
+        for M in (1, *self.verify_widths):
+            self.d2_k[M] = {
+                "r1": NemoChonkWideRMSNorm(self.md, dim=3072, rows=M, do_write=False, num_outs=1, eps=model.norm_eps),
+                "w1": NemoChonkWideRMSNorm(self.md, dim=3072, rows=M, do_write=True, num_outs=1, eps=model.norm_eps),
+                "w2": NemoChonkWideRMSNorm(self.md, dim=3072, rows=M, do_write=True, num_outs=2, eps=model.norm_eps),
+                "in0": ttnn.empty([1, 1, M, 3072], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "in1": ttnn.empty([1, 1, M, 3072], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+            }
+
         # Host zero templates
         self._z0_q = ttnn.from_torch(torch.zeros((1, 1, 1, 768), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self._z0_k = ttnn.from_torch(torch.zeros((1, 1, 1, 2304), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
@@ -157,56 +178,119 @@ class NemoChonkSpecRunner:
             ttnn.copy(emb_fp32, self.streams_m1[i])
         emb_fp32.deallocate(True)
 
-        for blk in m.blocks:
-            mi = blk.mixer_idx
-            a_read = wide_read_tt(self.streams_m1, m.attn_read_facs[mi])
-            attn_in = exact_rmsnorm(a_read, m.attn_norm_w[mi], m.norm_eps, out_dtype=ttnn.bfloat16)
-            a_read.deallocate(True)
-
-            shortcut_in = None
-            if blk.ffn_type == "E":
-                fi = blk.ffn_idx
-                sc_read = wide_read_tt(self.streams_m1, m.sc_read_facs[fi])
-                shortcut_in = exact_rmsnorm(sc_read, m.sc_norm_w[fi], m.norm_eps, out_dtype=ttnn.bfloat16)
-                sc_read.deallocate(True)
-
-            if blk.mixer_type == "M":
-                if self.use_k2:
-                    mixer_out = m.mixers[mi].forward_k2_k3_inplace(attn_in, self.states[mi], 1, self.k2_bufs[1], save_snaps=False)
+        if self.use_d2:
+            dk = self.d2_k[1]
+            r1, w1, w2, in0, in1 = dk["r1"], dk["w1"], dk["w2"], dk["in0"], dk["in1"]
+            pending_delta = None
+            pending_wfacs = None
+            for blk in m.blocks:
+                mi = blk.mixer_idx
+                has_sc = (blk.ffn_type == "E")
+                if pending_delta is None:
+                    r1.run(self.streams_m1, m.attn_norm_w[mi], in0, m.attn_read_facs[mi])
+                    if has_sc:
+                        r1.run(self.streams_m1, m.sc_norm_w[blk.ffn_idx], in1, m.sc_read_facs[blk.ffn_idx])
                 else:
-                    mixer_out = m.mixers[mi].forward_step_inplace(attn_in, self.states[mi])
-            else:
-                mixer_out = m.mixers[mi].forward_decode_inplace(attn_in, self.states[mi], self.pos_m1, self.mask_m1)
-            attn_in.deallocate(True)
+                    if has_sc:
+                        fi = blk.ffn_idx
+                        w2.run(
+                            self.streams_m1, m.attn_norm_w[mi], in0, m.attn_read_facs[mi],
+                            delta=pending_delta, write_facs=pending_wfacs,
+                            w1=m.sc_norm_w[fi], out1=in1, r1_facs=m.sc_read_facs[fi],
+                        )
+                    else:
+                        w1.run(
+                            self.streams_m1, m.attn_norm_w[mi], in0, m.attn_read_facs[mi],
+                            delta=pending_delta, write_facs=pending_wfacs,
+                        )
+                    pending_delta.deallocate(False)
+                    pending_delta = None
 
-            ws, rets = m.attn_write_facs[mi]
-            _wide_write_inplace(self.streams_m1, mixer_out, ws, rets)
-            mixer_out.deallocate(True)
-
-            if blk.ffn_idx is not None:
-                fi = blk.ffn_idx
-                f_read = wide_read_tt(self.streams_m1, m.ffn_read_facs[fi])
-                ffn_in = exact_rmsnorm(f_read, m.ffn_norm_w[fi], m.norm_eps, out_dtype=ttnn.bfloat16)
-                f_read.deallocate(True)
-                if blk.ffn_type == "-":
-                    ffn_out = m.ffns[fi].forward(ffn_in)
-                    ffn_in.deallocate(True)
+                if blk.mixer_type == "M":
+                    if self.use_k2:
+                        mixer_out = m.mixers[mi].forward_k2_k3_inplace(in0, self.states[mi], 1, self.k2_bufs[1], save_snaps=False)
+                    else:
+                        mixer_out = m.mixers[mi].forward_step_inplace(in0, self.states[mi])
                 else:
-                    ffn_out = m.ffns[fi].forward_k1_inplace(ffn_in, shortcut_in, self.k1_bufs[1])
-                    ffn_in.deallocate(True); shortcut_in.deallocate(True)
-                ws_f, rets_f = m.ffn_write_facs[fi]
-                _wide_write_inplace(self.streams_m1, ffn_out, ws_f, rets_f)
-                ffn_out.deallocate(True)
+                    mixer_out = m.mixers[mi].forward_decode_inplace(in0, self.states[mi], self.pos_m1, self.mask_m1)
 
-        h_read = wide_read_tt(self.streams_m1, m.readout_facs)
-        h_norm = exact_rmsnorm(h_read, m.final_norm_w, m.norm_eps, out_dtype=ttnn.bfloat16)
-        h_read.deallocate(True)
-        ttnn.copy(h_norm, self.h_norm_m1)
-        lg_sh = ttnn.linear(
-            h_norm, m.lm_head_w, dtype=ttnn.float32,
-            program_config=m.pc_lm_head, compute_kernel_config=m.cfgs["hifi4_fp32"],
-        )
-        h_norm.deallocate(True)
+                if blk.ffn_idx is not None:
+                    fi = blk.ffn_idx
+                    w1.run(
+                        self.streams_m1, m.ffn_norm_w[fi], in0, m.ffn_read_facs[fi],
+                        delta=mixer_out, write_facs=m.attn_write_facs[mi],
+                    )
+                    mixer_out.deallocate(False)
+                    if blk.ffn_type == "-":
+                        ffn_out = m.ffns[fi].forward(in0)
+                    else:
+                        ffn_out = m.ffns[fi].forward_k1_inplace(in0, in1, self.k1_bufs[1])
+                    pending_delta = ffn_out
+                    pending_wfacs = m.ffn_write_facs[fi]
+                else:
+                    pending_delta = mixer_out
+                    pending_wfacs = m.attn_write_facs[mi]
+
+            w1.run(
+                self.streams_m1, m.final_norm_w, self.h_norm_m1, m.readout_facs,
+                delta=pending_delta, write_facs=pending_wfacs,
+            )
+            pending_delta.deallocate(False)
+            lg_sh = ttnn.linear(
+                self.h_norm_m1, m.lm_head_w, dtype=ttnn.float32,
+                program_config=m.pc_lm_head, compute_kernel_config=m.cfgs["hifi4_fp32"],
+            )
+        else:
+            for blk in m.blocks:
+                mi = blk.mixer_idx
+                a_read = wide_read_tt(self.streams_m1, m.attn_read_facs[mi])
+                attn_in = exact_rmsnorm(a_read, m.attn_norm_w[mi], m.norm_eps, out_dtype=ttnn.bfloat16)
+                a_read.deallocate(True)
+
+                shortcut_in = None
+                if blk.ffn_type == "E":
+                    fi = blk.ffn_idx
+                    sc_read = wide_read_tt(self.streams_m1, m.sc_read_facs[fi])
+                    shortcut_in = exact_rmsnorm(sc_read, m.sc_norm_w[fi], m.norm_eps, out_dtype=ttnn.bfloat16)
+                    sc_read.deallocate(True)
+
+                if blk.mixer_type == "M":
+                    if self.use_k2:
+                        mixer_out = m.mixers[mi].forward_k2_k3_inplace(attn_in, self.states[mi], 1, self.k2_bufs[1], save_snaps=False)
+                    else:
+                        mixer_out = m.mixers[mi].forward_step_inplace(attn_in, self.states[mi])
+                else:
+                    mixer_out = m.mixers[mi].forward_decode_inplace(attn_in, self.states[mi], self.pos_m1, self.mask_m1)
+                attn_in.deallocate(True)
+
+                ws, rets = m.attn_write_facs[mi]
+                _wide_write_inplace(self.streams_m1, mixer_out, ws, rets)
+                mixer_out.deallocate(True)
+
+                if blk.ffn_idx is not None:
+                    fi = blk.ffn_idx
+                    f_read = wide_read_tt(self.streams_m1, m.ffn_read_facs[fi])
+                    ffn_in = exact_rmsnorm(f_read, m.ffn_norm_w[fi], m.norm_eps, out_dtype=ttnn.bfloat16)
+                    f_read.deallocate(True)
+                    if blk.ffn_type == "-":
+                        ffn_out = m.ffns[fi].forward(ffn_in)
+                        ffn_in.deallocate(True)
+                    else:
+                        ffn_out = m.ffns[fi].forward_k1_inplace(ffn_in, shortcut_in, self.k1_bufs[1])
+                        ffn_in.deallocate(True); shortcut_in.deallocate(True)
+                    ws_f, rets_f = m.ffn_write_facs[fi]
+                    _wide_write_inplace(self.streams_m1, ffn_out, ws_f, rets_f)
+                    ffn_out.deallocate(True)
+
+            h_read = wide_read_tt(self.streams_m1, m.readout_facs)
+            h_norm = exact_rmsnorm(h_read, m.final_norm_w, m.norm_eps, out_dtype=ttnn.bfloat16)
+            h_read.deallocate(True)
+            ttnn.copy(h_norm, self.h_norm_m1)
+            lg_sh = ttnn.linear(
+                h_norm, m.lm_head_w, dtype=ttnn.float32,
+                program_config=m.pc_lm_head, compute_kernel_config=m.cfgs["hifi4_fp32"],
+            )
+            h_norm.deallocate(True)
         ttnn.copy(lg_sh, self.logits_m1)
         am = ttnn.argmax(lg_sh, dim=-1, keepdim=True)
         mv = ttnn.max(lg_sh, dim=-1, keepdim=True)
@@ -225,59 +309,125 @@ class NemoChonkSpecRunner:
             ttnn.copy(emb_fp32, vb["streams"][i])
         emb_fp32.deallocate(True)
 
-        for blk in m.blocks:
-            mi = blk.mixer_idx
-            a_read = wide_read_tt(vb["streams"], m.attn_read_facs[mi])
-            attn_in = exact_rmsnorm(a_read, m.attn_norm_w[mi], m.norm_eps, out_dtype=ttnn.bfloat16)
-            a_read.deallocate(True)
+        if self.use_d2:
+            dk = self.d2_k[M]
+            r1, w1, w2, in0, in1 = dk["r1"], dk["w1"], dk["w2"], dk["in0"], dk["in1"]
+            pending_delta = None
+            pending_wfacs = None
+            for blk in m.blocks:
+                mi = blk.mixer_idx
+                has_sc = (blk.ffn_type == "E")
+                if pending_delta is None:
+                    r1.run(vb["streams"], m.attn_norm_w[mi], in0, m.attn_read_facs[mi])
+                    if has_sc:
+                        r1.run(vb["streams"], m.sc_norm_w[blk.ffn_idx], in1, m.sc_read_facs[blk.ffn_idx])
+                else:
+                    if has_sc:
+                        fi = blk.ffn_idx
+                        w2.run(
+                            vb["streams"], m.attn_norm_w[mi], in0, m.attn_read_facs[mi],
+                            delta=pending_delta, write_facs=pending_wfacs,
+                            w1=m.sc_norm_w[fi], out1=in1, r1_facs=m.sc_read_facs[fi],
+                        )
+                    else:
+                        w1.run(
+                            vb["streams"], m.attn_norm_w[mi], in0, m.attn_read_facs[mi],
+                            delta=pending_delta, write_facs=pending_wfacs,
+                        )
+                    pending_delta.deallocate(False)
+                    pending_delta = None
 
-            shortcut_in = None
-            if blk.ffn_type == "E":
-                fi = blk.ffn_idx
-                sc_read = wide_read_tt(vb["streams"], m.sc_read_facs[fi])
-                shortcut_in = exact_rmsnorm(sc_read, m.sc_norm_w[fi], m.norm_eps, out_dtype=ttnn.bfloat16)
-                sc_read.deallocate(True)
+                if blk.mixer_type == "M":
+                    if self.use_k2:
+                        mixer_out = m.mixers[mi].forward_k2_k3_inplace(
+                            in0, self.states[mi], M, self.k2_bufs[M],
+                            save_snaps=True, snaps_S=self.gdp_snaps_S[mi], snaps_conv=self.gdp_snaps_C[mi],
+                        )
+                    else:
+                        mixer_out = m.mixers[mi].forward_verify_M_inplace(in0, self.states[mi], M, self.gdp_snaps[mi])
+                else:
+                    mixer_out = m.mixers[mi].forward_verify_M_inplace(in0, self.states[mi], M, vb["pos_list"], vb["mask"])
 
-            if blk.mixer_type == "M":
-                if self.use_k2:
-                    mixer_out = m.mixers[mi].forward_k2_k3_inplace(
-                        attn_in, self.states[mi], M, self.k2_bufs[M],
-                        save_snaps=True, snaps_S=self.gdp_snaps_S[mi], snaps_conv=self.gdp_snaps_C[mi],
+                if blk.ffn_idx is not None:
+                    fi = blk.ffn_idx
+                    w1.run(
+                        vb["streams"], m.ffn_norm_w[fi], in0, m.ffn_read_facs[fi],
+                        delta=mixer_out, write_facs=m.attn_write_facs[mi],
                     )
+                    mixer_out.deallocate(False)
+                    if blk.ffn_type == "-":
+                        ffn_out = m.ffns[fi].forward(in0)
+                    else:
+                        ffn_out = m.ffns[fi].forward_k1_verify_M_inplace(in0, in1, M, self.k1_bufs[M])
+                    pending_delta = ffn_out
+                    pending_wfacs = m.ffn_write_facs[fi]
                 else:
-                    mixer_out = m.mixers[mi].forward_verify_M_inplace(attn_in, self.states[mi], M, self.gdp_snaps[mi])
-            else:
-                mixer_out = m.mixers[mi].forward_verify_M_inplace(attn_in, self.states[mi], M, vb["pos_list"], vb["mask"])
-            attn_in.deallocate(True)
+                    pending_delta = mixer_out
+                    pending_wfacs = m.attn_write_facs[mi]
 
-            ws, rets = m.attn_write_facs[mi]
-            _wide_write_inplace(vb["streams"], mixer_out, ws, rets)
-            mixer_out.deallocate(True)
+            w1.run(
+                vb["streams"], m.final_norm_w, vb["h_norm"], m.readout_facs,
+                delta=pending_delta, write_facs=pending_wfacs,
+            )
+            pending_delta.deallocate(False)
+            lg_sh = ttnn.linear(
+                vb["h_norm"], m.lm_head_w, dtype=ttnn.float32,
+                program_config=m.pc_lm_head, compute_kernel_config=m.cfgs["hifi4_fp32"],
+            )
+        else:
+            for blk in m.blocks:
+                mi = blk.mixer_idx
+                a_read = wide_read_tt(vb["streams"], m.attn_read_facs[mi])
+                attn_in = exact_rmsnorm(a_read, m.attn_norm_w[mi], m.norm_eps, out_dtype=ttnn.bfloat16)
+                a_read.deallocate(True)
 
-            if blk.ffn_idx is not None:
-                fi = blk.ffn_idx
-                f_read = wide_read_tt(vb["streams"], m.ffn_read_facs[fi])
-                ffn_in = exact_rmsnorm(f_read, m.ffn_norm_w[fi], m.norm_eps, out_dtype=ttnn.bfloat16)
-                f_read.deallocate(True)
-                if blk.ffn_type == "-":
-                    ffn_out = m.ffns[fi].forward(ffn_in)
-                    ffn_in.deallocate(True)
+                shortcut_in = None
+                if blk.ffn_type == "E":
+                    fi = blk.ffn_idx
+                    sc_read = wide_read_tt(vb["streams"], m.sc_read_facs[fi])
+                    shortcut_in = exact_rmsnorm(sc_read, m.sc_norm_w[fi], m.norm_eps, out_dtype=ttnn.bfloat16)
+                    sc_read.deallocate(True)
+
+                if blk.mixer_type == "M":
+                    if self.use_k2:
+                        mixer_out = m.mixers[mi].forward_k2_k3_inplace(
+                            attn_in, self.states[mi], M, self.k2_bufs[M],
+                            save_snaps=True, snaps_S=self.gdp_snaps_S[mi], snaps_conv=self.gdp_snaps_C[mi],
+                        )
+                    else:
+                        mixer_out = m.mixers[mi].forward_verify_M_inplace(attn_in, self.states[mi], M, self.gdp_snaps[mi])
                 else:
-                    ffn_out = m.ffns[fi].forward_k1_verify_M_inplace(ffn_in, shortcut_in, M, self.k1_bufs[M])
-                    ffn_in.deallocate(True); shortcut_in.deallocate(True)
-                ws_f, rets_f = m.ffn_write_facs[fi]
-                _wide_write_inplace(vb["streams"], ffn_out, ws_f, rets_f)
-                ffn_out.deallocate(True)
+                    mixer_out = m.mixers[mi].forward_verify_M_inplace(attn_in, self.states[mi], M, vb["pos_list"], vb["mask"])
+                attn_in.deallocate(True)
 
-        h_read = wide_read_tt(vb["streams"], m.readout_facs)
-        h_norm = exact_rmsnorm(h_read, m.final_norm_w, m.norm_eps, out_dtype=ttnn.bfloat16)
-        h_read.deallocate(True)
-        ttnn.copy(h_norm, vb["h_norm"])
-        lg_sh = ttnn.linear(
-            h_norm, m.lm_head_w, dtype=ttnn.float32,
-            program_config=m.pc_lm_head, compute_kernel_config=m.cfgs["hifi4_fp32"],
-        )
-        h_norm.deallocate(True)
+                ws, rets = m.attn_write_facs[mi]
+                _wide_write_inplace(vb["streams"], mixer_out, ws, rets)
+                mixer_out.deallocate(True)
+
+                if blk.ffn_idx is not None:
+                    fi = blk.ffn_idx
+                    f_read = wide_read_tt(vb["streams"], m.ffn_read_facs[fi])
+                    ffn_in = exact_rmsnorm(f_read, m.ffn_norm_w[fi], m.norm_eps, out_dtype=ttnn.bfloat16)
+                    f_read.deallocate(True)
+                    if blk.ffn_type == "-":
+                        ffn_out = m.ffns[fi].forward(ffn_in)
+                        ffn_in.deallocate(True)
+                    else:
+                        ffn_out = m.ffns[fi].forward_k1_verify_M_inplace(ffn_in, shortcut_in, M, self.k1_bufs[M])
+                        ffn_in.deallocate(True); shortcut_in.deallocate(True)
+                    ws_f, rets_f = m.ffn_write_facs[fi]
+                    _wide_write_inplace(vb["streams"], ffn_out, ws_f, rets_f)
+                    ffn_out.deallocate(True)
+
+            h_read = wide_read_tt(vb["streams"], m.readout_facs)
+            h_norm = exact_rmsnorm(h_read, m.final_norm_w, m.norm_eps, out_dtype=ttnn.bfloat16)
+            h_read.deallocate(True)
+            ttnn.copy(h_norm, vb["h_norm"])
+            lg_sh = ttnn.linear(
+                h_norm, m.lm_head_w, dtype=ttnn.float32,
+                program_config=m.pc_lm_head, compute_kernel_config=m.cfgs["hifi4_fp32"],
+            )
+            h_norm.deallocate(True)
         ttnn.copy(lg_sh, vb["logits"])
         am = ttnn.argmax(lg_sh, dim=-1, keepdim=True)
         mv = ttnn.max(lg_sh, dim=-1, keepdim=True)

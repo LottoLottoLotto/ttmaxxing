@@ -1,0 +1,73 @@
+{
+  "stage": "D2.1 (1-chip tiny D=512)",
+  "cases": [
+    {
+      "do_write": false,
+      "num_outs": 1,
+      "M": 1,
+      "o0_pcc": 1.0,
+      "o0_max": 0.0,
+      "o1_pcc": null,
+      "S_min_pcc": 1.0,
+      "S_max_abs": 0.0,
+      "m4_vs_m1_max": null
+    },
+    {
+      "do_write": false,
+      "num_outs": 1,
+      "M": 4,
+      "o0_pcc": 1.0,
+      "o0_max": 0.0,
+      "o1_pcc": null,
+      "S_min_pcc": 1.0,
+      "S_max_abs": 0.0,
+      "m4_vs_m1_max": 0.0
+    },
+    {
+      "do_write": true,
+      "num_outs": 1,
+      "M": 1,
+      "o0_pcc": 1.0,
+      "o0_max": 0.0,
+      "o1_pcc": null,
+      "S_min_pcc": 1.0,
+      "S_max_abs": 0.0,
+      "m4_vs_m1_max": null
+    },
+    {
+      "do_write": true,
+      "num_outs": 1,
+      "M": 4,
+      "o0_pcc": 1.0,
+      "o0_max": 0.0,
+      "o1_pcc": null,
+      "S_min_pcc": 1.0,
+      "S_max_abs": 0.0,
+      "m4_vs_m1_max": 0.0
+    },
+    {
+      "do_write": true,
+      "num_outs": 2,
+      "M": 1,
+      "o0_pcc": 1.0,
+      "o0_max": 0.0,
+      "o1_pcc": 1.0,
+      "S_min_pcc": 1.0,
+      "S_max_abs": 0.0,
+      "m4_vs_m1_max": null
+    },
+    {
+      "do_write": true,
+      "num_outs": 2,
+      "M": 4,
+      "o0_pcc": 1.0,
+      "o0_max": 0.0,
+      "o1_pcc": 1.0,
+      "S_min_pcc": 1.0,
+      "S_max_abs": 0.0,
+      "m4_vs_m1_max": 0.0
+    }
+  ],
+  "elapsed_s": 4.9,
+  "passed": true
+}
