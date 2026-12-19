@@ -7,7 +7,8 @@ Rules:
 """
 from __future__ import annotations
 
-from typing import List, Tuple
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
 
 import torch
 import ttnn
@@ -70,22 +71,68 @@ def all_gather_tp(tensor, dim: int = 3, num_links: int = 2, topology=ttnn.Topolo
     return out
 
 
+def _dtype_tag(dtype) -> str:
+    if dtype == ttnn.bfloat8_b:
+        return "BFLOAT8_B"
+    if dtype == ttnn.bfloat16:
+        return "BFLOAT16"
+    if dtype == ttnn.float32:
+        return "FLOAT32"
+    return str(dtype).split(".")[-1]
+
+
 def to_weight_tile(
     mesh_device,
-    w_2d: torch.Tensor,
+    w_2d: Optional[torch.Tensor],
     shard: str = "rep",  # "rep", "col", "row"
     dtype=ttnn.bfloat16,
     transpose: bool = True,
+    cache_file_name: Optional[str] = None,
+    loader_fn: Optional[Callable[[], torch.Tensor]] = None,
 ):
-    """Upload a 2D weight [out, in] (transposed to [1, 1, in, out] for ttnn.linear) as TILE_LAYOUT DRAM."""
-    t = w_2d.T.contiguous() if transpose else w_2d.contiguous()
-    t4 = t.unsqueeze(0).unsqueeze(0)
+    """Upload a 2D weight [out, in] (transposed to [1, 1, in, out] for ttnn.linear) as TILE_LAYOUT DRAM.
+    If cache_file_name is set and its .tensorbin already exists, loads directly from disk without calling loader_fn.
+    """
     if shard == "col":
         mapper = col_mapper(mesh_device)
     elif shard == "row":
         mapper = row_mapper(mesh_device)
     else:
         mapper = rep_mapper(mesh_device)
+
+    if cache_file_name is not None:
+        Path(cache_file_name).parent.mkdir(parents=True, exist_ok=True)
+        expected = Path(f"{cache_file_name}_dtype_{_dtype_tag(dtype)}_layout_TILE.tensorbin")
+        if expected.exists():
+            return ttnn.as_tensor(
+                None,
+                device=mesh_device,
+                dtype=dtype,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=mapper,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                cache_file_name=cache_file_name,
+            )
+        if w_2d is None:
+            assert loader_fn is not None
+            w_2d = loader_fn()
+        t = w_2d.T.contiguous() if transpose else w_2d.contiguous()
+        t4 = t.unsqueeze(0).unsqueeze(0)
+        return ttnn.as_tensor(
+            t4,
+            device=mesh_device,
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=mapper,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            cache_file_name=cache_file_name,
+        )
+
+    if w_2d is None:
+        assert loader_fn is not None
+        w_2d = loader_fn()
+    t = w_2d.T.contiguous() if transpose else w_2d.contiguous()
+    t4 = t.unsqueeze(0).unsqueeze(0)
     return ttnn.from_torch(
         t4,
         device=mesh_device,

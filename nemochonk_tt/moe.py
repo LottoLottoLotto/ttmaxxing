@@ -57,7 +57,7 @@ class DenseFFNTT:
 class ShortcutMoETT:
     """Shortcut Latent MoE with 512 BFP8_B experts (TP=4) + BF16 shared expert + FP32 router."""
 
-    def __init__(self, mesh_device, store, layer_idx: int, params: dict, cfgs: dict):
+    def __init__(self, mesh_device, store, layer_idx: int, params: dict, cfgs: dict, cache_dir: Optional[str] = None):
         self.md = mesh_device
         self.idx = layer_idx
         self.cfgs = cfgs
@@ -86,15 +86,19 @@ class ShortcutMoETT:
         self.exp_w1: List = []
         self.exp_w2: List = []
         for e in range(self.num_experts):
-            w1_raw = store.get(f"{p}.experts.{e}.w1.weight")
-            w2_raw = store.get(f"{p}.experts.{e}.w2.weight")
-            if w1_raw.dtype == torch.uint8:
-                w1_f = decode_mxfp4(w1_raw, store.get(f"{p}.experts.{e}.w1.weight_scale"))
-                w2_f = decode_mxfp4(w2_raw, store.get(f"{p}.experts.{e}.w2.weight_scale"))
-            else:
-                w1_f, w2_f = w1_raw.float(), w2_raw.float()
-            self.exp_w1.append(to_weight_tile(mesh_device, w1_f, shard="col", dtype=ttnn.bfloat8_b))
-            self.exp_w2.append(to_weight_tile(mesh_device, w2_f, shard="row", dtype=ttnn.bfloat8_b))
+            c1 = f"{cache_dir}/L{layer_idx}/e{e}_w1" if cache_dir else None
+            c2 = f"{cache_dir}/L{layer_idx}/e{e}_w2" if cache_dir else None
+
+            def _load_w1(e_idx=e):
+                raw = store.get(f"{p}.experts.{e_idx}.w1.weight")
+                return decode_mxfp4(raw, store.get(f"{p}.experts.{e_idx}.w1.weight_scale")) if raw.dtype == torch.uint8 else raw.float()
+
+            def _load_w2(e_idx=e):
+                raw = store.get(f"{p}.experts.{e_idx}.w2.weight")
+                return decode_mxfp4(raw, store.get(f"{p}.experts.{e_idx}.w2.weight_scale")) if raw.dtype == torch.uint8 else raw.float()
+
+            self.exp_w1.append(to_weight_tile(mesh_device, None, shard="col", dtype=ttnn.bfloat8_b, cache_file_name=c1, loader_fn=_load_w1))
+            self.exp_w2.append(to_weight_tile(mesh_device, None, shard="row", dtype=ttnn.bfloat8_b, cache_file_name=c2, loader_fn=_load_w2))
 
     def forward_step(self, ffn_in_bf16, shortcut_in_bf16, return_debug: bool = False):
         """Single-token ShortcutMoE step for [1, 1, 1, 3072] BF16 inputs. Returns [1, 1, 1, 3072] FP32."""

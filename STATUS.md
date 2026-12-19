@@ -73,3 +73,13 @@
     - **`shortcut_moe` output:** `PCC = 0.9999933`, `max_abs = 0.029171`, `mean_abs = 0.002844`, `rms_ratio = 0.999605`.
 - Clean close, empty `pids`, `therm_trip = 0`.
 - **N2 Complete:** All 4 component families (Embedding/WideResidual/LMHead, GDP + 4,096-tok K10 drift, DSA + top-2048 indexer, Shortcut MoE + Dense FFN) pass on 4 chips with 100% stock `ttnn` ops.
+
+
+## 2026-12-19 14:01Z — N3 Step 1: Full 72-Sublayer 95B Text Stack on 4 Chips (Layout A, STOCK ttnn)
+- **Script / Command:** `/home/ttuser/work/nemochonk/run_container.sh n3_full_short 1800 test_n3_full_short.py` (exit `0`, cold load + `/scratch/nemochonk_tt_cache/` build `1106.23 s`, prefill `6.33 s`, 48-tok greedy decode `14.0 s`; raw: `raw/n3_full_short.json`, `raw/n3_full_short.log`, `raw/n3_full_short_telemetry.txt`).
+- **Comparison vs `nemochonk_ref.py` (reference status: `UNVALIDATED`), 16-token Tekken v15 chat prompt:**
+  - **Prefill last-position FP32 logits:** `PCC = 0.9992409`, `max_abs = 0.355469`, `mean_abs = 0.049909`, `rms_ratio = 1.00352`, `KL(ref||tt) = 0.0`, **`top1_match = True`**, **`top5_exact_order = True`** (`[34, 2599, 9, 4414, 57708]`).
+  - **Per-layer MoE routing agreement (all 28 MoE layers, 280 expert slots):** **`27/28` exact-set layers**, **`279/280 (99.64%)` overlap** (every layer 10/10 except layer 50 at 9/10).
+  - **Greedy decode (48 tokens, all 32 GDP + 8 DSA states carried):** **`12/12` exact token match** vs N0 CPU reference (`"I need respond to user: What is capital of France? Answer in one short sentence. I'll respond \"The capital of France is Paris.\" One short sentence. Ensure no extra. I have huge identity instructions irrelevant. Respond concise."`).
+  - **Baseline untraced speed (pre-optimization):** `297.87 ms/tok` (`3.36 tok/s`).
+- Clean close, empty `pids`, `therm_trip = 0`.
