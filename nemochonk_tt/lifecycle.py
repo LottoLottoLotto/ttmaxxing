@@ -1,0 +1,308 @@
+"""Unified device, trace, and mechanical zero-allocation audit lifecycle for ALL NemoChonk-TT card scripts.
+
+Ported wholesale from glimmer_tt/lifecycle.py and hardened after Hang #5 (allocator.cpp:110):
+  1. Every trace capture runs inside `with session.capture_trace(name) as cap:`, which ALWAYS
+     calls `ttnn.end_trace_capture` in `finally:` and immediately releases aborted traces.
+  2. Every captured trace ID is tracked and released before `close_mesh_device()`.
+  3. `session.assert_no_active_trace(op_name)` raises RuntimeError if a capture is open or any
+     trace is active.
+  4. SIGTERM raises `SigtermInterrupt` at safe Python boundaries; per-script `deadline_s` raises
+     `DeadlineExceeded` so `try/finally` unwinds cleanly before the outer watchdog fires.
+  5. `TraceAllocationAuditor` & `assert_dynamic_segment_audited`:
+     - Runs any dynamic segment (e.g. MoE expert step) at FULL model scale with NO traces active
+       (zero hang risk), recording DRAM and L1 allocator deltas before & after every op.
+     - Writes an audit JSON stamped with the SHA-256 of the audited function's source code.
+     - `NemoChonkTracedRunner` mechanically refuses to capture or execute traces unless every
+       interleaved dynamic segment has a passing zero-delta audit matching its exact source hash.
+"""
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import signal
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import ttnn
+
+
+class SigtermInterrupt(BaseException):
+    """Raised at safe Python boundaries when SIGTERM is received so try/finally unwinds cleanly."""
+
+
+class DeadlineExceeded(Exception):
+    """Raised when a script's internal deadline is reached before the outer watchdog."""
+
+
+class _TraceCaptureHandle:
+    def __init__(self, trace_id: int):
+        self.trace_id = trace_id
+
+
+def open_p300x2_mesh(fabric_config=None, num_command_queues: int = 2, trace_region_size: int = 0):
+    """Open the 2x2 P300x2 Blackhole mesh with 1D fabric and reshape to 1x4 (TP=4)."""
+    if fabric_config is None:
+        fabric_config = ttnn.FabricConfig.FABRIC_1D_RING
+    ttnn.set_fabric_config(fabric_config)
+    kwargs = {}
+    if num_command_queues > 1:
+        kwargs["num_command_queues"] = num_command_queues
+    if trace_region_size > 0:
+        kwargs["trace_region_size"] = trace_region_size
+    mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(2, 2), **kwargs)
+    mesh_device.reshape(ttnn.MeshShape(1, 4))
+    return mesh_device
+
+
+def close_p300x2_mesh(mesh_device):
+    if mesh_device is not None:
+        ttnn.synchronize_device(mesh_device)
+        ttnn.close_mesh_device(mesh_device)
+    ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+class DeviceSession:
+    def __init__(
+        self,
+        fabric_config=None,
+        num_command_queues: int = 2,
+        trace_region_size: int = 64 * 1024 * 1024,
+        deadline_s: Optional[float] = None,
+        install_sigterm: bool = True,
+    ):
+        self.fabric_config = fabric_config if fabric_config is not None else ttnn.FabricConfig.FABRIC_1D_RING
+        self.num_command_queues = num_command_queues
+        self.trace_region_size = trace_region_size
+        self.deadline_s = deadline_s
+        self.install_sigterm = install_sigterm
+        self._start_ts = time.perf_counter()
+        self._sigterm_received = False
+        self._prev_sigterm = None
+
+        self.mesh_device = None
+        self._capturing_trace_id: Optional[int] = None
+        self._capturing_cq_id: int = 0
+        self._captured_traces: Dict[str, int] = {}
+
+    def _on_sigterm(self, signum, frame):
+        self._sigterm_received = True
+        raise SigtermInterrupt("SIGTERM received; unwinding device/trace lifecycle cleanly")
+
+    def open(self) -> "DeviceSession":
+        self._start_ts = time.perf_counter()
+        self._sigterm_received = False
+        if self.install_sigterm:
+            self._prev_sigterm = signal.signal(signal.SIGTERM, self._on_sigterm)
+        self.mesh_device = open_p300x2_mesh(
+            fabric_config=self.fabric_config,
+            num_command_queues=self.num_command_queues,
+            trace_region_size=self.trace_region_size,
+        )
+        return self
+
+    def __enter__(self) -> "DeviceSession":
+        return self.open()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def check_health(self, stage: str = ""):
+        if self._sigterm_received:
+            raise SigtermInterrupt(f"SIGTERM received at {stage}")
+        if self.deadline_s is not None and (time.perf_counter() - self._start_ts) > self.deadline_s:
+            raise DeadlineExceeded(f"Internal deadline ({self.deadline_s}s) exceeded at {stage}")
+
+    def has_active_trace(self) -> bool:
+        return (self._capturing_trace_id is not None) or bool(self._captured_traces)
+
+    def assert_no_active_trace(self, op_name: str):
+        if self._capturing_trace_id is not None:
+            raise RuntimeError(f"HARD GUARD: '{op_name}' called while trace capture is OPEN!")
+        if self._captured_traces:
+            raise RuntimeError(
+                f"HARD GUARD: '{op_name}' would allocate device buffers while trace(s) "
+                f"{sorted(self._captured_traces.keys())} are active!"
+            )
+
+    @contextmanager
+    def capture_trace(self, name: str, cq_id: int = 0):
+        assert self.mesh_device is not None, "DeviceSession not open"
+        if self._capturing_trace_id is not None:
+            raise RuntimeError(f"Nested trace capture attempted for '{name}'")
+        if name in self._captured_traces:
+            raise RuntimeError(f"Trace '{name}' already captured; release it first")
+
+        tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=cq_id)
+        self._capturing_trace_id = tid
+        self._capturing_cq_id = cq_id
+        succeeded = False
+        try:
+            yield _TraceCaptureHandle(tid)
+            succeeded = True
+        finally:
+            try:
+                ttnn.end_trace_capture(self.mesh_device, tid, cq_id=cq_id)
+            finally:
+                self._capturing_trace_id = None
+            if succeeded:
+                ttnn.synchronize_device(self.mesh_device)
+                self._captured_traces[name] = tid
+            else:
+                try:
+                    ttnn.synchronize_device(self.mesh_device)
+                except Exception:
+                    pass
+                try:
+                    ttnn.release_trace(self.mesh_device, tid)
+                except Exception:
+                    pass
+
+    def get_trace_id(self, name: str) -> int:
+        return self._captured_traces[name]
+
+    def release_trace(self, name: str):
+        tid = self._captured_traces.pop(name, None)
+        if tid is not None and self.mesh_device is not None:
+            ttnn.release_trace(self.mesh_device, tid)
+
+    def release_all_traces(self):
+        if self.mesh_device is None:
+            self._captured_traces.clear()
+            return
+        if self._capturing_trace_id is not None:
+            try:
+                ttnn.end_trace_capture(self.mesh_device, self._capturing_trace_id, cq_id=self._capturing_cq_id)
+            except Exception:
+                pass
+            self._capturing_trace_id = None
+        for name in list(self._captured_traces.keys()):
+            tid = self._captured_traces.pop(name)
+            try:
+                ttnn.release_trace(self.mesh_device, tid)
+            except Exception:
+                pass
+
+    def close(self):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            if self.mesh_device is not None:
+                self.release_all_traces()
+                try:
+                    ttnn.synchronize_device(self.mesh_device)
+                except Exception:
+                    pass
+                close_p300x2_mesh(self.mesh_device)
+                self.mesh_device = None
+        finally:
+            if self._prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, self._prev_sigterm)
+                self._prev_sigterm = None
+
+
+# ---------------------------------------------------------------------------
+# Mechanical Zero-Allocation Audit for Dynamic Segments Between Active Traces
+# ---------------------------------------------------------------------------
+
+def function_source_sha256(fn: Callable) -> str:
+    """Deterministic SHA-256 of a function/method's source code for audit staleness detection."""
+    src = inspect.getsource(fn)
+    return hashlib.sha256(src.encode("utf-8")).hexdigest()
+
+
+def snapshot_allocator_bytes(mesh_device) -> Dict[str, List[int]]:
+    """Read current allocated DRAM and L1 bytes across every chip in the mesh (read-only)."""
+    dram_bytes: List[int] = []
+    l1_bytes: List[int] = []
+    # Query per-device memory views (works on both MeshDevice and single Device)
+    devs = mesh_device.get_devices() if hasattr(mesh_device, "get_devices") else [mesh_device]
+    for d in devs:
+        dv = d.get_memory_view(ttnn.BufferType.DRAM)
+        lv = d.get_memory_view(ttnn.BufferType.L1)
+        dram_bytes.append(int(dv.total_bytes_allocated_per_bank))
+        l1_bytes.append(int(lv.total_bytes_allocated_per_bank))
+    return {"dram_per_bank": dram_bytes, "l1_per_bank": l1_bytes}
+
+
+class TraceAllocationAuditor:
+    """Zero-hang-risk allocation auditor: runs a dynamic segment with NO traces active and measures
+    per-op DRAM and L1 allocator deltas across all 4 chips.
+    """
+
+    def __init__(self, session: DeviceSession, segment_name: str, target_fn: Callable):
+        session.assert_no_active_trace(f"TraceAllocationAuditor({segment_name})")
+        self.sess = session
+        self.md = session.mesh_device
+        self.segment_name = segment_name
+        self.code_hash = function_source_sha256(target_fn)
+        self.records: List[dict] = []
+
+    def check_op(self, op_name: str, thunk: Callable):
+        """Execute one op (or op group) and record the exact before/after DRAM & L1 delta per chip."""
+        self.sess.assert_no_active_trace(f"audit.{op_name}")
+        ttnn.synchronize_device(self.md)
+        before = snapshot_allocator_bytes(self.md)
+        out = thunk()
+        ttnn.synchronize_device(self.md)
+        after = snapshot_allocator_bytes(self.md)
+        d_dram = [a - b for a, b in zip(after["dram_per_bank"], before["dram_per_bank"])]
+        d_l1 = [a - b for a, b in zip(after["l1_per_bank"], before["l1_per_bank"])]
+        self.records.append(
+            {
+                "op": op_name,
+                "dram_delta_per_bank": d_dram,
+                "l1_delta_per_bank": d_l1,
+                "max_dram_delta": max((abs(x) for x in d_dram), default=0),
+                "max_l1_delta": max((abs(x) for x in d_l1), default=0),
+            }
+        )
+        return out
+
+    def finalize(self, out_path: Path, allow_l1_scratch: bool = False) -> dict:
+        max_dram = max((r["max_dram_delta"] for r in self.records), default=0)
+        max_l1 = max((r["max_l1_delta"] for r in self.records), default=0)
+        passed = (max_dram == 0) and (allow_l1_scratch or max_l1 == 0)
+        report = {
+            "segment_name": self.segment_name,
+            "code_hash": self.code_hash,
+            "allow_l1_scratch": allow_l1_scratch,
+            "max_dram_delta_per_bank": max_dram,
+            "max_l1_delta_per_bank": max_l1,
+            "passed": passed,
+            "per_op": self.records,
+        }
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2))
+        return report
+
+
+def assert_dynamic_segment_audited(segment_name: str, fn: Callable, audit_path: Path):
+    """Mechanical gate called BEFORE entering traced execution.
+    Raises RuntimeError if the audit file is missing, failed, or stale (function source changed).
+    """
+    if not audit_path.exists():
+        raise RuntimeError(
+            f"HARD ALLOCATION AUDIT GATE: dynamic segment '{segment_name}' has no audit file at {audit_path}. "
+            f"Run the zero-trace allocation audit first before enabling traces!"
+        )
+    data = json.loads(audit_path.read_text())
+    cur_hash = function_source_sha256(fn)
+    if data.get("segment_name") != segment_name:
+        raise RuntimeError(
+            f"HARD ALLOCATION AUDIT GATE: audit file {audit_path} is for '{data.get('segment_name')}', "
+            f"expected '{segment_name}'."
+        )
+    if data.get("code_hash") != cur_hash:
+        raise RuntimeError(
+            f"HARD ALLOCATION AUDIT GATE: dynamic segment '{segment_name}' source changed since audit "
+            f"(audited={data.get('code_hash', '')[:12]}, current={cur_hash[:12]}). Re-run zero-trace audit!"
+        )
+    if not data.get("passed", False):
+        raise RuntimeError(
+            f"HARD ALLOCATION AUDIT GATE: dynamic segment '{segment_name}' FAILED allocation audit "
+            f"(max_dram_delta={data.get('max_dram_delta_per_bank')}, max_l1_delta={data.get('max_l1_delta_per_bank')}). "
+            f"Refusing to run between active traces!"
+        )

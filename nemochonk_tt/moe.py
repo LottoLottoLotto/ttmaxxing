@@ -202,41 +202,57 @@ class ShortcutMoETT:
         ttnn.copy(z, z_buf)
         z.deallocate(True)
 
-    def run_dynamic_experts_batched(self, z_buf, r_logits_buf, acc_buf, w_moe_buf, rep) -> List[int]:
-        """11-op Concat-MoE (Finding 3): concat 10 BFP8 w1->[768,10240], 1 linear, 1 clamped_relu2,
-        mul weights, concat 10 BFP8 w2->[10240,768], 1 linear (computes all 10 experts + weighted sum!).
+    def run_dynamic_experts_batched(
+        self,
+        z_buf,
+        r_logits_buf,
+        acc_buf,
+        w_moe_buf,
+        rep,
+        w1_cat_buf=None,
+        w2_cat_buf=None,
+        auditor=None,
+    ) -> List[int]:
+        """Zero-DRAM-allocation Concat-MoE dynamic segment for interleaved execution between active traces.
+        Writes concatenated BFP8 expert weights into pre-allocated `w1_cat_buf` / `w2_cat_buf` via `output_tensor=`.
+        Must pass `audit_moe_allocations.py` (max_dram_delta == 0) before NemoChonkTracedRunner allows traced use.
         """
+        assert w1_cat_buf is not None and w2_cat_buf is not None, "Pre-allocated w1_cat_buf/w2_cat_buf required"
         cfg = self.cfgs["hifi4_fp32"]
         r_logits = ttnn.to_torch(ttnn.get_device_tensors(r_logits_buf)[0])[0, 0, :1, :].float()
         topk_ids, topk_weights = sigmoid_bias_topk(r_logits, self.router_biases, topk=self.topk, routed_scale=self.routed_scale)
         ids_list = topk_ids[0].tolist()
 
+        def _wrap(name, fn):
+            return auditor.check_op(name, fn) if auditor is not None else fn()
+
         # Upload 10 routing weights into pre-allocated [1, 1, 10, 1] BF16 buffer
         w_host = ttnn.from_torch(topk_weights.reshape(1, 1, self.topk, 1).to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
-        ttnn.copy_host_to_device_tensor(w_host, w_moe_buf)
+        _wrap("copy_w_moe", lambda: ttnn.copy_host_to_device_tensor(w_host, w_moe_buf))
 
-        # 1. Concat 10 w1 -> [1, 1, 768, 10240] + 1 linear + 1 clamped_relu2
-        w1_cat = ttnn.concat([self.exp_w1[e_id] for e_id in ids_list], dim=3)
-        eh = ttnn.linear(z_buf, w1_cat, dtype=ttnn.float32, program_config=self.pc_ew1_cat, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        w1_cat.deallocate(True)
-        ea = clamped_relu2_tt(eh, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
+        # 1. Concat 10 w1 -> pre-allocated w1_cat_buf [1, 1, 768, 10240] BFP8 (ZERO DRAM alloc!)
+        _wrap("concat_w1_inplace", lambda: ttnn.concat([self.exp_w1[e_id] for e_id in ids_list], dim=3, output_tensor=w1_cat_buf))
+        eh = _wrap("linear_w1_cat", lambda: ttnn.linear(z_buf, w1_cat_buf, dtype=ttnn.float32, program_config=self.pc_ew1_cat, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg))
+        ea = _wrap("clamped_relu2", lambda: clamped_relu2_tt(eh, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16))
         eh.deallocate(True)
 
-        # 2. Scale by routing weights BEFORE w2, then concat 10 w2 -> [1, 1, 10240, 768] + 1 linear (sums all 10!)
+        # 2. Scale by routing weights BEFORE w2, then concat 10 w2 -> pre-allocated w2_cat_buf [1, 1, 10240, 768] BFP8
         ea_10 = ttnn.reshape(ea, (1, 1, self.topk, 1024))
         ea.deallocate(True)
-        ea_w = ttnn.mul(ea_10, w_moe_buf, memory_config=ttnn.L1_MEMORY_CONFIG)
+        ea_w = _wrap("mul_routing_w", lambda: ttnn.mul(ea_10, w_moe_buf, memory_config=ttnn.L1_MEMORY_CONFIG))
         ea_10.deallocate(True)
         ea_flat = ttnn.reshape(ea_w, (1, 1, 1, self.topk * 1024))
         ea_w.deallocate(True)
 
-        w2_cat = ttnn.concat([self.exp_w2[e_id] for e_id in ids_list], dim=2)
-        acc = ttnn.linear(ea_flat, w2_cat, dtype=ttnn.float32, program_config=self.pc_ew2_cat, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        _wrap("concat_w2_inplace", lambda: ttnn.concat([self.exp_w2[e_id] for e_id in ids_list], dim=2, output_tensor=w2_cat_buf))
+        _wrap(
+            "linear_w2_cat_inplace",
+            lambda: ttnn.linear(
+                ea_flat, w2_cat_buf, dtype=ttnn.float32,
+                program_config=self.pc_ew2_cat, compute_kernel_config=cfg, optional_output_tensor=acc_buf,
+            ),
+        )
         ea_flat.deallocate(True)
-        w2_cat.deallocate(True)
-
-        ttnn.copy(acc, acc_buf)
-        acc.deallocate(True)
         return ids_list
 
     def post_experts_inplace(self, acc_buf, shared_out_buf):

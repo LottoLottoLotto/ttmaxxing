@@ -12,12 +12,15 @@ Architecture:
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import torch
 import ttnn
 
+from nemochonk_tt.lifecycle import assert_dynamic_segment_audited
 from nemochonk_tt.model import NemoChonkModelTT
+from nemochonk_tt.moe import ShortcutMoETT
 from nemochonk_tt.ops import all_gather_tp, col_mapper, exact_rmsnorm, rep_mapper, wide_read_tt
 
 
@@ -33,7 +36,13 @@ def _wide_write_inplace(streams_buf: List, update, ws: List[float], rets: List[f
 
 
 class NemoChonkTracedRunner:
-    def __init__(self, model: NemoChonkModelTT, session, max_seq_len: int = 2048):
+    def __init__(
+        self,
+        model: NemoChonkModelTT,
+        session,
+        max_seq_len: int = 2048,
+        alloc_audit_path: Path = Path("/workspace/nemochonk/raw/alloc_audit_moe_dynamic.json"),
+    ):
         self.model = model
         self.sess = session
         self.md = model.md
@@ -41,6 +50,13 @@ class NemoChonkTracedRunner:
         self.max_seq_len = max_seq_len
 
         session.assert_no_active_trace("NemoChonkTracedRunner.__init__")
+        # Mechanical Hard Gate (Hang #5): refuse to capture or execute traces unless the interleaved
+        # dynamic MoE segment has a passing zero-DRAM-allocation audit matching its current source hash!
+        assert_dynamic_segment_audited(
+            "ShortcutMoETT.run_dynamic_experts_batched",
+            ShortcutMoETT.run_dynamic_experts_batched,
+            Path(alloc_audit_path),
+        )
         self.states = model.init_states(max_seq_len=max_seq_len)
 
         # Pre-allocate ALL persistent DRAM buffers before ANY trace capture
@@ -56,6 +72,9 @@ class NemoChonkTracedRunner:
         self.z_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 768), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.acc_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 768), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.w_moe_buf = ttnn.from_torch(torch.zeros((1, 1, 10, 1), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        # Pre-allocated BFP8_B scratch buffers for zero-allocation Concat-MoE (8.3 MiB each, allocated BEFORE traces!)
+        self.w1_cat_buf = ttnn.from_torch(torch.zeros((1, 1, 768, 10240), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self.w2_cat_buf = ttnn.from_torch(torch.zeros((1, 1, 10240, 768), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.logits_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 262144), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_mapper(self.md))
         self.argmax_idx_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.argmax_val_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
@@ -233,7 +252,10 @@ class NemoChonkTracedRunner:
         for k, fi in enumerate(self.moe_layer_ids):
             tid = self.sess.get_trace_id(self.seg_trace_names[k])
             ttnn.execute_trace(self.md, tid, cq_id=0, blocking=False)
-            ids_k = self.model.ffns[fi].run_dynamic_experts_batched(self.z_buf, self.r_logits_buf, self.acc_buf, self.w_moe_buf, self.rep)
+            ids_k = self.model.ffns[fi].run_dynamic_experts_batched(
+                self.z_buf, self.r_logits_buf, self.acc_buf, self.w_moe_buf, self.rep,
+                w1_cat_buf=self.w1_cat_buf, w2_cat_buf=self.w2_cat_buf,
+            )
             if record_routing:
                 routing[fi] = ids_k
 
@@ -258,7 +280,8 @@ class NemoChonkTracedRunner:
         self.sess.release_all_traces()
         for t in (
             self.tok_id_buf, self.pos_buf, self.mask_buf, self.shared_out_buf, self.r_logits_buf,
-            self.z_buf, self.acc_buf, self.w_moe_buf, self.logits_buf, self.argmax_idx_buf, self.argmax_val_buf,
+            self.z_buf, self.acc_buf, self.w_moe_buf, self.w1_cat_buf, self.w2_cat_buf,
+            self.logits_buf, self.argmax_idx_buf, self.argmax_val_buf,
         ):
             t.deallocate(True)
         for s in self.streams_buf:

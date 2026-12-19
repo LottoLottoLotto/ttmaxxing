@@ -186,3 +186,9 @@
   1. Pre-allocate `w1_cat_buf` (`[1, 1, 768, 10240]` BFP8) and `w2_cat_buf` (`[1, 1, 10240, 768]` BFP8) BEFORE trace capture and pass `output_tensor=w1_cat_buf` to `ttnn.concat`, OR
   2. Keep the L1-only MoE path (which had zero DRAM allocations and ran cleanly in Lever 4/5/6).
 - **Card work STOPPED** awaiting reviewer recovery and Lotto's decision.
+
+- **Recovery #5 (reviewer):** `raw/reviewer_recovery_1537.txt` — `SIGKILL` of `a17d2b38e323`, `pids` empty, `tt-smi -r all` exit `0`, 4 chips back, `therm_trip = 0`. Card work remains STOPPED pending Lotto's decision.
+- **Structural closure implemented (CPU/code only, zero card access):**
+  - Ported `DeviceSession` + `assert_no_active_trace` + `TraceAllocationAuditor` + `assert_dynamic_segment_audited` into `nemochonk_tt/lifecycle.py`.
+  - Updated `nemochonk_tt/moe.py` (`output_tensor=w1_cat_buf/w2_cat_buf`, `optional_output_tensor=acc_buf`) and `nemochonk_tt/traced_runner.py` (mechanically blocks traced execution unless zero-trace allocation audit JSON passes and matches source SHA-256).
+  - Wrote zero-hang-risk auditor `audit_moe_allocations.py`, updated `glimmer-tt/HANGS.md` (`d27fdb0`), and documented Finding 1 (router key margins) + N4B hybrid host/device prefill disclosures in `N4_FINDINGS_AND_PREFILL.md`.

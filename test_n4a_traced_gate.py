@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 import ttnn
 
-from glimmer_tt.lifecycle import DeviceSession
+from nemochonk_tt.lifecycle import DeviceSession
 from nemochonk_tt.model import NemoChonkModelTT
 from nemochonk_tt.ops import compare_tensors
 from nemochonk_tt.traced_runner import NemoChonkTracedRunner
@@ -131,7 +131,10 @@ def main():
                 ttnn.synchronize_device(sess.mesh_device)
                 tb = time.perf_counter()
                 t_tr += tb - ta
-                model.ffns[fi].run_dynamic_experts_batched(runner.z_buf, runner.r_logits_buf, runner.acc_buf, runner.w_moe_buf, runner.rep)
+                model.ffns[fi].run_dynamic_experts_batched(
+                    runner.z_buf, runner.r_logits_buf, runner.acc_buf, runner.w_moe_buf, runner.rep,
+                    w1_cat_buf=runner.w1_cat_buf, w2_cat_buf=runner.w2_cat_buf,
+                )
                 ttnn.synchronize_device(sess.mesh_device)
                 t_moe += time.perf_counter() - tb
             ta = time.perf_counter()
