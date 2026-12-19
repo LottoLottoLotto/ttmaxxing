@@ -174,26 +174,28 @@ class DSALayerTT:
         k_tok = ttnn.linear(x_bf16, self.wk, dtype=ttnn.bfloat16, compute_kernel_config=cfg)   # [1, 1, 1, 256]
         v_tok = ttnn.linear(x_bf16, self.wv, dtype=ttnn.bfloat16, compute_kernel_config=cfg)   # [1, 1, 1, 256]
 
-        # Update paged KV cache (requires height-sharded [1, 1, 1, 256] on 1 core) + host mirror (for >2048 sparse gather)
-        pos_tt = ttnn.from_torch(
-            torch.tensor([pos], dtype=torch.int32),
-            device=self.md,
-            dtype=ttnn.int32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=rep,
-        )
-        kv_sh_mem = ttnn.create_sharded_memory_config(
-            shape=(32, self.head_dim),
-            core_grid=ttnn.CoreGrid(x=1, y=1),
-            strategy=ttnn.ShardStrategy.HEIGHT,
-            orientation=ttnn.ShardOrientation.ROW_MAJOR,
-            use_height_and_width_as_shard_shape=True,
-        )
-        k_sh = ttnn.to_memory_config(k_tok, kv_sh_mem)
-        v_sh = ttnn.to_memory_config(v_tok, kv_sh_mem)
-        ttnn.experimental.paged_update_cache(state.k_cache_paged, k_sh, update_idxs_tensor=pos_tt, page_table=state.page_table)
-        ttnn.experimental.paged_update_cache(state.v_cache_paged, v_sh, update_idxs_tensor=pos_tt, page_table=state.page_table)
-        k_sh.deallocate(True); v_sh.deallocate(True)
+        # Update paged KV cache only when paged SDPA path is requested
+        pos_tt = None
+        if cur_len <= self.topk and use_paged_sdpa_if_short:
+            pos_tt = ttnn.from_torch(
+                torch.tensor([pos], dtype=torch.int32),
+                device=self.md,
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=rep,
+            )
+            kv_sh_mem = ttnn.create_sharded_memory_config(
+                shape=(32, self.head_dim),
+                core_grid=ttnn.CoreGrid(x=1, y=1),
+                strategy=ttnn.ShardStrategy.HEIGHT,
+                orientation=ttnn.ShardOrientation.ROW_MAJOR,
+                use_height_and_width_as_shard_shape=True,
+            )
+            k_sh = ttnn.to_memory_config(k_tok, kv_sh_mem)
+            v_sh = ttnn.to_memory_config(v_tok, kv_sh_mem)
+            ttnn.experimental.paged_update_cache(state.k_cache_paged, k_sh, update_idxs_tensor=pos_tt, page_table=state.page_table)
+            ttnn.experimental.paged_update_cache(state.v_cache_paged, v_sh, update_idxs_tensor=pos_tt, page_table=state.page_table)
+            k_sh.deallocate(True); v_sh.deallocate(True)
 
         k_host_row = ttnn.to_torch(ttnn.get_device_tensors(k_tok)[0])[0, 0, 0, :].to(torch.bfloat16)
         v_host_row = ttnn.to_torch(ttnn.get_device_tensors(v_tok)[0])[0, 0, 0, :].to(torch.bfloat16)
@@ -284,7 +286,8 @@ class DSALayerTT:
             o_4h_b.deallocate(True)
 
         q_4h.deallocate(True)
-        pos_tt.deallocate(True)
+        if pos_tt is not None:
+            pos_tt.deallocate(True)
         state.cur_len = cur_len
 
         y_partial = ttnn.linear(o_flat, self.wo, dtype=ttnn.float32, compute_kernel_config=cfg)

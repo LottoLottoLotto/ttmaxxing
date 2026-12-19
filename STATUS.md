@@ -99,3 +99,18 @@
     3. `factual_france_greedy`: `54` tok, `hit_eos=True` → `"The capital of France is Paris."`
     4. `code_palindrome_greedy`: `248` tok, `hit_eos=True` → clean `is_palindrome(s)` using `casefold()` + `isalnum()`.
 - Clean close, empty `pids`, `therm_trip = 0`.
+
+
+## 2026-12-19 14:20Z — N3 Step 3a: 8,192-Token State-Carrying Layer Drift Gate (`layers.0` GDP + `layers.5` DSA, 4 chips, STOCK ttnn)
+- **Script / Command:** `/home/ttuser/work/nemochonk/run_container.sh n3_state_drift_8k 240 test_n3_state_drift_8k.py` (exit `0`, `28.59 s` device run; raw: `raw/n3_state_drift_8k.json`, `raw/n3_state_drift_8k.log`, `raw/n3_state_drift_8k_telemetry.txt`).
+- **Comparison vs `nemochonk_ref.py` (reference status: `UNVALIDATED`) across `8,192` tokens:**
+  - `gdp_layer0` (FP32 state `S [24, 128, 64]`):
+    - `step 256`:  `y PCC = 0.9999953`, `S PCC = 0.9999992`, `S max_abs = 8.03e-4`, `S rms_ratio = 0.999556`
+    - `step 2048`: `y PCC = 0.9999946`, `S PCC = 0.9999992`, `S max_abs = 9.41e-4`, `S rms_ratio = 0.999894`
+    - `step 4096`: `y PCC = 0.9999947`, `S PCC = 0.9999992`, `S max_abs = 8.65e-4`, `S rms_ratio = 0.999953`
+    - `step 8192`: **`y PCC = 0.9999954`, `S PCC = 0.9999993`, `S max_abs = 8.11e-4`, `S rms_ratio = 0.999983`** (zero drift!).
+  - `dsa_layer5` + top-2048 indexer (`4×` beyond `topk=2048`):
+    - `step 2048`: `y PCC = 0.9997794`, `max_abs = 0.008637`
+    - `step 4096`: `y PCC = 0.9999394`, `indexer PCC = 0.9999972`, `topk_overlap = 2047/2048 (99.95%)`
+    - `step 8192`: **`y PCC = 0.9998976`, `indexer PCC = 0.9999964`, `topk_overlap = 2047/2048 (99.95%)`**.
+- Clean close, empty `pids`, `therm_trip = 0`.
