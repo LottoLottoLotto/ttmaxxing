@@ -54,6 +54,7 @@ class NemoChonkTracedRunner:
         self.r_logits_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 512), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.z_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 768), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.acc_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 768), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self.w_moe_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 10), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.logits_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 262144), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_mapper(self.md))
         self.argmax_idx_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.argmax_val_buf = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
@@ -227,7 +228,7 @@ class NemoChonkTracedRunner:
         for k, fi in enumerate(self.moe_layer_ids):
             tid = self.sess.get_trace_id(self.seg_trace_names[k])
             ttnn.execute_trace(self.md, tid, cq_id=0, blocking=False)
-            ids_k = self.model.ffns[fi].run_dynamic_experts_batched(self.z_buf, self.r_logits_buf, self.acc_buf)
+            ids_k = self.model.ffns[fi].run_dynamic_experts_batched(self.z_buf, self.r_logits_buf, self.acc_buf, self.w_moe_buf, self.rep)
             if record_routing:
                 routing[fi] = ids_k
 
@@ -252,7 +253,7 @@ class NemoChonkTracedRunner:
         self.sess.release_all_traces()
         for t in (
             self.tok_id_buf, self.pos_buf, self.shared_out_buf, self.r_logits_buf,
-            self.z_buf, self.acc_buf, self.logits_buf, self.argmax_idx_buf, self.argmax_val_buf,
+            self.z_buf, self.acc_buf, self.w_moe_buf, self.logits_buf, self.argmax_idx_buf, self.argmax_val_buf,
         ):
             t.deallocate(True)
         for s in self.streams_buf:

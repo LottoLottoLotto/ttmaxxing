@@ -127,7 +127,7 @@ def main():
                 ttnn.synchronize_device(sess.mesh_device)
                 tb = time.perf_counter()
                 t_tr += tb - ta
-                model.ffns[fi].run_dynamic_experts_batched(runner.z_buf, runner.r_logits_buf, runner.acc_buf)
+                model.ffns[fi].run_dynamic_experts_batched(runner.z_buf, runner.r_logits_buf, runner.acc_buf, runner.w_moe_buf, runner.rep)
                 ttnn.synchronize_device(sess.mesh_device)
                 t_moe += time.perf_counter() - tb
             ta = time.perf_counter()

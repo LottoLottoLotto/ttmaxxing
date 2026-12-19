@@ -161,3 +161,13 @@
     - Greedy decode: **`12/12` exact match** vs N0 CPU reference.
     - Model-card prompts: **`4/4` hit `EOS = 2` cleanly** with zero trace recapture between prompts.
 - Clean close, empty `pids`, `therm_trip = 0`.
+
+
+## 2026-12-19 15:12Z — N4A Lever 6: Batched MoE Matmul-Weighted Reduce (`96.46 ms/tok` = `10.37 tok/s` Plain, `3.09×` Speedup!)
+- **Pre-flight:** `test_n4a_lever6_preflight.py` (`raw/n4a_lever6_preflight.json`, exit `0`): `moe_matmul_reduce` `PCC = 0.9999999` (`max_abs = 0.0024`), 1-op FP32 `ttnn.rms_norm` `PCC = 0.9999985` (`-1.74 ms` across 160 norms).
+- **Full 95B Gate & Benchmark (`test_n4a_traced_gate.py`, `raw/n4a_lever6_moe_mm.log`, `raw/n4a_traced_29seg.json`, exit `0`):**
+  - `dynamic_moe_28`: **`56.30 ms → 46.35 ms` (`-9.95 ms`)**.
+  - **Plain greedy decode:** **`96.46 – 96.70 ms/tok` (`10.37 tok/s`)** (**`3.09×` faster** than baseline `297.87 ms/tok`!); sampled (`T=1.0, min_p=0.005`): **`109.83 ms/tok` (`9.11 tok/s`)**.
+  - **Gates:** `PCC = 0.99721`, `KL = 0.0`, **`top1_match = True`**, **`top5_exact_order = True`**, **`276/280 (98.57%)` routing** (`25/28` exact-set layers), **`12/12` exact greedy match**, **`4/4` model-card prompts hit `EOS = 2` cleanly**.
+  - **Stock-ops decode plateau reached:** `static_traces_29 = 55.16 ms` + `dynamic_moe_28 = 46.35 ms` + `argmax_readback = 2.45 ms`. Further plain-decode reduction requires custom fused GDP/MoE kernels (listed in `P150_LESSONS_APPLIED.md` for Lotto); moving to **N4B (Prefill)** and **N4C (MTP Speculation)**.
+- Clean close, empty `pids`, `therm_trip = 0`.

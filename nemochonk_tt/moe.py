@@ -200,13 +200,16 @@ class ShortcutMoETT:
         ttnn.copy(z, z_buf)
         z.deallocate(True)
 
-    def run_dynamic_experts_batched(self, z_buf, r_logits_buf, acc_buf) -> List[int]:
-        """Dynamic 10-of-512 BFP8_B expert step in L1 with batched clamped_relu2 (5 ops instead of 50)."""
+    def run_dynamic_experts_batched(self, z_buf, r_logits_buf, acc_buf, w_moe_buf, rep) -> List[int]:
+        """Dynamic 10-of-512 BFP8_B expert step in L1: batched clamped_relu2 + matmul-weighted reduce (33 ops vs 89)."""
         cfg = self.cfgs["hifi4_fp32"]
         r_logits = ttnn.to_torch(ttnn.get_device_tensors(r_logits_buf)[0])[0, 0, :1, :].float()
         topk_ids, topk_weights = sigmoid_bias_topk(r_logits, self.router_biases, topk=self.topk, routed_scale=self.routed_scale)
         ids_list = topk_ids[0].tolist()
-        w_list = topk_weights[0].tolist()
+
+        # Upload 10 routing weights into pre-allocated [1, 1, 1, 10] FP32 buffer
+        w_host = ttnn.from_torch(topk_weights.reshape(1, 1, 1, self.topk).float(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
+        ttnn.copy_host_to_device_tensor(w_host, w_moe_buf)
 
         # 10 w1 projections in L1 -> concat [1, 1, 10, 1024] -> ONE batched clamped_relu2!
         eh_list = [
@@ -219,20 +222,20 @@ class ShortcutMoETT:
         ea_cat = clamped_relu2_tt(eh_cat, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
         eh_cat.deallocate(True)
 
-        acc = None
-        for idx_k, (e_id, w_val) in enumerate(zip(ids_list, w_list)):
+        # 10 w2 projections in L1 -> concat [1, 1, 10, 768] -> ONE matmul weighted reduce!
+        ey_list = []
+        for idx_k, e_id in enumerate(ids_list):
             ea_k = ttnn.slice(ea_cat, [0, 0, idx_k, 0], [1, 1, idx_k + 1, 1024], memory_config=ttnn.L1_MEMORY_CONFIG)
             ey = ttnn.linear(ea_k, self.exp_w2[e_id], dtype=ttnn.float32, program_config=self.pc_ew2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
             ea_k.deallocate(True)
-            ey_w = ttnn.mul(ey, w_val, memory_config=ttnn.L1_MEMORY_CONFIG)
-            ey.deallocate(True)
-            if acc is None:
-                acc = ey_w
-            else:
-                nxt = ttnn.add(acc, ey_w, memory_config=ttnn.L1_MEMORY_CONFIG)
-                acc.deallocate(True); ey_w.deallocate(True)
-                acc = nxt
+            ey_list.append(ey)
         ea_cat.deallocate(True)
+
+        ey_cat = ttnn.concat(ey_list, dim=2, memory_config=ttnn.L1_MEMORY_CONFIG)
+        for t in ey_list:
+            t.deallocate(True)
+        acc = ttnn.matmul(w_moe_buf, ey_cat, dtype=ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        ey_cat.deallocate(True)
         ttnn.copy(acc, acc_buf)
         acc.deallocate(True)
         return ids_list
