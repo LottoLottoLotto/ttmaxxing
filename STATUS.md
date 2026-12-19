@@ -28,3 +28,13 @@
   - `gdp_state_update_fp32` (`6` heads, `[128, 64]` FP32 state): `state_max_abs = 8.37e-5`, `out_max_abs = 3.61e-5`
   - `dsa_mqa_head256` (`paged_scaled_dot_product_attention_decode`, `head_dim=256`): `supported = True`, `max_abs = 4.11e-4`
   - Clean close, empty `pids`, `therm_trip = 0`.
+
+
+## 2026-12-19 13:32Z — N2.1 Embedding + Wide Residual + Final RMSNorm + LM Head (4 chips, STOCK ttnn)
+- **Script / Command:** `/home/ttuser/work/nemochonk/run_container.sh n2_1_embed_lmhead 180 test_n2_embed_lmhead.py` (exit `0`, `7.1 s` device run; raw: `raw/n2_1_embed_lmhead.json`, `raw/n2_1_embed_lmhead.log`, `raw/n2_1_embed_lmhead_telemetry.txt`).
+- **Comparison vs `nemochonk_ref.py` (reference status: `UNVALIDATED`), `T=16`, real NemoChonk-95B weights:**
+  - `tok_embeddings` (`TP=4` `[262144, 768]` BF16 + `all_gather`): `max_abs = 0.0`, `mean_abs = 0.0`, `rms_ratio = 1.0` (bit-exact).
+  - `wide_residual_write_read` (`3` FP32 streams, real `layers.0.attention_connection` & `wide_residual_readout`): `max_abs = 0.0`, `mean_abs = 0.0`, `rms_ratio = 1.0` (bit-exact).
+  - `final_rmsnorm` (`exact_rmsnorm` FP32 → BF16): `PCC = 0.9999992`, `max_abs = 0.065004`, `mean_abs = 0.002251`, `rms_ratio = 1.000614`.
+  - `lm_head_fp32` (`TP=4` `[3072, 65536]` BF16 weights, `HiFi4` FP32 logits): `max_abs = 0.021399`, `mean_abs = 0.002487`, `rms_ratio = 1.000369`, `top1_match = 16/16`, `top5_exact_order = 16/16`.
+- Clean close, empty `pids`, `therm_trip = 0`.
