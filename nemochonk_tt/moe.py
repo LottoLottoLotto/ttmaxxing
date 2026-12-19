@@ -23,6 +23,7 @@ from nemochonk_tt.ops import (
     all_reduce_tp,
     clamped_relu2_tt,
     exact_rmsnorm,
+    make_1d_mcast_cfg,
     to_norm_weight_fp32,
     to_weight_tile,
 )
@@ -39,15 +40,21 @@ class DenseFFNTT:
         p = f"layers.{layer_idx}.ffn.ffn"
         self.w1 = to_weight_tile(mesh_device, store.get(f"{p}.w1.weight"), shard="col", dtype=ttnn.bfloat16)
         self.w2 = to_weight_tile(mesh_device, store.get(f"{p}.w2.weight"), shard="row", dtype=ttnn.bfloat16)
+        self.pc_w1 = make_1d_mcast_cfg(3072, 3072)
+        self.pc_w2 = make_1d_mcast_cfg(3072, 3072)
 
     def forward(self, x_bf16):
         cfg = self.cfgs["hifi4_fp32"]
-        h = ttnn.linear(x_bf16, self.w1, dtype=ttnn.float32, compute_kernel_config=cfg)
+        is_m1 = x_bf16.shape[2] == 1
+        pc1 = self.pc_w1 if is_m1 else None
+        pc2 = self.pc_w2 if is_m1 else None
+        mem = ttnn.L1_MEMORY_CONFIG if is_m1 else ttnn.DRAM_MEMORY_CONFIG
+        h = ttnn.linear(x_bf16, self.w1, dtype=ttnn.float32, program_config=pc1, memory_config=mem, compute_kernel_config=cfg)
         a = clamped_relu2_tt(h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
         h.deallocate(True)
-        y_partial = ttnn.linear(a, self.w2, dtype=ttnn.float32, compute_kernel_config=cfg)
+        y_partial = ttnn.linear(a, self.w2, dtype=ttnn.float32, program_config=pc2, memory_config=mem, compute_kernel_config=cfg)
         a.deallocate(True)
-        return all_reduce_tp(y_partial)
+        return all_reduce_tp(y_partial, memory_config=mem)
 
     def deallocate(self):
         self.w1.deallocate(True)
@@ -82,6 +89,15 @@ class ShortcutMoETT:
         self.routed_norm_w = to_norm_weight_fp32(mesh_device, store.get(f"{p}.routed_expert_norm.weight"))
         self.up_proj = to_weight_tile(mesh_device, store.get(f"{p}.routed_expert_up_proj.weight"), shard="rep", dtype=ttnn.bfloat16)
 
+        # 11x10 1D-mcast configs for M=1 decode
+        self.pc_sh1 = make_1d_mcast_cfg(3072, 1024)
+        self.pc_sh2 = make_1d_mcast_cfg(1024, 3072)
+        self.pc_gate = make_1d_mcast_cfg(3072, 512)
+        self.pc_down = make_1d_mcast_cfg(3072, 768)
+        self.pc_up = make_1d_mcast_cfg(768, 3072)
+        self.pc_ew1 = make_1d_mcast_cfg(768, 1024)
+        self.pc_ew2 = make_1d_mcast_cfg(1024, 768)
+
         # 512 routed experts: decode MXFP4 -> exact FP32 -> upload as BFP8_B (100.0% bit-exact!) TP=4
         self.exp_w1: List = []
         self.exp_w2: List = []
@@ -105,16 +121,16 @@ class ShortcutMoETT:
         cfg = self.cfgs["hifi4_fp32"]
         dbg = {}
 
-        # 1. Shared expert on ffn_in
-        sh_h = ttnn.linear(ffn_in_bf16, self.sh_w1, dtype=ttnn.float32, compute_kernel_config=cfg)
+        # 1. Shared expert on ffn_in (11x10 1D-mcast, L1 intermediates)
+        sh_h = ttnn.linear(ffn_in_bf16, self.sh_w1, dtype=ttnn.float32, program_config=self.pc_sh1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         sh_a = clamped_relu2_tt(sh_h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
         sh_h.deallocate(True)
-        sh_partial = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, compute_kernel_config=cfg)
+        sh_partial = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         sh_a.deallocate(True)
-        shared_out = all_reduce_tp(sh_partial)
+        shared_out = all_reduce_tp(sh_partial, memory_config=ttnn.L1_MEMORY_CONFIG)
 
         # 2. Router on shortcut_in (exact FP32 top-10 on host: 2 KB readback)
-        r_logits_tt = ttnn.linear(shortcut_in_bf16, self.gate_w, dtype=ttnn.float32, compute_kernel_config=cfg)
+        r_logits_tt = ttnn.linear(shortcut_in_bf16, self.gate_w, dtype=ttnn.float32, program_config=self.pc_gate, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         r_logits = ttnn.to_torch(ttnn.get_device_tensors(r_logits_tt)[0])[0, 0, :1, :].float()  # [1, 512]
         r_logits_tt.deallocate(True)
         topk_ids, topk_weights = sigmoid_bias_topk(
@@ -128,16 +144,16 @@ class ShortcutMoETT:
             dbg["topk_weights"] = w_list
             dbg["shared_out"] = ttnn.to_torch(ttnn.get_device_tensors(shared_out)[0])[0, 0, 0, :].float()
 
-        # 3. Latent down-proj [1, 1, 1, 768] BF16
-        z = ttnn.linear(shortcut_in_bf16, self.down_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+        # 3. Latent down-proj [1, 1, 1, 768] BF16 in L1
+        z = ttnn.linear(shortcut_in_bf16, self.down_proj, dtype=ttnn.bfloat16, program_config=self.pc_down, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
 
-        # 4. 10 active BFP8_B experts in lockstep TP=4, accumulated in FP32
+        # 4. 10 active BFP8_B experts in lockstep TP=4 (11x10 1D-mcast, L1 intermediates, FP32 accumulation)
         acc_partial = None
         for e_id, w_val in zip(ids_list, w_list):
-            eh = ttnn.linear(z, self.exp_w1[e_id], dtype=ttnn.float32, compute_kernel_config=cfg)
+            eh = ttnn.linear(z, self.exp_w1[e_id], dtype=ttnn.float32, program_config=self.pc_ew1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
             ea = clamped_relu2_tt(eh, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
             eh.deallocate(True)
-            ey = ttnn.linear(ea, self.exp_w2[e_id], dtype=ttnn.float32, compute_kernel_config=cfg)
+            ey = ttnn.linear(ea, self.exp_w2[e_id], dtype=ttnn.float32, program_config=self.pc_ew2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
             ea.deallocate(True)
             ey_w = ttnn.mul(ey, w_val)
             ey.deallocate(True)
@@ -151,12 +167,12 @@ class ShortcutMoETT:
         z.deallocate(True)
 
         # 5. All-reduce [1, 1, 1, 768] FP32 -> routed_expert_norm -> up_proj -> + shared_out
-        routed_lat = all_reduce_tp(acc_partial)
+        routed_lat = all_reduce_tp(acc_partial, memory_config=ttnn.L1_MEMORY_CONFIG)
         if return_debug:
             dbg["routed_lat_pre_norm"] = ttnn.to_torch(ttnn.get_device_tensors(routed_lat)[0])[0, 0, 0, :].float()
         routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
         routed_lat.deallocate(True)
-        routed_out = ttnn.linear(routed_lat_n, self.up_proj, dtype=ttnn.float32, compute_kernel_config=cfg)
+        routed_out = ttnn.linear(routed_lat_n, self.up_proj, dtype=ttnn.float32, program_config=self.pc_up, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         routed_lat_n.deallocate(True)
 
         out = ttnn.add(routed_out, shared_out)

@@ -21,10 +21,24 @@ from nemochonk_tt.ops import (
     all_reduce_tp,
     col_mapper,
     exact_rmsnorm,
+    make_1d_mcast_cfg,
     rep_mapper,
     to_norm_weight_fp32,
     to_weight_tile,
 )
+
+
+def _fuse_tp_projs(weights: List[torch.Tensor], tp: int = 4, pad_each_to: Optional[int] = None) -> torch.Tensor:
+    """Interleave-fuse multiple [out_i, in] weights per TP chip so each chip gets [sum(out_i/tp), in]."""
+    parts = []
+    for c in range(tp):
+        for w in weights:
+            chunk = w.shape[0] // tp
+            sl = w[c * chunk : (c + 1) * chunk, :]
+            if pad_each_to is not None and chunk < pad_each_to:
+                sl = torch.cat([sl, torch.zeros((pad_each_to - chunk, w.shape[1]), dtype=w.dtype)], dim=0)
+            parts.append(sl)
+    return torch.cat(parts, dim=0)
 
 
 def _pad_tp_cols(w_2d: torch.Tensor, tp: int = 4, pad_to: int = 32) -> torch.Tensor:
@@ -129,16 +143,29 @@ class GDPLayerTT:
         self.q_scale = self.Dk ** -0.5
 
         p = f"layers.{layer_idx}.attention"
-        # Projections (BF16 exact)
-        self.wq = to_weight_tile(mesh_device, store.get(f"{p}.wq.weight"), shard="col", dtype=ttnn.bfloat16)
-        self.wk = to_weight_tile(mesh_device, store.get(f"{p}.wk.weight"), shard="col", dtype=ttnn.bfloat16)
-        self.wv = to_weight_tile(mesh_device, store.get(f"{p}.wv.weight"), shard="col", dtype=ttnn.bfloat16)
-        self.wo_gate = to_weight_tile(mesh_device, store.get(f"{p}.wo_gate.weight"), shard="col", dtype=ttnn.bfloat16)
+        # Fused projections (BF16 exact, 11x10 1D-mcast):
+        #   wqkvg: [3072, 768+2304+1152+384 = 4608]/chip (1 launch instead of 4!)
+        #   w_db : [3072, 32+32 = 64]/chip (1 launch instead of 2!)
+        wqkvg_h = _fuse_tp_projs(
+            [
+                store.get(f"{p}.wq.weight"),
+                store.get(f"{p}.wk.weight"),
+                store.get(f"{p}.wv.weight"),
+                store.get(f"{p}.wo_gate.weight"),
+            ],
+            tp=4,
+        )
+        w_db_h = _fuse_tp_projs(
+            [store.get(f"{p}.w_decay.weight"), store.get(f"{p}.w_beta.weight")],
+            tp=4,
+            pad_each_to=32,
+        )
+        self.wqkvg = to_weight_tile(mesh_device, wqkvg_h, shard="col", dtype=ttnn.bfloat16)
+        self.w_db = to_weight_tile(mesh_device, w_db_h, shard="col", dtype=ttnn.bfloat16)
         self.wo = to_weight_tile(mesh_device, store.get(f"{p}.wo.weight"), shard="row", dtype=ttnn.bfloat16)
-
-        # w_decay [24, 3072] -> per-chip 6 cols padded to 32; w_beta [72, 3072] -> per-chip 18 cols padded to 32
-        self.w_decay = to_weight_tile(mesh_device, _pad_tp_cols(store.get(f"{p}.w_decay.weight"), 4, 32), shard="col", dtype=ttnn.bfloat16)
-        self.w_beta = to_weight_tile(mesh_device, _pad_tp_cols(store.get(f"{p}.w_beta.weight"), 4, 32), shard="col", dtype=ttnn.bfloat16)
+        self.pc_qkvg = make_1d_mcast_cfg(3072, 4608)
+        self.pc_db = make_1d_mcast_cfg(3072, 64)
+        self.pc_wo = make_1d_mcast_cfg(384, 3072)
 
         # Conv1d weights [C, 4] -> 4 tensors of [1, 1, 1, C/4] FP32
         self.q_conv = _upload_conv_weights(mesh_device, store.get(f"{p}.q_conv1d.weight"))
@@ -195,13 +222,18 @@ class GDPLayerTT:
         cfg = self.cfgs["hifi4_fp32"]
         dbg = {}
 
-        # 1. Projections -> FP32
-        q_lin = ttnn.linear(x_bf16, self.wq, dtype=ttnn.float32, compute_kernel_config=cfg)
-        k_lin = ttnn.linear(x_bf16, self.wk, dtype=ttnn.float32, compute_kernel_config=cfg)
-        v_lin = ttnn.linear(x_bf16, self.wv, dtype=ttnn.float32, compute_kernel_config=cfg)
-        gate_lin = ttnn.linear(x_bf16, self.wo_gate, dtype=ttnn.float32, compute_kernel_config=cfg)
-        decay_pad = ttnn.linear(x_bf16, self.w_decay, dtype=ttnn.float32, compute_kernel_config=cfg)  # [1, 1, 1, 32]
-        beta_pad = ttnn.linear(x_bf16, self.w_beta, dtype=ttnn.float32, compute_kernel_config=cfg)    # [1, 1, 1, 32]
+        # 1. Fused projections -> FP32 (2 launches instead of 6, 11x10 1D-mcast)
+        qkvg = ttnn.linear(x_bf16, self.wqkvg, dtype=ttnn.float32, program_config=self.pc_qkvg, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        q_lin = ttnn.slice(qkvg, [0, 0, 0, 0], [1, 1, 1, 768])
+        k_lin = ttnn.slice(qkvg, [0, 0, 0, 768], [1, 1, 1, 3072])
+        v_lin = ttnn.slice(qkvg, [0, 0, 0, 3072], [1, 1, 1, 4224])
+        gate_lin = ttnn.slice(qkvg, [0, 0, 0, 4224], [1, 1, 1, 4608])
+        qkvg.deallocate(True)
+
+        db = ttnn.linear(x_bf16, self.w_db, dtype=ttnn.float32, program_config=self.pc_db, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        decay_6 = ttnn.slice(db, [0, 0, 0, 0], [1, 1, 1, self.H])
+        beta_18 = ttnn.slice(db, [0, 0, 0, 32], [1, 1, 1, 32 + self.H * self.Nh])
+        db.deallocate(True)
 
         # 2. Causal conv1d (k=4) + SiLU
         q_c, state.conv_q = self._conv1d_step_silu(q_lin, self.q_conv, state.conv_q)
@@ -223,8 +255,6 @@ class GDPLayerTT:
         k_h_all.deallocate(True)
 
         # 4. Decay exp_g [1, 6, 1, 1] and beta [1, 6, 3, 1] in FP32
-        decay_6 = ttnn.slice(decay_pad, [0, 0, 0, 0], [1, 1, 1, self.H])
-        decay_pad.deallocate(True)
         decay_h = ttnn.reshape(decay_6, (1, self.H, 1, 1))
         decay_6.deallocate(True)
         d_plus_b = ttnn.add(decay_h, self.dt_bias)
@@ -236,8 +266,6 @@ class GDPLayerTT:
         exp_g = ttnn.exp(g, fast_and_approximate_mode=False)
         g.deallocate(True)
 
-        beta_18 = ttnn.slice(beta_pad, [0, 0, 0, 0], [1, 1, 1, self.H * self.Nh])
-        beta_pad.deallocate(True)
         beta_sig = ttnn.sigmoid(beta_18)
         beta_18.deallocate(True)
         beta_h_all = ttnn.reshape(beta_sig, (1, self.H, self.Nh, 1))
@@ -293,13 +321,13 @@ class GDPLayerTT:
         normed_h.deallocate(True)
 
         # 8. wo + all_reduce -> FP32
-        y_partial = ttnn.linear(normed, self.wo, dtype=ttnn.float32, compute_kernel_config=cfg)
+        y_partial = ttnn.linear(normed, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         normed.deallocate(True)
-        y = all_reduce_tp(y_partial)
+        y = all_reduce_tp(y_partial, memory_config=ttnn.L1_MEMORY_CONFIG)
         return (y, dbg) if return_debug else y
 
     def deallocate(self):
-        for t in (self.wq, self.wk, self.wv, self.wo_gate, self.wo, self.w_decay, self.w_beta, self.neg_exp_A, self.dt_bias, self.o_norm_w):
+        for t in (self.wqkvg, self.w_db, self.wo, self.neg_exp_A, self.dt_bias, self.o_norm_w):
             t.deallocate(True)
         for lst in (self.q_conv, self.k_conv, self.v_conv):
             for t in lst:

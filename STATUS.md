@@ -124,3 +124,25 @@
   - **Short (`9/9`):** `PCC = 0.99915–0.99996`, `KL = 3.8e-5–1.8e-3`, `top5_exact = 7/9`, routing `164/168 (97.62%)`, `25/28` exact 6/6 layers.
   - **Long (`p4_long_2400`, `T=2395 > 2048` DSA sparse):** `PCC = 0.9983554`, `KL = 0.01226`, `top1_match = True`.
   - **Bisection (`blocks 0..5`):** Blocks `0, 1, 2, 3` agree to `max_abs <= 0.000050` (exact to `llama-debug` `%.4f` print precision); divergence starts at Block 4 (`0.001422`) after Block 3's MXFP4 MoE due to `llama.cpp`'s `MXFP4 × Q8_0` 8-bit activation quantization.
+
+
+## 2026-12-19 14:51Z — N4A Pre-Flight (4 chips, STOCK ttnn)
+- **Script / Command:** `/home/ttuser/work/nemochonk/run_container.sh n4a_preflight 150 test_n4a_preflight.py` (exit `0`, `14 s`; raw: `raw/n4a_preflight.json`, `raw/n4a_preflight.log`).
+- **Results:**
+  - `sharded_rmsnorm_3072` (`6×2` cores, `fp32_dest_acc_en=True`): `PCC = 0.9999971`, `max_abs = 0.0208`, `rms_ratio = 0.998628`.
+  - `dsa_paged_sdpa_1x1` (`CoreCoord(1, 1)`, no split-K): `pos=63: 0.99991`, `pos=64: 0.99990`, `pos=65: 0.99989`, `pos=128: 0.99995`, `pos=191: 0.99988` — **fixes the `pos >= 64` split-K bug with zero host KV copy**.
+  - `mcast_11x10_decode`: `lm_head_bf16` **`1.098 ms (366.8 GB/s)`** (`11.7×` faster than baseline `12.8 ms`), `gdp_fused_bf16` **`84.0 µs (337.0 GB/s)`**, `expert_w1_bfp8` **`14.2 µs`**, `expert_w2_bfp8` **`17.2 µs`**.
+  - `ondevice_argmax_65536`: `exact = True`.
+- Clean close, empty `pids`, `therm_trip = 0`.
+
+
+## 2026-12-19 15:01Z — N4A Levers 1–3 Measured & Diagnosed (4 chips, STOCK ttnn)
+- **Script / Command:** `/home/ttuser/work/nemochonk/run_container.sh n4a_levers_1_to_3 360 test_n4a_gate.py` (exit `0`, `warm_load_s = 17.15 s`; raw: `raw/n4a_levers_1_to_3.json`, `raw/n4a_levers_1_to_3.log`).
+- **Measured vs Baseline (`328.29 ms` synced / `297.87 ms` unsynced):**
+  - `dsa_8`: **`19.23 ms → 5.31 ms` (`3.6×` faster)** with device-resident `CoreCoord(1, 1)` paged SDPA; `4/4` model-card prompts hit `EOS=2` cleanly at flat `276–280 ms/tok` (eliminated `O(T^2)` host KV copy).
+  - Unsynced decode: `297.87 ms → 273.16 ms` (`3.36 → 3.66 tok/s`); synced sum: `327.87 → 303.92 ms` (`wide_norm 70.95`, `gdp_32 101.03`, `moe_28 110.91`, `dsa_8 5.31`, `dense_4 2.16`, `lm_head 12.99`, `embed 0.57`).
+- **Key Diagnosis (why untraced `11×10` mcast alone only saved `24 ms`):**
+  1. `lm_head` (`12.99 ms`) = `1.10 ms` device matmul + **`11.9 ms` 1 MB FP32 logits readback** → on-device `ttnn.argmax` eliminates this immediately.
+  2. `wide_norm (70.95) + gdp_32 (101.03) + moe_28 (110.91)` are **100% Python host-dispatch bound** (`~5,500` untraced ops × `~50 µs/op`). Trace capture + 2CQ + batched 10-expert activation/sum is the dominant lever.
+  3. Width-sharded `ttnn.rms_norm` (BF16 input cast before norm) lowered prefill `PCC` (`0.99924 → 0.99615`), routing (`279/280 → 274/280`), and greedy match (`12/12 → 6/12`); reverting to `exact_rmsnorm` inside traces restores full `0.99924` / `279/280` / `12/12` accuracy at negligible traced device cost.
+- Clean close, empty `pids`, `therm_trip = 0`.

@@ -26,6 +26,83 @@ def rep_mapper(mesh_device):
     return ttnn.ReplicateTensorToMesh(mesh_device)
 
 
+_MCAST_CACHE: dict[tuple[int, int, int, int], object] = {}
+
+
+def make_1d_mcast_cfg(K: int, N: int, grid_x: int = 11, grid_y: int = 10, in0_block_w: int = 4):
+    """Stock 11x10 1D-mcast MatmulMultiCoreReuseMultiCast1DProgramConfig for M=1 decode."""
+    key = (K, N, grid_x, grid_y)
+    if key in _MCAST_CACHE:
+        return _MCAST_CACHE[key]
+    Kt = K // 32
+    Nt = N // 32
+    ncores = grid_x * grid_y
+    per_core_N = max(1, (Nt + ncores - 1) // ncores)
+    bw = min(in0_block_w, Kt)
+    while Kt % bw != 0 and bw > 1:
+        bw -= 1
+    out_subblock_w = min(4, per_core_N)
+    while per_core_N % out_subblock_w != 0 and out_subblock_w > 1:
+        out_subblock_w -= 1
+    cfg = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(grid_x, grid_y),
+        in0_block_w=bw,
+        out_subblock_h=1,
+        out_subblock_w=out_subblock_w,
+        per_core_M=1,
+        per_core_N=per_core_N,
+        fuse_batch=True,
+        fused_activation=None,
+        mcast_in0=True,
+    )
+    _MCAST_CACHE[key] = cfg
+    return cfg
+
+
+def to_sharded_rmsnorm_weight(mesh_device, w_1d: torch.Tensor):
+    """Upload 1D RMSNorm weight [D] as [1, 1, D/32, 32] BF16 ROW_MAJOR for width-sharded ttnn.rms_norm."""
+    w = w_1d.to(torch.bfloat16).reshape(1, 1, -1, 32)
+    return ttnn.from_torch(
+        w,
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=rep_mapper(mesh_device),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+def make_sharded_rmsnorm_cfg(hidden_size: int = 3072, gx: int = 6, gy: int = 2):
+    """Width-sharded multi-core RMSNorm config (for dim=3072: 6x2=12 cores, 8 tiles/core)."""
+    assert (hidden_size // 32) % (gx * gy) == 0
+    block_w = (hidden_size // 32) // (gx * gy)
+    sh_mem = ttnn.create_sharded_memory_config(
+        shape=(32, hidden_size // (gx * gy)),
+        core_grid=ttnn.CoreGrid(x=gx, y=gy),
+        strategy=ttnn.ShardStrategy.WIDTH,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+    ln_cfg = ttnn.LayerNormShardedMultiCoreProgramConfig(
+        compute_with_storage_grid_size=[gx, gy],
+        subblock_w=1,
+        block_h=1,
+        block_w=block_w,
+        inplace=False,
+    )
+    return sh_mem, ln_cfg
+
+
+def sharded_rmsnorm_decode(x, weight_rm, eps: float, sh_mem, ln_cfg, norm_cfg, out_dtype=ttnn.bfloat16):
+    """Fast 1-op width-sharded FP32-acc decode RMSNorm -> L1 output."""
+    x_sh = ttnn.to_memory_config(x, sh_mem, dtype=ttnn.bfloat16)
+    y_sh = ttnn.rms_norm(x_sh, weight=weight_rm, epsilon=eps, program_config=ln_cfg, compute_kernel_config=norm_cfg)
+    x_sh.deallocate(True)
+    y = ttnn.sharded_to_interleaved(y_sh, ttnn.L1_MEMORY_CONFIG, output_dtype=out_dtype)
+    y_sh.deallocate(True)
+    return y
+
+
 def make_compute_configs(mesh_device):
     """Explicit compute kernel configs (never rely on ttnn defaults)."""
     arch = mesh_device.arch()

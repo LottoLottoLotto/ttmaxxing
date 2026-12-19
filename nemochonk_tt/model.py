@@ -24,11 +24,15 @@ from nemochonk_tt.ops import (
     all_gather_tp,
     col_mapper,
     exact_rmsnorm,
+    make_1d_mcast_cfg,
     make_compute_configs,
+    make_sharded_rmsnorm_cfg,
     precompute_read_factors,
     precompute_write_factors,
     rep_mapper,
+    sharded_rmsnorm_decode,
     to_norm_weight_fp32,
+    to_sharded_rmsnorm_weight,
     to_weight_tile,
     wide_read_tt,
     wide_write_tt,
@@ -69,7 +73,8 @@ class NemoChonkModelTT:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         self.readout_facs = precompute_read_factors(self.store.get("wide_residual_readout.read_logit"))
-        self.final_norm_w = to_norm_weight_fp32(mesh_device, self.store.get("norm.weight"))
+        self.sh_norm_mem, self.sh_norm_cfg = make_sharded_rmsnorm_cfg(hidden_size=3072, gx=6, gy=2)
+        self.final_norm_w = to_sharded_rmsnorm_weight(mesh_device, self.store.get("norm.weight"))
         self.lm_head_w = to_weight_tile(
             mesh_device,
             None,
@@ -78,6 +83,7 @@ class NemoChonkModelTT:
             cache_file_name=f"{cache_dir}/lm_head" if cache_dir else None,
             loader_fn=lambda: self.store.get("output.weight"),
         )
+        self.pc_lm_head = make_1d_mcast_cfg(3072, 65536, in0_block_w=2)
 
         # 2. Sublayer modules + wide-residual factors + pre-norms
         self.mixers: Dict[int, object] = {}
@@ -104,7 +110,7 @@ class NemoChonkModelTT:
                 self.store.get(f"layers.{mi}.attention_connection.writer.discount.retention_logit"),
                 max_forget=self.max_forget,
             )
-            self.attn_norm_w[mi] = to_norm_weight_fp32(mesh_device, self.store.get(f"layers.{mi}.attention_norm.weight"))
+            self.attn_norm_w[mi] = to_sharded_rmsnorm_weight(mesh_device, self.store.get(f"layers.{mi}.attention_norm.weight"))
 
             if blk.mixer_type == "M":
                 self.mixers[mi] = GDPLayerTT(mesh_device, self.store, mi, self.params, self.cfgs)
@@ -121,7 +127,7 @@ class NemoChonkModelTT:
                     self.store.get(f"layers.{fi}.ffn_connection.writer.discount.retention_logit"),
                     max_forget=self.max_forget,
                 )
-                self.ffn_norm_w[fi] = to_norm_weight_fp32(mesh_device, self.store.get(f"layers.{fi}.ffn_norm.weight"))
+                self.ffn_norm_w[fi] = to_sharded_rmsnorm_weight(mesh_device, self.store.get(f"layers.{fi}.ffn_norm.weight"))
 
                 if blk.ffn_type == "-":
                     self.ffns[fi] = DenseFFNTT(mesh_device, self.store, fi, self.params, self.cfgs)
@@ -129,7 +135,7 @@ class NemoChonkModelTT:
                     self.sc_read_facs[fi] = precompute_read_factors(
                         self.store.get(f"layers.{fi}.shortcut_moe_reader.read_logit")
                     )
-                    self.sc_norm_w[fi] = to_norm_weight_fp32(
+                    self.sc_norm_w[fi] = to_sharded_rmsnorm_weight(
                         mesh_device, self.store.get(f"layers.{fi}.shortcut_moe_pre_norm.weight")
                     )
                     t_m0 = time.perf_counter()
@@ -189,17 +195,18 @@ class NemoChonkModelTT:
         emb_bf16.deallocate(True)
         streams = [emb_fp32, ttnn.clone(emb_fp32), ttnn.clone(emb_fp32)]
 
+        norm_cfg = self.cfgs["hifi4_fp32"]
         for blk in self.blocks:
             mi = blk.mixer_idx
             a_read = wide_read_tt(streams, self.attn_read_facs[mi])
-            attn_in = exact_rmsnorm(a_read, self.attn_norm_w[mi], self.norm_eps, out_dtype=ttnn.bfloat16)
+            attn_in = sharded_rmsnorm_decode(a_read, self.attn_norm_w[mi], self.norm_eps, self.sh_norm_mem, self.sh_norm_cfg, norm_cfg)
             a_read.deallocate(True)
 
             shortcut_in = None
             if blk.ffn_type == "E":
                 fi = blk.ffn_idx
                 sc_read = wide_read_tt(streams, self.sc_read_facs[fi])
-                shortcut_in = exact_rmsnorm(sc_read, self.sc_norm_w[fi], self.norm_eps, out_dtype=ttnn.bfloat16)
+                shortcut_in = sharded_rmsnorm_decode(sc_read, self.sc_norm_w[fi], self.norm_eps, self.sh_norm_mem, self.sh_norm_cfg, norm_cfg)
                 sc_read.deallocate(True)
 
             if blk.mixer_type == "M":
@@ -215,7 +222,7 @@ class NemoChonkModelTT:
             if blk.ffn_idx is not None:
                 fi = blk.ffn_idx
                 f_read = wide_read_tt(streams, self.ffn_read_facs[fi])
-                ffn_in = exact_rmsnorm(f_read, self.ffn_norm_w[fi], self.norm_eps, out_dtype=ttnn.bfloat16)
+                ffn_in = sharded_rmsnorm_decode(f_read, self.ffn_norm_w[fi], self.norm_eps, self.sh_norm_mem, self.sh_norm_cfg, norm_cfg)
                 f_read.deallocate(True)
                 if blk.ffn_type == "-":
                     ffn_out = self.ffns[fi].forward(ffn_in)
@@ -234,12 +241,17 @@ class NemoChonkModelTT:
         logits = None
         if compute_logits:
             h_read = wide_read_tt(streams, self.readout_facs)
-            h_norm = exact_rmsnorm(h_read, self.final_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
+            for s in streams:
+                s.deallocate(True)
+            streams = []
+            h_norm = sharded_rmsnorm_decode(h_read, self.final_norm_w, self.norm_eps, self.sh_norm_mem, self.sh_norm_cfg, norm_cfg)
             h_read.deallocate(True)
-            logits_sh = ttnn.linear(
-                h_norm, self.lm_head_w, dtype=ttnn.float32, compute_kernel_config=self.cfgs["hifi4_fp32"]
-            )
+            h_norm_d = ttnn.to_memory_config(h_norm, ttnn.DRAM_MEMORY_CONFIG)
             h_norm.deallocate(True)
+            logits_sh = ttnn.linear(
+                h_norm_d, self.lm_head_w, dtype=ttnn.float32, program_config=self.pc_lm_head, compute_kernel_config=norm_cfg
+            )
+            h_norm_d.deallocate(True)
             shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(logits_sh)]
             logits_sh.deallocate(True)
             logits = torch.cat(shards, dim=-1)
