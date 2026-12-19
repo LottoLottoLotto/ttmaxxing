@@ -114,3 +114,13 @@
     - `step 4096`: `y PCC = 0.9999394`, `indexer PCC = 0.9999972`, `topk_overlap = 2047/2048 (99.95%)`
     - `step 8192`: **`y PCC = 0.9998976`, `indexer PCC = 0.9999964`, `topk_overlap = 2047/2048 (99.95%)`**.
 - Clean close, empty `pids`, `therm_trip = 0`.
+
+
+## 2026-12-19 14:47Z — N0 Independent Reference Validation (`nemochonk_ref.py` vs `llama.cpp` PR #35028, CPU-only)
+- **Validator:** `llama.cpp` `refs/pull/35028/head` @ `14e7c7a` (`/home/ttuser/work/upstream/llama-cpp-pr35028`), GGUF `/home/ttuser/work/scratch/nemochonk-nano-95b-f32-mxfp4.gguf` (`64 GiB`, exact MXFP4 experts + exact F32 non-experts; `mistral-common 1.13.1` added to `llama-build` venv, frozen to `raw/llama-build-pr35028.freeze.txt`).
+- **Results (`N0_LLAMA_VALIDATION_RESULTS.md`, `raw/n0_llama_validation.json`, `raw/n0_bisect_lout.log`):**
+  - **Harness `all_pass = False`** (recorded as-is; thresholds unchanged).
+  - **Tokenizer cross-check:** `10/10` (`100%` exact). **Key audit on `p4_long_2400` (`T=2395`):** `passed=True` (`0` unexpected keys). **Top-1:** `10/10` (`100%`).
+  - **Short (`9/9`):** `PCC = 0.99915–0.99996`, `KL = 3.8e-5–1.8e-3`, `top5_exact = 7/9`, routing `164/168 (97.62%)`, `25/28` exact 6/6 layers.
+  - **Long (`p4_long_2400`, `T=2395 > 2048` DSA sparse):** `PCC = 0.9983554`, `KL = 0.01226`, `top1_match = True`.
+  - **Bisection (`blocks 0..5`):** Blocks `0, 1, 2, 3` agree to `max_abs <= 0.000050` (exact to `llama-debug` `%.4f` print precision); divergence starts at Block 4 (`0.001422`) after Block 3's MXFP4 MoE due to `llama.cpp`'s `MXFP4 × Q8_0` 8-bit activation quantization.
