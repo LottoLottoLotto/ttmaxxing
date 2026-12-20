@@ -156,14 +156,14 @@ class ShortcutMoETT:
             )
         self.up_proj_q4 = None
 
-        # 11x10 1D-mcast configs for M=1 decode (S8 tuned in0_block_w: sh_w1 bw=12, w_gd bw=8)
-        self.pc_sh1 = make_1d_mcast_cfg(3072, 4096 if self.rep_shared_bfp8 else 1024, in0_block_w=12)
+        # 11x10 1D-mcast configs for M=1 decode (S8 tuned in0_block_w + measured BFP8 optimal bw)
+        self.pc_sh1 = make_1d_mcast_cfg(3072, 4096 if self.rep_shared_bfp8 else 1024, in0_block_w=4 if self.rep_shared_bfp8 else 12)
         self.pc_sh2 = make_1d_mcast_cfg(4096 if self.rep_shared_bfp8 else 1024, 3072)
         self.pc_gate = make_1d_mcast_cfg(3072, 512)
         self.pc_down = make_1d_mcast_cfg(3072, 768)
         self.pc_up = make_1d_mcast_cfg(768, 3072)
-        self.pc_gd = make_1d_mcast_cfg(3072, 1280, in0_block_w=8)
-        self.pc_su = make_1d_mcast_cfg(4864 if self.rep_shared_bfp8 else 1792, 3072)
+        self.pc_gd = make_1d_mcast_cfg(3072, 1280, in0_block_w=12 if dt_gd == ttnn.bfloat8_b else 8)
+        self.pc_su = make_1d_mcast_cfg(4864 if self.rep_shared_bfp8 else 1792, 3072, in0_block_w=8 if self.rep_shared_bfp8 else (14 if dt_su == ttnn.bfloat8_b else 2))
         self.pc_ew1 = make_1d_mcast_cfg(768, 1024)
         self.pc_ew2 = make_1d_mcast_cfg(1024, 768)
         self.pc_ew1_cat = make_1d_mcast_cfg(768, 10240)

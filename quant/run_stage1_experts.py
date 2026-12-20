@@ -174,8 +174,8 @@ def measure_expert_bfp4_stats(base: WeightStore, moe_layers: List[int]) -> Tuple
 
 def measure_disjoint_usage(model: NemoChonkRef, moe_layers: List[int]) -> Dict[Tuple[int, int], int]:
     """Count per-(layer, expert) routing frequency on DISJOINT calibration prompts."""
-    from nemochonk_tt.tokenizer_utils import load_tokenizer
-    tok = load_tokenizer(MODEL_DIR)
+    from nemochonk_tt.tekken_fast import FastTekkenV15
+    tok = FastTekkenV15(MODEL_DIR / "tekken.json")
     cal_prompts = []
     for i, txt in enumerate(DISJOINT_CAL_TEXTS):
         ids = tok.encode(txt)
@@ -205,7 +205,7 @@ def select_top_frac_per_layer(
 
 
 def main():
-    torch.set_num_threads(14)
+    torch.set_num_threads(10)
     ev = json.loads(EVAL_SET.read_text())
     prompts = ev["prompts"]
     refs = torch.load(REF_CACHE, weights_only=False)

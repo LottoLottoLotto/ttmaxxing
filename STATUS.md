@@ -657,3 +657,25 @@
 | `mtp_head` (`BF16 -> BFP8_B`, 32 steps) | `36.86` | `top1=96.88%` (31/32) / `mean_kl=0.0231` / `p95_kl=0.1367` / `pcc_med=0.999893` | — |
 
 - **Variant plumbing ready (default OFF; release precision remains default):** wired optional `bfp8_classes` and `rep_shared_bfp8` flags through `nemochonk_tt/{model,gdp,dsa,moe,mtp,spec_runner,prefill}.py` and `server/app.py` (`NEMOCHONK_BFP8_CLASSES`, `NEMOCHONK_REP_SHARED_BFP8`).
+
+### 2026-12-20 02:15Z — Quant Phase Stage 1.2 Complete (All 8 Non-Expert Classes + Combined) + Matmul Microbenchmark (`quant/stage1_nonexpert_results.json`, `raw/q_bfp8_matmul_bench.json`)
+- **Complete Stage 1.2 `BF16 -> BFP8_B` CPU Simulation Table (`eval_set_v1`, 14 prompts / 1,560 tokens, `sha256=0772e2f7...`):**
+
+| Candidate | Saved (MB/tok/chip) | Pred. M=1 Δ (ms) | vs `ref_fp32`: rt% / top1% / mean KL / p95 KL / PCC med | vs `ref_bf16`: rt% / mean KL |
+|---|---:|---:|---|---|
+| `ref_bf16_iface` (upstream Mistral vLLM BF16) | `0.00` | `0.00` | `96.915%` / `89.872%` / `0.2429` / `1.2312` / `0.996729` | `100.000%` / `0.0000` |
+| `lm_head` | `188.74` | `-0.45` | `100.000%` / `99.423%` / `0.0001` / `0.0003` / `0.999954` | `96.915%` / `0.2502` |
+| `dense_ffn` | `70.78` | `-0.23` | `97.048%` / `89.936%` / `0.2372` / `1.2871` / `0.998635` | `96.448%` / `0.3189` |
+| `shared_ffn` | `165.15` | `-0.14` | `96.550%` / `88.974%` / `0.2854` / `1.6111` / `0.999189` | `96.191%` / `0.3483` |
+| `gdp_qkvgdb` | `426.89` | `-1.06` | `96.506%` / `89.423%` / `0.3202` / `1.6312` / `0.998919` | `96.268%` / `0.3404` |
+| `dsa_proj` | `73.82` | `-0.11` | `96.534%` / `88.077%` / `0.3295` / `1.6178` / `0.997149` | `96.173%` / `0.3584` |
+| `latent_proj` | `123.86` | `-0.69`* | `96.143%` / `88.718%` / `0.3314` / `1.9007` / `0.995558` | `95.818%` / `0.3765` |
+| `gdp_wo` | `35.39` | `-0.04` | `95.986%` / `88.269%` / `0.3273` / `1.9253` / `0.993432` | `95.574%` / `0.3971` |
+| `router_gate` | `41.29` | *(in `w_gd`)* | `95.676%` / `87.885%` / `0.3560` / `1.9307` / `0.993434` | `95.552%` / `0.3823` |
+| **`combined_all_nonexpert_bfp8`** | **`1,125.92`** | **`-2.71`** | **`94.848%` / `86.795%` / `0.4447` / `2.5314` / `0.996949`** | **`94.786%` / `0.4294`** |
+| `combined_no_router_gate` | `1,084.63` | `-2.40` | `95.064%` / `86.154%` / `0.4195` / `2.5870` / `0.996415` | `94.981%` / `0.4620` |
+
+*(\*`latent_proj` delta includes stacked `w_gd` `-0.31 ms` and `w_su` `-0.38 ms` from `raw/q_bfp8_matmul_bench.json`.)*
+- **Verdict:** `combined_all_nonexpert_bfp8` (+ `mtp_head`) achieves `last_pcc_med = 0.996949` (matching upstream `ref_bf16_iface`'s `0.996729`), removes `1,125.92 MB/tok/chip` (`+36.86 MB` in MTP), and predicts `-2.71 ms/tok` plain decode (`~16.8 ms` / `~59.4 tok/s`).
+- **Intermediate card check (`raw/q_var_5cls.json`, 5 classes only without `lm_head`/`latent_proj`/`dense_ffn`):** `dev_M1 = 18.095 ms` (`55.27 tok/s`), `dev_M4 = 27.450 ms`, `dev_MTP = 1.981 ms`, `verify_m4==plain 0.0`, `rollback 0.0`, `p256_inst PCC=0.9882 / top1=True / rt=88.85%`.
+- **Next:** Launching Stage 1.3 (`quant/run_stage1_experts.py`: Q1–Q3 routed experts) in background on CPU while gating the full `combined_all_nonexpert_bfp8` (+ `mtp_head`) flagged card variant and `rep_shared_bfp8` layout on the 4 chips.

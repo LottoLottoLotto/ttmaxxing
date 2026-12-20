@@ -92,7 +92,7 @@ class NemoChonkModelTT:
             cache_file_name=lm_cache,
             loader_fn=lambda: self.store.get("output.weight"),
         )
-        self.pc_lm_head = make_1d_mcast_cfg(3072, 65536, in0_block_w=2)
+        self.pc_lm_head = make_1d_mcast_cfg(3072, 65536, in0_block_w=4 if dt_lm == ttnn.bfloat8_b else 2)
 
         # 2. Sublayer modules + wide-residual factors + pre-norms
         self.mixers: Dict[int, object] = {}

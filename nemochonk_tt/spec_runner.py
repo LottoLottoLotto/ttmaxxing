@@ -122,6 +122,12 @@ class NemoChonkSpecRunner:
             }
             self.cr2_dense_k[M] = NemoChonkClampedRelu2(self.md, dim=3072, clamp_scale=first_moe.clamp_scale, grid_x=8, grid_y=4)
             self.cr2_dense_out[M] = ttnn.empty([1, 1, M, 3072], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)
+        if getattr(model, "rep_shared_bfp8", False):
+            self.mtp_k1_bufs = dict(self.k1_bufs[1])
+            self.mtp_k1_bufs["su_in"] = ttnn.empty([1, 1, 1, 1792], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)
+            self.mtp_k1_bufs["cr2_k"] = NemoChonkClampedRelu2(self.md, dim=1024, clamp_scale=first_moe.clamp_scale, grid_x=8, grid_y=4, out_fp32=True)
+        else:
+            self.mtp_k1_bufs = self.k1_bufs[1]
 
         # Pre-allocate per-width verify buffers
         self.vbufs: Dict[int, dict] = {}
@@ -498,7 +504,7 @@ class NemoChonkSpecRunner:
         ttnn.mul(gt_mtp, -1e9, output_tensor=self.mtp_mask)
         gt_mtp.deallocate(True)
         self.mtp.forward_step_inplace(
-            self.mtp_tok, self.mtp_h_in, self.mtp_pos, self.mtp_mask, self.k1_bufs[1],
+            self.mtp_tok, self.mtp_h_in, self.mtp_pos, self.mtp_mask, self.mtp_k1_bufs,
             self.mtp_h_out, self.mtp_logits, self.mtp_am_idx, self.mtp_am_val,
         )
         # Chain mtp_h_out -> mtp_h_in on device (eliminates host D2H+tilize+H2D round-trip!)

@@ -186,10 +186,10 @@ class GDPLayerTT:
         )
         self.wqkvgdb = to_weight_tile(mesh_device, wqkvgdb_h, shard="col", dtype=dt_qkv)
         self.wo = to_weight_tile(mesh_device, store.get(f"{p}.wo.weight"), shard="row", dtype=dt_wo)
-        self.pc_qkvg = make_1d_mcast_cfg(3072, 4608)
+        self.pc_qkvg = make_1d_mcast_cfg(3072, 4608, in0_block_w=4 if dt_qkv == ttnn.bfloat8_b else 2)
         self.pc_db = make_1d_mcast_cfg(3072, 64)
-        self.pc_qkvgdb = make_1d_mcast_cfg(3072, 4672)
-        self.pc_wo = make_1d_mcast_cfg(384, 3072)
+        self.pc_qkvgdb = make_1d_mcast_cfg(3072, 4672, in0_block_w=4 if dt_qkv == ttnn.bfloat8_b else 2)
+        self.pc_wo = make_1d_mcast_cfg(384, 3072, in0_block_w=6 if dt_wo == ttnn.bfloat8_b else 2)
 
         # Conv1d weights [C, 4] -> 4 tensors of [1, 1, 1, C/4] FP32
         self.q_conv = _upload_conv_weights(mesh_device, store.get(f"{p}.q_conv1d.weight"))
