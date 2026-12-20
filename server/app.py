@@ -194,10 +194,12 @@ async def lifespan(app: FastAPI):
         bfp8_env = os.environ.get("NEMOCHONK_BFP8_CLASSES", "").strip()
         bfp8_classes = {c.strip() for c in bfp8_env.split(",") if c.strip()} if bfp8_env else None
         rep_shared = os.environ.get("NEMOCHONK_REP_SHARED_BFP8", "0").strip() == "1"
+        q4_weights = os.environ.get("NEMOCHONK_Q4_WEIGHTS", "").strip() or None
         S.model = NemoChonkModelTT(
             md, MODEL_DIR, cache_dir=STOCK_CACHE, max_seq_len=MAX_SEQ_LEN,
             session=S.sess, use_k1=True, k1_cache_dir=K1_CACHE,
             bfp8_classes=bfp8_classes, rep_shared_bfp8=rep_shared,
+            q4_weights_path=q4_weights,
         )
         S.mtp = MTPHeadTT(
             md, S.model.store, S.model.params, S.model.cfgs,

@@ -2,6 +2,7 @@
 """S3 Prefill Gate & 1K / 8K / 32K Benchmark (GroupedExperts + FlashAttention-2 SDPA + K3 GDP)."""
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import time
@@ -29,6 +30,15 @@ EOS_ID = 2
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--classes", type=str, default="")
+    ap.add_argument("--q4-weights", type=str, default="")
+    ap.add_argument("--out", type=str, default=str(OUT_PATH))
+    args = ap.parse_args()
+    bfp8_classes = {c.strip() for c in args.classes.split(",") if c.strip()} if args.classes.strip() else None
+    q4_weights = args.q4_weights.strip() or None
+    out_path = Path(args.out)
+
     tok = FastTekkenV15(MODEL_DIR / "tekken.json")
     ref_data = torch.load(REF_SHORT_PATH, map_location="cpu", weights_only=False)
     prompt_16 = [int(x) for x in ref_data["prompt_ids"]]
@@ -42,13 +52,18 @@ def main():
     seq_8k = [int(x) for x in s6_data["seq_8k"]]
     seq_32k = (seq_8k * 4)[:32768]
 
-    results = {"stage": "S3 (GroupedExperts + FlashSDPA + K3 GDP, chunk_size=512)"}
+    results = {
+        "stage": "S9 v7 (GroupedExperts + FlashSDPA + K3 WY GDP, chunk_size=2048)",
+        "bfp8_classes": sorted(bfp8_classes) if bfp8_classes else [],
+        "q4_weights": q4_weights,
+    }
 
     with DeviceSession(trace_region_size=128 * 1024 * 1024, deadline_s=480) as sess:
         md = sess.mesh_device
         model = NemoChonkModelTT(
             md, MODEL_DIR, cache_dir=STOCK_CACHE, max_seq_len=8192,
             session=sess, use_k1=True, k1_cache_dir=K1_CACHE,
+            bfp8_classes=bfp8_classes, q4_weights_path=q4_weights,
         )
         runner = NemoChonkK1MegaRunner(model, sess, max_seq_len=8192, capture_now=False)
 
@@ -128,8 +143,8 @@ def main():
             print(f"[S3 Bench {label:3s}] {tps:7.1f} tok/s ({dt:5.2f}s) | { {k: round(v, 2) for k, v in timers.items() if k != 'gdp_dev'} }", flush=True)
         results["bench_prefill"] = bench
 
-    OUT_PATH.write_text(json.dumps(results, indent=2))
-    print(f"Saved {OUT_PATH}", flush=True)
+    out_path.write_text(json.dumps(results, indent=2))
+    print(f"Saved {out_path}", flush=True)
 
 
 if __name__ == "__main__":

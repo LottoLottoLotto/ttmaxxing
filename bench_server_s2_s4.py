@@ -14,6 +14,7 @@ Measures:
 from __future__ import annotations
 
 import json
+import os
 import statistics
 import time
 import urllib.request
@@ -22,7 +23,7 @@ from typing import Any, Dict, List
 
 URL = "http://127.0.0.1:8000/v1/chat/completions"
 HEALTH_URL = "http://127.0.0.1:8000/health"
-OUT_PATH = Path("/home/ttuser/work/nemochonk/raw/s2_s4_server_bench.json")
+OUT_PATH = Path(os.environ.get("BENCH_OUT", "/home/ttuser/work/nemochonk/raw/s2_s4_server_bench.json"))
 
 PROMPTS = [
     ("code", "code_1", "Write a clean, self-contained Python function implementing an LRU cache with O(1) get and put using a doubly linked list and a dict, without OrderedDict. Include brief type hints and 3 unit tests."),

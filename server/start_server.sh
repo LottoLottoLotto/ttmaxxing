@@ -41,6 +41,7 @@ CID=$(docker run -d --name "$CNAME" \
   -e NEMOCHONK_MAX_SEQ_LEN="${NEMOCHONK_MAX_SEQ_LEN:-4096}" \
   -e NEMOCHONK_BFP8_CLASSES="${NEMOCHONK_BFP8_CLASSES:-}" \
   -e NEMOCHONK_REP_SHARED_BFP8="${NEMOCHONK_REP_SHARED_BFP8:-0}" \
+  -e NEMOCHONK_Q4_WEIGHTS="${NEMOCHONK_Q4_WEIGHTS:-}" \
   --entrypoint "$PY" \
   "$IMAGE" \
   -m uvicorn server.app:app --host 0.0.0.0 --port 8000 --log-level info)
