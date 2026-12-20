@@ -39,6 +39,8 @@ CID=$(docker run -d --name "$CNAME" \
   -e TT_METAL_HOME=/home/container_app_user/tt-metal \
   -e PYTHONPATH="/home/container_app_user/tt-metal:/home/ttuser/work/nemochonk" \
   -e NEMOCHONK_MAX_SEQ_LEN="${NEMOCHONK_MAX_SEQ_LEN:-4096}" \
+  -e NEMOCHONK_BFP8_CLASSES="${NEMOCHONK_BFP8_CLASSES:-}" \
+  -e NEMOCHONK_REP_SHARED_BFP8="${NEMOCHONK_REP_SHARED_BFP8:-0}" \
   --entrypoint "$PY" \
   "$IMAGE" \
   -m uvicorn server.app:app --host 0.0.0.0 --port 8000 --log-level info)

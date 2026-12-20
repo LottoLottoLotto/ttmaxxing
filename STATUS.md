@@ -703,3 +703,27 @@
   - **2K free-run: PASS** (`1,900` tokens, `max_repeated_8gram=2`, `no_degenerate_loop=True`).
   - **4/4 model-card prompts:** `4/4` `k3_exact_eq=True` (`capital`/`math` hit EOS; `code`/`haiku` hit 256-token thinking cap).
   - **`d4b_minp_exactness`:** `30/50` (`pass=false` on `p_test` under BFP8 `lm_head` — boundary token near `min_p`; recorded honestly).
+
+### 2026-12-20 02:54Z — Item 1 Sampler Exactness CLOSED (`250/250`), Stage 1.2b Cumulative Pareto `(a)-(h)` Complete, Variant `(g)` Server Bench (`8/8` Exact), `eval_set_v2` Built
+- **Item 1 — `d4b_minp_exactness` CLOSED (`nemochonk_tt/spec_sample.py`, `raw/diagnose_minp_{release,release_fixed,g_fixed}.json`):**
+  - Pre-fix diagnostic on **release precision** (`raw/diagnose_minp_release.json`) proved: across all 5 prompts × 4 rows (20 rows), candidate sets were **100% identical** (`only_in_dense=[]`, `only_in_sparse=[]`) and **`TV <= 1e-7`** (zero distributional discrepancy; all sampled benchmarks were valid).
+  - Exact cause of `30/50`: `verify_draft_sampled` (`sample_from_probs`) stripped the `0.0` rejected-draft entry before `torch.multinomial` (length `N-1`), whereas `verify_draft_sampled_sparse` passed the zeroed vector (length `N`), changing PyTorch CPU `torch.multinomial`'s draw path (`24/50` standalone repro).
+  - Fixed in `nemochonk_tt/spec_sample.py:188-195` (`nz = torch.nonzero(res > 0.0)`). Re-verified **`250/250` (`50/50` on all 5 prompts) exact draws + `TV <= 1e-7`** on BOTH release precision (`raw/diagnose_minp_release_fixed.json`) AND variant `(g)` (`raw/diagnose_minp_g_fixed.json`).
+- **Stage 1.2b — Cumulative Non-Expert Pareto `(a)-(h)` Complete (`quant/stage1_cumulative_results.json`, 14 prompts / 1,560 tokens):**
+
+| Subset | Cumulative Saved (MB/tok/chip) | Pred. Δ M=1 (ms) | vs `ref_fp32`: rt% / top1% / mean KL / PCC med | In `ref_bf16` 95% CI? |
+|---|---:|---:|---|---|
+| `(a)` `lm_head` | `188.74` | `-0.449` | `100.00%` / `99.42%` / `0.0001` / `0.999954` | `True` |
+| `(b)` `+ gdp_qkvgdb` | `615.63` | `-1.505` | `96.51%` / `89.30%` / `0.3191` / `0.998867` | `True` |
+| `(c)` `+ dense_ffn` | `686.41` | `-1.738` | `96.59%` / `89.62%` / `0.2567` / `0.994710` | `True` |
+| `(d)` `+ shared_ffn` | `851.56` | `-1.878` | `95.98%` / `88.08%` / `0.3022` / `0.998251` | `True` |
+| `(e)` `+ dsa_proj` | `925.38` | `-1.983` | `95.83%` / `87.05%` / `0.3504` / `0.998239` | `True` |
+| `(f)` `+ latent_proj` | `1,049.24` | `-2.363` | `95.54%` / `87.89%` / `0.3365` / `0.998563` | `True` |
+| `(g)` `+ gdp_wo` (`no_router_gate`) | `1,084.63` | `-2.399` | `95.06%` / `86.15%` / `0.4195` / `0.996415` | `True` |
+| `(h)` `+ router_gate` (`all_nonexpert`) | `1,125.92` | `-2.711` | `94.85%` / `86.80%` / `0.4447` / `0.996949` | `False` (`rt` `-0.06%` below CI) |
+
+- **Variant `(g)` Live HTTP Server Benchmark (`raw/q_var_g_server_bench.json`, flagged via `NEMOCHONK_BFP8_CLASSES`, release precision remains DEFAULT):**
+  - **8/8 exact** for `K=1`, `K=3`, and `Adaptive K` vs `plain`; prefix-reuse gate `48/49` `exact=True`; clean stop (`pids` empty).
+  - Measured under concurrent CPU sim load (`task-7153`, which adds host/TTFT overhead): `plain_m1_greedy = 52.05 dec / 45.26 e2e`, `mtp_k1_greedy = 67.66 / 55.71`, `mtp_k3_greedy = 66.00 / 55.88`, `mtp_adaptive_greedy = 68.50 / 55.69`, `mtp_k3_sampled = 57.80 / 48.91`, `mtp_adaptive_sampled = 62.96 / 52.72` (pure device trace `dev_M1 = 16.884 ms = 59.23 tok/s`, `dev_M4 = 26.234 ms`, `dev_MTP = 1.512 ms`).
+- **Paired 100-Prompt Eval Set Built & Hashed (`quant/eval_set_v2.json`):** 100 prompts, 20,446 tokens (`code: 20, math_reasoning: 26, qa_explain: 20, technical: 20, v1_core: 14`), `sha256=c720f3eb703d5797255c86d91cf520bf14352339f49083cfaccb251b64f87d2d`; paired runner `quant/run_stage1_paired_v2.py` ready.
+- **CPU Status:** Confirmed `PID 1192491` (`quant/run_stage1_experts.py`, Stage 1.3 Q1–Q3 routed experts) is **RESUMED (`STAT=RNl+`)** and running uncontended.

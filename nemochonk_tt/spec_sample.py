@@ -189,8 +189,12 @@ def verify_draft_sampled_sparse(
                 committed.append(int(ids_t[int(p_t.argmax().item())].item()))
             else:
                 res = res / rsum
-                idx = int(torch.multinomial(res, num_samples=1, generator=gen).item())
-                committed.append(int(ids_t[idx].item()))
+                nz = torch.nonzero(res > 0.0, as_tuple=False).squeeze(-1)
+                if nz.numel() == 1:
+                    committed.append(int(ids_t[int(nz[0].item())].item()))
+                else:
+                    idx = int(torch.multinomial(res[nz], num_samples=1, generator=gen).item())
+                    committed.append(int(ids_t[int(nz[idx].item())].item()))
             return committed, i
 
     ids_b, p_b = filter_sparse_to_probs(
