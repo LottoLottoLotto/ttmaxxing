@@ -159,7 +159,8 @@ def main():
             session=sess, use_k1=True, k1_cache_dir=K1_CACHE,
             bfp8_classes=bfp8_classes, q4_weights_path=q4_weights,
         )
-        moe_layers = sorted(fi for blk in model.blocks if blk.ffn_type == "S" for fi in [blk.ffn_idx])
+        moe_layers = sorted(blk.ffn_idx for blk in model.blocks if blk.ffn_type == "E")
+        assert len(moe_layers) == 28, f"Expected 28 MoE layers, got {len(moe_layers)}"
         if args.save_ref:
             save_routing = torch.empty((total_tok, len(moe_layers), 10), dtype=torch.int16)
 
