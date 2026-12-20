@@ -44,7 +44,7 @@ MODEL_DIR = Path(os.environ.get("NEMOCHONK_MODEL_DIR", "/home/ttuser/work/models
 STOCK_CACHE = os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache")
 K1_CACHE = os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache")
 MAX_SEQ_LEN = int(os.environ.get("NEMOCHONK_MAX_SEQ_LEN", "4096"))
-PREFILL_CHUNKED_CROSSOVER = int(os.environ.get("NEMOCHONK_PREFILL_CROSSOVER", "64"))
+PREFILL_CHUNKED_CROSSOVER = int(os.environ.get("NEMOCHONK_PREFILL_CROSSOVER", "65"))
 PREFILL_CHUNK_SIZE = int(os.environ.get("NEMOCHONK_PREFILL_CHUNK_SIZE", "2048"))
 MODEL_NAME = "NemoChonk-Nano-95B-A7B-Preview"
 EOS_ID = 2
@@ -261,9 +261,9 @@ def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
         ):
             _restore_prefix(runner, snap, prompt_ids)
             reused = snap.length
-            # Feed the boundary MTP step for pos = reused - 1 using prompt_ids[reused]
+            # Feed the boundary MTP KV step for pos = reused - 1 using prompt_ids[reused]
             if K > 0:
-                runner.step_mtp(prompt_ids[reused], reused - 1)
+                runner.step_mtp_kv_only(prompt_ids[reused], reused - 1)
         else:
             runner.reset_states()
             reused = 0
@@ -322,7 +322,7 @@ def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
             if K > 0:
                 for r_i in range(4):
                     runner._set_mtp_h_from_verify(4, r_i)
-                    runner.step_mtp(prompt_ids[pos + r_i + 1], pos + r_i)
+                    runner.step_mtp_kv_only(prompt_ids[pos + r_i + 1], pos + r_i)
             pos += 4
             if pos == snap_point:
                 t_sn0 = time.perf_counter()
@@ -337,7 +337,7 @@ def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
                 snap_ms += (time.perf_counter() - t_sn0) * 1000.0
             if not is_last and K > 0:
                 runner._set_mtp_h_from_m1()
-                runner.step_mtp(prompt_ids[pos + 1], pos)
+                runner.step_mtp_kv_only(prompt_ids[pos + 1], pos)
             pos += 1
         tail_and_first_ms = (time.perf_counter() - t_tail0) * 1000.0 - (snap_ms if prefill_path == "decode_m4" else 0.0)
         t_pre_s = time.perf_counter() - t_pre0

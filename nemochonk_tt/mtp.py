@@ -427,6 +427,36 @@ class MTPHeadTT:
         k_chunk.deallocate(True); v_chunk.deallocate(True)
         self._host_synced_len = pos_end
 
+    def forward_kv_only_inplace(self, tok_id_buf, h_in_buf, pos_buf):
+        """Traced MTP KV-only update for prompt prefill (~0.25 ms vs ~3.5 ms: skips attn, MoE, lm_head!)."""
+        cfg = self.cfgs["hifi4_fp32"]
+        emb_sh = ttnn.embedding(tok_id_buf, self.emb_w, layout=ttnn.TILE_LAYOUT)
+        emb_4d = ttnn.reshape(emb_sh, (1, 1, 1, 768)); emb_sh.deallocate(False)
+        emb_bf16 = all_gather_tp(emb_4d, dim=3)
+        e_norm = exact_rmsnorm(emb_bf16, self.norm_e_w, self.eps, out_dtype=ttnn.bfloat16)
+        emb_bf16.deallocate(True)
+        h_norm = exact_rmsnorm(h_in_buf, self.norm_h_w, self.eps, out_dtype=ttnn.bfloat16)
+
+        xe = ttnn.linear(e_norm, self.mtp_lin_e, dtype=ttnn.float32, program_config=self.pc_lin, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        e_norm.deallocate(True)
+        xh = ttnn.linear(h_norm, self.mtp_lin_h, dtype=ttnn.float32, program_config=self.pc_lin, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        h_norm.deallocate(True)
+        residual = ttnn.add(xe, xh, memory_config=ttnn.L1_MEMORY_CONFIG)
+        xe.deallocate(True); xh.deallocate(True)
+
+        self.d2_r1.run([residual, residual, residual], self.attn_norm_w, self._mtp_n0, (1.0, 0.0, 0.0))
+        residual.deallocate(False)
+        normed_attn = self._mtp_n0
+
+        k_tok = ttnn.linear(normed_attn, self.wk, dtype=ttnn.bfloat16, program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        v_tok = ttnn.linear(normed_attn, self.wv, dtype=ttnn.bfloat16, program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        k_sh = ttnn.to_memory_config(k_tok, self.kv_sh_mem)
+        v_sh = ttnn.to_memory_config(v_tok, self.kv_sh_mem)
+        k_tok.deallocate(True); v_tok.deallocate(True)
+        ttnn.experimental.paged_update_cache(self.k_cache_paged, k_sh, update_idxs_tensor=pos_buf, page_table=self.page_table)
+        ttnn.experimental.paged_update_cache(self.v_cache_paged, v_sh, update_idxs_tensor=pos_buf, page_table=self.page_table)
+        k_sh.deallocate(True); v_sh.deallocate(True)
+
     def forward_step_inplace(
         self,
         tok_id_buf,

@@ -72,11 +72,19 @@ class NemoChonkSpecRunner:
             ]
 
         # Pre-allocate M=1 buffers
+        self._short_kv_len: Optional[int] = 2048 if max_seq_len > 2048 else None
         self.tok_m1 = ttnn.from_torch(torch.zeros((1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.pos_m1 = ttnn.from_torch(torch.zeros((1,), dtype=torch.int32), device=self.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.pos_f_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self._arange_m1 = ttnn.from_torch(torch.arange(max_seq_len, dtype=torch.float32).reshape(1, 1, 1, max_seq_len), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.mask_m1 = ttnn.from_torch(torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        if self._short_kv_len is not None:
+            sl = self._short_kv_len
+            self._arange_m1_short = ttnn.from_torch(torch.arange(sl, dtype=torch.float32).reshape(1, 1, 1, sl), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+            self.mask_m1_short = ttnn.from_torch(torch.full((1, 1, 1, sl), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        else:
+            self._arange_m1_short = None
+            self.mask_m1_short = None
         self._mask_m1_pt = torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32)
         self.streams_m1 = [
             ttnn.from_torch(
@@ -146,6 +154,8 @@ class NemoChonkSpecRunner:
                 "arange": ttnn.from_torch(ar_v, device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
                 "mask": ttnn.from_torch(torch.full((1, 1, M * 4, max_seq_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
                 "mask_pt": torch.full((1, 1, M * 4, max_seq_len), -1e9, dtype=torch.float32),
+                "arange_short": ttnn.from_torch(ar_v[:, :, :, : self._short_kv_len].contiguous(), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep) if self._short_kv_len is not None else None,
+                "mask_short": ttnn.from_torch(torch.full((1, 1, M * 4, self._short_kv_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep) if self._short_kv_len is not None else None,
                 "streams": [
                     ttnn.from_torch(
                         torch.zeros((1, 1, M, 3072), dtype=torch.float32), device=self.md,
@@ -224,11 +234,14 @@ class NemoChonkSpecRunner:
 
         self._compile_all_traces()
 
-    def _run_m1_graph(self):
+    def _run_m1_graph(self, kv_len_limit: Optional[int] = None):
         m = self.model
+        use_short = (kv_len_limit is not None and self._short_kv_len is not None)
+        ar_buf = self._arange_m1_short if use_short else self._arange_m1
+        mask_buf = self.mask_m1_short if use_short else self.mask_m1
         # On-device causal mask: 0.0 for k <= pos_f_m1, -1e9 for k > pos_f_m1 (eliminates 1.1 ms host mask tilize!)
-        gt_m = ttnn.gt(self._arange_m1, self.pos_f_m1)
-        ttnn.mul(gt_m, -1e9, output_tensor=self.mask_m1)
+        gt_m = ttnn.gt(ar_buf, self.pos_f_m1)
+        ttnn.mul(gt_m, -1e9, output_tensor=mask_buf)
         gt_m.deallocate(True)
 
         emb_sh = ttnn.embedding(self.tok_m1, m.emb_w, layout=ttnn.TILE_LAYOUT)
@@ -275,7 +288,7 @@ class NemoChonkSpecRunner:
                     else:
                         mixer_out = m.mixers[mi].forward_step_inplace(in0, self.states[mi])
                 else:
-                    mixer_out = m.mixers[mi].forward_decode_inplace(in0, self.states[mi], self.pos_m1, self.mask_m1)
+                    mixer_out = m.mixers[mi].forward_decode_inplace(in0, self.states[mi], self.pos_m1, mask_buf, kv_len_limit=kv_len_limit)
 
                 if blk.ffn_idx is not None:
                     fi = blk.ffn_idx
@@ -358,12 +371,15 @@ class NemoChonkSpecRunner:
         self.am_k[1].run(lg_sh, self.am_out_m1)
         lg_sh.deallocate(False)
 
-    def _run_verify_M_graph(self, M: int):
+    def _run_verify_M_graph(self, M: int, kv_len_limit: Optional[int] = None):
         m = self.model
         vb = self.vbufs[M]
+        use_short = (kv_len_limit is not None and self._short_kv_len is not None)
+        ar_buf = vb["arange_short"] if use_short else vb["arange"]
+        mask_buf = vb["mask_short"] if use_short else vb["mask"]
         # On-device causal mask for all M rows (eliminates 1.1 ms host mask tilize!)
-        gt_v = ttnn.gt(vb["arange"], vb["pos_f"])
-        ttnn.mul(gt_v, -1e9, output_tensor=vb["mask"])
+        gt_v = ttnn.gt(ar_buf, vb["pos_f"])
+        ttnn.mul(gt_v, -1e9, output_tensor=mask_buf)
         gt_v.deallocate(True)
 
         emb_sh = ttnn.embedding(vb["toks"], m.emb_w, layout=ttnn.TILE_LAYOUT)
@@ -416,7 +432,7 @@ class NemoChonkSpecRunner:
                     else:
                         mixer_out = m.mixers[mi].forward_verify_M_inplace(in0, self.states[mi], M, self.gdp_snaps[mi])
                 else:
-                    mixer_out = m.mixers[mi].forward_verify_M_inplace(in0, self.states[mi], M, vb["pos_list"], vb["mask"])
+                    mixer_out = m.mixers[mi].forward_verify_M_inplace(in0, self.states[mi], M, vb["pos_list"], mask_buf, kv_len_limit=kv_len_limit)
 
                 if blk.ffn_idx is not None:
                     fi = blk.ffn_idx
@@ -537,16 +553,24 @@ class NemoChonkSpecRunner:
                     ttnn.copy(sn.conv_k[c_i], st.conv_k[c_i])
                     ttnn.copy(sn.conv_v[c_i], st.conv_v[c_i])
 
+    def _run_mtp_kv_only_graph(self):
+        self.mtp.forward_kv_only_inplace(self.mtp_tok, self.mtp_h_in, self.mtp_pos)
+
     def _compile_all_traces(self):
         t0 = time.perf_counter()
         # 1. Warmup compile ALL graphs untraced
         self.sess.check_health("spec_warmup_m1")
         self._run_m1_graph()
+        if self._short_kv_len is not None:
+            self._run_m1_graph(kv_len_limit=self._short_kv_len)
         for M in self.verify_widths:
             self.sess.check_health(f"spec_warmup_m{M}")
             self._run_verify_M_graph(M)
+            if self._short_kv_len is not None:
+                self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
         self.sess.check_health("spec_warmup_mtp")
         self._run_mtp_graph()
+        self._run_mtp_kv_only_graph()
         self._run_set_mtp_h_m1()
         for M in self.verify_widths:
             for r in range(M):
@@ -570,13 +594,23 @@ class NemoChonkSpecRunner:
         self.reset_states()
         with self.sess.capture_trace("decode_m1", cq_id=0):
             self._run_m1_graph()
+        if self._short_kv_len is not None:
+            self.reset_states()
+            with self.sess.capture_trace("decode_m1_short", cq_id=0):
+                self._run_m1_graph(kv_len_limit=self._short_kv_len)
         for M in self.verify_widths:
             self.reset_states()
             with self.sess.capture_trace(f"verify_m{M}", cq_id=0):
                 self._run_verify_M_graph(M)
+            if self._short_kv_len is not None:
+                self.reset_states()
+                with self.sess.capture_trace(f"verify_m{M}_short", cq_id=0):
+                    self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
         self.reset_states()
         with self.sess.capture_trace("mtp_step", cq_id=0):
             self._run_mtp_graph()
+        with self.sess.capture_trace("mtp_kv_only", cq_id=0):
+            self._run_mtp_kv_only_graph()
         with self.sess.capture_trace("set_mtp_h_m1", cq_id=0):
             self._run_set_mtp_h_m1()
         for M in self.verify_widths:
@@ -643,7 +677,7 @@ class NemoChonkSpecRunner:
             if st.conv_packed is not None:
                 ttnn.copy(self._snap_cp[mi], st.conv_packed)
 
-    def recapture_traces(self, preserve_state: bool = True) -> float:
+    def recapture_traces(self, preserve_state: bool = True, need_short: bool = True) -> float:
         """Recapture all decode/verify/MTP/rollback traces after an untraced prefill_chunked call.
 
         When `preserve_state=True`:
@@ -675,11 +709,19 @@ class NemoChonkSpecRunner:
 
         with self.sess.capture_trace("decode_m1", cq_id=0):
             self._run_m1_graph()
+        if self._short_kv_len is not None and need_short:
+            with self.sess.capture_trace("decode_m1_short", cq_id=0):
+                self._run_m1_graph(kv_len_limit=self._short_kv_len)
         for M in self.verify_widths:
             with self.sess.capture_trace(f"verify_m{M}", cq_id=0):
                 self._run_verify_M_graph(M)
+            if self._short_kv_len is not None and need_short:
+                with self.sess.capture_trace(f"verify_m{M}_short", cq_id=0):
+                    self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
         with self.sess.capture_trace("mtp_step", cq_id=0):
             self._run_mtp_graph()
+        with self.sess.capture_trace("mtp_kv_only", cq_id=0):
+            self._run_mtp_kv_only_graph()
         with self.sess.capture_trace("set_mtp_h_m1", cq_id=0):
             self._run_set_mtp_h_m1()
         for M in self.verify_widths:
@@ -735,7 +777,9 @@ class NemoChonkSpecRunner:
                 timers=timers,
             )
         finally:
-            recap_s = self.recapture_traces(preserve_state=True)
+            cur_end = self.states[self.dsa_ids[0]].cur_len
+            need_short = (self._short_kv_len is not None) and (cur_end < self._short_kv_len - 128)
+            recap_s = self.recapture_traces(preserve_state=True, need_short=need_short)
         if compute_logits:
             return last_logits, last_h_norm_pt, recap_s
         return last_h_norm_pt, recap_s
@@ -760,7 +804,8 @@ class NemoChonkSpecRunner:
         ttnn.copy_host_to_device_tensor(self._get_pos_h(pos), self.pos_m1)
         ttnn.copy_host_to_device_tensor(self._get_pos_f(pos), self.pos_f_m1)
 
-        self.sess.execute_trace("decode_m1", cq_id=0, blocking=False)
+        t_name = "decode_m1_short" if (self._short_kv_len is not None and pos < self._short_kv_len and "decode_m1_short" in self.sess._captured_traces) else "decode_m1"
+        self.sess.execute_trace(t_name, cq_id=0, blocking=False)
 
         if return_logits:
             shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(self.logits_m1)]
@@ -793,7 +838,8 @@ class NemoChonkSpecRunner:
         for r in range(M):
             ttnn.copy_host_to_device_tensor(self._get_pos_h(start_pos + r), vb["pos_list"][r])
 
-        self.sess.execute_trace(f"verify_m{M}", cq_id=0, blocking=False)
+        t_name = f"verify_m{M}_short" if (self._short_kv_len is not None and start_pos + M <= self._short_kv_len and f"verify_m{M}_short" in self.sess._captured_traces) else f"verify_m{M}"
+        self.sess.execute_trace(t_name, cq_id=0, blocking=False)
 
         if return_logits:
             shards = [ttnn.to_torch(d)[0, 0, :M, :].float() for d in ttnn.get_device_tensors(vb["logits"])]
@@ -856,6 +902,13 @@ class NemoChonkSpecRunner:
     def _chain_mtp_h(self):
         # Already chained on-device at the end of mtp_step trace!
         pass
+
+    def step_mtp_kv_only(self, token_id: int, mtp_pos: int) -> None:
+        """Fast traced MTP KV-only update for short-prompt prefill (~0.25 ms, zero attn/MoE/lm_head)."""
+        th = ttnn.from_torch(torch.tensor([[token_id]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        ttnn.copy_host_to_device_tensor(th, self.mtp_tok)
+        ttnn.copy_host_to_device_tensor(self._get_pos_h(mtp_pos), self.mtp_pos)
+        self.sess.execute_trace("mtp_kv_only", cq_id=0, blocking=False)
 
     def step_mtp(self, token_id: int, mtp_pos: int) -> int:
         th = ttnn.from_torch(torch.tensor([[token_id]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
@@ -1008,6 +1061,9 @@ class NemoChonkSpecRunner:
         self.sess.release_all_traces()
         for t in (self.tok_m1, self.pos_m1, self.pos_f_m1, self._arange_m1, self.mask_m1, self.h_norm_m1, self.logits_m1, self.am_idx_m1, self.am_val_m1, self.am_out_m1):
             t.deallocate(True)
+        if self._arange_m1_short is not None:
+            self._arange_m1_short.deallocate(True)
+            self.mask_m1_short.deallocate(True)
         for s in self.streams_m1:
             s.deallocate(True)
         for kb in self.k1_bufs.values():
@@ -1024,6 +1080,9 @@ class NemoChonkSpecRunner:
         for vb in self.vbufs.values():
             for k in ("toks", "pos_f", "arange", "mask", "h_norm", "logits", "am_idx", "am_val", "am_out", "minp_out"):
                 vb[k].deallocate(True)
+            if vb["arange_short"] is not None:
+                vb["arange_short"].deallocate(True)
+                vb["mask_short"].deallocate(True)
             for p in vb["pos_list"]:
                 p.deallocate(True)
             for s in vb["streams"]:

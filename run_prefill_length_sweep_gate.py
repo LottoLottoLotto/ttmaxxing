@@ -146,7 +146,7 @@ def run_card_sweep(
             lg = prefill_chunked(
                 model, seq_4097[:L], st, chunk_size=2048, session=sess,
                 sync_final_device_state=False, routing_log_by_layer=rlog, use_k3=True,
-                aligned_wy_split=False,
+                aligned_wy_split=True,
             )
             model.free_states(st)
             pass1_prefix_logits[L] = lg.clone()
@@ -185,7 +185,7 @@ def run_card_sweep(
             st = model.init_states(max_seq_len=max(512, ((L + 63) // 64) * 64))
             lg2 = prefill_chunked(
                 model, seq_4097[:L], st, chunk_size=2048, session=sess,
-                sync_final_device_state=False, use_k3=True, aligned_wy_split=False,
+                sync_final_device_state=False, use_k3=True, aligned_wy_split=True,
             )
             model.free_states(st)
             max_diff = float((lg2 - pass1_prefix_logits[L]).abs().max().item())
@@ -251,7 +251,7 @@ def run_card_sweep(
             lg = prefill_chunked(
                 model, seq_4097[SUFFIX_PREFIX_LEN : SUFFIX_PREFIX_LEN + S_len], st_base,
                 chunk_size=2048, session=sess, sync_final_device_state=False,
-                routing_log_by_layer=rlog, use_k3=True, aligned_wy_split=False,
+                routing_log_by_layer=rlog, use_k3=True, aligned_wy_split=True,
             )
             pass1_suffix_logits[S_len] = lg.clone()
             ref_lg = dec_logits[SUFFIX_PREFIX_LEN + S_len]
@@ -280,7 +280,7 @@ def run_card_sweep(
             lg2 = prefill_chunked(
                 model, seq_4097[SUFFIX_PREFIX_LEN : SUFFIX_PREFIX_LEN + S_len], st_base,
                 chunk_size=2048, session=sess, sync_final_device_state=False,
-                use_k3=True, aligned_wy_split=False,
+                use_k3=True, aligned_wy_split=True,
             )
             max_diff = float((lg2 - pass1_suffix_logits[S_len]).abs().max().item())
             if max_diff != 0.0:

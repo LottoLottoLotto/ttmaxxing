@@ -939,3 +939,20 @@
   - **8K Needle over HTTP API (`7564` tok, `K=3`):** **`passed = True`** (`COBALT-7392841`), `dec = 57.8 tok/s` (`2.86 tok/cyc`).
   - **Prefix reuse + chunked suffix (`1024 + 512`):** **`reused = 1024`**, `891.0 ms`, `tok0_eq = True`, **`match16 = 16/16` (bit-exact)**.
 - **Next:** Enable **Lever P1a** (`nemochonk_dsa_topk_mask.cpp`, Dual-RISC v2, already pre-flighted at `8.45 ms` 8K / `31.53 ms` 32K) as default, run full runner + live HTTP API benchmarks (`1K / 8K / 32K`), needle, handoff, and length-sweep gates, then move immediately to **Lever P2** (fused WY `wy_scan` + `wy_T_inv` kernels).
+
+
+### 2026-12-20 17:14Z — Lever P1a COMPLETE: On-Device Dual-RISC Top-K Causal Mask (`nemochonk_dsa_topk_mask.cpp`) + Short-Context Zero-Recapture `L<=64` (`8K: 1,131/1,180 runner, 1,076 API; 32K: 1,031 runner, 1,034 API`)
+- **Kernel staged pre-flight (`nemochonk_tt/kernels/nemochonk_dsa_topk_mask.cpp`, `nemochonk_tt/dsa_topk_mask.py`, `raw/p1_1_dsa_topk_v2_s1.log`, `raw/p1_1_dsa_topk_v2_s3.log`):**
+  - Dual-RISC exact 8+8-bit radix BF16 top-K causal mask (BRISC rows `0..15` Faces 0&1, NCRISC rows `16..31` Faces 2&3, disjoint 1024B writes, all dims in RT args, zero static VC): `S1 tiny 64x256` exact `0` bad rows (`0.30/0.68 ms`), `S3 4-chip 2048x8192 = 8.45 ms` (`13.1×` faster than host), `S3 4-chip 2048x32768 = 31.53 ms` (`12.2×` faster than host), 4/4 dispatch ping PASS.
+- **Short-context zero-recapture traces (`dsa.py`, `mtp.py`, `spec_runner.py`, `server/app.py`):**
+  - Added `decode_m1_short` / `verify_m{M}_short` (`kv_len_limit = 2048` on same in-place `k_cache_paged`/`v_cache_paged`) + `mtp_kv_only` trace; set `PREFILL_CHUNKED_CROSSOVER = 65` so `L <= 64` runs with **`recap = 0.0 ms`** (`L = 64` API TTFT = `558.3 ms`, `reset=1.1`, `snap=1.4`, `tail=552.0`). Skips recapturing `_short` traces when `cur_len >= 1920` (`recap = 208 ms`).
+- **Lever P1a Speeds (Runner `raw/p1a_full_gate.json` & Live HTTP API `raw/p1a_server_ttft_short_fix.json`):**
+  - `8K (C=2048)`: Runner **`1,131.3 tok/s`** (`7.241s`, `dsa_8 = 0.084s`) | Runner `(C=4096)`: **`1,180.1 tok/s`** (`6.942s`, `dsa_8 = 0.048s`) | Live API: **`1,075.9 tok/s`** (`7.614s`, within `4.9%` of runner).
+  - `32K (C=2048)`: Runner **`1,031.0 tok/s`** (`31.784s`, **`1.76×` vs `585.3`**; `dsa_8`: `32.58s -> 1.68s`) | Live API: **`1,033.5 tok/s`** (`31.706s`, **`1.96×` vs `526.6`**!).
+- **Lever P1a Correctness Gates (`0` `allocator.cpp:110` warnings across all 3 runs):**
+  - `L = 4097` determinism: **`max_abs = 0.000000e+00`**; 4/4 dispatch ping PASS.
+  - 8K Needle (`7564` tok): **`passed = True`** (`COBALT-7392841`) in BOTH runner (`raw/p1a_full_gate.json`) and live HTTP API (`8.19s`, `K=3`).
+  - Prefix reuse (`1024 + 512`, HTTP API): **`reused = 1024`, `tok0_eq = True`, `match16 = 16/16` exact**.
+  - Server handoff gate (`raw/server_prefill_handoff_gate.json`): `128: 0.9988 (top1=True)`, `256: 0.9974 (top1=True)`, `1024: 0.9978 (top1=True, cont64=42/64)`, `8192: 0.9969`; **`spec_k3_eq_plain = True` on all 4**.
+  - Permanent 276-length two-pass sweep on **EXACT served config** (`aligned_wy_split=True`, `kv_tile_copy`, `nemochonk_dsa_topk_mask`, `raw/prefill_length_sweep_p1a_served.json`): **`0/146` prefix & `0/130` suffix Pass 2 mismatches (276/276 bit-identical)**, `0/130` suffix bad (`min_pcc=0.9919`, `min_rt=96.43%`), all 7 long lengths (`1023..4097`) PASS `>= 0.99`. Honest `all_pass = False` on 1 marginal row `L=101` (`vs_dec=0.9523`, `vs_cpu=0.9721`, `top1=True`, `rt=96.57%`, `cpu_rel_gap=0.0148` at layer 39; `L=72` `0.0072` & `L=97` `0.00077` auto-classified `flagged_noise`).
+- **Next:** Staged pre-flight & integration of **Lever P2b (`nemochonk_wy_scan.cpp`)** and **Lever P2c (`nemochonk_wy_tinv.cpp`)** — targeting `>= 2,000 tok/s` at 8K and `>= 1,500 tok/s` at 32K!

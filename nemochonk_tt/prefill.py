@@ -280,7 +280,7 @@ def _dsa_chunk_prefill(
         else:
             ti0 = time.perf_counter()
             import os as _os
-            use_dev_topk = _os.environ.get("NEMOCHONK_DSA_DEV_TOPK", "0") == "1"
+            use_dev_topk = _os.environ.get("NEMOCHONK_DSA_DEV_TOPK", "1") == "1"
             qn_tt = ttnn.linear(x_bf16, dsa_layer.idx_w_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
             from nemochonk_tt.ops import exact_layernorm
             q_in_n = exact_layernorm(x_bf16, dsa_layer.idx_q_norm_w, dsa_layer.idx_q_norm_b, dsa_layer.idx_norm_eps, out_dtype=ttnn.bfloat16)
@@ -777,6 +777,9 @@ def prefill_chunked(
         else:
             spans.append((pos_s, pos_s + rem))
             pos_s += rem
+    if timers is not None:
+        for _tk in ("embed", "wide_norm", "gdp_32", "dsa_8", "dense_4", "moe_28", "lm_head", "write_paged_kv", "mtp_prefill"):
+            timers.setdefault(_tk, 0.0)
     try:
       for start, end in spans:
         if session is not None:

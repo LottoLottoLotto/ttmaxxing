@@ -284,7 +284,7 @@ class DSALayerTT:
         y = all_reduce_tp(y_partial, consume_input=True)
         return (y, dbg) if return_debug else y
 
-    def forward_decode_inplace(self, x_bf16, state: DSAStateTT, pos_buf, mask_buf):
+    def forward_decode_inplace(self, x_bf16, state: DSAStateTT, pos_buf, mask_buf, kv_len_limit: Optional[int] = None):
         """Trace-safe exact FP32 MQA decode (cur_len <= 2048): paged_update_cache + FP32 matmul/softmax (PCC 0.999997!)."""
         cfg = self.cfgs["hifi4_fp32"]
         q_flat = ttnn.linear(x_bf16, self.wq, dtype=ttnn.float32, program_config=self.pc_wq, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=cfg)
@@ -302,7 +302,14 @@ class DSALayerTT:
         max_len = state.k_cache_paged.shape[0] * state.block_size
         k2 = ttnn.reshape(state.k_cache_paged, (1, 1, max_len, self.head_dim))
         v2 = ttnn.reshape(state.v_cache_paged, (1, 1, max_len, self.head_dim))
+        own_kv = False
+        if kv_len_limit is not None and kv_len_limit < max_len:
+            k2 = ttnn.slice(k2, [0, 0, 0, 0], [1, 1, kv_len_limit, self.head_dim])
+            v2 = ttnn.slice(v2, [0, 0, 0, 0], [1, 1, kv_len_limit, self.head_dim])
+            own_kv = True
         kt = ttnn.transpose(k2, -2, -1)
+        if own_kv:
+            k2.deallocate(True)
         sc = ttnn.matmul(q_4h, kt, dtype=ttnn.float32, compute_kernel_config=cfg)
         q_4h.deallocate(True); kt.deallocate(True)
         scs = ttnn.mul(sc, self.scale); sc.deallocate(True)
@@ -310,6 +317,8 @@ class DSALayerTT:
         pr = ttnn.softmax(scm, dim=-1); scm.deallocate(True)
         o_4h_f = ttnn.matmul(pr, v2, dtype=ttnn.float32, compute_kernel_config=cfg)
         pr.deallocate(True)
+        if own_kv:
+            v2.deallocate(True)
         o_4h = ttnn.typecast(o_4h_f, ttnn.bfloat16); o_4h_f.deallocate(True)
         o_flat = ttnn.reshape(o_4h, (1, 1, 1, self.n_heads * self.head_dim))
         o_4h.deallocate(True)
@@ -317,7 +326,7 @@ class DSALayerTT:
         o_flat.deallocate(True)
         return all_reduce_tp(y_partial, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
-    def forward_verify_M_inplace(self, x_bf16, state: DSAStateTT, M: int, pos_bufs: list, mask_M_buf):
+    def forward_verify_M_inplace(self, x_bf16, state: DSAStateTT, M: int, pos_bufs: list, mask_M_buf, kv_len_limit: Optional[int] = None):
         """Trace-safe M-row exact FP32 MQA verify (M in {2, 4}, cur_len <= 2048): bit-consistent with M=1."""
         cfg = self.cfgs["hifi4_fp32"]
         q_flat = ttnn.linear(x_bf16, self.wq, dtype=ttnn.float32, program_config=self.pc_wq, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=cfg)
@@ -340,7 +349,14 @@ class DSALayerTT:
         max_len = state.k_cache_paged.shape[0] * state.block_size
         k2 = ttnn.reshape(state.k_cache_paged, (1, 1, max_len, self.head_dim))
         v2 = ttnn.reshape(state.v_cache_paged, (1, 1, max_len, self.head_dim))
+        own_kv = False
+        if kv_len_limit is not None and kv_len_limit < max_len:
+            k2 = ttnn.slice(k2, [0, 0, 0, 0], [1, 1, kv_len_limit, self.head_dim])
+            v2 = ttnn.slice(v2, [0, 0, 0, 0], [1, 1, kv_len_limit, self.head_dim])
+            own_kv = True
         kt = ttnn.transpose(k2, -2, -1)
+        if own_kv:
+            k2.deallocate(True)
         sc = ttnn.matmul(q_4h, kt, dtype=ttnn.float32, compute_kernel_config=cfg)
         q_4h.deallocate(True); kt.deallocate(True)
         scs = ttnn.mul(sc, self.scale); sc.deallocate(True)
@@ -348,6 +364,8 @@ class DSALayerTT:
         pr = ttnn.softmax(scm, dim=-1); scm.deallocate(True)
         o_4h_f = ttnn.matmul(pr, v2, dtype=ttnn.float32, compute_kernel_config=cfg)
         pr.deallocate(True)
+        if own_kv:
+            v2.deallocate(True)
         o_4h = ttnn.typecast(o_4h_f, ttnn.bfloat16); o_4h_f.deallocate(True)
         o_flat = ttnn.reshape(o_4h, (1, 1, M, self.n_heads * self.head_dim))
         o_4h.deallocate(True)
