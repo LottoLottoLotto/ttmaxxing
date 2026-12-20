@@ -1,0 +1,41 @@
+{
+  "variant": {
+    "bfp8_classes": [
+      "dense_ffn",
+      "dsa_proj",
+      "gdp_qkvgdb",
+      "gdp_wo",
+      "latent_proj",
+      "lm_head",
+      "mtp_head",
+      "router_gate",
+      "shared_ffn"
+    ],
+    "rep_shared_bfp8": false
+  },
+  "speed_and_exactness": {
+    "dev_m1_ms": 16.781,
+    "dev_m1_tok_s": 59.59,
+    "dev_m4_ms": 26.161,
+    "dev_mtp_ms": 1.518,
+    "m1_ms": 18.74,
+    "m1_tok_s": 53.36,
+    "m2_ms": 22.16,
+    "m4_ms": 30.753,
+    "verify_m4_vs_plain_max_abs": 0.0,
+    "rollback_max_abs": 0.0
+  },
+  "stat_gate_256": {
+    "p256_inst": {
+      "last_pcc": 0.982393,
+      "top1_match": true,
+      "routing_pct": 88.357
+    },
+    "p256": {
+      "last_pcc": 0.918182,
+      "top1_match": true,
+      "routing_pct": 87.179
+    },
+    "aggregate_routing_pct": 87.768
+  }
+}

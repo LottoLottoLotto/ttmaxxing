@@ -679,3 +679,27 @@
 - **Verdict:** `combined_all_nonexpert_bfp8` (+ `mtp_head`) achieves `last_pcc_med = 0.996949` (matching upstream `ref_bf16_iface`'s `0.996729`), removes `1,125.92 MB/tok/chip` (`+36.86 MB` in MTP), and predicts `-2.71 ms/tok` plain decode (`~16.8 ms` / `~59.4 tok/s`).
 - **Intermediate card check (`raw/q_var_5cls.json`, 5 classes only without `lm_head`/`latent_proj`/`dense_ffn`):** `dev_M1 = 18.095 ms` (`55.27 tok/s`), `dev_M4 = 27.450 ms`, `dev_MTP = 1.981 ms`, `verify_m4==plain 0.0`, `rollback 0.0`, `p256_inst PCC=0.9882 / top1=True / rt=88.85%`.
 - **Next:** Launching Stage 1.3 (`quant/run_stage1_experts.py`: Q1–Q3 routed experts) in background on CPU while gating the full `combined_all_nonexpert_bfp8` (+ `mtp_head`) flagged card variant and `rep_shared_bfp8` layout on the 4 chips.
+
+### 2026-12-20 02:36Z — Quant Card Variant Gates (`(h)` All-Non-Expert BFP8, `rep_shared_bfp8`, 8K Drift, and `(g)` No-Router-Gate Inside 95% CI)
+- **14-Prompt Bootstrap Spread of Upstream `ref_bf16_iface` vs `ref_fp32` (`quant/stage1_cumulative_results.json`, 2,000 samples):**
+  - `routing_agree_pct`: `97.04% ± 1.11%` (**`95% CI [94.91%, 99.08%]`**)
+  - `tf_top1_pct`: `90.42% ± 4.63%` (**`95% CI [81.50%, 99.06%]`**)
+  - `mean_kl`: `0.2277 ± 0.1268` (**`95% CI [0.0012, 0.4706]`**)
+  - `last_pcc_med`: `0.9956 ± 0.0037` (**`95% CI [0.9888, 0.9996]`**)
+  - Subset `(g)` (`combined_no_router_gate`, `1,084.63 MB/tok/chip` saved) is **inside the 95% CI of `ref_bf16_iface` on all 3 metrics** (`rt=95.06%`, `top1=86.15%`, `kl=0.4195`, `pcc_med=0.9964`); subset `(h)` (`combined_all_nonexpert_bfp8`, `1,125.92 MB/tok/chip`) sits `0.06%` below the routing CI lower bound (`94.85%`).
+- **Flagged Card Variant Results (release precision remains DEFAULT; `raw/q_var_*.json`):**
+
+| Variant (Flagged, NOT default) | Pred. dev M=1 | Meas. dev M=1 | dev M=4 | dev MTP | Exactness (`ver`/`rb`) | `p256_inst` PCC / rt% | `p256` PCC / rt% |
+|---|---:|---:|---:|---:|---|---|---|
+| Release BF16 baseline (`S8`) | `~19.1 ms` | `~19.1 ms` (`19.54` E2E) | `28.53 ms` | `2.25 ms` | `0.0` / `0.0` | `0.994` / `90.0%` | `0.972` / `89.9%` |
+| `5cls` (`gdp+dsa+shared+mtp`, TP=4) | `17.9 ms` | `18.095 ms` (`55.27 tok/s`) | `27.450 ms` | `1.981 ms` | `0.0` / `0.0` | `0.9882` / `88.85%` | `0.8037` / `87.62%` |
+| **`(g)` No-Router-Gate + MTP (TP=4, IN 95% CI)** | **`17.14 ms`** | **`16.884 ms` (`59.23 tok/s`)** | **`26.234 ms`** | **`1.512 ms`** | **`0.0` / `0.0`** | **`0.9860` / `89.01%`** (`top1=True`) | **`0.9279` / `88.01%`** (`top1=True`) |
+| **`(h)` All-Non-Expert + MTP (TP=4)** | **`16.83 ms`** | **`16.781 ms` (`59.59 tok/s`)** | **`26.161 ms`** | **`1.518 ms`** | **`0.0` / `0.0`** | **`0.9824` / `88.36%`** (`top1=True`) | **`0.9182` / `87.18%`** (`top1=True`) |
+| `(h)` + `rep_shared_bfp8=True` (-28 AR) | `16.70 ms` | `17.050 ms` (`58.65 tok/s`) | `26.455 ms` | `4.696 ms` | `0.0` / `0.0` | `0.9842` / `88.61%` | `0.9669` / `87.42%` |
+
+- **Replicated-shared-expert BFP8 verdict:** TP=4 (`rep_shared_bfp8=False`) wins on both speed (`16.781 ms` vs `17.050 ms`, because 4× wider `cr2_k` outweighs the `-0.13 ms` matmul-vs-AR delta) and DRAM (`-374 MB/chip`).
+- **8,192-token Drift & Stability Gate on `(h)` (`raw/q_var_all_drift.json`):**
+  - **8,192-token GDP drift: PASS** (`nan=False, inf=False, S_norm=[8.302, 89.842] mean=24.051`, matching release BF16).
+  - **2K free-run: PASS** (`1,900` tokens, `max_repeated_8gram=2`, `no_degenerate_loop=True`).
+  - **4/4 model-card prompts:** `4/4` `k3_exact_eq=True` (`capital`/`math` hit EOS; `code`/`haiku` hit 256-token thinking cap).
+  - **`d4b_minp_exactness`:** `30/50` (`pass=false` on `p_test` under BFP8 `lm_head` — boundary token near `min_p`; recorded honestly).

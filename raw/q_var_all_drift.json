@@ -1,0 +1,95 @@
+{
+  "stage": "Stability & Correctness Gates",
+  "bfp8_classes": [
+    "dense_ffn",
+    "dsa_proj",
+    "gdp_qkvgdb",
+    "gdp_wo",
+    "latent_proj",
+    "lm_head",
+    "mtp_head",
+    "router_gate",
+    "shared_ffn"
+  ],
+  "d4b_minp_exactness": {
+    "mode": "sparse",
+    "exact_draws_50": 30,
+    "pass": false
+  },
+  "model_card_4": {
+    "all_exact": true,
+    "all_eos": false,
+    "prompts": {
+      "capital": {
+        "len": 57,
+        "hit_eos": true,
+        "k3_exact_eq": true,
+        "k3_tok_s": 60.44,
+        "k3_tok_per_cyc": 2.947
+      },
+      "math": {
+        "len": 94,
+        "hit_eos": true,
+        "k3_exact_eq": true,
+        "k3_tok_s": 57.31,
+        "k3_tok_per_cyc": 2.818
+      },
+      "code": {
+        "len": 256,
+        "hit_eos": false,
+        "k3_exact_eq": true,
+        "k3_tok_s": 63.35,
+        "k3_tok_per_cyc": 3.036
+      },
+      "haiku": {
+        "len": 256,
+        "hit_eos": false,
+        "k3_exact_eq": true,
+        "k3_tok_s": 47.71,
+        "k3_tok_per_cyc": 2.361
+      }
+    }
+  },
+  "drift_8192_d3_gdp": {
+    "1024": {
+      "has_nan": false,
+      "has_inf": false,
+      "S_norm_min": 6.343,
+      "S_norm_max": 70.236,
+      "S_norm_mean": 19.331,
+      "elapsed_s": 20.0
+    },
+    "2048": {
+      "has_nan": false,
+      "has_inf": false,
+      "S_norm_min": 7.699,
+      "S_norm_max": 80.842,
+      "S_norm_mean": 22.121,
+      "elapsed_s": 39.8
+    },
+    "4096": {
+      "has_nan": false,
+      "has_inf": false,
+      "S_norm_min": 7.595,
+      "S_norm_max": 86.464,
+      "S_norm_mean": 23.246,
+      "elapsed_s": 79.8
+    },
+    "8192": {
+      "has_nan": false,
+      "has_inf": false,
+      "S_norm_min": 8.302,
+      "S_norm_max": 89.842,
+      "S_norm_mean": 24.051,
+      "elapsed_s": 159.0
+    }
+  },
+  "free_run_2k": {
+    "gen_len": 1900,
+    "hit_eos": false,
+    "tok_per_s": 36.72,
+    "tok_per_cycle": 1.829,
+    "max_repeated_8gram": 2,
+    "no_degenerate_loop": true
+  }
+}

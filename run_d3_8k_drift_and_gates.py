@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import time
@@ -37,18 +38,29 @@ def chat_prompt(tok: FastTekkenV15, user_msg: str) -> list[int]:
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--classes", type=str, default="")
+    ap.add_argument("--out", type=str, default=str(OUT_PATH))
+    args = ap.parse_args()
+    bfp8_classes = {c.strip() for c in args.classes.split(",") if c.strip()} if args.classes.strip() else None
+    out_file = Path(args.out)
+
     tok = FastTekkenV15(MODEL_DIR / "tekken.json")
     s6 = json.loads(STEP6A_PROMPTS_PATH.read_text())
     seq_8k = [int(x) for x in s6["seq_8k"]]
 
-    results = {"stage": "Final D3+D4b Stability & Correctness Gates"}
+    results = {"stage": "Stability & Correctness Gates", "bfp8_classes": sorted(bfp8_classes) if bfp8_classes else []}
 
     with DeviceSession(trace_region_size=256 * 1024 * 1024, deadline_s=540) as sess:
         md = sess.mesh_device
         m = NemoChonkModelTT(
             md, MODEL_DIR, cache_dir=STOCK_CACHE, use_k1=True, k1_cache_dir=K1_CACHE, session=sess,
+            bfp8_classes=bfp8_classes,
         )
-        mtp = MTPHeadTT(md, m.store, m.params, m.cfgs, m.emb_w, m.lm_head_w, m.pc_lm_head, k1_cache_dir=K1_CACHE)
+        mtp = MTPHeadTT(
+            md, m.store, m.params, m.cfgs, m.emb_w, m.lm_head_w, m.pc_lm_head, k1_cache_dir=K1_CACHE,
+            use_bfp8=bool(bfp8_classes and "mtp_head" in bfp8_classes),
+        )
         sr = NemoChonkSpecRunner(m, mtp, sess, max_seq_len=2048, verify_widths=(2, 4))
 
         # --- Gate 1: D4b sparse min_p exactness vs full-vocab dense min_p on real logits ---
@@ -160,8 +172,8 @@ def main():
 
         sr.close()
 
-    OUT_PATH.write_text(json.dumps(results, indent=2))
-    print(f"Saved {OUT_PATH}", flush=True)
+    out_file.write_text(json.dumps(results, indent=2))
+    print(f"Saved {out_file}", flush=True)
 
 
 if __name__ == "__main__":

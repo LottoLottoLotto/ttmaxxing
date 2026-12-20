@@ -1,0 +1,186 @@
+{
+  "eval_set": {
+    "version": "eval_set_v1",
+    "sha256": "0772e2f7de623df926fa7f27be89f7bdf09efba3efc04e7ee8561f15d9d46ecf",
+    "num_prompts": 14,
+    "total_tokens": 1560
+  },
+  "ref_bf16_bootstrap": {
+    "n_prompts": 14,
+    "n_boot": 2000,
+    "seed": 42,
+    "routing_agree_pct": {
+      "mean": 97.0446,
+      "std": 1.1106,
+      "ci95_lo": 94.909,
+      "ci95_hi": 99.0757
+    },
+    "tf_top1_pct": {
+      "mean": 90.4201,
+      "std": 4.634,
+      "ci95_lo": 81.5011,
+      "ci95_hi": 99.0602
+    },
+    "mean_kl": {
+      "mean": 0.2277,
+      "std": 0.1268,
+      "ci95_lo": 0.0012,
+      "ci95_hi": 0.4706
+    },
+    "last_pcc_med": {
+      "mean": 0.9956,
+      "std": 0.0037,
+      "ci95_lo": 0.9888,
+      "ci95_hi": 0.9996
+    },
+    "per_prompt": [
+      {
+        "pid": "ho_code_dp",
+        "n_tok": 37,
+        "rt_pct": 99.0,
+        "top1_pct": 100.0,
+        "mean_kl": 0.0025,
+        "last_pcc": 0.999194
+      },
+      {
+        "pid": "ho_math_prob",
+        "n_tok": 41,
+        "rt_pct": 98.23,
+        "top1_pct": 90.24,
+        "mean_kl": 0.0136,
+        "last_pcc": 0.982918
+      },
+      {
+        "pid": "ho_multiturn",
+        "n_tok": 80,
+        "rt_pct": 98.63,
+        "top1_pct": 96.25,
+        "mean_kl": 0.002,
+        "last_pcc": 0.994144
+      },
+      {
+        "pid": "ho_prose_hist",
+        "n_tok": 26,
+        "rt_pct": 99.55,
+        "top1_pct": 100.0,
+        "mean_kl": 0.0008,
+        "last_pcc": 0.990119
+      },
+      {
+        "pid": "ho_qa_science",
+        "n_tok": 31,
+        "rt_pct": 99.55,
+        "top1_pct": 100.0,
+        "mean_kl": 0.0001,
+        "last_pcc": 0.999835
+      },
+      {
+        "pid": "ho_reason_logic",
+        "n_tok": 49,
+        "rt_pct": 98.72,
+        "top1_pct": 100.0,
+        "mean_kl": 0.0019,
+        "last_pcc": 0.996729
+      },
+      {
+        "pid": "ho_summ_tech",
+        "n_tok": 78,
+        "rt_pct": 98.83,
+        "top1_pct": 97.44,
+        "mean_kl": 0.0031,
+        "last_pcc": 0.998579
+      },
+      {
+        "pid": "ho_tool_call",
+        "n_tok": 51,
+        "rt_pct": 98.82,
+        "top1_pct": 100.0,
+        "mean_kl": 0.0017,
+        "last_pcc": 0.988759
+      },
+      {
+        "pid": "p256",
+        "n_tok": 256,
+        "rt_pct": 92.18,
+        "top1_pct": 71.09,
+        "mean_kl": 0.8079,
+        "last_pcc": 0.737673
+      },
+      {
+        "pid": "p256_inst",
+        "n_tok": 256,
+        "rt_pct": 92.98,
+        "top1_pct": 72.66,
+        "mean_kl": 0.6654,
+        "last_pcc": 0.987637
+      },
+      {
+        "pid": "tf128_code_1",
+        "n_tok": 177,
+        "rt_pct": 99.06,
+        "top1_pct": 100.0,
+        "mean_kl": 0.0005,
+        "last_pcc": 0.999885
+      },
+      {
+        "pid": "tf128_math_1",
+        "n_tok": 162,
+        "rt_pct": 99.08,
+        "top1_pct": 99.38,
+        "mean_kl": 0.0002,
+        "last_pcc": 0.967386
+      },
+      {
+        "pid": "tf128_prose_1",
+        "n_tok": 155,
+        "rt_pct": 99.18,
+        "top1_pct": 97.42,
+        "mean_kl": 0.0016,
+        "last_pcc": 0.999614
+      },
+      {
+        "pid": "tf128_qa_1",
+        "n_tok": 161,
+        "rt_pct": 99.29,
+        "top1_pct": 100.0,
+        "mean_kl": 0.0006,
+        "last_pcc": 0.999748
+      }
+    ]
+  },
+  "cumulative": {
+    "a_lm_head": {
+      "classes": [
+        "lm_head"
+      ],
+      "saved_MB_per_tok_per_chip": 188.74,
+      "elapsed_s": 229.6,
+      "vs_fp32": {
+        "routing_agree_pct": 100.0,
+        "tf_top1_pct": 99.423,
+        "mean_kl": 7.8e-05,
+        "p95_kl": 0.000289,
+        "last_pcc_min": 0.999941,
+        "last_pcc_med": 0.999954,
+        "last_pcc_mean": 0.999953
+      },
+      "vs_bf16": {
+        "routing_agree_pct": 96.915,
+        "tf_top1_pct": 89.744,
+        "mean_kl": 0.250208,
+        "p95_kl": 1.276708,
+        "last_pcc_min": 0.737617,
+        "last_pcc_med": 0.996679,
+        "last_pcc_mean": 0.974397
+      },
+      "pred_delta_m1_ms": -0.449,
+      "reused_from": "lm_head",
+      "within_bf16_ci95": {
+        "routing": true,
+        "top1": true,
+        "mean_kl": true,
+        "all3": true
+      }
+    }
+  }
+}
