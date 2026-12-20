@@ -28,6 +28,7 @@ from nemochonk_tt.ops import (
     clamped_relu2_tt,
     exact_rmsnorm,
     rep_mapper,
+    safe_reshape_tile,
     wide_read_tt,
     wide_write_tt,
 )
@@ -247,7 +248,7 @@ def _dsa_chunk_prefill(
             own_kv = True
 
         # Reshape local 4 Q heads: [1, 1, C, 1024] -> [1, 4, C, 256] BF16 for FlashAttention-2 SDPA
-        q_r = ttnn.reshape(q_tt, (1, C, 4, 256))
+        q_r = safe_reshape_tile(q_tt, (1, C, 4, 256))
         q_tt.deallocate(False)
         q4_f = ttnn.permute(q_r, (0, 2, 1, 3))
         q_r.deallocate(True)
@@ -367,7 +368,7 @@ def _dsa_chunk_prefill(
 
         o_p = ttnn.permute(o4, (0, 2, 1, 3))
         o4.deallocate(True)
-        o_tt = ttnn.reshape(o_p, (1, 1, C, 1024))
+        o_tt = safe_reshape_tile(o_p, (1, 1, C, 1024))
         o_p.deallocate(False)
     else:
         k_tt.deallocate(True); v_tt.deallocate(True)
@@ -543,16 +544,16 @@ def _moe_chunk_prefill(
             sc_h_cap = ttnn.to_torch(ttnn.get_device_tensors(shortcut_in_bf16)[0])[0, 0, :C, :].float()
             z_h_cap = ttnn.to_torch(ttnn.get_device_tensors(z_tt)[0])[0, 0, :C, :].float()
         xp, rp = grouped_pack(z_tt, gmap_tt, meta_tt, G)
-        z_tt.deallocate(True); gmap_tt.deallocate(True)
+        z_tt.deallocate(False); gmap_tt.deallocate(False)
         t_m3 = time.perf_counter()
         h_buf = ttnn.empty([1, 1, G * 32, 1024], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=moe_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         y_buf = ttnn.empty([1, 1, G * 32, 768], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=moe_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         moe_layer.get_grouped_experts().run(xp, rp, meta_tt, h_buf, y_buf)
-        xp.deallocate(True); rp.deallocate(True); meta_tt.deallocate(True); h_buf.deallocate(True)
+        xp.deallocate(False); rp.deallocate(False); meta_tt.deallocate(False); h_buf.deallocate(False)
         t_m4 = time.perf_counter()
 
         rlat_p = grouped_combine(y_buf, inv_tt, selected=moe_layer.topk)
-        y_buf.deallocate(True); inv_tt.deallocate(True)
+        y_buf.deallocate(False); inv_tt.deallocate(False)
         t_m5 = time.perf_counter()
         rlat_tt = all_reduce_tp(rlat_p, num_links=2, memory_config=ttnn.DRAM_MEMORY_CONFIG, consume_input=True)
         rlat_n_f = ttnn.rms_norm(rlat_tt, epsilon=moe_layer.norm_eps, weight=moe_layer.routed_norm_w, compute_kernel_config=moe_layer.cfgs["hifi4_fp32"])
@@ -604,7 +605,7 @@ def _moe_chunk_prefill(
             sc_b = ttnn.slice(scores_all, [0, 0, s0, 0], [1, 1, s0 + B, 512], memory_config=ttnn.L1_MEMORY_CONFIG)
             z_b = ttnn.slice(z_tt, [0, 0, s0, 0], [1, 1, s0 + B, 768], memory_config=ttnn.L1_MEMORY_CONFIG)
             router_b.run(ks_b, sc_b, k1_prefill_bufs["sel"], k1_prefill_bufs["rw"])
-            ks_b.deallocate(True); sc_b.deallocate(True)
+            ks_b.deallocate(False); sc_b.deallocate(False)
             if routing_log is not None:
                 sel_h = ttnn.to_torch(ttnn.get_device_tensors(k1_prefill_bufs["sel"])[0]).reshape(-1).to(torch.int32)
                 cnt = int(sel_h[-1].item())
@@ -614,7 +615,7 @@ def _moe_chunk_prefill(
                     picked = [u_ids[j] for j in range(cnt) if rw_h[r_i, j].item() > 0.0]
                     routing_log.append(picked)
             experts_b.run(z_b, k1_prefill_bufs["sel"], k1_prefill_bufs["rw"], k1_prefill_bufs["h"], k1_prefill_bufs["out"])
-            z_b.deallocate(True)
+            z_b.deallocate(False)
             rlat_b = ttnn.all_reduce(
                 k1_prefill_bufs["out"], cluster_axis=1, num_links=1, topology=ttnn.Topology.Ring, memory_config=ttnn.DRAM_MEMORY_CONFIG
             )
@@ -687,6 +688,8 @@ def prefill_chunked(
     use_k3: bool = True,
     hessian_hook=None,
     return_all_logits: bool = False,
+    aligned_wy_split: bool = False,
+    layer_hook=None,
 ) -> torch.Tensor:
     """Prefill `token_ids` in chunks of `chunk_size`, updating `states`, and return last-position FP32 logits [262144].
     When use_k3=True (default): GDP conv1d + 3x Householder recurrence runs 100% on-device via K3 (zero host CPU!).
@@ -726,14 +729,11 @@ def prefill_chunked(
 
     last_logits = None
     all_logits_chunks = [] if return_all_logits else None
-    # Build tile-aligned chunk spans: any chunk > 32 is split into an exact multiple of 32
-    # plus a <= 31 tail chunk. Avoids the K2/K3 program-cache collision on non-tile-multiple
-    # M > 32 (43<->44, 75<->76, 107<->108), caps JIT shapes, and unlocks parallel conv1d + WY GDP.
     spans = []
     pos_s = 0
     while pos_s < T:
         rem = min(chunk_size, T - pos_s)
-        if rem > 32 and (rem % 32 != 0):
+        if aligned_wy_split and rem > 64 and (rem % 32 != 0):
             aligned = (rem // 32) * 32
             spans.append((pos_s, pos_s + aligned))
             pos_s += aligned
@@ -755,6 +755,8 @@ def prefill_chunked(
         emb_bf16 = all_gather_tp(emb_4d, dim=3)
         emb_fp32 = ttnn.typecast(emb_bf16, ttnn.float32); emb_bf16.deallocate(True)
         streams = [emb_fp32, ttnn.clone(emb_fp32), ttnn.clone(emb_fp32)]
+        if layer_hook is not None:
+            layer_hook("embed", streams[0], C)
         if timers is not None:
             timers["embed"] += time.perf_counter() - t0
 
@@ -787,6 +789,7 @@ def prefill_chunked(
                     mixer_out = model.mixers[mi].forward_k2_k3_inplace(
                         attn_in, states[mi], C, _get_k3_bufs(C), save_snaps=False,
                         gdp_wo_hook=hessian_hook,
+                        debug_hook=(lambda k, t: layer_hook(k, t, C)) if (layer_hook is not None and mi == 0) else None,
                     )
                     if timers is not None:
                         timers["gdp_dev"] = timers.get("gdp_dev", 0.0) + (time.perf_counter() - tm0)
@@ -812,6 +815,8 @@ def prefill_chunked(
             ws, rets = model.attn_write_facs[mi]
             streams = wide_write_tt(streams, mixer_out, ws, rets)
             mixer_out.deallocate(True)
+            if layer_hook is not None and mi <= 5:
+                layer_hook(f"after_mixer_{mi}", streams[0], C)
             if timers is not None:
                 timers["wide_norm"] += time.perf_counter() - tw1
 
@@ -849,6 +854,8 @@ def prefill_chunked(
                 ws_f, rets_f = model.ffn_write_facs[fi]
                 streams = wide_write_tt(streams, ffn_out, ws_f, rets_f)
                 ffn_out.deallocate(True)
+                if layer_hook is not None and fi <= 5:
+                    layer_hook(f"after_ffn_{fi}", streams[0], C)
                 if timers is not None:
                     timers["wide_norm"] += time.perf_counter() - tw3
 

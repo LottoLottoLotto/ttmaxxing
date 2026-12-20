@@ -13,7 +13,7 @@ from typing import Dict
 import torch
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_ref import NemoChonkRef, WeightStore
+from nemochonk_ref import NemoChonkRef, WeightStore, decode_mxfp4
 from quant.bfp_sim import classify_nonexpert_key, quantize_bfp8_b
 from quant.run_stage1_nonexpert import (
     EVAL_SET,
@@ -36,10 +36,19 @@ class Q4ExpertStore:
     Uses a 2-layer LRU cache to keep host RAM < 15 GiB.
     """
 
-    def __init__(self, base: WeightStore, q_dir: Path, exact_bfp8_top_frac: float = 0.0):
+    def __init__(
+        self,
+        base: WeightStore,
+        q_dir: Path,
+        exact_bfp8_top_frac: float = 0.0,
+        w1_exact: bool = False,
+        w2_exact: bool = False,
+    ):
         self.base = base
         self.q_dir = q_dir
         self.exact_bfp8_top_frac = float(exact_bfp8_top_frac)
+        self.w1_exact = bool(w1_exact)
+        self.w2_exact = bool(w2_exact)
         self._layers: Dict[int, dict] = {}
         self._order: list[int] = []
         self._keep_exact: Dict[int, set[int]] = {}
@@ -76,8 +85,17 @@ class Q4ExpertStore:
             which = parts[4]  # w1 or w2
             ld = self._get_layer(fi)
             if e in self._keep_exact[fi]:
-                return self.base.get(name)  # exact MXFP4 == lossless BFP8_B
-            return ld["w1_q"][e].float() if which == "w1" else ld["w2_q"][e].float()
+                raw = self.base.get(name)
+                return decode_mxfp4(raw, self.base.get(name + "_scale")) if raw.dtype == torch.uint8 else raw.float()
+            if which == "w1":
+                if self.w1_exact:
+                    raw = self.base.get(name)
+                    return decode_mxfp4(raw, self.base.get(name + "_scale")) if raw.dtype == torch.uint8 else raw.float()
+                return ld["w1_q"][e].float()
+            if self.w2_exact:
+                raw = self.base.get(name)
+                return decode_mxfp4(raw, self.base.get(name + "_scale")) if raw.dtype == torch.uint8 else raw.float()
+            return ld["w2_q"][e].float()
         return self.base.get(name)
 
 
@@ -183,14 +201,68 @@ def eval_experts():
             json.dump(results, f, indent=2)
 
 
+def eval_experts_reg(q_dir: Path, out_path: Path):
+    with open(EVAL_SET) as f:
+        prompts = json.load(f)["prompts"]
+    with open(MODEL_DIR / "params.json") as f:
+        params = json.load(f)
+    cache = torch.load(REF_CACHE, map_location="cpu", weights_only=False)
+    ref_fp32 = cache["ref_fp32"]
+    ref_bf16 = cache["ref_bf16"]
+    base = WeightStore(MODEL_DIR)
+
+    results = {
+        "eval_set": str(EVAL_SET),
+        "q_dir": str(q_dir),
+        "variants": {},
+    }
+    specs = [
+        ("A_w1_reg_bfp4_w2_exact_bfp8", 0.0, False, True),
+        ("B_w1_exact_bfp8_w2_plain_bfp4", 0.0, True, False),
+        ("all_w1_reg_bfp4_w2_plain_bfp4", 0.0, False, False),
+        ("hybrid25_w1_reg_w2_plain", 0.25, False, False),
+        ("hybrid50_w1_reg_w2_plain", 0.50, False, False),
+    ]
+    for vname, keep_frac, w1_ex, w2_ex in specs:
+        t0 = time.perf_counter()
+        model = NemoChonkRef(
+            params,
+            Q4ExpertStore(base, q_dir, exact_bfp8_top_frac=keep_frac, w1_exact=w1_ex, w2_exact=w2_ex),
+        )
+        cand = run_eval_pass(model, prompts, bf16_iface=False)
+        m_fp32 = compute_metrics(ref_fp32, cand)
+        m_bf16 = compute_metrics(ref_bf16, cand)
+        dt = time.perf_counter() - t0
+        results["variants"][vname] = {
+            "exact_bfp8_top_frac": keep_frac,
+            "w1_exact": w1_ex,
+            "w2_exact": w2_ex,
+            "vs_fp32": m_fp32,
+            "vs_bf16_iface": m_bf16,
+            "elapsed_s": round(dt, 1),
+        }
+        print(
+            f"[{vname}] vs_fp32: rt={m_fp32['routing_agree_pct']}% top1={m_fp32['tf_top1_pct']}% "
+            f"kl={m_fp32['mean_kl']} p95={m_fp32['p95_kl']} pcc_med={m_fp32['last_pcc_med']} | "
+            f"vs_bf16: rt={m_bf16['routing_agree_pct']}% kl={m_bf16['mean_kl']} ({dt:.1f}s)",
+            flush=True,
+        )
+        with open(out_path, "w") as f:
+            json.dump(results, f, indent=2)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["nonexpert", "experts"], required=True)
+    ap.add_argument("--mode", choices=["nonexpert", "experts", "experts_reg"], required=True)
+    ap.add_argument("--q-dir", type=str, default="/home/ttuser/work/scratch/q4_experts_bfp4_reg")
+    ap.add_argument("--out", type=str, default="/home/ttuser/work/nemochonk/quant/q4_experts_reg_eval_v1.json")
     args = ap.parse_args()
     if args.mode == "nonexpert":
         eval_nonexpert()
-    else:
+    elif args.mode == "experts":
         eval_experts()
+    else:
+        eval_experts_reg(Path(args.q_dir), Path(args.out))
 
 
 if __name__ == "__main__":

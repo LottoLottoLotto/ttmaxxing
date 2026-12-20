@@ -247,8 +247,83 @@ def to_norm_weight_fp32(mesh_device, w_1d: torch.Tensor, shard: str = "rep"):
     )
 
 
+_ONES_COL_CACHE: dict[tuple[int, int, float], object] = {}
+_HIFI4_FP32_CFG: Optional[object] = None
+
+
+def safe_sum_last_dim_fp32(x, scale: float = 1.0):
+    """Exact FP32 sum(x, dim=-1, keepdim=True) * scale without triggering TT-Metal's
+    FillPadDeviceOperation 64-bit ttsl::hash collision on non-tile-multiple heights.
+
+    Root cause (upstream TT-Metal): ttnn.sum/ttnn.mean call ttnn::fill_implicit_tile_padding
+    in-place (generic_reductions.cpp:528) whenever logical_shape[-2] % 32 != 0. FillPadDeviceOperation
+    hashes reshaped 3D logical_shape via ttsl::hash::detail::hash_objects (reflection.hpp:1431),
+    which has 14,571 exact 64-bit hash collisions across model shapes (e.g. [6,11,64]==[6,12,128],
+    [6,43,64]==[6,44,128], [1,15,64]==[1,10,128]). A cache hit runs the wrong FillPad mask in-place
+    and zeroes live rows of the input tensor.
+
+    When logical_shape[-2] % 32 == 0, fill_implicit_tile_padding is a no-op (fill_pad.cpp:22),
+    so stock ttnn.sum/mean is safe. When logical_shape[-2] % 32 != 0, we compute the exact FP32
+    last-dim reduction via HiFi4 FP32 matmul against a cached [1, 1, D, 1] vector of `scale`,
+    which never calls fill_pad and never mutates `x`.
+    """
+    M = int(x.shape[-2])
+    D = int(x.shape[-1])
+    if M % 32 == 0:
+        if scale == 1.0:
+            return ttnn.sum(x, dim=-1, keepdim=True)
+        if abs(scale - (1.0 / D)) < 1e-12:
+            return ttnn.mean(x, dim=-1, keepdim=True)
+        s = ttnn.sum(x, dim=-1, keepdim=True)
+        out = ttnn.mul(s, scale)
+        s.deallocate(True)
+        return out
+
+    global _HIFI4_FP32_CFG
+    if _HIFI4_FP32_CFG is None:
+        _HIFI4_FP32_CFG = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+    dev = x.device()
+    key = (id(dev), D, float(scale))
+    col = _ONES_COL_CACHE.get(key)
+    if col is None:
+        v = torch.full((1, 1, D, 1), float(scale), dtype=torch.float32)
+        col = ttnn.from_torch(
+            v,
+            device=dev,
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=rep_mapper(dev),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        _ONES_COL_CACHE[key] = col
+    return ttnn.matmul(
+        x,
+        col,
+        dtype=ttnn.float32,
+        memory_config=x.memory_config(),
+        compute_kernel_config=_HIFI4_FP32_CFG,
+    )
+
+
+def safe_reshape_tile(x, shape):
+    """Reshape a TILE_LAYOUT tensor via ROW_MAJOR view + tilize, bypassing TT-Metal's
+    ReshapeTiledProgramFactory (which leaks/corrupts cached mapping_tensors and calls
+    fill_implicit_tile_padding on non-tile-multiple shapes)."""
+    rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+    r = ttnn.reshape(rm, shape)
+    rm.deallocate(False)
+    out = ttnn.to_layout(r, ttnn.TILE_LAYOUT)
+    r.deallocate(False)
+    return out
+
+
 def exact_rmsnorm(x, weight_fp32, eps: float, out_dtype=ttnn.bfloat16):
-    """Exact FP32 RMSNorm using stock ops (matches glimmer_tt proven pattern)."""
+    """Exact FP32 RMSNorm using stock ops (collision-safe for all M)."""
     if x.dtype != ttnn.float32:
         x_f = ttnn.typecast(x, ttnn.float32)
         own_x = True
@@ -256,7 +331,7 @@ def exact_rmsnorm(x, weight_fp32, eps: float, out_dtype=ttnn.bfloat16):
         x_f = x
         own_x = False
     sq = ttnn.mul(x_f, x_f)
-    mean_sq = ttnn.mean(sq, dim=-1, keepdim=True)
+    mean_sq = safe_sum_last_dim_fp32(sq, scale=1.0 / float(x_f.shape[-1]))
     sq.deallocate(True)
     ms_eps = ttnn.add(mean_sq, eps)
     mean_sq.deallocate(True)
@@ -276,20 +351,21 @@ def exact_rmsnorm(x, weight_fp32, eps: float, out_dtype=ttnn.bfloat16):
 
 
 def exact_layernorm(x, weight_fp32, bias_fp32, eps: float, out_dtype=ttnn.float32):
-    """Exact FP32 LayerNorm using stock ops."""
+    """Exact FP32 LayerNorm using stock ops (collision-safe for all M)."""
     if x.dtype != ttnn.float32:
         x_f = ttnn.typecast(x, ttnn.float32)
         own_x = True
     else:
         x_f = x
         own_x = False
-    mean = ttnn.mean(x_f, dim=-1, keepdim=True)
+    inv_d = 1.0 / float(x_f.shape[-1])
+    mean = safe_sum_last_dim_fp32(x_f, scale=inv_d)
     centered = ttnn.sub(x_f, mean)
     mean.deallocate(True)
     if own_x:
         x_f.deallocate(True)
     sq = ttnn.mul(centered, centered)
-    var = ttnn.mean(sq, dim=-1, keepdim=True)
+    var = safe_sum_last_dim_fp32(sq, scale=inv_d)
     sq.deallocate(True)
     v_eps = ttnn.add(var, eps)
     var.deallocate(True)

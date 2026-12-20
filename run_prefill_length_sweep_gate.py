@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 import time
 from pathlib import Path
@@ -129,18 +130,21 @@ def run_card_sweep(
         print(f"[1/3] 4,097-tok decode ref + 430-tok routing captured in {t_dec:.1f}s ({len(dec_logits)} target lengths)", flush=True)
         runner.close()
 
-        # 3. Prefix sweep: 1..130 + 191,192,193,255,256,257,511,512,513,1023,1024,1025,2047,2048,2049,4097
+        # 3. Prefix sweep Pass 1 (ascending): 1..130 + boundary lengths (146 total)
         t0 = time.perf_counter()
         prefix_rows = []
+        pass1_prefix_logits: Dict[int, torch.Tensor] = {}
         for L in PREFIX_LENGTHS:
-            sess.check_health(f"pref_{L}")
+            sess.check_health(f"pref1_{L}")
             rlog = {fi: [] for fi in moe_layers} if L <= 130 else None
             st = model.init_states(max_seq_len=max(512, ((L + 63) // 64) * 64))
             lg = prefill_chunked(
                 model, seq_4097[:L], st, chunk_size=2048, session=sess,
                 sync_final_device_state=False, routing_log_by_layer=rlog, use_k3=True,
+                aligned_wy_split=False,
             )
             model.free_states(st)
+            pass1_prefix_logits[L] = lg.clone()
             ref_lg = dec_logits[L]
             row = {
                 "L": L,
@@ -158,10 +162,31 @@ def run_card_sweep(
                     sub_cpu_rt = {fi: [cpu_ref["routing"][fi][t].tolist() for t in range(L)] for fi in moe_layers}
                     row["vs_cpu_rt_pct"] = routing_overlap_pct(rlog, sub_cpu_rt, moe_layers)
             prefix_rows.append(row)
-            if L in (1, 16, 17, 32, 33, 48, 51, 63, 64, 65, 128, 130, 256, 512, 1024, 2048, 4097):
-                print(f"  [prefix L={L:4d}] {row}", flush=True)
+            if L in (1, 11, 12, 16, 17, 29, 30, 32, 33, 43, 44, 63, 64, 65, 75, 76, 107, 108, 128, 130, 256, 512, 1024, 2048, 4097):
+                print(f"  [prefix P1 L={L:4d}] {row}", flush=True)
         t_pref = time.perf_counter() - t0
-        print(f"[3/4] Prefix sweep ({len(prefix_rows)} lengths) done in {t_pref:.1f}s", flush=True)
+        print(f"[2/5] Prefix Pass 1 ({len(prefix_rows)} lengths) done in {t_pref:.1f}s", flush=True)
+
+        # 3b. Prefix sweep Pass 2 (shuffled order, non-adjacent to Pass 1): require BIT-FOR-BIT identical logits!
+        t0 = time.perf_counter()
+        rng = random.Random(20261220)
+        shuf_prefix = list(PREFIX_LENGTHS)
+        rng.shuffle(shuf_prefix)
+        prefix_order_mismatches = []
+        for L in shuf_prefix:
+            sess.check_health(f"pref2_{L}")
+            st = model.init_states(max_seq_len=max(512, ((L + 63) // 64) * 64))
+            lg2 = prefill_chunked(
+                model, seq_4097[:L], st, chunk_size=2048, session=sess,
+                sync_final_device_state=False, use_k3=True, aligned_wy_split=False,
+            )
+            model.free_states(st)
+            max_diff = float((lg2 - pass1_prefix_logits[L]).abs().max().item())
+            if max_diff != 0.0:
+                prefix_order_mismatches.append({"L": L, "max_abs_diff": max_diff})
+                print(f"  [PREFIX P2 MISMATCH L={L}] max_abs_diff={max_diff:.6e}", flush=True)
+        t_pref2 = time.perf_counter() - t0
+        print(f"[3/5] Prefix Pass 2 shuffled ({len(shuf_prefix)} lengths) done in {t_pref2:.1f}s | bit_exact={len(prefix_order_mismatches)==0} ({len(prefix_order_mismatches)} mismatches)", flush=True)
 
         # 4. Suffix sweep: 1..130 after a 300-token cached prefix
         t0 = time.perf_counter()
@@ -187,9 +212,9 @@ def run_card_sweep(
             )
 
         suffix_rows = []
-        for S_len in SUFFIX_LENGTHS:
-            sess.check_health(f"suf_{S_len}")
-            # Restore pos=300 state in-place
+        pass1_suffix_logits: Dict[int, torch.Tensor] = {}
+
+        def _restore_pos300():
             for mi in gdp_layers:
                 st_g = st_base[mi]
                 st_g.pos = SUFFIX_PREFIX_LEN
@@ -212,12 +237,16 @@ def run_card_sweep(
                 st_d.v_flat_host[:SUFFIX_PREFIX_LEN] = v0
                 st_d.idx_k_cache[:SUFFIX_PREFIX_LEN] = ik0
 
+        for S_len in SUFFIX_LENGTHS:
+            sess.check_health(f"suf1_{S_len}")
+            _restore_pos300()
             rlog = {fi: [] for fi in moe_layers}
             lg = prefill_chunked(
                 model, seq_4097[SUFFIX_PREFIX_LEN : SUFFIX_PREFIX_LEN + S_len], st_base,
                 chunk_size=2048, session=sess, sync_final_device_state=False,
-                routing_log_by_layer=rlog, use_k3=True,
+                routing_log_by_layer=rlog, use_k3=True, aligned_wy_split=False,
             )
+            pass1_suffix_logits[S_len] = lg.clone()
             ref_lg = dec_logits[SUFFIX_PREFIX_LEN + S_len]
             sub_dec_rt = {fi: dec_routing[fi][SUFFIX_PREFIX_LEN : SUFFIX_PREFIX_LEN + S_len] for fi in moe_layers}
             row = {
@@ -228,19 +257,60 @@ def run_card_sweep(
                 "vs_dec_rt_pct": routing_overlap_pct(rlog, sub_dec_rt, moe_layers),
             }
             suffix_rows.append(row)
-            if S_len in (1, 16, 17, 32, 33, 48, 51, 63, 64, 65, 128, 130):
-                print(f"  [suffix 300+{S_len:3d}] {row}", flush=True)
-        model.free_states(st_base)
+            if S_len in (1, 11, 12, 16, 17, 32, 33, 43, 44, 63, 64, 65, 75, 76, 107, 108, 128, 130):
+                print(f"  [suffix P1 300+{S_len:3d}] {row}", flush=True)
         t_suf = time.perf_counter() - t0
-        print(f"[4/4] Suffix sweep ({len(suffix_rows)} lengths) done in {t_suf:.1f}s", flush=True)
+        print(f"[4/5] Suffix Pass 1 ({len(suffix_rows)} lengths) done in {t_suf:.1f}s", flush=True)
+
+        # 4b. Suffix sweep Pass 2 (shuffled order): require BIT-FOR-BIT identical logits!
+        t0 = time.perf_counter()
+        shuf_suffix = list(SUFFIX_LENGTHS)
+        rng.shuffle(shuf_suffix)
+        suffix_order_mismatches = []
+        for S_len in shuf_suffix:
+            sess.check_health(f"suf2_{S_len}")
+            _restore_pos300()
+            lg2 = prefill_chunked(
+                model, seq_4097[SUFFIX_PREFIX_LEN : SUFFIX_PREFIX_LEN + S_len], st_base,
+                chunk_size=2048, session=sess, sync_final_device_state=False,
+                use_k3=True, aligned_wy_split=False,
+            )
+            max_diff = float((lg2 - pass1_suffix_logits[S_len]).abs().max().item())
+            if max_diff != 0.0:
+                suffix_order_mismatches.append({"S": S_len, "max_abs_diff": max_diff})
+                print(f"  [SUFFIX P2 MISMATCH S={S_len}] max_abs_diff={max_diff:.6e}", flush=True)
+        t_suf2 = time.perf_counter() - t0
+        print(f"[5/5] Suffix Pass 2 shuffled ({len(shuf_suffix)} lengths) done in {t_suf2:.1f}s | bit_exact={len(suffix_order_mismatches)==0} ({len(suffix_order_mismatches)} mismatches)", flush=True)
+        model.free_states(st_base)
+
+        # Quick warm timing comparison: aligned_wy_split=False vs True on L=44, 76, 500
+        wy_timing = {}
+        for L_t in (44, 76, 500):
+            for mode in (False, True):
+                st_t = model.init_states(max_seq_len=1024)
+                # 1 warm run + 1 timed run
+                _ = prefill_chunked(model, seq_4097[:L_t], st_t, chunk_size=2048, session=sess, sync_final_device_state=False, use_k3=True, aligned_wy_split=mode)
+                model.free_states(st_t)
+                st_t = model.init_states(max_seq_len=1024)
+                t_a = time.perf_counter()
+                _ = prefill_chunked(model, seq_4097[:L_t], st_t, chunk_size=2048, session=sess, sync_final_device_state=False, use_k3=True, aligned_wy_split=mode)
+                dt_ms = round((time.perf_counter() - t_a) * 1000.0, 2)
+                model.free_states(st_t)
+                wy_timing[f"L{L_t}_aligned_{mode}"] = dt_ms
+        print(f"[WY-ALIGN TIMING] {wy_timing}", flush=True)
 
     # Gate checks
     bad_prefix = [r for r in prefix_rows if r["vs_dec_pcc"] < 0.990 or r.get("vs_dec_rt_pct", 100.0) < 92.0]
     bad_suffix = [r for r in suffix_rows if r["vs_dec_pcc"] < 0.990 or r["vs_dec_rt_pct"] < 92.0]
-    all_pass = (len(bad_prefix) == 0) and (len(bad_suffix) == 0)
+    all_pass = (
+        (len(bad_prefix) == 0)
+        and (len(bad_suffix) == 0)
+        and (len(prefix_order_mismatches) == 0)
+        and (len(suffix_order_mismatches) == 0)
+    )
 
     out_obj = {
-        "gate": "prefill_length_and_suffix_sweep",
+        "gate": "prefill_length_and_suffix_sweep_with_randomized_order",
         "bfp8_classes": sorted(bfp8_classes) if bfp8_classes else [],
         "q4_weights": q4_weights,
         "all_pass": all_pass,
@@ -250,14 +320,19 @@ def run_card_sweep(
             "prefix_top1_pct": round(100.0 * sum(r["vs_dec_top1"] for r in prefix_rows) / len(prefix_rows), 2),
             "prefix_min_rt_pct": min(r["vs_dec_rt_pct"] for r in prefix_rows if "vs_dec_rt_pct" in r),
             "prefix_bad_count": len(bad_prefix),
+            "prefix_pass2_order_mismatches": len(prefix_order_mismatches),
             "suffix_count": len(suffix_rows),
             "suffix_min_pcc": min(r["vs_dec_pcc"] for r in suffix_rows),
             "suffix_top1_pct": round(100.0 * sum(r["vs_dec_top1"] for r in suffix_rows) / len(suffix_rows), 2),
             "suffix_min_rt_pct": min(r["vs_dec_rt_pct"] for r in suffix_rows),
             "suffix_bad_count": len(bad_suffix),
+            "suffix_pass2_order_mismatches": len(suffix_order_mismatches),
+            "wy_align_timing_ms": wy_timing,
         },
         "bad_prefix": bad_prefix,
         "bad_suffix": bad_suffix,
+        "prefix_order_mismatches": prefix_order_mismatches,
+        "suffix_order_mismatches": suffix_order_mismatches,
         "prefix_rows": prefix_rows,
         "suffix_rows": suffix_rows,
     }

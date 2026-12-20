@@ -142,7 +142,7 @@ def grouped_pack(
     cbs = [_buf(0, 2 * width_tiles), _buf(1, width_tiles), _scratch_cb(cs, 2, 2048), _scratch_cb(cs, 3, 2048), _scratch_cb(cs, 4, 4096)]
     prog = ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, cbs=cbs, semaphores=[])
     ttnn.generic_op(tensors, prog)
-    rows_rm.deallocate(True)
+    rows_rm.deallocate(False)
     return packed, weights
 
 
@@ -205,7 +205,7 @@ def grouped_combine(
     ]
     prog = ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, cbs=cbs, semaphores=[])
     ttnn.generic_op(tensors, prog)
-    rows_rm.deallocate(True)
+    rows_rm.deallocate(False)
     return out
 
 
