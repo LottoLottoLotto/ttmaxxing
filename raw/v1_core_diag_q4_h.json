@@ -1,0 +1,823 @@
+{
+  "q4_h_C256": {
+    "name": "q4_h_C256",
+    "per_prompt": {
+      "v1_tf128_code_1": {
+        "n_tok": 177,
+        "top1_pct": 99.44,
+        "kl_mean": 0.00191,
+        "kl_med": 6e-05,
+        "rt_pct": 97.6,
+        "disagree_p1_stats": {
+          "count": 1,
+          "ref_p1_min": 0.4625,
+          "ref_p1_p25": 0.4625,
+          "ref_p1_med": 0.4625,
+          "ref_p1_p75": 0.4625,
+          "ref_p1_max": 0.4625,
+          "ref_p1_gt_0.5": 0,
+          "ref_p1_gt_0.9": 0
+        },
+        "by_pos": [
+          {
+            "pos": "0-31",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0041,
+            "kl_med": 0.001,
+            "rt_pct": 97.67
+          },
+          {
+            "pos": "32-63",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0015,
+            "kl_med": 0.0003,
+            "rt_pct": 98.06
+          },
+          {
+            "pos": "64-95",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0,
+            "kl_med": 0.0,
+            "rt_pct": 96.46
+          },
+          {
+            "pos": "96-127",
+            "top1_pct": 96.88,
+            "kl_mean": 0.0016,
+            "kl_med": 0.0,
+            "rt_pct": 97.31
+          },
+          {
+            "pos": "128-159",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0016,
+            "kl_med": 0.0004,
+            "rt_pct": 98.18
+          },
+          {
+            "pos": "160-176",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0032,
+            "kl_med": 0.0008,
+            "rt_pct": 98.24
+          }
+        ]
+      },
+      "v1_tf128_math_1": {
+        "n_tok": 162,
+        "top1_pct": 96.91,
+        "kl_mean": 0.00115,
+        "kl_med": 2e-05,
+        "rt_pct": 98.04,
+        "disagree_p1_stats": {
+          "count": 5,
+          "ref_p1_min": 0.2889,
+          "ref_p1_p25": 0.3701,
+          "ref_p1_med": 0.4094,
+          "ref_p1_p75": 0.5,
+          "ref_p1_max": 0.5046,
+          "ref_p1_gt_0.5": 2,
+          "ref_p1_gt_0.9": 0
+        },
+        "by_pos": [
+          {
+            "pos": "0-31",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0035,
+            "kl_med": 0.0008,
+            "rt_pct": 98.28
+          },
+          {
+            "pos": "32-63",
+            "top1_pct": 96.88,
+            "kl_mean": 0.0001,
+            "kl_med": 0.0,
+            "rt_pct": 98.37
+          },
+          {
+            "pos": "64-95",
+            "top1_pct": 96.88,
+            "kl_mean": 0.0007,
+            "kl_med": 0.0,
+            "rt_pct": 98.26
+          },
+          {
+            "pos": "96-127",
+            "top1_pct": 90.62,
+            "kl_mean": 0.001,
+            "kl_med": 0.0,
+            "rt_pct": 98.14
+          },
+          {
+            "pos": "128-159",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0005,
+            "kl_med": 0.0,
+            "rt_pct": 97.37
+          },
+          {
+            "pos": "160-161",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0001,
+            "kl_med": 0.0001,
+            "rt_pct": 94.46
+          }
+        ]
+      },
+      "v1_tf128_prose_1": {
+        "n_tok": 155,
+        "top1_pct": 96.13,
+        "kl_mean": 0.00486,
+        "kl_med": 0.00087,
+        "rt_pct": 97.89,
+        "disagree_p1_stats": {
+          "count": 6,
+          "ref_p1_min": 0.1789,
+          "ref_p1_p25": 0.1986,
+          "ref_p1_med": 0.2774,
+          "ref_p1_p75": 0.3099,
+          "ref_p1_max": 0.4612,
+          "ref_p1_gt_0.5": 0,
+          "ref_p1_gt_0.9": 0
+        },
+        "by_pos": [
+          {
+            "pos": "0-31",
+            "top1_pct": 93.75,
+            "kl_mean": 0.0075,
+            "kl_med": 0.0007,
+            "rt_pct": 98.47
+          },
+          {
+            "pos": "32-63",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0001,
+            "kl_med": 0.0,
+            "rt_pct": 97.17
+          },
+          {
+            "pos": "64-95",
+            "top1_pct": 96.88,
+            "kl_mean": 0.005,
+            "kl_med": 0.0013,
+            "rt_pct": 98.01
+          },
+          {
+            "pos": "96-127",
+            "top1_pct": 96.88,
+            "kl_mean": 0.0063,
+            "kl_med": 0.0024,
+            "rt_pct": 98.09
+          },
+          {
+            "pos": "128-154",
+            "top1_pct": 92.59,
+            "kl_mean": 0.0055,
+            "kl_med": 0.0025,
+            "rt_pct": 97.66
+          }
+        ]
+      },
+      "v1_tf128_qa_1": {
+        "n_tok": 161,
+        "top1_pct": 99.38,
+        "kl_mean": 0.00219,
+        "kl_med": 0.00015,
+        "rt_pct": 98.5,
+        "disagree_p1_stats": {
+          "count": 1,
+          "ref_p1_min": 0.3783,
+          "ref_p1_p25": 0.3783,
+          "ref_p1_med": 0.3783,
+          "ref_p1_p75": 0.3783,
+          "ref_p1_max": 0.3783,
+          "ref_p1_gt_0.5": 0,
+          "ref_p1_gt_0.9": 0
+        },
+        "by_pos": [
+          {
+            "pos": "0-31",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0053,
+            "kl_med": 0.0006,
+            "rt_pct": 98.53
+          },
+          {
+            "pos": "32-63",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0004,
+            "kl_med": 0.0001,
+            "rt_pct": 98.4
+          },
+          {
+            "pos": "64-95",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0007,
+            "kl_med": 0.0002,
+            "rt_pct": 98.95
+          },
+          {
+            "pos": "96-127",
+            "top1_pct": 96.88,
+            "kl_mean": 0.0024,
+            "kl_med": 0.0001,
+            "rt_pct": 97.9
+          },
+          {
+            "pos": "128-159",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0022,
+            "kl_med": 0.0002,
+            "rt_pct": 98.72
+          },
+          {
+            "pos": "160-160",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0009,
+            "kl_med": 0.0009,
+            "rt_pct": 98.93
+          }
+        ]
+      },
+      "v1_p256_inst": {
+        "n_tok": 256,
+        "top1_pct": 58.59,
+        "kl_mean": 1.51237,
+        "kl_med": 0.27199,
+        "rt_pct": 87.07,
+        "disagree_p1_stats": {
+          "count": 106,
+          "ref_p1_min": 0.0545,
+          "ref_p1_p25": 0.2297,
+          "ref_p1_med": 0.4192,
+          "ref_p1_p75": 0.5785,
+          "ref_p1_max": 0.9159,
+          "ref_p1_gt_0.5": 35,
+          "ref_p1_gt_0.9": 3
+        },
+        "by_pos": [
+          {
+            "pos": "0-31",
+            "top1_pct": 93.75,
+            "kl_mean": 0.011,
+            "kl_med": 0.0021,
+            "rt_pct": 98.18
+          },
+          {
+            "pos": "32-63",
+            "top1_pct": 96.88,
+            "kl_mean": 0.0298,
+            "kl_med": 0.0087,
+            "rt_pct": 96.19
+          },
+          {
+            "pos": "64-95",
+            "top1_pct": 71.88,
+            "kl_mean": 0.3769,
+            "kl_med": 0.0955,
+            "rt_pct": 92.88
+          },
+          {
+            "pos": "96-127",
+            "top1_pct": 40.62,
+            "kl_mean": 1.7539,
+            "kl_med": 0.8421,
+            "rt_pct": 84.63
+          },
+          {
+            "pos": "128-159",
+            "top1_pct": 43.75,
+            "kl_mean": 1.6535,
+            "kl_med": 1.1884,
+            "rt_pct": 83.68
+          },
+          {
+            "pos": "160-191",
+            "top1_pct": 43.75,
+            "kl_mean": 1.7845,
+            "kl_med": 1.1612,
+            "rt_pct": 82.5
+          },
+          {
+            "pos": "192-223",
+            "top1_pct": 21.88,
+            "kl_mean": 4.2114,
+            "kl_med": 3.0733,
+            "rt_pct": 74.15
+          },
+          {
+            "pos": "224-255",
+            "top1_pct": 56.25,
+            "kl_mean": 2.2779,
+            "kl_med": 0.2306,
+            "rt_pct": 84.31
+          }
+        ]
+      },
+      "v1_p256": {
+        "n_tok": 256,
+        "top1_pct": 55.86,
+        "kl_mean": 1.68104,
+        "kl_med": 0.36189,
+        "rt_pct": 85.86,
+        "disagree_p1_stats": {
+          "count": 113,
+          "ref_p1_min": 0.0545,
+          "ref_p1_p25": 0.2286,
+          "ref_p1_med": 0.4419,
+          "ref_p1_p75": 0.5852,
+          "ref_p1_max": 0.9159,
+          "ref_p1_gt_0.5": 39,
+          "ref_p1_gt_0.9": 3
+        },
+        "by_pos": [
+          {
+            "pos": "0-31",
+            "top1_pct": 93.75,
+            "kl_mean": 0.011,
+            "kl_med": 0.0021,
+            "rt_pct": 98.18
+          },
+          {
+            "pos": "32-63",
+            "top1_pct": 96.88,
+            "kl_mean": 0.0298,
+            "kl_med": 0.0087,
+            "rt_pct": 96.19
+          },
+          {
+            "pos": "64-95",
+            "top1_pct": 71.88,
+            "kl_mean": 0.3769,
+            "kl_med": 0.0955,
+            "rt_pct": 92.88
+          },
+          {
+            "pos": "96-127",
+            "top1_pct": 40.62,
+            "kl_mean": 1.7539,
+            "kl_med": 0.8421,
+            "rt_pct": 84.63
+          },
+          {
+            "pos": "128-159",
+            "top1_pct": 43.75,
+            "kl_mean": 1.6535,
+            "kl_med": 1.1884,
+            "rt_pct": 83.68
+          },
+          {
+            "pos": "160-191",
+            "top1_pct": 43.75,
+            "kl_mean": 1.7845,
+            "kl_med": 1.1612,
+            "rt_pct": 82.5
+          },
+          {
+            "pos": "192-223",
+            "top1_pct": 21.88,
+            "kl_mean": 4.2114,
+            "kl_med": 3.0733,
+            "rt_pct": 74.15
+          },
+          {
+            "pos": "224-255",
+            "top1_pct": 34.38,
+            "kl_mean": 3.6272,
+            "kl_med": 2.9361,
+            "rt_pct": 74.68
+          }
+        ]
+      },
+      "v1_ho_code_dp": {
+        "n_tok": 37,
+        "top1_pct": 91.89,
+        "kl_mean": 0.06944,
+        "kl_med": 0.0009,
+        "rt_pct": 92.36,
+        "disagree_p1_stats": {
+          "count": 3,
+          "ref_p1_min": 0.0348,
+          "ref_p1_p25": 0.0568,
+          "ref_p1_med": 0.0789,
+          "ref_p1_p75": 0.0913,
+          "ref_p1_max": 0.1036,
+          "ref_p1_gt_0.5": 0,
+          "ref_p1_gt_0.9": 0
+        },
+        "by_pos": [
+          {
+            "pos": "0-15",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0006,
+            "kl_med": 0.0003,
+            "rt_pct": 98.75
+          },
+          {
+            "pos": "16-31",
+            "top1_pct": 87.5,
+            "kl_mean": 0.0013,
+            "kl_med": 0.001,
+            "rt_pct": 100.0
+          },
+          {
+            "pos": "32-36",
+            "top1_pct": 80.0,
+            "kl_mean": 0.5079,
+            "kl_med": 0.3497,
+            "rt_pct": 47.5
+          }
+        ]
+      },
+      "v1_ho_math_prob": {
+        "n_tok": 41,
+        "top1_pct": 73.17,
+        "kl_mean": 0.53784,
+        "kl_med": 0.3987,
+        "rt_pct": 43.43,
+        "disagree_p1_stats": {
+          "count": 11,
+          "ref_p1_min": 0.0649,
+          "ref_p1_p25": 0.1314,
+          "ref_p1_med": 0.2141,
+          "ref_p1_p75": 0.2371,
+          "ref_p1_max": 0.3916,
+          "ref_p1_gt_0.5": 0,
+          "ref_p1_gt_0.9": 0
+        },
+        "by_pos": [
+          {
+            "pos": "0-15",
+            "top1_pct": 93.75,
+            "kl_mean": 0.0122,
+            "kl_med": 0.0008,
+            "rt_pct": 98.93
+          },
+          {
+            "pos": "16-31",
+            "top1_pct": 50.0,
+            "kl_mean": 1.0748,
+            "kl_med": 0.8931,
+            "rt_pct": 2.12
+          },
+          {
+            "pos": "32-40",
+            "top1_pct": 77.78,
+            "kl_mean": 0.5178,
+            "kl_med": 0.436,
+            "rt_pct": 18.21
+          }
+        ]
+      },
+      "v1_ho_reason_logic": {
+        "n_tok": 49,
+        "top1_pct": 67.35,
+        "kl_mean": 0.48001,
+        "kl_med": 0.41375,
+        "rt_pct": 38.61,
+        "disagree_p1_stats": {
+          "count": 16,
+          "ref_p1_min": 0.0735,
+          "ref_p1_p25": 0.1112,
+          "ref_p1_med": 0.1266,
+          "ref_p1_p75": 0.1544,
+          "ref_p1_max": 0.3768,
+          "ref_p1_gt_0.5": 0,
+          "ref_p1_gt_0.9": 0
+        },
+        "by_pos": [
+          {
+            "pos": "0-15",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0026,
+            "kl_med": 0.0005,
+            "rt_pct": 98.28
+          },
+          {
+            "pos": "16-31",
+            "top1_pct": 50.0,
+            "kl_mean": 0.9012,
+            "kl_med": 0.6948,
+            "rt_pct": 1.92
+          },
+          {
+            "pos": "32-47",
+            "top1_pct": 56.25,
+            "kl_mean": 0.4117,
+            "kl_med": 0.4101,
+            "rt_pct": 18.04
+          },
+          {
+            "pos": "48-48",
+            "top1_pct": 0.0,
+            "kl_mean": 2.4729,
+            "kl_med": 2.4729,
+            "rt_pct": 0.0
+          }
+        ]
+      },
+      "v1_ho_summ_tech": {
+        "n_tok": 78,
+        "top1_pct": 97.44,
+        "kl_mean": 0.00496,
+        "kl_med": 0.00078,
+        "rt_pct": 97.96,
+        "disagree_p1_stats": {
+          "count": 2,
+          "ref_p1_min": 0.3645,
+          "ref_p1_p25": 0.3702,
+          "ref_p1_med": 0.3758,
+          "ref_p1_p75": 0.3815,
+          "ref_p1_max": 0.3871,
+          "ref_p1_gt_0.5": 0,
+          "ref_p1_gt_0.9": 0
+        },
+        "by_pos": [
+          {
+            "pos": "0-15",
+            "top1_pct": 100.0,
+            "kl_mean": 0.002,
+            "kl_med": 0.0013,
+            "rt_pct": 98.53
+          },
+          {
+            "pos": "16-31",
+            "top1_pct": 93.75,
+            "kl_mean": 0.0037,
+            "kl_med": 0.0006,
+            "rt_pct": 98.46
+          },
+          {
+            "pos": "32-47",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0044,
+            "kl_med": 0.0004,
+            "rt_pct": 97.41
+          },
+          {
+            "pos": "48-63",
+            "top1_pct": 93.75,
+            "kl_mean": 0.0045,
+            "kl_med": 0.0004,
+            "rt_pct": 98.08
+          },
+          {
+            "pos": "64-77",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0109,
+            "kl_med": 0.0029,
+            "rt_pct": 97.22
+          }
+        ]
+      },
+      "v1_ho_tool_call": {
+        "n_tok": 51,
+        "top1_pct": 66.67,
+        "kl_mean": 0.53244,
+        "kl_med": 0.4833,
+        "rt_pct": 38.89,
+        "disagree_p1_stats": {
+          "count": 17,
+          "ref_p1_min": 0.0796,
+          "ref_p1_p25": 0.1309,
+          "ref_p1_med": 0.1895,
+          "ref_p1_p75": 0.3442,
+          "ref_p1_max": 0.8339,
+          "ref_p1_gt_0.5": 1,
+          "ref_p1_gt_0.9": 0
+        },
+        "by_pos": [
+          {
+            "pos": "0-15",
+            "top1_pct": 93.75,
+            "kl_mean": 0.0033,
+            "kl_med": 0.0011,
+            "rt_pct": 98.15
+          },
+          {
+            "pos": "16-31",
+            "top1_pct": 37.5,
+            "kl_mean": 0.9205,
+            "kl_med": 0.7049,
+            "rt_pct": 2.3
+          },
+          {
+            "pos": "32-47",
+            "top1_pct": 68.75,
+            "kl_mean": 0.6661,
+            "kl_med": 0.5802,
+            "rt_pct": 4.78
+          },
+          {
+            "pos": "48-50",
+            "top1_pct": 66.67,
+            "kl_mean": 0.572,
+            "kl_med": 0.3475,
+            "rt_pct": 100.0
+          }
+        ]
+      },
+      "v1_ho_qa_science": {
+        "n_tok": 31,
+        "top1_pct": 100.0,
+        "kl_mean": 0.00173,
+        "kl_med": 0.00041,
+        "rt_pct": 98.13,
+        "disagree_p1_stats": null,
+        "by_pos": [
+          {
+            "pos": "0-15",
+            "top1_pct": 100.0,
+            "kl_mean": 0.003,
+            "kl_med": 0.0011,
+            "rt_pct": 98.21
+          },
+          {
+            "pos": "16-30",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0003,
+            "kl_med": 0.0001,
+            "rt_pct": 98.05
+          }
+        ]
+      },
+      "v1_ho_multiturn": {
+        "n_tok": 80,
+        "top1_pct": 100.0,
+        "kl_mean": 0.00583,
+        "kl_med": 0.00164,
+        "rt_pct": 97.29,
+        "disagree_p1_stats": null,
+        "by_pos": [
+          {
+            "pos": "0-15",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0035,
+            "kl_med": 0.0023,
+            "rt_pct": 97.99
+          },
+          {
+            "pos": "16-31",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0013,
+            "kl_med": 0.0008,
+            "rt_pct": 97.68
+          },
+          {
+            "pos": "32-47",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0074,
+            "kl_med": 0.0018,
+            "rt_pct": 97.17
+          },
+          {
+            "pos": "48-63",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0071,
+            "kl_med": 0.0031,
+            "rt_pct": 97.32
+          },
+          {
+            "pos": "64-79",
+            "top1_pct": 100.0,
+            "kl_mean": 0.0099,
+            "kl_med": 0.0009,
+            "rt_pct": 96.27
+          }
+        ]
+      },
+      "v1_ho_prose_hist": {
+        "n_tok": 26,
+        "top1_pct": 92.31,
+        "kl_mean": 0.06129,
+        "kl_med": 0.00283,
+        "rt_pct": 82.36,
+        "disagree_p1_stats": {
+          "count": 2,
+          "ref_p1_min": 0.2608,
+          "ref_p1_p25": 0.2937,
+          "ref_p1_med": 0.3265,
+          "ref_p1_p75": 0.3593,
+          "ref_p1_max": 0.3922,
+          "ref_p1_gt_0.5": 0,
+          "ref_p1_gt_0.9": 0
+        },
+        "by_pos": [
+          {
+            "pos": "0-15",
+            "top1_pct": 87.5,
+            "kl_mean": 0.0021,
+            "kl_med": 0.0013,
+            "rt_pct": 98.79
+          },
+          {
+            "pos": "16-25",
+            "top1_pct": 100.0,
+            "kl_mean": 0.1559,
+            "kl_med": 0.0579,
+            "rt_pct": 56.07
+          }
+        ]
+      }
+    },
+    "high_conf_flips": [
+      {
+        "prompt": "v1_p256_inst",
+        "pos": 147,
+        "n_tok": 256,
+        "context_tail": " shelf inspection completed across wings north, south, east, and west",
+        "rel_tok_id": 34,
+        "rel_tok_str": "[THINK]",
+        "var_tok_id": 57488,
+        "var_tok_str": " archive",
+        "p_rel_of_rel_tok": 0.90261,
+        "p_rel_of_var_tok": 1e-05,
+        "p_var_of_rel_tok": 0.00027,
+        "p_var_of_var_tok": 0.49326,
+        "kl_pos": 7.70914,
+        "rt_agree_pos_pct": 82.14
+      },
+      {
+        "prompt": "v1_p256_inst",
+        "pos": 162,
+        "n_tok": 256,
+        "context_tail": " steady; lighting balanced; periodic inventory complete.\nLibrary archive note:",
+        "rel_tok_id": 34,
+        "rel_tok_str": "[THINK]",
+        "var_tok_id": 85124,
+        "var_tok_str": " acknowledge",
+        "p_rel_of_rel_tok": 0.90637,
+        "p_rel_of_var_tok": 0.00486,
+        "p_var_of_rel_tok": 0.42182,
+        "p_var_of_var_tok": 0.56156,
+        "kl_pos": 1.27529,
+        "rt_agree_pos_pct": 89.64
+      },
+      {
+        "prompt": "v1_p256_inst",
+        "pos": 199,
+        "n_tok": 256,
+        "context_tail": ".\nLibrary archive note: catalog shelf inspection completed across wings north,",
+        "rel_tok_id": 6192,
+        "rel_tok_str": " count",
+        "var_tok_id": 3236,
+        "var_tok_str": " user",
+        "p_rel_of_rel_tok": 0.91592,
+        "p_rel_of_var_tok": 0.00017,
+        "p_var_of_rel_tok": 1e-05,
+        "p_var_of_var_tok": 0.73315,
+        "kl_pos": 10.65675,
+        "rt_agree_pos_pct": 69.29
+      },
+      {
+        "prompt": "v1_p256",
+        "pos": 147,
+        "n_tok": 256,
+        "context_tail": " shelf inspection completed across wings north, south, east, and west",
+        "rel_tok_id": 34,
+        "rel_tok_str": "[THINK]",
+        "var_tok_id": 57488,
+        "var_tok_str": " archive",
+        "p_rel_of_rel_tok": 0.90261,
+        "p_rel_of_var_tok": 1e-05,
+        "p_var_of_rel_tok": 0.00027,
+        "p_var_of_var_tok": 0.49326,
+        "kl_pos": 7.70914,
+        "rt_agree_pos_pct": 82.14
+      },
+      {
+        "prompt": "v1_p256",
+        "pos": 162,
+        "n_tok": 256,
+        "context_tail": " steady; lighting balanced; periodic inventory complete.\nLibrary archive note:",
+        "rel_tok_id": 34,
+        "rel_tok_str": "[THINK]",
+        "var_tok_id": 85124,
+        "var_tok_str": " acknowledge",
+        "p_rel_of_rel_tok": 0.90637,
+        "p_rel_of_var_tok": 0.00486,
+        "p_var_of_rel_tok": 0.42182,
+        "p_var_of_var_tok": 0.56156,
+        "kl_pos": 1.27529,
+        "rt_agree_pos_pct": 89.64
+      },
+      {
+        "prompt": "v1_p256",
+        "pos": 199,
+        "n_tok": 256,
+        "context_tail": ".\nLibrary archive note: catalog shelf inspection completed across wings north,",
+        "rel_tok_id": 6192,
+        "rel_tok_str": " count",
+        "var_tok_id": 3236,
+        "var_tok_str": " user",
+        "p_rel_of_rel_tok": 0.91592,
+        "p_rel_of_var_tok": 0.00017,
+        "p_var_of_rel_tok": 1e-05,
+        "p_var_of_var_tok": 0.73315,
+        "kl_pos": 10.65675,
+        "rt_agree_pos_pct": 69.29
+      }
+    ],
+    "elapsed_s": 20.1
+  }
+}
