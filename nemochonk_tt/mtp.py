@@ -165,6 +165,7 @@ class MTPHeadTT:
         pc_lm_head,
         k1_cache_dir: Optional[str] = "/home/ttuser/work/scratch/nemochonk_k1_cache",
         max_seq_len: int = 2048,
+        use_bfp8: bool = False,
     ):
         self.md = mesh_device
         self.cfgs = cfgs
@@ -185,21 +186,22 @@ class MTPHeadTT:
         self.lm_head_w = lm_head_w
         self.pc_lm_head = pc_lm_head
 
-        # MTP input norms + projection (mtp_linear [3072, 6144] -> col/rep BF16; split into 2x [3072, 3072]!)
+        dt = ttnn.bfloat8_b if use_bfp8 else ttnn.bfloat16
+        # MTP input norms + projection (mtp_linear [3072, 6144] -> col/rep; split into 2x [3072, 3072]!)
         self.norm_e_w = to_norm_weight_fp32(mesh_device, store.get("mtp_norm_e.weight"))
         self.norm_h_w = to_norm_weight_fp32(mesh_device, store.get("mtp_norm_h.weight"))
         mtp_lin = store.get("mtp_linear.weight")  # [3072, 6144]
-        self.mtp_lin_e = to_weight_tile(mesh_device, mtp_lin[:, :3072], shard="rep", dtype=ttnn.bfloat16)
-        self.mtp_lin_h = to_weight_tile(mesh_device, mtp_lin[:, 3072:], shard="rep", dtype=ttnn.bfloat16)
+        self.mtp_lin_e = to_weight_tile(mesh_device, mtp_lin[:, :3072], shard="rep", dtype=dt)
+        self.mtp_lin_h = to_weight_tile(mesh_device, mtp_lin[:, 3072:], shard="rep", dtype=dt)
         self.mtp_norm_w = to_norm_weight_fp32(mesh_device, store.get("mtp_norm.weight"))
 
         # MTP layer 0 DSA (TP=4: wq col, wk/wv rep, wo row)
         p = "mtp_layers.0"
         self.attn_norm_w = to_norm_weight_fp32(mesh_device, store.get(f"{p}.attention_norm.weight"))
-        self.wq = to_weight_tile(mesh_device, store.get(f"{p}.attention.wq.weight"), shard="col", dtype=ttnn.bfloat16)
-        self.wk = to_weight_tile(mesh_device, store.get(f"{p}.attention.wk.weight"), shard="rep", dtype=ttnn.bfloat16)
-        self.wv = to_weight_tile(mesh_device, store.get(f"{p}.attention.wv.weight"), shard="rep", dtype=ttnn.bfloat16)
-        self.wo = to_weight_tile(mesh_device, store.get(f"{p}.attention.wo.weight"), shard="row", dtype=ttnn.bfloat16)
+        self.wq = to_weight_tile(mesh_device, store.get(f"{p}.attention.wq.weight"), shard="col", dtype=dt)
+        self.wk = to_weight_tile(mesh_device, store.get(f"{p}.attention.wk.weight"), shard="rep", dtype=dt)
+        self.wv = to_weight_tile(mesh_device, store.get(f"{p}.attention.wv.weight"), shard="rep", dtype=dt)
+        self.wo = to_weight_tile(mesh_device, store.get(f"{p}.attention.wo.weight"), shard="row", dtype=dt)
 
         self.kv_sh_mem = ttnn.create_sharded_memory_config(
             shape=(32, self.head_dim),
@@ -217,9 +219,9 @@ class MTPHeadTT:
         down_raw = store.get(f"{p}.routed_expert_down_proj.weight")
         up_raw = store.get(f"{p}.routed_expert_up_proj.weight")
         rb_raw = store.get(f"{p}.router_biases").float()
-        self.sh_w1 = to_weight_tile(mesh_device, store.get(f"{p}.shared_experts.w1.weight"), shard="col", dtype=ttnn.bfloat16)
-        self.sh_w2 = to_weight_tile(mesh_device, sh_w2_raw, shard="row", dtype=ttnn.bfloat16)
-        self.gate_w = to_weight_tile(mesh_device, gate_raw, shard="rep", dtype=ttnn.bfloat16)
+        self.sh_w1 = to_weight_tile(mesh_device, store.get(f"{p}.shared_experts.w1.weight"), shard="col", dtype=dt)
+        self.sh_w2 = to_weight_tile(mesh_device, sh_w2_raw, shard="row", dtype=dt)
+        self.gate_w = to_weight_tile(mesh_device, gate_raw, shard="rep", dtype=dt)
         self.router_biases_tt = ttnn.from_torch(
             rb_raw.view(1, 1, 1, self.num_experts),
             dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
@@ -230,17 +232,17 @@ class MTPHeadTT:
             dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
             device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=self.rep,
         )
-        self.down_proj = to_weight_tile(mesh_device, down_raw, shard="rep", dtype=ttnn.bfloat16)
+        self.down_proj = to_weight_tile(mesh_device, down_raw, shard="rep", dtype=dt)
         self.routed_norm_w = to_norm_weight_fp32(mesh_device, store.get(f"{p}.routed_expert_norm.weight"))
-        self.up_proj = to_weight_tile(mesh_device, up_raw, shard="rep", dtype=ttnn.bfloat16)
+        self.up_proj = to_weight_tile(mesh_device, up_raw, shard="rep", dtype=dt)
         self.up_proj_q4 = ttnn.mul(self.up_proj, 0.25)
-        self.w_gd = to_weight_tile(mesh_device, torch.cat([gate_raw, down_raw], dim=0), shard="rep", dtype=ttnn.bfloat16)
+        self.w_gd = to_weight_tile(mesh_device, torch.cat([gate_raw, down_raw], dim=0), shard="rep", dtype=dt)
         sh_w2_t = sh_w2_raw.t().to(torch.bfloat16)
         up_q4_t = (up_raw.float() * 0.25).t().to(torch.bfloat16)
         w_su_full = torch.cat([torch.cat([sh_w2_t[c * 1024 : (c + 1) * 1024], up_q4_t], dim=0) for c in range(4)], dim=0)
         self.w_su = ttnn.from_torch(
             w_su_full.reshape(1, 1, 4 * 1792, 3072).contiguous(),
-            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+            dtype=dt, layout=ttnn.TILE_LAYOUT,
             device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=row_mapper(mesh_device),
         )

@@ -191,14 +191,19 @@ async def lifespan(app: FastAPI):
     signal.signal(signal.SIGTERM, prev_sigterm)
     try:
         md = S.sess.mesh_device
+        bfp8_env = os.environ.get("NEMOCHONK_BFP8_CLASSES", "").strip()
+        bfp8_classes = {c.strip() for c in bfp8_env.split(",") if c.strip()} if bfp8_env else None
+        rep_shared = os.environ.get("NEMOCHONK_REP_SHARED_BFP8", "0").strip() == "1"
         S.model = NemoChonkModelTT(
             md, MODEL_DIR, cache_dir=STOCK_CACHE, max_seq_len=MAX_SEQ_LEN,
             session=S.sess, use_k1=True, k1_cache_dir=K1_CACHE,
+            bfp8_classes=bfp8_classes, rep_shared_bfp8=rep_shared,
         )
         S.mtp = MTPHeadTT(
             md, S.model.store, S.model.params, S.model.cfgs,
             S.model.emb_w, S.model.lm_head_w, S.model.pc_lm_head,
             max_seq_len=MAX_SEQ_LEN, k1_cache_dir=K1_CACHE,
+            use_bfp8=bool(bfp8_classes and "mtp_head" in bfp8_classes),
         )
         S.runner = NemoChonkSpecRunner(S.model, S.mtp, S.sess, max_seq_len=MAX_SEQ_LEN, verify_widths=(2, 4))
         S.startup_s = round(time.perf_counter() - t0, 2)

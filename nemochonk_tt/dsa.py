@@ -58,10 +58,12 @@ class DSAStateTT:
 class DSALayerTT:
     """Single NemoChonk DSA sparse-MQA layer on 1x4 P300x2 mesh (TP=4, 4 Q heads/chip, 1 KV head replicated)."""
 
-    def __init__(self, mesh_device, store, layer_idx: int, params: dict, cfgs: dict):
+    def __init__(self, mesh_device, store, layer_idx: int, params: dict, cfgs: dict, bfp8_classes: Optional[set] = None):
         self.md = mesh_device
         self.idx = layer_idx
         self.cfgs = cfgs
+        self.bfp8_classes = bfp8_classes or set()
+        dt_dsa = ttnn.bfloat8_b if "dsa_proj" in self.bfp8_classes else ttnn.bfloat16
         self.n_heads_total = params["n_heads"]   # 16
         self.n_heads = self.n_heads_total // 4   # 4
         self.head_dim = params["head_dim"]       # 256
@@ -74,10 +76,10 @@ class DSALayerTT:
         self.idx_norm_eps = dsa["norm_eps"]      # 1e-6
 
         p = f"layers.{layer_idx}.attention"
-        self.wq = to_weight_tile(mesh_device, store.get(f"{p}.wq.weight"), shard="col", dtype=ttnn.bfloat16)
-        self.wk = to_weight_tile(mesh_device, store.get(f"{p}.wk.weight"), shard="rep", dtype=ttnn.bfloat16)
-        self.wv = to_weight_tile(mesh_device, store.get(f"{p}.wv.weight"), shard="rep", dtype=ttnn.bfloat16)
-        self.wo = to_weight_tile(mesh_device, store.get(f"{p}.wo.weight"), shard="row", dtype=ttnn.bfloat16)
+        self.wq = to_weight_tile(mesh_device, store.get(f"{p}.wq.weight"), shard="col", dtype=dt_dsa)
+        self.wk = to_weight_tile(mesh_device, store.get(f"{p}.wk.weight"), shard="rep", dtype=dt_dsa)
+        self.wv = to_weight_tile(mesh_device, store.get(f"{p}.wv.weight"), shard="rep", dtype=dt_dsa)
+        self.wo = to_weight_tile(mesh_device, store.get(f"{p}.wo.weight"), shard="row", dtype=dt_dsa)
         self.pc_wq = make_1d_mcast_cfg(3072, 1024, in0_block_w=12)
         self.pc_wkv = make_1d_mcast_cfg(3072, 256, in0_block_w=12)
         self.pc_wo = make_1d_mcast_cfg(1024, 3072)
@@ -97,14 +99,14 @@ class DSALayerTT:
         )
 
         ip = f"{p}.indexer"
-        self.idx_wk = to_weight_tile(mesh_device, store.get(f"{ip}.wk.weight"), shard="rep", dtype=ttnn.bfloat16)
+        self.idx_wk = to_weight_tile(mesh_device, store.get(f"{ip}.wk.weight"), shard="rep", dtype=dt_dsa)
         self.idx_k_norm_w = to_norm_weight_fp32(mesh_device, store.get(f"{ip}.k_norm.weight"))
         self.idx_k_norm_b = to_norm_weight_fp32(mesh_device, store.get(f"{ip}.k_norm.bias"))
         self.idx_q_norm_w = to_norm_weight_fp32(mesh_device, store.get(f"{ip}.q_input_norm.weight"))
         self.idx_q_norm_b = to_norm_weight_fp32(mesh_device, store.get(f"{ip}.q_input_norm.bias"))
-        self.idx_wq_b = to_weight_tile(mesh_device, store.get(f"{ip}.wq_b.weight"), shard="rep", dtype=ttnn.bfloat16)
+        self.idx_wq_b = to_weight_tile(mesh_device, store.get(f"{ip}.wq_b.weight"), shard="rep", dtype=dt_dsa)
         self.idx_w_proj = to_weight_tile(
-            mesh_device, _pad_cols_rep(store.get(f"{ip}.weights_proj.weight"), 32), shard="rep", dtype=ttnn.bfloat16
+            mesh_device, _pad_cols_rep(store.get(f"{ip}.weights_proj.weight"), 32), shard="rep", dtype=dt_dsa
         )
 
     def init_state(self, max_seq_len: int = 4096, block_size: int = 64) -> DSAStateTT:

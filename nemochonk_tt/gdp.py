@@ -144,10 +144,11 @@ class GDPStateTT:
 class GDPLayerTT:
     """Single NemoChonk GDP recurrent layer on 1x4 P300x2 mesh (TP=4, 6 heads/chip)."""
 
-    def __init__(self, mesh_device, store, layer_idx: int, params: dict, cfgs: dict):
+    def __init__(self, mesh_device, store, layer_idx: int, params: dict, cfgs: dict, bfp8_classes: Optional[set] = None):
         self.md = mesh_device
         self.idx = layer_idx
         self.cfgs = cfgs
+        self.bfp8_classes = bfp8_classes or set()
         self.norm_eps = params["norm_eps"]
         gdp = params["gdp"]
         self.H_total = gdp["n_qk_heads"]  # 24
@@ -175,14 +176,16 @@ class GDPLayerTT:
             tp=4,
             pad_each_to=32,
         )
-        self.wqkvg = to_weight_tile(mesh_device, wqkvg_h, shard="col", dtype=ttnn.bfloat16)
-        self.w_db = to_weight_tile(mesh_device, w_db_h, shard="col", dtype=ttnn.bfloat16)
+        dt_qkv = ttnn.bfloat8_b if "gdp_qkvgdb" in self.bfp8_classes else ttnn.bfloat16
+        dt_wo = ttnn.bfloat8_b if "gdp_wo" in self.bfp8_classes else ttnn.bfloat16
+        self.wqkvg = to_weight_tile(mesh_device, wqkvg_h, shard="col", dtype=dt_qkv)
+        self.w_db = to_weight_tile(mesh_device, w_db_h, shard="col", dtype=dt_qkv)
         wqkvgdb_h = torch.cat(
             [torch.cat([wqkvg_h[c * 4608 : (c + 1) * 4608], w_db_h[c * 64 : (c + 1) * 64]], dim=0) for c in range(4)],
             dim=0,
         )
-        self.wqkvgdb = to_weight_tile(mesh_device, wqkvgdb_h, shard="col", dtype=ttnn.bfloat16)
-        self.wo = to_weight_tile(mesh_device, store.get(f"{p}.wo.weight"), shard="row", dtype=ttnn.bfloat16)
+        self.wqkvgdb = to_weight_tile(mesh_device, wqkvgdb_h, shard="col", dtype=dt_qkv)
+        self.wo = to_weight_tile(mesh_device, store.get(f"{p}.wo.weight"), shard="row", dtype=dt_wo)
         self.pc_qkvg = make_1d_mcast_cfg(3072, 4608)
         self.pc_db = make_1d_mcast_cfg(3072, 64)
         self.pc_qkvgdb = make_1d_mcast_cfg(3072, 4672)

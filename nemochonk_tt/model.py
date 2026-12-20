@@ -49,12 +49,16 @@ class NemoChonkModelTT:
         session=None,
         use_k1: bool = False,
         k1_cache_dir: Optional[str] = None,
+        bfp8_classes: Optional[set] = None,
+        rep_shared_bfp8: bool = False,
     ):
         self.md = mesh_device
         self.model_dir = Path(model_dir)
         self.cache_dir = cache_dir
         self.use_k1 = use_k1
         self.k1_cache_dir = k1_cache_dir
+        self.bfp8_classes = set(bfp8_classes) if bfp8_classes else set()
+        self.rep_shared_bfp8 = bool(rep_shared_bfp8)
         self.max_seq_len = max_seq_len
         self.params = json.loads((self.model_dir / "params.json").read_text())
         self.store = WeightStore(model_dir=self.model_dir)
@@ -78,12 +82,14 @@ class NemoChonkModelTT:
         )
         self.readout_facs = precompute_read_factors(self.store.get("wide_residual_readout.read_logit"))
         self.final_norm_w = to_norm_weight_fp32(mesh_device, self.store.get("norm.weight"))
+        dt_lm = ttnn.bfloat8_b if "lm_head" in self.bfp8_classes else ttnn.bfloat16
+        lm_cache = f"{cache_dir}/lm_head_bfp8" if (cache_dir and dt_lm == ttnn.bfloat8_b) else (f"{cache_dir}/lm_head" if cache_dir else None)
         self.lm_head_w = to_weight_tile(
             mesh_device,
             None,
             shard="col",
-            dtype=ttnn.bfloat16,
-            cache_file_name=f"{cache_dir}/lm_head" if cache_dir else None,
+            dtype=dt_lm,
+            cache_file_name=lm_cache,
             loader_fn=lambda: self.store.get("output.weight"),
         )
         self.pc_lm_head = make_1d_mcast_cfg(3072, 65536, in0_block_w=2)
@@ -116,9 +122,9 @@ class NemoChonkModelTT:
             self.attn_norm_w[mi] = to_norm_weight_fp32(mesh_device, self.store.get(f"layers.{mi}.attention_norm.weight"))
 
             if blk.mixer_type == "M":
-                self.mixers[mi] = GDPLayerTT(mesh_device, self.store, mi, self.params, self.cfgs)
+                self.mixers[mi] = GDPLayerTT(mesh_device, self.store, mi, self.params, self.cfgs, bfp8_classes=self.bfp8_classes)
             else:
-                self.mixers[mi] = DSALayerTT(mesh_device, self.store, mi, self.params, self.cfgs)
+                self.mixers[mi] = DSALayerTT(mesh_device, self.store, mi, self.params, self.cfgs, bfp8_classes=self.bfp8_classes)
 
             if blk.ffn_idx is not None:
                 fi = blk.ffn_idx
@@ -133,7 +139,7 @@ class NemoChonkModelTT:
                 self.ffn_norm_w[fi] = to_norm_weight_fp32(mesh_device, self.store.get(f"layers.{fi}.ffn_norm.weight"))
 
                 if blk.ffn_type == "-":
-                    self.ffns[fi] = DenseFFNTT(mesh_device, self.store, fi, self.params, self.cfgs)
+                    self.ffns[fi] = DenseFFNTT(mesh_device, self.store, fi, self.params, self.cfgs, bfp8_classes=self.bfp8_classes)
                 else:
                     self.sc_read_facs[fi] = precompute_read_factors(
                         self.store.get(f"layers.{fi}.shortcut_moe_reader.read_logit")
@@ -145,6 +151,7 @@ class NemoChonkModelTT:
                     self.ffns[fi] = ShortcutMoETT(
                         mesh_device, self.store, fi, self.params, self.cfgs,
                         cache_dir=cache_dir, use_k1=use_k1, k1_cache_dir=k1_cache_dir,
+                        bfp8_classes=self.bfp8_classes, rep_shared_bfp8=self.rep_shared_bfp8,
                     )
                     moe_loaded += 1
                     if moe_loaded % 4 == 0 or moe_loaded == 1 or moe_loaded == 28:

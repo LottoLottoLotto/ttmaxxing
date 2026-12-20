@@ -644,3 +644,16 @@
   - **Stage 1.1 Baselines completed & cached** (`/home/ttuser/work/scratch/quant_stage1_refs.pt`):
     - `ref_bf16_iface` (upstream Mistral vLLM BF16-interface emulation) vs `ref_fp32`: **`routing_agree=96.915%`, `tf_top1=89.872%`, `mean_kl=0.242883`, `p95_kl=1.232003`, `last_pcc_min=0.737673`, `last_pcc_med=0.996729`, `last_pcc_mean=0.974444`**.
   - **Stage 1.2 Non-Expert `BF16 -> BFP8_B` sweep (`task-6947`) is actively running** continuously on 10 CPU threads (fixed `classify_nonexpert_key` to separate GDP vs DSA by layer index).
+
+### 2026-12-20 01:44Z — Quant Phase Stage 1.1 + First Stage 1.2 Weight Class (`gdp_qkvgdb`) & `mtp_head` (`quant/stage1_nonexpert_results.json`, `quant/stage1_mtp_results.json`)
+- **Evaluation set:** `quant/eval_set_v1.json` (14 prompts, 1,560 tokens, `sha256=0772e2f7de623df926fa7f27be89f7bdf09efba3efc04e7ee8561f15d9d46ecf`).
+- **On-disk `BF16 -> BFP8_B` weight stats** (`429` main-model non-expert tensors + `10` MTP tensors): all classes `41.4–42.6 dB` SQNR (`rel_l2 = 0.0074–0.0077`, `exact_frac = 19.4–20.7%`); total main-model non-expert savings **`1,125.92 MB/tok/chip`** (`2,401.95 -> 1,276.03 MB/chip`, plus `36.86 MB/chip` in `mtp_head`).
+- **First Stage 1.1 + 1.2 Table (sweep `task-6947` continuing on remaining 7 classes + combined):**
+
+| Candidate | Saved (MB/tok/chip) | vs `ref_fp32`: routing% / top1% / mean KL / p95 KL / last PCC med | vs `ref_bf16`: routing% / mean KL |
+|---|---:|---|---|
+| `ref_bf16_iface` (upstream Mistral vLLM BF16) | `0.00` | `96.915%` / `89.872%` / `0.2429` / `1.2312` / `0.996729` | `100.000%` / `0.0000` |
+| `gdp_qkvgdb` (`BF16 -> BFP8_B`) | `426.89` | `96.506%` / `89.423%` / `0.3202` / `1.6312` / `0.998919` | `96.268%` / `0.3404` |
+| `mtp_head` (`BF16 -> BFP8_B`, 32 steps) | `36.86` | `top1=96.88%` (31/32) / `mean_kl=0.0231` / `p95_kl=0.1367` / `pcc_med=0.999893` | — |
+
+- **Variant plumbing ready (default OFF; release precision remains default):** wired optional `bfp8_classes` and `rep_shared_bfp8` flags through `nemochonk_tt/{model,gdp,dsa,moe,mtp,spec_runner,prefill}.py` and `server/app.py` (`NEMOCHONK_BFP8_CLASSES`, `NEMOCHONK_REP_SHARED_BFP8`).

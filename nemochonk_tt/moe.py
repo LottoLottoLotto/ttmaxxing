@@ -41,14 +41,15 @@ from nemochonk_tt.ops import (
 class DenseFFNTT:
     """Dense clamped squared-ReLU FFN (layers 1, 3, 69, 71), BF16 TP=4."""
 
-    def __init__(self, mesh_device, store, layer_idx: int, params: dict, cfgs: dict):
+    def __init__(self, mesh_device, store, layer_idx: int, params: dict, cfgs: dict, bfp8_classes: Optional[set] = None):
         self.md = mesh_device
         self.idx = layer_idx
         self.cfgs = cfgs
         self.clamp_scale = params["squared_relu_tanh_clamp_scale"]
+        dt_dense = ttnn.bfloat8_b if (bfp8_classes and "dense_ffn" in bfp8_classes) else ttnn.bfloat16
         p = f"layers.{layer_idx}.ffn.ffn"
-        self.w1 = to_weight_tile(mesh_device, store.get(f"{p}.w1.weight"), shard="col", dtype=ttnn.bfloat16)
-        self.w2 = to_weight_tile(mesh_device, store.get(f"{p}.w2.weight"), shard="row", dtype=ttnn.bfloat16)
+        self.w1 = to_weight_tile(mesh_device, store.get(f"{p}.w1.weight"), shard="col", dtype=dt_dense)
+        self.w2 = to_weight_tile(mesh_device, store.get(f"{p}.w2.weight"), shard="row", dtype=dt_dense)
         self.pc_w1 = make_1d_mcast_cfg(3072, 3072)
         self.pc_w2 = make_1d_mcast_cfg(3072, 3072)
 
@@ -88,11 +89,15 @@ class ShortcutMoETT:
         cache_dir: Optional[str] = None,
         use_k1: bool = False,
         k1_cache_dir: Optional[str] = None,
+        bfp8_classes: Optional[set] = None,
+        rep_shared_bfp8: bool = False,
     ):
         self.md = mesh_device
         self.idx = layer_idx
         self.cfgs = cfgs
         self.use_k1 = use_k1
+        self.bfp8_classes = bfp8_classes or set()
+        self.rep_shared_bfp8 = bool(rep_shared_bfp8)
         self.norm_eps = params["norm_eps"]
         self.clamp_scale = params["squared_relu_tanh_clamp_scale"]
         moe = params["moe"]
@@ -100,47 +105,65 @@ class ShortcutMoETT:
         self.topk = moe["num_experts_per_tok"]              # 10
         self.routed_scale = moe["routed_scale"]             # 3.16
 
-        p = f"layers.{layer_idx}"
-        # Shared expert (BF16 exact, TP=4)
-        sh_w2_raw = store.get(f"{p}.shared_experts.w2.weight")  # [3072, 4096]
-        self.sh_w1 = to_weight_tile(mesh_device, store.get(f"{p}.shared_experts.w1.weight"), shard="col", dtype=ttnn.bfloat16)
-        self.sh_w2 = to_weight_tile(mesh_device, sh_w2_raw, shard="row", dtype=ttnn.bfloat16)
+        dt_sh = ttnn.bfloat8_b if ("shared_ffn" in self.bfp8_classes or self.rep_shared_bfp8) else ttnn.bfloat16
+        dt_gate = ttnn.bfloat8_b if "router_gate" in self.bfp8_classes else ttnn.bfloat16
+        dt_lat = ttnn.bfloat8_b if "latent_proj" in self.bfp8_classes else ttnn.bfloat16
+        dt_gd = ttnn.bfloat8_b if ("router_gate" in self.bfp8_classes and "latent_proj" in self.bfp8_classes) else ttnn.bfloat16
+        dt_su = ttnn.bfloat8_b if (("shared_ffn" in self.bfp8_classes or self.rep_shared_bfp8) and "latent_proj" in self.bfp8_classes) else ttnn.bfloat16
 
-        # Router (BF16 weight, FP32 logits & bias)
+        p = f"layers.{layer_idx}"
+        # Shared expert (TP=4 by default; replicated BFP8 when rep_shared_bfp8=True to drop MoE ar_3072!)
+        sh_w1_raw = store.get(f"{p}.shared_experts.w1.weight")  # [4096, 3072]
+        sh_w2_raw = store.get(f"{p}.shared_experts.w2.weight")  # [3072, 4096]
+        if self.rep_shared_bfp8:
+            self.sh_w1 = to_weight_tile(mesh_device, sh_w1_raw, shard="rep", dtype=dt_sh)
+            self.sh_w2 = to_weight_tile(mesh_device, sh_w2_raw, shard="rep", dtype=dt_sh)
+        else:
+            self.sh_w1 = to_weight_tile(mesh_device, sh_w1_raw, shard="col", dtype=dt_sh)
+            self.sh_w2 = to_weight_tile(mesh_device, sh_w2_raw, shard="row", dtype=dt_sh)
+
+        # Router (FP32 logits & bias)
         gate_raw = store.get(f"{p}.gate.weight")  # [512, 3072]
-        self.gate_w = to_weight_tile(mesh_device, gate_raw, shard="rep", dtype=ttnn.bfloat16)
+        self.gate_w = to_weight_tile(mesh_device, gate_raw, shard="rep", dtype=dt_gate)
         self.router_biases = store.get(f"{p}.router_biases").float().clone()
 
-        # Latent projections & post-routed norm (BF16 / FP32 exact)
+        # Latent projections & post-routed norm
         down_raw = store.get(f"{p}.routed_expert_down_proj.weight")  # [768, 3072]
         up_raw = store.get(f"{p}.routed_expert_up_proj.weight")      # [3072, 768]
-        self.down_proj = to_weight_tile(mesh_device, down_raw, shard="rep", dtype=ttnn.bfloat16)
+        self.down_proj = to_weight_tile(mesh_device, down_raw, shard="rep", dtype=dt_lat)
         self.routed_norm_w = to_norm_weight_fp32(mesh_device, store.get(f"{p}.routed_expert_norm.weight"))
-        self.up_proj = to_weight_tile(mesh_device, up_raw, shard="rep", dtype=ttnn.bfloat16)
+        self.up_proj = to_weight_tile(mesh_device, up_raw, shard="rep", dtype=dt_lat)
 
         # S6-MoE stacked weights:
-        #   w_gd [3072, 1280] = [gate_w (512), down_proj (768)] replicated BF16
-        #   w_su [1792, 3072] per chip = [sh_w2_shard (1024), 0.25*up_proj (768)] row-sharded BF16
-        self.w_gd = to_weight_tile(mesh_device, torch.cat([gate_raw, down_raw], dim=0), shard="rep", dtype=ttnn.bfloat16)
+        self.w_gd = to_weight_tile(mesh_device, torch.cat([gate_raw, down_raw], dim=0), shard="rep", dtype=dt_gd)
         sh_w2_t = sh_w2_raw.t().to(torch.bfloat16)           # [4096, 3072]
-        up_q4_t = (up_raw.float() * 0.25).t().to(torch.bfloat16)  # [768, 3072]
-        w_su_full = torch.cat([torch.cat([sh_w2_t[c * 1024 : (c + 1) * 1024], up_q4_t], dim=0) for c in range(4)], dim=0)
-        self.w_su = ttnn.from_torch(
-            w_su_full.reshape(1, 1, 4 * 1792, 3072).contiguous(),
-            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-            device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=row_mapper(mesh_device),
-        )
+        if self.rep_shared_bfp8:
+            up_full_t = up_raw.t().to(torch.bfloat16)        # [768, 3072] (full 1.0x, no ar_3072!)
+            w_su_rep = torch.cat([sh_w2_t, up_full_t], dim=0).reshape(1, 1, 4864, 3072).contiguous()
+            self.w_su = ttnn.from_torch(
+                w_su_rep, dtype=dt_su, layout=ttnn.TILE_LAYOUT,
+                device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
+        else:
+            up_q4_t = (up_raw.float() * 0.25).t().to(torch.bfloat16)  # [768, 3072]
+            w_su_full = torch.cat([torch.cat([sh_w2_t[c * 1024 : (c + 1) * 1024], up_q4_t], dim=0) for c in range(4)], dim=0)
+            self.w_su = ttnn.from_torch(
+                w_su_full.reshape(1, 1, 4 * 1792, 3072).contiguous(),
+                dtype=dt_su, layout=ttnn.TILE_LAYOUT,
+                device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=row_mapper(mesh_device),
+            )
         self.up_proj_q4 = None
 
         # 11x10 1D-mcast configs for M=1 decode (S8 tuned in0_block_w: sh_w1 bw=12, w_gd bw=8)
-        self.pc_sh1 = make_1d_mcast_cfg(3072, 1024, in0_block_w=12)
-        self.pc_sh2 = make_1d_mcast_cfg(1024, 3072)
+        self.pc_sh1 = make_1d_mcast_cfg(3072, 4096 if self.rep_shared_bfp8 else 1024, in0_block_w=12)
+        self.pc_sh2 = make_1d_mcast_cfg(4096 if self.rep_shared_bfp8 else 1024, 3072)
         self.pc_gate = make_1d_mcast_cfg(3072, 512)
         self.pc_down = make_1d_mcast_cfg(3072, 768)
         self.pc_up = make_1d_mcast_cfg(768, 3072)
         self.pc_gd = make_1d_mcast_cfg(3072, 1280, in0_block_w=8)
-        self.pc_su = make_1d_mcast_cfg(1792, 3072)
+        self.pc_su = make_1d_mcast_cfg(4864 if self.rep_shared_bfp8 else 1792, 3072)
         self.pc_ew1 = make_1d_mcast_cfg(768, 1024)
         self.pc_ew2 = make_1d_mcast_cfg(1024, 768)
         self.pc_ew1_cat = make_1d_mcast_cfg(768, 10240)
@@ -432,10 +455,12 @@ class ShortcutMoETT:
             routed_lat = ttnn.all_reduce(
                 k1_bufs["out"], cluster_axis=1, num_links=1, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
             )
-            k1_bufs["rnorm_k"].run([routed_lat, routed_lat, routed_lat], self.routed_norm_w, k1_bufs["su_in"], (1.0, 0.0, 0.0), out0_tile_offset=32)
+            k1_bufs["rnorm_k"].run([routed_lat, routed_lat, routed_lat], self.routed_norm_w, k1_bufs["su_in"], (1.0, 0.0, 0.0), out0_tile_offset=128 if self.rep_shared_bfp8 else 32)
             routed_lat.deallocate(False)
 
             comb = ttnn.linear(k1_bufs["su_in"], self.w_su, dtype=ttnn.float32, program_config=self.pc_su, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            if self.rep_shared_bfp8:
+                return comb
             return all_reduce_tp(comb, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
         # Fallback non-S6 path (e.g. traced_runner without su_in)

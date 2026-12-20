@@ -16,9 +16,73 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_ref import NemoChonkRef, WeightStore, rms_norm, wide_read
-from nemochonk_tt.mtp import MTPHeadRef
+from nemochonk_ref import NemoChonkRef, WeightStore, clamped_relu2, decode_mxfp4, rms_norm, sigmoid_bias_topk, wide_read, wide_write
 from quant.bfp_sim import quantize_bfp8_b
+
+
+class MTPHeadRefPure:
+    def __init__(self, store, params: dict):
+        self.store = store
+        self.eps = params["norm_eps"]
+        self.clamp_scale = params["squared_relu_tanh_clamp_scale"]
+        self.n_heads = params["n_heads"]
+        self.head_dim = params["head_dim"]
+        self.topk = params["moe"]["num_experts_per_tok"]
+        self.routed_scale = params["moe"]["routed_scale"]
+        self.scale = 1.0 / math.sqrt(self.head_dim)
+        self.emb_w = store.get("tok_embeddings.weight").float()
+        self.lm_head_w = store.get("output.weight").float()
+        self.norm_e = store.get("mtp_norm_e.weight").float()
+        self.norm_h = store.get("mtp_norm_h.weight").float()
+        self.mtp_linear = store.get("mtp_linear.weight").float()
+        self.mtp_norm = store.get("mtp_norm.weight").float()
+        p = "mtp_layers.0"
+        self.attn_norm = store.get(f"{p}.attention_norm.weight").float()
+        self.wq = store.get(f"{p}.attention.wq.weight").float()
+        self.wk = store.get(f"{p}.attention.wk.weight").float()
+        self.wv = store.get(f"{p}.attention.wv.weight").float()
+        self.wo = store.get(f"{p}.attention.wo.weight").float()
+        self.ffn_norm = store.get(f"{p}.ffn_norm.weight").float()
+        self.sc_norm = store.get(f"{p}.shortcut_moe_pre_norm.weight").float()
+        self.sh_w1 = store.get(f"{p}.shared_experts.w1.weight").float()
+        self.sh_w2 = store.get(f"{p}.shared_experts.w2.weight").float()
+        self.gate_w = store.get(f"{p}.gate.weight").float()
+        self.router_biases = store.get(f"{p}.router_biases").float()
+        self.down_proj = store.get(f"{p}.routed_expert_down_proj.weight").float()
+        self.routed_norm = store.get(f"{p}.routed_expert_norm.weight").float()
+        self.up_proj = store.get(f"{p}.routed_expert_up_proj.weight").float()
+        self.k_cache, self.v_cache = [], []
+
+    def step(self, token_id: int, hidden_state: torch.Tensor):
+        e = rms_norm(self.emb_w[token_id].unsqueeze(0), self.norm_e, self.eps)
+        h = rms_norm(hidden_state.float().unsqueeze(0), self.norm_h, self.eps)
+        x = F.linear(torch.cat([e, h], dim=-1), self.mtp_linear)
+        residual = x
+        normed_attn = rms_norm(x, self.attn_norm, self.eps)
+        q = F.linear(normed_attn, self.wq).view(self.n_heads, self.head_dim)
+        k = F.linear(normed_attn, self.wk).view(1, self.head_dim)
+        v = F.linear(normed_attn, self.wv).view(1, self.head_dim)
+        self.k_cache.append(k); self.v_cache.append(v)
+        K = torch.cat(self.k_cache, dim=0); V = torch.cat(self.v_cache, dim=0)
+        probs = F.softmax((q @ K.t()) * self.scale, dim=-1)
+        attn_out = F.linear((probs @ V).reshape(1, self.n_heads * self.head_dim), self.wo)
+        residual = residual + attn_out
+        normed_ffn = rms_norm(residual, self.ffn_norm, self.eps)
+        routed_in = rms_norm(x, self.sc_norm, self.eps)
+        sh_out = F.linear(clamped_relu2(F.linear(normed_ffn, self.sh_w1), self.clamp_scale), self.sh_w2)
+        ids, rw = sigmoid_bias_topk(F.linear(routed_in, self.gate_w), self.router_biases, topk=self.topk, routed_scale=self.routed_scale)
+        lat = F.linear(routed_in, self.down_proj)
+        routed_lat = torch.zeros_like(lat)
+        for k_i in range(self.topk):
+            eid = int(ids[0, k_i].item()); wv = float(rw[0, k_i].item())
+            raw1 = self.store.get(f"mtp_layers.0.experts.{eid}.w1.weight")
+            w1 = decode_mxfp4(raw1, self.store.get(f"mtp_layers.0.experts.{eid}.w1.weight_scale")) if raw1.dtype == torch.uint8 else raw1.float()
+            raw2 = self.store.get(f"mtp_layers.0.experts.{eid}.w2.weight")
+            w2 = decode_mxfp4(raw2, self.store.get(f"mtp_layers.0.experts.{eid}.w2.weight_scale")) if raw2.dtype == torch.uint8 else raw2.float()
+            routed_lat += F.linear(clamped_relu2(F.linear(lat, w1), self.clamp_scale) * wv, w2)
+        routed_out = F.linear(rms_norm(routed_lat, self.routed_norm, self.eps), self.up_proj)
+        h_out = rms_norm(residual + routed_out + sh_out, self.mtp_norm, self.eps)
+        return h_out[0], F.linear(h_out, self.lm_head_w)[0]
 
 MODEL_DIR = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
 EVAL_SET = Path("/home/ttuser/work/nemochonk/quant/eval_set_v1.json")
@@ -106,9 +170,9 @@ def main():
     h_all = wide_read(streams, base.get("wide_residual_readout.read_logit"))  # [32, 3072]
 
     # 3. Compare MTPHeadRef (exact vs BFP8_B non-expert) over all 32 steps
-    mtp_ref = MTPHeadRef(base, params)
+    mtp_ref = MTPHeadRefPure(base, params)
     qkeys = {k for k, _ in MTP_LINEAR_KEYS}
-    mtp_q = MTPHeadRef(MTPBfp8Store(base, qkeys), params)
+    mtp_q = MTPHeadRefPure(MTPBfp8Store(base, qkeys), params)
 
     kls, pccs, top1_hits = [], [], 0
     for t in range(32):

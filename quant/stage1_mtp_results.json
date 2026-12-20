@@ -1,0 +1,102 @@
+{
+  "on_disk": {
+    "num_tensors": 10,
+    "total_params": 77070336,
+    "sqnr_db": 41.44,
+    "max_abs": 0.031006,
+    "exact_frac": 0.2005,
+    "bf16_MB_per_chip": 78.64,
+    "bfp8_MB_per_chip": 41.78,
+    "saved_MB_per_tok_per_chip": 36.86,
+    "per_key": {
+      "mtp_linear.weight": {
+        "shape": [
+          3072,
+          6144
+        ],
+        "tp_div": 1,
+        "sqnr_db": 39.46
+      },
+      "mtp_layers.0.attention.wq.weight": {
+        "shape": [
+          4096,
+          3072
+        ],
+        "tp_div": 4,
+        "sqnr_db": 42.55
+      },
+      "mtp_layers.0.attention.wk.weight": {
+        "shape": [
+          256,
+          3072
+        ],
+        "tp_div": 1,
+        "sqnr_db": 42.53
+      },
+      "mtp_layers.0.attention.wv.weight": {
+        "shape": [
+          256,
+          3072
+        ],
+        "tp_div": 1,
+        "sqnr_db": 42.52
+      },
+      "mtp_layers.0.attention.wo.weight": {
+        "shape": [
+          3072,
+          4096
+        ],
+        "tp_div": 4,
+        "sqnr_db": 42.35
+      },
+      "mtp_layers.0.shared_experts.w1.weight": {
+        "shape": [
+          4096,
+          3072
+        ],
+        "tp_div": 4,
+        "sqnr_db": 42.23
+      },
+      "mtp_layers.0.shared_experts.w2.weight": {
+        "shape": [
+          3072,
+          4096
+        ],
+        "tp_div": 4,
+        "sqnr_db": 41.78
+      },
+      "mtp_layers.0.gate.weight": {
+        "shape": [
+          512,
+          3072
+        ],
+        "tp_div": 1,
+        "sqnr_db": 42.0
+      },
+      "mtp_layers.0.routed_expert_down_proj.weight": {
+        "shape": [
+          768,
+          3072
+        ],
+        "tp_div": 1,
+        "sqnr_db": 42.69
+      },
+      "mtp_layers.0.routed_expert_up_proj.weight": {
+        "shape": [
+          3072,
+          768
+        ],
+        "tp_div": 1,
+        "sqnr_db": 42.0
+      }
+    }
+  },
+  "eval_32_steps_vs_fp32": {
+    "top1_agree_pct": 96.88,
+    "mean_kl": 0.023094,
+    "p95_kl": 0.136711,
+    "pcc_min": 0.974826,
+    "pcc_med": 0.999893
+  },
+  "elapsed_s": 162.6
+}

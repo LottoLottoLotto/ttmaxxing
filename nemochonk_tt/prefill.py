@@ -501,7 +501,7 @@ def _moe_chunk_prefill(
     sh_h.deallocate(True)
     sh_p = ttnn.linear(sh_a, moe_layer.sh_w2, dtype=out_dt, compute_kernel_config=cfg)
     sh_a.deallocate(True)
-    shared_out = all_reduce_tp(sh_p, consume_input=True)
+    shared_out = sh_p if getattr(moe_layer, "rep_shared_bfp8", False) else all_reduce_tp(sh_p, consume_input=True)
 
     # 2. Batched router + latent down_proj on all C tokens (stacked w_gd when tile-aligned C>=64)
     if C >= 64 and (C % 32 == 0):
