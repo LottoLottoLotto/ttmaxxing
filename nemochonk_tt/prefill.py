@@ -516,8 +516,8 @@ def _moe_chunk_prefill(
         rl_tt = ttnn.linear(shortcut_in_bf16, moe_layer.gate_w, dtype=ttnn.float32, compute_kernel_config=cfg)
         z_tt = ttnn.linear(shortcut_in_bf16, moe_layer.down_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
 
-    if moe_layer.use_k1 and C >= 64:
-        # S3: Expert-grouped prefill (stream each expert's BFP8 weights ONCE per chunk!)
+    if moe_layer.use_k1 and C > 16:
+        # S3: Expert-grouped prefill (handles any C > 16 cleanly without unaligned B=16 tile slice/concat!)
         from nemochonk_tt.grouped_experts import (
             build_group_metadata_cpu,
             grouped_combine,
