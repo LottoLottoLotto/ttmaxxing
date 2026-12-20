@@ -180,6 +180,23 @@ def gdp_wy_recurrence_pure_device(
     k_dec.deallocate(True)
 
     # Scan over nb blocks
+    import os as _os
+    if _os.environ.get("NEMOCHONK_WY_SCAN", "1") == "1" and Dk == 128 and Dv == 64 and B in (32, 64):
+        from nemochonk_tt.wy_scan import run_wy_scan_fused
+        O_out = ttnn.empty((H_local, nb, B, Dv), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        S_out = ttnn.empty((1, H_local, Dk, Dv), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        run_wy_scan_fused(
+            U, W, q_decay, intra, k_dec_t, g_last_exp_tt, state_S, O_out, S_out,
+            H_local=H_local, nb=nb, B=B, L=L,
+        )
+        U.deallocate(False); W.deallocate(False); q_decay.deallocate(False)
+        intra.deallocate(False); k_dec_t.deallocate(False); g_last_exp_tt.deallocate(False)
+        ttnn.copy(S_out, state_S)
+        S_out.deallocate(False)
+        o_4d = ttnn.reshape(O_out, (1, H_local, C, Dv))
+        O_out.deallocate(False)
+        return o_4d
+
     S = ttnn.reshape(state_S, (H_local, 1, Dk, Dv))
     o_blocks = []
     for b in range(nb):

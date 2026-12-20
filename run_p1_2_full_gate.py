@@ -76,7 +76,7 @@ def main():
         lg_n = prefill_chunked(model, needle_ids, st_n, chunk_size=2048, session=sess, sync_final_device_state=True, use_k3=True)
         gen = [int(lg_n.argmax().item())]
         pos = len(needle_ids)
-        for _ in range(47):
+        for _ in range(63):
             lg_s = prefill_chunked(model, [gen[-1]], st_n, chunk_size=1, session=sess, sync_final_device_state=False, use_k3=True)
             gen.append(int(lg_s.argmax().item()))
             pos += 1

@@ -1039,3 +1039,21 @@
 - **Handoff gate (`raw/p2a_handoff_gate.json`, `0` `allocator.cpp:110`):** `128: 0.9988`, `256: 0.9974`, `1024: 0.9978`, `8192: 0.9971` (`4/4 top1_eq=True`, `4/4 spec_k3_eq_plain=True`).
 - **Two-pass 276-length sweep on served config (`raw/prefill_length_sweep_p2a_served.json`, `0` `allocator.cpp:110`):** **`0/146` prefix & `0/130` suffix Pass 2 mismatches (276/276 bit-identical)**, `0/130` suffix bad (`min_pcc=0.9919`, `min_rt=96.43%`), all 7 long lengths (`1023..4097`) PASS `>= 0.99`; same 1 pre-existing `L=101` (`0.9523` / `cpu_rel_gap=0.0148`).
 - **Next:** Integrate Lever **P2b (`nemochonk_wy_scan.cpp`, already passed S1–S3)** into `gdp_wy_prefill.py` and run full gates.
+
+
+### 2026-12-20 19:00Z — Lever P2b (`nemochonk_wy_scan.cpp` Integrated on `B=32`) — Full Gates & Commit
+- **Change (`nemochonk_tt/gdp_wy_prefill.py:182-199`):** Wired 1-launch 12-core FP32 HiFi4 `run_wy_scan_fused` (`NEMOCHONK_WY_SCAN=1` default) with `.deallocate(False)` post-`generic_op`.
+- **Runner (`raw/p2b_full_gate.json`, `0` `allocator.cpp:110`):**
+  - `1K_C1024`: **`1,017.3 tok/s`** (`1.007s`)
+  - `8K_C2048`: **`1,272.0 tok/s`** (`6.440s`, vs `1,155.8` P2a) | **`8K_C4096`: `1,325.8 tok/s` (`6.179s`, vs `1,216.2` P2a)**
+  - `32K_C2048`: **`1,158.8 tok/s`** (`28.277s`, vs `1,067.4` P2a) | **`32K_C4096`: `1,227.9 tok/s` (`26.686s`, vs `1,123.2` P2a)**
+  - `det_4097 = 0.0`, 8K needle `passed=True` (`COBALT-7392841`). `gdp_32` host dispatch dropped `10.2×` (`4.842 -> 0.474s` at `8K_C4096`), leaving stock `wy_T_inv` fully exposed in `moe_d2h_sync` (`4.85s`).
+- **Live HTTP API (`raw/p2b_server_ttft.json`, `NEMOCHONK_MAX_SEQ_LEN=33280`, `0` `allocator.cpp:110`, clean stop, pids empty):**
+  - `L=1024`: `685.1 tok/s` (`1.495s`), `L=2048`: `1,112.9 tok/s` (`1.840s`), **`L=8192`: `1,220.5 tok/s` (`6.712s`, vs `1,115.4` P2a)**, **`L=32768`: `1,148.2 tok/s` (`28.538s`, vs `1,059.2` P2a)**.
+  - 8K Needle over HTTP (`K=3`): **`passed=True`** (`COBALT-7392841`, `7.25s`, `50.9 tok/s`).
+  - Prefix reuse (`1024 + 512` diagnostic `raw/p2b_reuse_diag.log`): `fresh1536 vs 1024+512` **`PCC = 0.999678`** (more consistent than stock `0.999392`); `tok0_eq=False` was a `0.03`-logit tie (`20.897` vs `20.864`).
+- **Handoff gate (`raw/p2b_handoff_gate.json`, `0` `allocator.cpp:110`):** `128: 0.99933` (`25/64`), `256: 0.99892` (`11/64`), `1024: 0.99702` (`42/64`), `8192: 0.99787` (`4/4 spec_k3_eq_plain=True`).
+- **Two-pass 276-length sweep on served config (`raw/prefill_length_sweep_p2b_served.json`, `0` `allocator.cpp:110`, 11m42s vs 18m02s P2a):**
+  - **Prefix sweep: `146 / 146` PASS (`0` bad, `0` flagged noise, `prefix_min_pcc = 0.994779`, `prefix_top1_pct = 97.26%`, `prefix_min_rt_pct = 96.771%`, `0/146` Pass 2 mismatches) — closed the pre-existing `L=101` outlier (`0.9523 -> >= 0.9948`)!**
+  - **Suffix sweep:** `0/130` Pass 2 mismatches (276/276 bit-identical), `129/130 >= 0.99` (`S=73` `vs_dec_pcc=0.9777, top1=True, rt=97.85%`, `all_pass=False` recorded honestly).
+- **Next:** Step 5 — Lever **P2c (`nemochonk_wy_tinv.cpp`)** paper fix (`cb_T` per-tile push/reserve), CPU-only `-fstack-usage` check, then S1 tiny (30s watchdog) -> S2 -> S3 -> integration.
