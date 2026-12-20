@@ -431,7 +431,13 @@ def _solve_expert_chunk(args):
                 w2_q, st2 = gptq_gsq_bfp(w2_dev, H2, mantissa_bits=3, min_mse=True, gsq_sweeps=gsq_sweeps, device=dev)
 
         out.append((e, w1_q.cpu().to(torch.bfloat16), w2_q.cpu().to(torch.bfloat16), st1, st2))
-    return out
+    # Stack per-worker into 2 contiguous tensors (avoids passing 1024+ PyTorch shm FDs over pipe!)
+    e_ids = [x[0] for x in out]
+    w1_stk = torch.stack([x[1] for x in out])
+    w2_stk = torch.stack([x[2] for x in out])
+    st1s = [x[3] for x in out]
+    st2s = [x[4] for x in out]
+    return (e_ids, w1_stk, w2_stk, st1s, st2s)
 
 
 def run_experts_mode(
@@ -448,6 +454,7 @@ def run_experts_mode(
     """Solve routed-expert BFP4_B (arm2f_kf_plus_gsq) layer by layer on CPU (fork pool) or CUDA."""
     import multiprocessing as mp
     from pathlib import Path
+    torch.multiprocessing.set_sharing_strategy("file_system")
 
     if device.startswith("cuda") and workers > 1:
         print(f"CUDA device '{device}' selected: forcing workers=1 (single process owns GPU).", flush=True)
@@ -511,10 +518,11 @@ def run_experts_mode(
         w1_plain_sq, w1_gsq_sq, w2_plain_sq, w2_gsq_sq = [], [], [], []
         n_cold_w1, n_cold_w2 = 0, 0
 
-        for chunk_res in results:
-            for e, w1q, w2q, st1, st2 in chunk_res:
-                w1_q_list[e] = w1q
-                w2_q_list[e] = w2q
+        for e_ids, w1_stk, w2_stk, st1s, st2s in results:
+            for idx_i, e in enumerate(e_ids):
+                w1_q_list[e] = w1_stk[idx_i]
+                w2_q_list[e] = w2_stk[idx_i]
+                st1, st2 = st1s[idx_i], st2s[idx_i]
                 if st1 is None:
                     n_cold_w1 += 1
                 else:

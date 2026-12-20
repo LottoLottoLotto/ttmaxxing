@@ -791,3 +791,11 @@
   - Release precision: **`32K = 590.2 tok/s` (`55.52s`)**, `top1=2391`, `needle_2504=PASS (569.0 tok/s)`, `t256_det=0.0`.
   - `Q4(h)`: **`32K = 618.1 tok/s` (`53.02s`)**, `top1=2391` (exact match), `needle_2504=PASS (576.7 tok/s)`, `t256_det=0.0`.
 - **Q4 Routed-Expert `BFP4_B` GPTQ-Only Solve (`task-7685`):** Running uncontended on all 8 physical cores (`--workers 8 --gsq-sweeps 0`, `1.51 h` measured; dropped remaining `Q2(b)` error-ranked tail).
+
+### 2026-12-20 05:51Z — 100-Prompt (`20,446`-Token) Card-vs-Card Paired Evaluation on `eval_set_v2.json`
+- Saved release-precision card baseline (`/scratch/card_eval_v2_release.pt`, FP32 `[20446, 262144]` logits + `int16` `[20446, 28, 10]` routing) and compared `Q4(h)`, plain `(h)`, and plain `(f)` against it across all 100 prompts (`20,446` tokens, `7,633` high-confidence positions `P_release(top1) > 0.9`, `5,724,880` routing picks, 2,000-resample per-prompt bootstrap 95% CIs; all 4 pids empty):
+  - **`Q4(h)` (`raw/card_eval_v2_q4_h.json`, `16.76 ms` / `59.65 tok/s`):** `top1 = 95.603% [93.98, 96.81]`, `mean_kl = 0.05008`, **`med_kl = 0.00128`**, `p95_kl = 0.02795`, `hc_flips = 6/7633 (0.0786%)`, **`rt = 96.211% [95.55, 96.73]`**. Across all 86 real prompts (`code`, `math_reasoning`, `qa_explain`, `technical`; `18,886` tok): **`0 / 7,116 (0.000%)` high-confidence flips**, `mean_kl = 0.0034–0.0148`, `med_kl = 0.00042–0.00314`.
+  - **Plain `(h)` (`raw/card_eval_v2_plain_h.json`, `16.78 ms` / `59.59 tok/s`):** `top1 = 95.579% [93.99, 96.79]`, `mean_kl = 0.04991`, `med_kl = 0.00144`, `p95_kl = 0.02817`, `hc_flips = 3/7633 (0.0393%)`, `rt = 95.978% [95.32, 96.51]`.
+  - **Plain `(f)` (`raw/card_eval_v2_plain_f.json`, `16.97 ms` / `58.93 tok/s`):** `top1 = 95.584% [93.93, 96.81]`, `mean_kl = 0.05107`, `med_kl = 0.00127`, `p95_kl = 0.02679`, `hc_flips = 6/7633 (0.0786%)`, `rt = 96.412% [95.81, 96.88]`.
+  - All 6 high-confidence flips and the `0.57` `mean_kl` occur solely in the `14`-prompt `v1_core` subset (`1,560` tok, containing the adversarial haystack/short prompts).
+- Fixed PyTorch multiprocessing FD exhaustion (`received 0 items of ancdata`) in `quant/q4_gptq_gsq.py` (`set_sharing_strategy("file_system")` + per-worker `torch.stack` to 2 tensors instead of 128) and relaunched the 8-worker GPTQ-only 28-layer expert solve (`1.51 h`).
