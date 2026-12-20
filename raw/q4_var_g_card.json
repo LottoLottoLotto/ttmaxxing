@@ -1,0 +1,41 @@
+{
+  "variant": {
+    "bfp8_classes": [
+      "dense_ffn",
+      "dsa_proj",
+      "gdp_qkvgdb",
+      "gdp_wo",
+      "latent_proj",
+      "lm_head",
+      "mtp_head",
+      "shared_ffn"
+    ],
+    "rep_shared_bfp8": false,
+    "q4_weights": "/scratch/q4_nonexpert_bfp8.pt"
+  },
+  "speed_and_exactness": {
+    "dev_m1_ms": 16.888,
+    "dev_m1_tok_s": 59.21,
+    "dev_m4_ms": 26.251,
+    "dev_mtp_ms": 1.539,
+    "m1_ms": 19.653,
+    "m1_tok_s": 50.88,
+    "m2_ms": 22.551,
+    "m4_ms": 29.542,
+    "verify_m4_vs_plain_max_abs": 0.0,
+    "rollback_max_abs": 0.0
+  },
+  "stat_gate_256": {
+    "p256_inst": {
+      "last_pcc": 0.98495,
+      "top1_match": true,
+      "routing_pct": 89.16
+    },
+    "p256": {
+      "last_pcc": 0.957708,
+      "top1_match": true,
+      "routing_pct": 88.078
+    },
+    "aggregate_routing_pct": 88.619
+  }
+}
