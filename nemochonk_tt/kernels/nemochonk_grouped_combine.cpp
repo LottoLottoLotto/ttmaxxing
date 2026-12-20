@@ -88,8 +88,8 @@ void kernel_main() {
     }
     noc_async_write_barrier();
 #elif defined(COMPILE_FOR_TRISC)
-    unary_op_init_common(cb_in, cb_sum);
     for (uint32_t item = begin; item < end; ++item) {
+        unary_op_init_common(cb_in, cb_sum);
         cb_wait_front(cb_in, selected * chunk);
         cb_reserve_back(cb_sum, chunk);
         pack_reconfig_data_format(cb_sum);

@@ -304,6 +304,26 @@ def safe_sum_last_dim_fp32(x, scale: float = 1.0):
         s.deallocate(True)
         return out
 
+    # For prefill unaligned heights (M > 4, M % 32 != 0): pad height to tile multiple M_pad so
+    # stock ttnn.sum/mean skips fill_implicit_tile_padding (zero FillPad hash collisions AND
+    # exact stock FP32 reduction precision without HiFi4 matmul truncation). Keep M <= 4 on the
+    # matmul path so traced decode (M in {1, 2, 4}) stays zero-allocation and bit-identical.
+    if M > 4:
+        M_pad = ((M + 31) // 32) * 32
+        x_pad = ttnn.pad(x, [(0, 0), (0, 0), (0, M_pad - M), (0, 0)], 0.0)
+        if scale == 1.0:
+            s_pad = ttnn.sum(x_pad, dim=-1, keepdim=True)
+        elif abs(scale - (1.0 / D)) < 1e-12:
+            s_pad = ttnn.mean(x_pad, dim=-1, keepdim=True)
+        else:
+            s0 = ttnn.sum(x_pad, dim=-1, keepdim=True)
+            s_pad = ttnn.mul(s0, scale)
+            s0.deallocate(True)
+        x_pad.deallocate(False)
+        out = ttnn.slice(s_pad, [0, 0, 0, 0], [1, 1, M, 1])
+        s_pad.deallocate(False)
+        return out
+
     global _HIFI4_FP32_CFG
     if _HIFI4_FP32_CFG is None:
         _HIFI4_FP32_CFG = ttnn.WormholeComputeKernelConfig(
