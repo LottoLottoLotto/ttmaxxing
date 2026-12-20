@@ -90,7 +90,14 @@ def main():
 
     with DeviceSession(deadline_s=1800.0) as sess:
         md = sess.mesh_device
-        model = NemoChonkModelTT(md, MODEL_DIR, max_seq_len=seq_len, use_k1=True)
+        model = NemoChonkModelTT(
+            md,
+            MODEL_DIR,
+            max_seq_len=seq_len,
+            session=sess,
+            use_k1=True,
+            k1_cache_dir="/scratch/nemochonk_k1_cache",
+        )
         t_cap0 = time.perf_counter()
 
         for si, seq in enumerate(seqs):
