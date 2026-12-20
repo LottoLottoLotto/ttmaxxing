@@ -820,3 +820,18 @@
     - **(A)** `w1_reg_bfp4 + w2_exact_bfp8` (`5.25 GiB/chip` freed): `rt=92.922%`, `top1=83.654%`, `kl=0.5749`, `p95=4.111`, `pcc_med=0.9915`.
     - **(B)** `w1_exact_bfp8 + w2_plain_bfp4` (`5.25 GiB/chip` freed): `rt=93.152%`, `top1=84.359%`, `kl=0.5308`, `p95=3.525`, `pcc_med=0.9911` (beats (A) at model level despite equal layer-level SQNR `24.03` vs `24.05 dB`).
     - **`hybrid50_w1_reg_w2_plain`** (`5.25 GiB/chip` freed): **`rt=93.994%`**, **`top1=85.513%`**, `kl=0.5381`, `p95=4.600`, `pcc_med=0.9914` (best routing & top-1 at equal `5.25 GiB/chip` savings).
+
+
+### 2026-12-20 11:57Z — Prefill Order-Dependence & Non-Determinism Root Causes #2/#3 Fixed + Full Length-Sweep Gate (`raw/prefill_length_sweep_release_rootfix_v2.json`)
+- **Root Cause #2 (`ReshapeTiledProgramFactory` `mapping_tensor` aliasing on tiled `ttnn.reshape`):**
+  - Replaced the last two non-tile-aligned tiled `ttnn.reshape` calls (`g_m`, `beta_m`, `W=1`) in `nemochonk_tt/gdp_wy_prefill.py:88-96` with `safe_reshape_tile`.
+- **Root Cause #3 (Hardware NOC Static-VC Register Leak in MoE Expert Kernels, `L >= 512`):**
+  - Isolated via minimal prologue-only kernels (`raw/bisect_ge_line.log`): `only_trisc`, `only_trid_rst`, and `state_vc_false` (`noc_async_read_one_packet_set_state<false>`) all gave `0.000000` across 5 consecutive `L=512` runs, whereas `noc_async_read_one_packet_set_state<true>` (`use_vc=true`) latched `NOC_CMD_VC_STATIC` in NCRISC's hardware `read_cmd_buf` (`NOC_CMD_CTRL`) on the 32 bank-worker cores, corrupting subsequent stock ops on `M2`/`F3` (`dm2=0.000955, df3=0.001367`).
+  - Fixed both `nemochonk_tt/kernels/nemochonk_grouped_experts_kernel.cpp` (replaced NCRISC trid/static-VC loop with plain `noc_async_read` + `noc_async_read_barrier()`) and `nemochonk_tt/kernels/nemochonk_experts_kernel.cpp:148` (`<true>` -> `<false>`).
+  - Verified (`raw/verify_all_vc_fixed.log`): **`0/10` mismatches (`0.000000e+00`)** across `[43, 44, 61, 107, 192, 512, 1024, 2048, 2049, 4097]` ascending vs reversed, and **8K warm prefill sped up from `911` -> `960.3 tok/s` (`8.531s`)**.
+- **Full Permanent Length-Sweep Gate (`raw/prefill_length_sweep_release_rootfix_v2.json`, `raw/prefill_length_sweep_v2.log`, 17m38s):**
+  - **`allocator.cpp:110` warnings: `0`** (fixed by releasing traces before untraced routing capture).
+  - **Suffix sweep (`1..130` after 300-tok prefix):** **`0 / 130` Pass 2 order mismatches (`bit_exact = True`)**, `min_pcc = 0.9838`, `top1 = 93.85%`.
+  - **Prefix sweep (`1..130` + 16 boundaries = `146` lengths):** **`142 / 146` bit-for-bit identical (`0.000000`)**, including ALL `1..95, 97..127, 129..130, 191, 193, 255, 257, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049, 4097`; `prefix_min_rt_pct = 96.334%` across `1..130` (zero routing collapse on `33..63` or `11↔12 / 43↔44 / 75↔76 / 107↔108`).
+  - **Open residual (recorded honestly, `all_pass=False`):** 4 lengths (`96, 128, 192, 256` — all `B=32, nb>=3` WY lengths) mismatched in Pass 2 (`max_abs 0.99–2.95`), though all 4 were `0.000000` in isolated consecutive and predecessor-pair tests (`raw/bisect_96.log`, `raw/bisect_96_v2.log`) and had `vs_dec_pcc = 0.9966–0.9996`, `vs_cpu_pcc = 0.9974–0.9994`, `top1 = True` in Pass 1. Also `wy_align_timing_ms`: `L=76` unaligned `291.5 ms` vs aligned `511.6 ms`; `L=500` unaligned `1347.8 ms` vs aligned `795.6 ms` (`aligned_wy_split=False` kept as default).
+- **Next:** Wire `prefill_chunked` into `server/app.py` above a measured crossover length, with trace release/recapture, 1-layer `MTPHeadTT` chunked KV prefill, continuation/needle/prefix-reuse gates, and before/after API TTFT at `64 / 512 / 2K / 8K / 32K`.

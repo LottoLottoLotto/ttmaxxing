@@ -86,20 +86,21 @@ def gdp_wy_recurrence_pure_device(
     )
 
     # Reshape inputs to [H_local, nb, ...]
+    # Tile-multiple shapes (k_c, v_c, q_c) are zero-copy views; W=1 shapes (g_m, beta_m)
+    # MUST use safe_reshape_tile to avoid upstream ReshapeTiledProgramFactory mapping_tensor aliasing.
+    from nemochonk_tt.ops import safe_reshape_tile
     k_sub = ttnn.reshape(k_c, (H_local, nb, L, Dk))
     v_sub = ttnn.reshape(v_c, (H_local, nb, L, Dv))
     q_blk = ttnn.reshape(q_c, (H_local, nb, B, Dk))
-    g_blk = ttnn.reshape(g_m, (H_local, nb, B, 1))
-    beta_sub = ttnn.reshape(beta_m, (H_local, nb, L, 1))
+    g_blk_T = safe_reshape_tile(g_m, (H_local, nb, 1, B))
+    beta_sub = safe_reshape_tile(beta_m, (H_local, nb, L, 1))
 
     # On-device cumsums via RHS-broadcasted constant matmuls (ZERO host round-trips!)
-    g_blk_T = ttnn.permute(g_blk, (0, 1, 3, 2))  # [H, nb, 1, B]
-    g_blk.deallocate(False)
     g_cum_T = ttnn.matmul(g_blk_T, g_cum_mat_T, dtype=ttnn.float32, compute_kernel_config=cfg)    # [H, nb, 1, L]
     q_g_T = ttnn.matmul(g_blk_T, q_cum_mat_T, dtype=ttnn.float32, compute_kernel_config=cfg)      # [H, nb, 1, B]
     g_last_L_T = ttnn.matmul(g_blk_T, g_last_mat_T, dtype=ttnn.float32, compute_kernel_config=cfg)# [H, nb, 1, L]
     g_last_s = ttnn.matmul(g_blk_T, g_last_1_T, dtype=ttnn.float32, compute_kernel_config=cfg)    # [H, nb, 1, 1]
-    g_blk_T.deallocate(True)
+    g_blk_T.deallocate(False)
 
     g_cum_tt = ttnn.permute(g_cum_T, (0, 1, 3, 2))      # [H, nb, L, 1]
     q_g_tt = ttnn.permute(q_g_T, (0, 1, 3, 2))          # [H, nb, B, 1]

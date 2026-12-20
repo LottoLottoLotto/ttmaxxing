@@ -32,10 +32,21 @@
 - Verified on Layer 0 (`raw/bisect_l0_43_44.log`): both `11->12->11` and `43->44->43` now have `rep_diff = 0.000000`, `causal_diff = 0.000000`, `max_err(q_n vs F.normalize(q_c)) = 1.87e-5 / 2.21e-5` (`0` bad rows).
 - Reverted the `5bd2fea` workaround (`aligned_wy_split=False` default in `nemochonk_tt/prefill.py`); measured `wy_align_timing_ms` (`L=44`: `243` vs `246 ms`; `L=76`: `287` vs `516 ms` — unaligned 1.8x faster; `L=500`: `1351` vs `805 ms` — WY-aligned 1.68x faster).
 
-### Root Cause #2: Tiled `ttnn.reshape` (`ReshapeTiledProgramFactory`) on `L=192` (`g0_kc`)
+### Root Cause #2: Tiled `ttnn.reshape` (`ReshapeTiledProgramFactory`) on `L=61, 107, 192` (`g0_kc`)
 - Zero-perturbation read-only hook on the reproducible Pass 1 -> shuffled Pass 2 `L=192` mismatch (`max_abs=2.982272`, `raw/bisect_shuf_no_runner.log`) pinpointed Layer 0 (`GDPLayerTT(0)`): `embed=0.0`, `g0_xin=0.0`, `g0_qkvg=0.0`, `g0_qc=0.0`, `g0_vc=0.0`, **`g0_kc=1.215820`**.
 - `k_c_t` is produced by two cross-tile `ttnn.reshape` calls (`(1, 1, M, 2304) -> (1, M, 6, 384)` and `(1, 6, M, 384) -> (1, 6, M*3, 128)`), which dispatch TT-Metal's `ReshapeTiledProgramFactory` (`reshape_tiled_program_factory.cpp:444-461`), allocating a device `mapping_tensor` parked on `workload_descriptor.buffers` and calling `fill_implicit_tile_padding`.
-- Added `safe_reshape_tile(x, shape)` in `nemochonk_tt/ops.py` (`ROW_MAJOR` zero-copy view + `to_layout(TILE_LAYOUT)`) and replaced all cross-tile tiled `ttnn.reshape` calls in `nemochonk_tt/gdp.py` (`forward_k2_k3_inplace`) and `nemochonk_tt/prefill.py` (`_dsa_chunk_prefill`). Verification running (`task-8605`).
+- Added `safe_reshape_tile(x, shape)` in `nemochonk_tt/ops.py` (`ROW_MAJOR` zero-copy view + `to_layout(TILE_LAYOUT)`) and replaced all non-tile-aligned tiled `ttnn.reshape` calls in `nemochonk_tt/gdp.py` (`forward_k2_k3_inplace`), `nemochonk_tt/prefill.py` (`_dsa_chunk_prefill`), and `nemochonk_tt/gdp_wy_prefill.py` (`g_blk_T`, `beta_sub`). Verified across all 146 lengths (`raw/bisect_shuf_no_runner.log`: `141/146` -> `0.000000`, leaving only the 5 `L >= 512` lengths).
+
+### Root Cause #3: Hardware NOC Static-VC Register Leak (`noc_async_read_one_packet_set_state<true>`) in MoE Expert Kernels (`L >= 512`)
+- **Culprit:** Our own MoE expert kernels (`nemochonk_tt/kernels/nemochonk_grouped_experts_kernel.cpp:64` and `nemochonk_tt/kernels/nemochonk_experts_kernel.cpp:148`, adapted from P150) called `noc_async_read_one_packet_set_state<true>(base, page_bytes, vc)` on NCRISC across the 32 DRAM bank-worker cores.
+- **Mechanism (isolated via minimal prologue-only kernels, `raw/bisect_ge_line.log`):**
+  - `only_trisc` (TRISC prologue), `only_trid_rst` (`reset_noc_trid_barrier_counter`), and `state_vc_false` (`noc_async_read_one_packet_set_state<false>`) ALL gave `0.000000` across 5 consecutive runs of `L=512` (`dm2=[0..0]`, `df3=[0..0]`).
+  - `only_ncrisc` (`noc_async_read_one_packet_set_state<true>`) immediately reproduced `dm2=0.000955, df3=0.001367`.
+  - Setting `use_vc = true` latches `NOC_CMD_VC_STATIC` in NCRISC's hardware `read_cmd_buf` (`NOC_CMD_CTRL`), which persists across kernel invocations on those 32 cores and corrupts subsequent stock TTNN reads on `C >= 512` (when `M2`/`F3` tile grids overlap those 32 cores).
+  - Additionally, `nemochonk_grouped_experts_kernel.cpp` lacked `noc_async_read_set_trid(0)` at exit.
+- **Fix:** Replaced NCRISC's static-VC trid loop in `nemochonk_grouped_experts_kernel.cpp` with plain `noc_async_read` + `noc_async_read_barrier()` (which also sped up 8K warm prefill from `911` -> **`960.3 tok/s`**!), and changed `nemochonk_experts_kernel.cpp:148` from `<true>` to `<false>` (dynamic VC).
+- **Verified (`raw/verify_all_vc_fixed.log`):** `0/10` mismatches (`0.000000e+00` bit-for-bit identical) across `[43, 44, 61, 107, 192, 512, 1024, 2048, 2049, 4097]` ascending vs reversed, and 8K warm prefill = `8.531s` (`960.3 tok/s`).
+- **Full Length-Sweep Gate (`raw/prefill_length_sweep_release_rootfix_v2.json`):** `0` `allocator.cpp:110` warnings; `0/130` suffix Pass 2 mismatches (`bit_exact=True`); `142/146` prefix Pass 2 bit-for-bit identical (incl. all `512..4097` and all `11↔12 / 43↔44 / 75↔76 / 107↔108`), with 4 open Pass 2 mismatches (`96, 128, 192, 256` — all `0.000000` in isolated tests `raw/bisect_96.log`, `raw/bisect_96_v2.log`).
 
 ---
 

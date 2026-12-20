@@ -815,7 +815,7 @@ def prefill_chunked(
             ws, rets = model.attn_write_facs[mi]
             streams = wide_write_tt(streams, mixer_out, ws, rets)
             mixer_out.deallocate(True)
-            if layer_hook is not None and mi <= 5:
+            if layer_hook is not None:
                 layer_hook(f"after_mixer_{mi}", streams[0], C)
             if timers is not None:
                 timers["wide_norm"] += time.perf_counter() - tw1
@@ -854,7 +854,7 @@ def prefill_chunked(
                 ws_f, rets_f = model.ffn_write_facs[fi]
                 streams = wide_write_tt(streams, ffn_out, ws_f, rets_f)
                 ffn_out.deallocate(True)
-                if layer_hook is not None and fi <= 5:
+                if layer_hook is not None:
                     layer_hook(f"after_ffn_{fi}", streams[0], C)
                 if timers is not None:
                     timers["wide_norm"] += time.perf_counter() - tw3

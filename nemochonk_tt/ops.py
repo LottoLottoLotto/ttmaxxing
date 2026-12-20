@@ -144,7 +144,7 @@ def all_reduce_tp(
         memory_config=memory_config,
     )
     if consume_input:
-        tensor.deallocate(True)
+        tensor.deallocate(False)
     return out
 
 
@@ -157,7 +157,7 @@ def all_gather_tp(tensor, dim: int = 3, num_links: int = 2, topology=ttnn.Topolo
         topology=topology,
         memory_config=memory_config,
     )
-    tensor.deallocate(True)
+    tensor.deallocate(False)
     return out
 
 

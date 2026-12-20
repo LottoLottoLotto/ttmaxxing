@@ -60,10 +60,6 @@ void kernel_main() {
     const uint32_t part = get_arg_val<uint32_t>(2);
     const uint64_t bank_base = get_noc_addr_from_bank_id<true>(
         get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(3));
-    reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
-    noc_async_read_one_packet_set_state<true>(bank_base, page_bytes, get_arg_val<uint32_t>(1));
-    const uint32_t buffer_base = get_write_ptr(cb_w);
-    const uint32_t buffer_end = buffer_base + 3 * block_bytes;
     cb_wait_front(cb_count, 1);
     const uint32_t count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_count))[0];
     for (uint32_t group = part; group < count; group += splits) {
@@ -71,35 +67,17 @@ void kernel_main() {
         const uint32_t expert =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_index))[(group + 1) % 16];
         cb_pop_front(cb_index, 1);
-        cb_reserve_back(cb_w, 2 * block_k);
-        uint32_t write_addr = get_write_ptr(cb_w);
-        uint32_t issue_trid = 1, wait_trid = 1;
-        bool pending = false;
         for (uint32_t column = 0; column < columns; ++column) {
             uint32_t read_offset = expert * expert_bytes + column * k_blocks * block_bytes;
             for (uint32_t kb = 0; kb < k_blocks; ++kb) {
-                noc_async_read_set_trid(issue_trid);
-                for (uint32_t page = 0; page < pages; ++page) {
-                    noc_async_read_one_packet_with_state_with_trid(bank_base, read_offset, write_addr, issue_trid);
-                    read_offset += page_bytes;
-                    write_addr += page_bytes;
-                }
-                if (pending) {
-                    noc_async_read_barrier_with_trid(wait_trid);
-                    cb_push_back(cb_w, block_k);
-                    wait_trid = wait_trid == 3 ? 1 : wait_trid + 1;
-                    cb_reserve_back(cb_w, 2 * block_k);
-                } else {
-                    pending = true;
-                }
-                issue_trid = issue_trid == 3 ? 1 : issue_trid + 1;
-                if (write_addr == buffer_end) {
-                    write_addr = buffer_base;
-                }
+                cb_reserve_back(cb_w, block_k);
+                uint32_t write_addr = get_write_ptr(cb_w);
+                noc_async_read(bank_base + read_offset, write_addr, block_bytes);
+                noc_async_read_barrier();
+                cb_push_back(cb_w, block_k);
+                read_offset += block_bytes;
             }
         }
-        noc_async_read_barrier_with_trid(wait_trid);
-        cb_push_back(cb_w, block_k);
     }
 
 #elif defined(COMPILE_FOR_BRISC)

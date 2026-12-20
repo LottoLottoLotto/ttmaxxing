@@ -97,7 +97,7 @@ def run_card_sweep(
         assert cpu_ref["seq_256"] == seq_4097[:256], "CPU ref sequence mismatch!"
         print(f"Loaded CPU FP32 ref from {cpu_ref_path}", flush=True)
 
-    with DeviceSession(trace_region_size=256 * 1024 * 1024, deadline_s=1500.0) as sess:
+    with DeviceSession(trace_region_size=256 * 1024 * 1024, deadline_s=2200.0) as sess:
         md = sess.mesh_device
         model = NemoChonkModelTT(
             md, MODEL_DIR, cache_dir=STOCK_CACHE, max_seq_len=4160,
@@ -109,25 +109,29 @@ def run_card_sweep(
         dsa_layers = sorted(blk.mixer_idx for blk in model.blocks if blk.mixer_type != "M")
         assert len(moe_layers) == 28
 
-        # 1. Single 4,097-token decode pass -> exact decode logits at all 276 target lengths + routing for pos 0..429
+        # 1. Single 4,097-token TRACED decode pass -> exact decode logits at all 276 target lengths (zero alloc under trace!)
         t0 = time.perf_counter()
         runner = NemoChonkK1MegaRunner(model, sess, max_seq_len=4160, capture_now=True)
         runner.reset_states()
         dec_logits: Dict[int, torch.Tensor] = {}
-        dec_routing: Dict[int, List[List[int]]] = {fi: [] for fi in moe_layers}
-        rt_lim = SUFFIX_PREFIX_LEN + max(SUFFIX_LENGTHS)
         for pos, tid in enumerate(seq_4097):
             sess.check_health(f"dec_{pos}")
             need_lg = (pos + 1) in target_set
-            need_rt = pos < rt_lim
-            _, lg, r_pos = runner.step(tid, pos, return_logits=need_lg, record_routing=need_rt)
+            _, lg, _ = runner.step(tid, pos, return_logits=need_lg, record_routing=False)
             if need_lg:
                 dec_logits[pos + 1] = lg.clone()
-            if need_rt:
-                for fi in moe_layers:
-                    dec_routing[fi].append(r_pos[fi])
+        # Release trace BEFORE untraced routing capture (pos 0..429) -> zero allocator.cpp:110!
+        sess.release_all_traces()
+        runner.reset_states()
+        dec_routing: Dict[int, List[List[int]]] = {fi: [] for fi in moe_layers}
+        rt_lim = SUFFIX_PREFIX_LEN + max(SUFFIX_LENGTHS)
+        for pos in range(rt_lim):
+            sess.check_health(f"dec_rt_{pos}")
+            _, _, r_pos = runner.step(seq_4097[pos], pos, return_logits=False, record_routing=True)
+            for fi in moe_layers:
+                dec_routing[fi].append(r_pos[fi])
         t_dec = time.perf_counter() - t0
-        print(f"[1/3] 4,097-tok decode ref + 430-tok routing captured in {t_dec:.1f}s ({len(dec_logits)} target lengths)", flush=True)
+        print(f"[1/5] 4,097-tok decode ref + 430-tok routing captured in {t_dec:.1f}s ({len(dec_logits)} target lengths)", flush=True)
         runner.close()
 
         # 3. Prefix sweep Pass 1 (ascending): 1..130 + boundary lengths (146 total)
