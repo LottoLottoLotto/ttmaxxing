@@ -132,8 +132,8 @@ def eval_nonexpert():
             "elapsed_s": round(dt, 1),
         }
         print(
-            f"[{vname}] vs_fp32: rt={m_fp32['routing_agree_pct']}% top1={m_fp32['top1_agree_pct']}% "
-            f"kl={m_fp32['mean_kl']} p95={m_fp32['p95_kl']} pcc_med={m_fp32['last_pcc_median']} | "
+            f"[{vname}] vs_fp32: rt={m_fp32['routing_agree_pct']}% top1={m_fp32['tf_top1_pct']}% "
+            f"kl={m_fp32['mean_kl']} p95={m_fp32['p95_kl']} pcc_med={m_fp32['last_pcc_med']} | "
             f"vs_bf16: rt={m_bf16['routing_agree_pct']}% kl={m_bf16['mean_kl']} ({dt:.1f}s)",
             flush=True,
         )
@@ -174,8 +174,8 @@ def eval_experts():
             "elapsed_s": round(dt, 1),
         }
         print(
-            f"[{vname}] vs_fp32: rt={m_fp32['routing_agree_pct']}% top1={m_fp32['top1_agree_pct']}% "
-            f"kl={m_fp32['mean_kl']} p95={m_fp32['p95_kl']} pcc_med={m_fp32['last_pcc_median']} | "
+            f"[{vname}] vs_fp32: rt={m_fp32['routing_agree_pct']}% top1={m_fp32['tf_top1_pct']}% "
+            f"kl={m_fp32['mean_kl']} p95={m_fp32['p95_kl']} pcc_med={m_fp32['last_pcc_med']} | "
             f"vs_bf16: rt={m_bf16['routing_agree_pct']}% kl={m_bf16['mean_kl']} ({dt:.1f}s)",
             flush=True,
         )
