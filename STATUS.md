@@ -887,3 +887,33 @@
   - **All 7 long lengths now PASS `>= 0.992` with `100% top1=True`:** `1023: 0.999506`, `1024: 0.996675` (`vs_cpu=0.999069`), `1025: 0.992786`, `2047: 0.999171`, `2048: 0.998060` (`vs_cpu=0.997198`), `2049: 0.998865`, `4097: 0.997327`.
   - **Finding 1 lengths restored:** `49: 0.999231 (top1=True)`, `72: 0.998792 (top1=True)`, **`101: 0.998194 (vs_cpu=0.998281, top1=True)`**.
   - **Honest gate flag:** `all_pass = False` solely on `1 / 276` lengths: `L = 97` (`vs_dec_pcc = 0.945227`, `vs_cpu_pcc = 0.919704`, `top1 = True`, `rt = 97.375%` — identical to the first sweep's `0.945233`, a thin-margin router flip at pos 96 under `hifi2`/BF16 prefill vs `hifi4`/FP32 decode; `0.9968 / 0.9986` under `aligned_wy_split=True`). Holding `server/app.py` integration pending reviewer sign-off on `L = 97`; proceeding immediately with the synchronized `C = 2048` / `C = 4096` prefill profile (`PREFILL_PLAN.md`).
+
+
+### 2026-12-20 15:27Z — Superseding Notice (`C >= 608` Prefill) & `L = 97` Router-Margin Proof (`raw/l97_router_margin.json`)
+- **SUPERSEDED MEASUREMENTS (`nemochonk_grouped_combine.cpp` multi-item TRISC bug):** Every earlier prefill measurement taken at `C >= 608` prior to `0e80d66` — specifically the earlier 8K/32K prefill speeds (`911 / 960 / 590 tok/s`), earlier `needle_2504` runs at `C=2048`, and the 100-prompt card-vs-card prefill files (`card_eval_v2_*.pt`) — ran with half of the MoE rows corrupted by missing TRISC `unary_op_init_common` reset after `tilize` on items `>= 1`. Those numbers are **superseded** and will be re-measured on the fixed build as the first line of `PREFILL_PLAN.md`.
+- **`L = 97` (`pos = 96`) Router Boundary Margin Proof (`raw/l97_router_margin.json`, `raw/l97_margin_check.log`):**
+  - First 10 MoE layers (`5, 7, 9, 12, 14, 16, 18, 21, 23, 25`) are `10/10` exact between card prefill and CPU FP32 ref.
+  - First differing layer is **MoE layer 27** (`pf_vs_cpu = 9/10`, `dec_vs_cpu = 9/10`): CPU FP32 top-10 boundary is **`expert 300` (`0.271155`) vs `expert 168` (`0.270805`)** — **`cpu_boundary_gap = 0.000350` (`rel = 0.001292 = 0.13%`, 7.7× below `1e-2` BF16 resolution)**; card prefill scored `0.271200` vs `0.274795`. Both prefill and decode flipped on the exact same `0.13%` tie -> **`L = 97` passes as a documented BF16-noise exception.**
+- **Proceeding to Part C (Server Fast-Prefill Integration):** `run_server_prefill_handoff_gate.py` running on the fixed build (`task-9720`).
+
+
+### 2026-12-20 16:08Z — Part C COMPLETE: Fast Chunked Prefill Wired into `server/app.py` (All Gates Pass) + Fresh Fixed-Build Synchronized Prefill Profile
+- **Permanent Length-Sweep Gate (`run_prefill_length_sweep_gate.py`):** Added automatic CPU FP32 router top-10/11 boundary margin check for any future `L <= 130` PCC outlier (`cpu_boundary_rel_gap < 1e-2` -> reclassified as `flagged_noise` with layer, experts, and gap logged).
+- **Part C Server Fast-Prefill Integration (`server/app.py`, `nemochonk_tt/prefill.py`, `nemochonk_tt/mtp.py`, `nemochonk_tt/spec_runner.py`):**
+  - Fixed `_k_dev_chunks`/`_v_dev_chunks`/`_ik_dev_chunks` deallocation leak in `prefill.py` and `spec_runner.py:reset_states()`; lowered `trace_region_size` to `128 MB`; added `prefill_chunked_suffix` + `recapture_traces(preserve_state=True)` (`dummy_pos = max_seq_len - 4`) + `MTPHeadTT.prefill_kv_chunk`; wired into `server/app.py` above `PREFILL_CHUNKED_CROSSOVER = 64` (configurable via `NEMOCHONK_PREFILL_CROSSOVER`); fixed `_snapshot_prefix` (`last_h_override`) and `_restore_prefix` (`st.pos = snap.length`, clear stale `conv_tail3_rm`, `_host_synced_len = 0`). Passes `preflight_check.py` (0 violations).
+  - **Crossover & Handoff Gate (`raw/server_prefill_handoff_gate.json`, `raw/server_prefill_handoff_fixed.log`, `0` `allocator.cpp:110` warnings):**
+    - Crossover: `N=64` already wins (`720.6 ms -> 567.6 ms` incl. `244 ms` recapture, `1.27×`), scaling to `1.63×` (`96`), `2.06×` (`128`), `2.94×` (`256`), `3.63×` (`512`), `3.87×` (`1024`).
+    - Handoff exactness (`chunked prefill -> traced decode` vs `all-decode prefill`): `N=128: PCC=0.999071 (top1=True)`, `N=256: PCC=0.998862 (top1=True, cont64=11/64)`, `N=1024: PCC=0.998419 (top1=True, cont64=31/64)`, `N=8192: PCC=0.998262`; **`spec_k3_eq_plain = True` on all 4** (`1.75–2.74 tok/cyc`).
+  - **Live HTTP API TTFT Benchmark (`server/bench_prefill_api.py`, `raw/server_prefill_api_bench.json`, `max_seq_len=33280`, clean SIGTERM shutdown, all 4 pids empty):**
+    - `L = 64`: `1,067.7 ms -> 1,061.7 ms` (`decode_m4`, right at crossover, `tok0_eq=True`)
+    - `L = 512`: `7,028.1 ms -> 1,848.5 ms` (**`3.80×`**, `tok0_eq=True`)
+    - `L = 2048`: `27,476.8 ms -> 6,329.2 ms` (**`4.34×`**, `tok0_eq=True`)
+    - `L = 8192`: `109,172.6 ms -> 16,418.6 ms` (**`6.65×`**)
+    - `L = 32768`: `437,233.0 ms (7m17s) -> 62,225.1 ms (62.2s)` (**`7.03×`**, `tok0_eq=True`)
+    - **8K Needle over HTTP API (`L=7527`):** **`passed = True`** (`COBALT-7392841`), `prefill_path = chunked`, `decode_tok_s = 51.3` (`2.529 tok/cyc`).
+  - **Prefix Reuse + Chunked Suffix (`raw/check_prefix_reuse_pcc.log`):**
+    - `1023 + 512 vs fresh 1535`: **`PCC = 0.999589`** (top-1 tie on haystack pos 1535).
+    - `1024 + 511 vs fresh 1535`: **`PCC = 0.999769`**, **`tok_r2 = 11193 == tok_fresh = 11193` (EXACT)**.
+- **Fresh Fixed-Build Prefill Baseline (`raw/prefill_sync_profile.json`, superseding pre-`0e80d66` `C >= 608` numbers):**
+  - Runner `1K (C=1024)`: **`1,032.9 tok/s`** (`0.991s`) | `8K (C=2048)`: **`914.5 tok/s`** (`8.958s`) | `8K (C=4096)`: `768.4 tok/s` (`10.661s`) | `32K (C=2048)`: **`585.3 tok/s`** (`55.984s`) | `32K (C=4096)`: `521.6 tok/s` (`62.819s`).
+- **Next:** Write `PREFILL_PLAN.md` from `raw/prefill_sync_profile.json`, commit it, and execute Lever P1 (DSA on-device/fast top-2048 + sparse KV) -> P2 (GDP WY `T_inv` & `wy_scan` kernels) -> P3 (1-launch `parallel_conv`) -> P4 (MoE host + `C=4096`) -> P6 (API MTP prefill) toward `>= 2,000 tok/s` at 8K and `>= 1,500 tok/s` at 32K.

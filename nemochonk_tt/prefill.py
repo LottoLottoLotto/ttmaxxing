@@ -197,6 +197,16 @@ def _dsa_chunk_prefill(
     pos1 = pos0 + C
     use_dev_dsa = (C % 32 == 0) and (pos0 % 32 == 0)
 
+    # If a prior prefix [0..pos0-1] was populated via traced decode (paged KV) rather than prefill_chunked,
+    # pull those rows into k_flat_host/v_flat_host once before appending this chunk.
+    if pos0 > 0 and getattr(state_tt, "_host_synced_len", 0) < pos0:
+        cap = state_tt.k_cache_paged.shape[0] * state_tt.block_size
+        k_dev = ttnn.to_torch(ttnn.get_device_tensors(state_tt.k_cache_paged)[0]).reshape(cap, 256).to(torch.bfloat16)
+        v_dev = ttnn.to_torch(ttnn.get_device_tensors(state_tt.v_cache_paged)[0]).reshape(cap, 256).to(torch.bfloat16)
+        state_tt.k_flat_host[:pos0] = k_dev[:pos0]
+        state_tt.v_flat_host[:pos0] = v_dev[:pos0]
+        state_tt._host_synced_len = pos0
+
     # 1. Batched Q (FP32 to match decode), K, V projections on device
     q_tt = ttnn.linear(x_bf16, dsa_layer.wq, dtype=ttnn.float32, compute_kernel_config=cfg_pf)  # [1, 1, C, 1024]/chip
     k_tt = ttnn.linear(x_bf16, dsa_layer.wk, dtype=ttnn.bfloat16, compute_kernel_config=cfg_pf)  # [1, 1, C, 256]
@@ -213,6 +223,7 @@ def _dsa_chunk_prefill(
         v_h = ttnn.to_torch(ttnn.get_device_tensors(v_tt)[0])[0, 0, :C, :].to(torch.bfloat16)
         state_tt.k_flat_host[pos0:pos1] = k_h
         state_tt.v_flat_host[pos0:pos1] = v_h
+        state_tt._host_synced_len = pos1
         if ik_tt is not None:
             state_tt.idx_k_cache[pos0:pos1] = ttnn.to_torch(ttnn.get_device_tensors(ik_tt)[0])[0, 0, :C, :].float()
 
@@ -461,6 +472,16 @@ def _dsa_chunk_prefill(
                     cl = ikc.shape[2]
                     state_tt.idx_k_cache[off : off + cl] = ttnn.to_torch(ttnn.get_device_tensors(ikc)[0])[0, 0, :cl, :].float()
                     off += cl
+            for kc in state_tt._k_dev_chunks:
+                kc.deallocate(True)
+            for vc in state_tt._v_dev_chunks:
+                vc.deallocate(True)
+            for ikc in state_tt._ik_dev_chunks:
+                ikc.deallocate(True)
+            state_tt._k_dev_chunks = []
+            state_tt._v_dev_chunks = []
+            state_tt._ik_dev_chunks = []
+            state_tt._host_synced_len = pos1
         nb = state_tt.k_cache_paged.shape[0]
         bs = state_tt.block_size
         cap = nb * bs
@@ -690,13 +711,19 @@ def prefill_chunked(
     return_all_logits: bool = False,
     aligned_wy_split: bool = False,
     layer_hook=None,
-) -> torch.Tensor:
+    mtp_head=None,
+    mtp_next_tokens: Optional[List[int]] = None,
+    return_last_h_norm: bool = False,
+    compute_logits: bool = True,
+):
     """Prefill `token_ids` in chunks of `chunk_size`, updating `states`, and return last-position FP32 logits [262144].
     When use_k3=True (default): GDP conv1d + 3x Householder recurrence runs 100% on-device via K3 (zero host CPU!).
     """
     md = model.md
     rep = rep_mapper(md)
     T = len(token_ids)
+    base_pos = getattr(states[model.blocks[0].mixer_idx], "pos", 0)
+    last_h_norm_pt = None
     # Clear any stale host mirrors on GDP states and dev chunk lists on DSA states
     for blk in model.blocks:
         if blk.mixer_type == "M":
@@ -859,24 +886,49 @@ def prefill_chunked(
                 if timers is not None:
                     timers["wide_norm"] += time.perf_counter() - tw3
 
-        if return_all_logits:
+        need_full_h_norm = return_all_logits or (mtp_head is not None and mtp_next_tokens is not None)
+        if need_full_h_norm:
             tl0 = time.perf_counter()
             h_read = wide_read_tt(streams, model.readout_facs)
             for s in streams:
                 s.deallocate(True)
             h_norm = exact_rmsnorm(h_read, model.final_norm_w, model.norm_eps, out_dtype=ttnn.bfloat16)
             h_read.deallocate(True)
-            pc = model.pc_lm_head if C == 1 else None
-            lg_sh = ttnn.linear(h_norm, model.lm_head_w, dtype=ttnn.float32, program_config=pc, compute_kernel_config=model.cfgs["hifi4_fp32"])
-            h_norm.deallocate(True)
-            shards = [ttnn.to_torch(d)[0, 0, :C, :].float() for d in ttnn.get_device_tensors(lg_sh)]
-            lg_sh.deallocate(True)
-            chunk_logits = torch.cat(shards, dim=-1)  # [C, 262144]
-            all_logits_chunks.append(chunk_logits)
-            last_logits = chunk_logits[-1]
+            if mtp_head is not None and mtp_next_tokens is not None:
+                mtp_head.prefill_kv_chunk(
+                    mtp_next_tokens[start:end], h_norm, base_pos + start,
+                    sync_paged=(is_last_chunk and sync_final_device_state),
+                )
+            if is_last_chunk and return_last_h_norm:
+                last_h_norm_pt = (
+                    ttnn.to_torch(ttnn.get_device_tensors(h_norm)[0])[0, 0, C - 1 : C, :]
+                    .to(torch.bfloat16)
+                    .reshape(1, 1, 1, 3072)
+                    .contiguous()
+                )
+            if return_all_logits:
+                pc = model.pc_lm_head if C == 1 else None
+                lg_sh = ttnn.linear(h_norm, model.lm_head_w, dtype=ttnn.float32, program_config=pc, compute_kernel_config=model.cfgs["hifi4_fp32"])
+                h_norm.deallocate(True)
+                shards = [ttnn.to_torch(d)[0, 0, :C, :].float() for d in ttnn.get_device_tensors(lg_sh)]
+                lg_sh.deallocate(True)
+                chunk_logits = torch.cat(shards, dim=-1)  # [C, 262144]
+                all_logits_chunks.append(chunk_logits)
+                last_logits = chunk_logits[-1]
+            elif is_last_chunk and compute_logits:
+                h_last = ttnn.slice(h_norm, [0, 0, C - 1, 0], [1, 1, C, 3072]) if C > 1 else h_norm
+                if C > 1:
+                    h_norm.deallocate(True)
+                lg_sh = ttnn.linear(h_last, model.lm_head_w, dtype=ttnn.float32, program_config=model.pc_lm_head, compute_kernel_config=model.cfgs["hifi4_fp32"])
+                h_last.deallocate(True)
+                shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(lg_sh)]
+                lg_sh.deallocate(True)
+                last_logits = torch.cat(shards, dim=-1)
+            else:
+                h_norm.deallocate(True)
             if timers is not None:
                 timers["lm_head"] += time.perf_counter() - tl0
-        elif is_last_chunk:
+        elif is_last_chunk and (compute_logits or return_last_h_norm):
             tl0 = time.perf_counter()
             if C > 1:
                 last_s = [ttnn.slice(s, [0, 0, C - 1, 0], [1, 1, C, 3072]) for s in streams]
@@ -889,11 +941,21 @@ def prefill_chunked(
                 s.deallocate(True)
             h_norm = exact_rmsnorm(h_read, model.final_norm_w, model.norm_eps, out_dtype=ttnn.bfloat16)
             h_read.deallocate(True)
-            lg_sh = ttnn.linear(h_norm, model.lm_head_w, dtype=ttnn.float32, program_config=model.pc_lm_head, compute_kernel_config=model.cfgs["hifi4_fp32"])
-            h_norm.deallocate(True)
-            shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(lg_sh)]
-            lg_sh.deallocate(True)
-            last_logits = torch.cat(shards, dim=-1)
+            if return_last_h_norm:
+                last_h_norm_pt = (
+                    ttnn.to_torch(ttnn.get_device_tensors(h_norm)[0])[0, 0, :1, :]
+                    .to(torch.bfloat16)
+                    .reshape(1, 1, 1, 3072)
+                    .contiguous()
+                )
+            if compute_logits:
+                lg_sh = ttnn.linear(h_norm, model.lm_head_w, dtype=ttnn.float32, program_config=model.pc_lm_head, compute_kernel_config=model.cfgs["hifi4_fp32"])
+                h_norm.deallocate(True)
+                shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(lg_sh)]
+                lg_sh.deallocate(True)
+                last_logits = torch.cat(shards, dim=-1)
+            else:
+                h_norm.deallocate(True)
             if timers is not None:
                 timers["lm_head"] += time.perf_counter() - tl0
         else:
@@ -907,7 +969,13 @@ def prefill_chunked(
             for t in bd.values():
                 t.deallocate(True)
         for blk in model.blocks:
-            if blk.mixer_type != "M":
+            if blk.mixer_type == "M":
+                if sync_final_device_state:
+                    st_g = states[blk.mixer_idx]
+                    if getattr(st_g, "conv_tail3_rm", None) is not None:
+                        st_g.conv_tail3_rm.deallocate(True)
+                        st_g.conv_tail3_rm = None
+            else:
                 st = states[blk.mixer_idx]
                 for attr in ("_k_dev_chunks", "_v_dev_chunks", "_ik_dev_chunks"):
                     lst = getattr(st, attr, None)
@@ -916,4 +984,7 @@ def prefill_chunked(
                             t.deallocate(True)
                     setattr(st, attr, None)
 
-    return torch.cat(all_logits_chunks, dim=0) if return_all_logits else last_logits
+    out_lg = torch.cat(all_logits_chunks, dim=0) if return_all_logits else last_logits
+    if return_last_h_norm:
+        return out_lg, last_h_norm_pt
+    return out_lg

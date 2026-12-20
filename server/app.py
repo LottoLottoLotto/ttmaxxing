@@ -44,6 +44,8 @@ MODEL_DIR = Path(os.environ.get("NEMOCHONK_MODEL_DIR", "/home/ttuser/work/models
 STOCK_CACHE = os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache")
 K1_CACHE = os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache")
 MAX_SEQ_LEN = int(os.environ.get("NEMOCHONK_MAX_SEQ_LEN", "4096"))
+PREFILL_CHUNKED_CROSSOVER = int(os.environ.get("NEMOCHONK_PREFILL_CROSSOVER", "64"))
+PREFILL_CHUNK_SIZE = int(os.environ.get("NEMOCHONK_PREFILL_CHUNK_SIZE", "2048"))
 MODEL_NAME = "NemoChonk-Nano-95B-A7B-Preview"
 EOS_ID = 2
 
@@ -78,6 +80,7 @@ class ChatCompletionRequest(BaseModel):
     reasoning_effort: str = "medium"
     spec_k: Optional[int] = None        # None -> auto (K=1 greedy, K=3 sampled); 0 -> plain M=1
     prefix_reuse: bool = True
+    force_decode_prefill: bool = False
     stream: bool = False
 
 
@@ -96,7 +99,7 @@ class _ServerState:
 S = _ServerState()
 
 
-def _snapshot_prefix(runner: NemoChonkSpecRunner, tokens: List[int]) -> PrefixSnapshot:
+def _snapshot_prefix(runner: NemoChonkSpecRunner, tokens: List[int], last_h_override: Optional[torch.Tensor] = None) -> PrefixSnapshot:
     """Capture all 32 GDP recurrent states + MTP state on host RAM (zero device allocation)."""
     L = len(tokens)
     gdp_S: Dict[int, torch.Tensor] = {}
@@ -120,7 +123,10 @@ def _snapshot_prefix(runner: NemoChonkSpecRunner, tokens: List[int]) -> PrefixSn
             torch.cat([ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(b)], dim=0).reshape(1, 1, 1, 4608).contiguous()
             for b in st.conv_v
         ]
-    last_h = ttnn.to_torch(ttnn.get_device_tensors(runner.h_norm_m1)[0])[0, 0, :1, :].to(torch.bfloat16).reshape(1, 1, 1, 3072).contiguous()
+    if last_h_override is not None:
+        last_h = last_h_override.to(torch.bfloat16).reshape(1, 1, 1, 3072).contiguous()
+    else:
+        last_h = ttnn.to_torch(ttnn.get_device_tensors(runner.h_norm_m1)[0])[0, 0, :1, :].to(torch.bfloat16).reshape(1, 1, 1, 3072).contiguous()
     return PrefixSnapshot(
         owner_tokens=tuple(tokens),
         length=L,
@@ -144,6 +150,10 @@ def _restore_prefix(runner: NemoChonkSpecRunner, snap: PrefixSnapshot, new_token
     h_m = ttnn.ShardTensor2dMesh(runner.md, runner.md.shape, dims=(None, 1))
     for mi in runner.gdp_ids:
         st = runner.states[mi]
+        st.pos = snap.length
+        if getattr(st, "conv_tail3_rm", None) is not None:
+            st.conv_tail3_rm.deallocate(True)
+            st.conv_tail3_rm = None
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(snap.gdp_S[mi], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=h_m),
             st.S,
@@ -168,6 +178,7 @@ def _restore_prefix(runner: NemoChonkSpecRunner, snap: PrefixSnapshot, new_token
             )
     for mi in runner.dsa_ids:
         runner.states[mi].cur_len = snap.length
+        runner.states[mi]._host_synced_len = 0
     runner._mask_m1_pt.fill_(-1e9)
     runner._mask_m1_pt[0, 0, 0, : snap.length] = 0.0
     runner._mtp_mask_pt.copy_(snap.mtp_mask_pt)
@@ -185,7 +196,7 @@ async def lifespan(app: FastAPI):
     S.tok = FastTekkenV15(MODEL_DIR / "tekken.json")
     import signal
     prev_sigterm = signal.getsignal(signal.SIGTERM)
-    S.sess = DeviceSession(trace_region_size=512 * 1024 * 1024, deadline_s=None)
+    S.sess = DeviceSession(trace_region_size=128 * 1024 * 1024, deadline_s=None)
     S.sess.__enter__()
     # Preserve uvicorn's SIGTERM handler so `stop_server.sh` (SIGTERM) triggers FastAPI lifespan shutdown cleanly
     signal.signal(signal.SIGTERM, prev_sigterm)
@@ -303,12 +314,29 @@ def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
             runner.reset_states()
             reused = 0
 
-        # S4: Prefill suffix [reused .. len(prompt_ids) - 1] using 4-row verify_m4 batches
-        # (bit-exact to M=1 since verify_m4==plain max_abs=0.0, 2.3-2.9x faster TTFT, zero alloc!).
+        # Prefill suffix [reused .. len(prompt_ids) - 1]:
+        # Above PREFILL_CHUNKED_CROSSOVER, run untraced prefill_chunked (releases traces, runs
+        # chunked GDP/DSA/MoE + MTP KV prefill, recaptures traces preserving all state).
+        # Below crossover (or when force_decode_prefill=True), run traced 4-row verify_m4 steps.
         cur_tok = -1
         last_lg = None
         snap_point = len(prompt_ids) - 1  # snapshot right before final prompt token
         pos = reused
+        suffix_len = snap_point - reused
+        prefill_path = "decode_m4"
+        recap_ms = 0.0
+        if (not req.force_decode_prefill) and suffix_len >= PREFILL_CHUNKED_CROSSOVER:
+            prefill_path = "chunked"
+            mtp_next = prompt_ids[reused + 1 : snap_point + 1] if K > 0 else None
+            last_h_pt, recap_s = runner.prefill_chunked_suffix(
+                prompt_ids[reused:snap_point],
+                mtp_next_tokens=mtp_next,
+                chunk_size=PREFILL_CHUNK_SIZE,
+                return_last_h_norm=True,
+            )
+            recap_ms = recap_s * 1000.0
+            pos = snap_point
+            S.prefix_snap = _snapshot_prefix(runner, prompt_ids[:snap_point], last_h_override=last_h_pt)
         while pos + 4 <= snap_point:
             # Leave at least 1 token before snap_point if we want snapshot at snap_point - 1,
             # or snapshot right after a 4-token batch that ends exactly at snap_point.
@@ -468,6 +496,8 @@ def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
         "timings": {
             "spec_k": K,
             "sampled": sampled,
+            "prefill_path": prefill_path,
+            "trace_recapture_ms": round(recap_ms, 2),
             "tokenize_ms": round(t_tok_s * 1000.0, 2),
             "prefill_ms": round(t_pre_s * 1000.0, 2),
             "ttft_ms": round(ttft_s * 1000.0, 2),

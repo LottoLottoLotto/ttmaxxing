@@ -323,11 +323,91 @@ class MTPHeadTT:
             torch.zeros((num_blocks, 1, self.block_size, self.head_dim), dtype=torch.bfloat16),
             dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep,
         )
+        self._kv_cap = num_blocks * self.block_size
+        self.k_flat_host = torch.zeros((self._kv_cap, self.head_dim), dtype=torch.bfloat16)
+        self.v_flat_host = torch.zeros((self._kv_cap, self.head_dim), dtype=torch.bfloat16)
+        self._host_synced_len = 0
 
     def reset_state(self):
         """Explicitly zero MTP KV cache on request reset (P150 mtp_holes_REPORT.md)."""
         ttnn.copy_host_to_device_tensor(self._zero_kv_host, self.k_cache_paged)
         ttnn.copy_host_to_device_tensor(self._zero_kv_host, self.v_cache_paged)
+        self.k_flat_host.zero_()
+        self.v_flat_host.zero_()
+        self._host_synced_len = 0
+
+    def prefill_kv_chunk(
+        self,
+        tok_ids_next: list,
+        h_in_bf16,
+        pos_start: int,
+        sync_paged: bool = True,
+    ) -> None:
+        """Chunked MTP KV-cache prefill (untraced, ~2 ms for 2048 tokens) for positions [pos_start .. pos_start + C - 1].
+
+        MTPHeadTT has no recurrent state; its only cross-position state is (k_cache_paged, v_cache_paged),
+        which depends only on (tok_ids[p+1], target_h_norm[p]) through the input norms + mtp_linear + attn_norm + wk/wv.
+        """
+        C = len(tok_ids_next)
+        if C == 0:
+            return
+        pos_end = pos_start + C
+        if pos_end > self._kv_cap:
+            raise ValueError(f"MTP prefill pos_end={pos_end} exceeds kv_cap={self._kv_cap}")
+
+        # If a prior prefix [0..pos_start-1] was populated via traced step_mtp (not prefill_kv_chunk),
+        # pull those rows from paged KV cache into k_flat_host/v_flat_host before merging.
+        if pos_start > 0 and self._host_synced_len < pos_start:
+            k_dev = ttnn.to_torch(ttnn.get_device_tensors(self.k_cache_paged)[0]).reshape(self._kv_cap, self.head_dim).to(torch.bfloat16)
+            v_dev = ttnn.to_torch(ttnn.get_device_tensors(self.v_cache_paged)[0]).reshape(self._kv_cap, self.head_dim).to(torch.bfloat16)
+            self.k_flat_host[:pos_start] = k_dev[:pos_start]
+            self.v_flat_host[:pos_start] = v_dev[:pos_start]
+            self._host_synced_len = pos_start
+
+        cfg = self.cfgs["hifi4_fp32"]
+        ids_tt = ttnn.from_torch(
+            torch.tensor([tok_ids_next], dtype=torch.int32),
+            device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep,
+        )
+        emb_sh = ttnn.embedding(ids_tt, self.emb_w, layout=ttnn.TILE_LAYOUT)
+        ids_tt.deallocate(True)
+        emb_4d = ttnn.reshape(emb_sh, (1, 1, C, 768)); emb_sh.deallocate(False)
+        emb_bf16 = all_gather_tp(emb_4d, dim=3)
+        e_norm = exact_rmsnorm(emb_bf16, self.norm_e_w, self.eps, out_dtype=ttnn.bfloat16)
+        emb_bf16.deallocate(True)
+        h_norm = exact_rmsnorm(h_in_bf16, self.norm_h_w, self.eps, out_dtype=ttnn.bfloat16)
+
+        xe = ttnn.linear(e_norm, self.mtp_lin_e, dtype=ttnn.float32, compute_kernel_config=cfg)
+        e_norm.deallocate(True)
+        xh = ttnn.linear(h_norm, self.mtp_lin_h, dtype=ttnn.float32, compute_kernel_config=cfg)
+        h_norm.deallocate(True)
+        residual = ttnn.add(xe, xh)
+        xe.deallocate(True); xh.deallocate(True)
+
+        normed_attn = exact_rmsnorm(residual, self.attn_norm_w, self.eps, out_dtype=ttnn.bfloat16)
+        residual.deallocate(True)
+        k_chunk = ttnn.linear(normed_attn, self.wk, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+        v_chunk = ttnn.linear(normed_attn, self.wv, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+        normed_attn.deallocate(True)
+
+        self.k_flat_host[pos_start:pos_end] = ttnn.to_torch(ttnn.get_device_tensors(k_chunk)[0])[0, 0, :C, :].to(torch.bfloat16)
+        self.v_flat_host[pos_start:pos_end] = ttnn.to_torch(ttnn.get_device_tensors(v_chunk)[0])[0, 0, :C, :].to(torch.bfloat16)
+        k_chunk.deallocate(True); v_chunk.deallocate(True)
+        self._host_synced_len = pos_end
+
+        if sync_paged:
+            nb = self.k_cache_paged.shape[0]
+            bs = self.block_size
+            k_p = self.k_flat_host[:self._kv_cap].reshape(nb, 1, bs, self.head_dim)
+            v_p = self.v_flat_host[:self._kv_cap].reshape(nb, 1, bs, self.head_dim)
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(k_p, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+                self.k_cache_paged,
+            )
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(v_p, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+                self.v_cache_paged,
+            )
 
     def forward_step_inplace(
         self,

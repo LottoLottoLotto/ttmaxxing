@@ -591,6 +591,7 @@ class NemoChonkSpecRunner:
     def reset_states(self):
         for mi in self.gdp_ids:
             st = self.states[mi]
+            st.pos = 0
             for b in st.conv_q:
                 ttnn.copy_host_to_device_tensor(self._z0_q, b)
             for b in st.conv_k:
@@ -604,13 +605,124 @@ class NemoChonkSpecRunner:
                 st.conv_tail3_rm.deallocate(True)
                 st.conv_tail3_rm = None
         for mi in self.dsa_ids:
-            self.states[mi].cur_len = 0
+            st = self.states[mi]
+            st.cur_len = 0
+            st._host_synced_len = 0
+            if getattr(st, "_k_dev_chunks", None):
+                for t in st._k_dev_chunks:
+                    t.deallocate(True)
+                st._k_dev_chunks = []
+            if getattr(st, "_v_dev_chunks", None):
+                for t in st._v_dev_chunks:
+                    t.deallocate(True)
+                st._v_dev_chunks = []
+            if getattr(st, "_ik_dev_chunks", None):
+                for t in st._ik_dev_chunks:
+                    t.deallocate(True)
+                st._ik_dev_chunks = []
         self._mask_m1_pt.fill_(-1e9)
         self._mtp_mask_pt.fill_(-1e9)
         for M in self.verify_widths:
             self.vbufs[M]["mask_pt"].fill_(-1e9)
         self.mtp.reset_state()
         ttnn.synchronize_device(self.md)
+
+    def recapture_traces(self, preserve_state: bool = True) -> float:
+        """Recapture all decode/verify/MTP/rollback traces after an untraced prefill_chunked call.
+
+        When `preserve_state=True`:
+          - Saves the 32 GDP (S, conv_packed) tensors on host (~1.44 MiB/chip),
+          - Points all trace capture dummy writes to reserved slots [max_seq_len - 4 .. max_seq_len - 1]
+            so live DSA and MTP KV caches [0 .. cur_pos - 1] are NEVER touched,
+          - Captures all traces cleanly (programs already cached -> ~0.3-0.4s),
+          - Restores the 32 GDP (S, conv_packed) tensors back to device (zero device allocation).
+        """
+        t0 = time.perf_counter()
+        self.sess.assert_no_active_trace("recapture_traces")
+        h_m = ttnn.ShardTensor2dMesh(self.md, self.md.shape, dims=(None, 1))
+        saved_S, saved_cp = {}, {}
+        if preserve_state:
+            for mi in self.gdp_ids:
+                st = self.states[mi]
+                saved_S[mi] = torch.cat([ttnn.to_torch(d)[0].float() for d in ttnn.get_device_tensors(st.S)], dim=0).unsqueeze(0).contiguous()
+                saved_cp[mi] = torch.cat([ttnn.to_torch(d)[0].float() for d in ttnn.get_device_tensors(st.conv_packed)], dim=0).unsqueeze(0).contiguous()
+
+        dummy_pos = self.max_seq_len - max(self.max_M, 4)
+        ttnn.copy_host_to_device_tensor(self._get_pos_h(dummy_pos), self.pos_m1)
+        ttnn.copy_host_to_device_tensor(self._get_pos_f(dummy_pos), self.pos_f_m1)
+        ttnn.copy_host_to_device_tensor(self._get_pos_h(dummy_pos), self.mtp_pos)
+        ttnn.copy_host_to_device_tensor(self._get_pos_f(dummy_pos), self.mtp_pos_f)
+        for M in self.verify_widths:
+            vb = self.vbufs[M]
+            ttnn.copy_host_to_device_tensor(self._get_pos_f(dummy_pos), vb["pos_f"])
+            for r in range(M):
+                ttnn.copy_host_to_device_tensor(self._get_pos_h(dummy_pos + r), vb["pos_list"][r])
+
+        with self.sess.capture_trace("decode_m1", cq_id=0):
+            self._run_m1_graph()
+        for M in self.verify_widths:
+            with self.sess.capture_trace(f"verify_m{M}", cq_id=0):
+                self._run_verify_M_graph(M)
+        with self.sess.capture_trace("mtp_step", cq_id=0):
+            self._run_mtp_graph()
+        with self.sess.capture_trace("set_mtp_h_m1", cq_id=0):
+            self._run_set_mtp_h_m1()
+        for M in self.verify_widths:
+            for r in range(M):
+                with self.sess.capture_trace(f"set_mtp_h_v{M}_{r}", cq_id=0):
+                    self._run_set_mtp_h_verify(M, r)
+        for r in range(max(self.max_M - 1, 1)):
+            with self.sess.capture_trace(f"rollback_{r}", cq_id=0):
+                self._run_rollback_graph(r)
+
+        if preserve_state:
+            for mi in self.gdp_ids:
+                st = self.states[mi]
+                ttnn.copy_host_to_device_tensor(
+                    ttnn.from_torch(saved_S[mi], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=h_m),
+                    st.S,
+                )
+                ttnn.copy_host_to_device_tensor(
+                    ttnn.from_torch(saved_cp[mi], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=h_m),
+                    st.conv_packed,
+                )
+        ttnn.synchronize_device(self.md)
+        return time.perf_counter() - t0
+
+    def prefill_chunked_suffix(
+        self,
+        token_ids: List[int],
+        mtp_next_tokens: Optional[List[int]] = None,
+        chunk_size: int = 2048,
+        return_last_h_norm: bool = True,
+    ) -> Tuple[Optional[torch.Tensor], float]:
+        """Run untraced `prefill_chunked` into this runner's live states, then recapture traces.
+
+        Safe against the allocation-under-trace hang class: releases all active traces first,
+        runs `prefill_chunked` (which allocates/frees chunk temporaries cleanly), then recaptures
+        traces while preserving all GDP/DSA/MTP state.
+        """
+        from nemochonk_tt.prefill import prefill_chunked
+
+        self.sess.release_all_traces()
+        try:
+            _, last_h_norm_pt = prefill_chunked(
+                self.model,
+                token_ids,
+                self.states,
+                chunk_size=chunk_size,
+                session=self.sess,
+                sync_final_device_state=True,
+                use_k3=True,
+                aligned_wy_split=False,
+                mtp_head=self.mtp if mtp_next_tokens is not None else None,
+                mtp_next_tokens=mtp_next_tokens,
+                return_last_h_norm=return_last_h_norm,
+                compute_logits=False,
+            )
+        finally:
+            recap_s = self.recapture_traces(preserve_state=True)
+        return last_h_norm_pt, recap_s
 
     def _get_pos_h(self, pos: int):
         t = self._pos_h_cache.get(pos)
