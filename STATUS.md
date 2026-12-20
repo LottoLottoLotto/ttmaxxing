@@ -727,3 +727,11 @@
   - Measured under concurrent CPU sim load (`task-7153`, which adds host/TTFT overhead): `plain_m1_greedy = 52.05 dec / 45.26 e2e`, `mtp_k1_greedy = 67.66 / 55.71`, `mtp_k3_greedy = 66.00 / 55.88`, `mtp_adaptive_greedy = 68.50 / 55.69`, `mtp_k3_sampled = 57.80 / 48.91`, `mtp_adaptive_sampled = 62.96 / 52.72` (pure device trace `dev_M1 = 16.884 ms = 59.23 tok/s`, `dev_M4 = 26.234 ms`, `dev_MTP = 1.512 ms`).
 - **Paired 100-Prompt Eval Set Built & Hashed (`quant/eval_set_v2.json`):** 100 prompts, 20,446 tokens (`code: 20, math_reasoning: 26, qa_explain: 20, technical: 20, v1_core: 14`), `sha256=c720f3eb703d5797255c86d91cf520bf14352339f49083cfaccb251b64f87d2d`; paired runner `quant/run_stage1_paired_v2.py` ready.
 - **CPU Status:** Confirmed `PID 1192491` (`quant/run_stage1_experts.py`, Stage 1.3 Q1–Q3 routed experts) is **RESUMED (`STAT=RNl+`)** and running uncontended.
+
+### 2026-12-20 03:02Z — Variant `(f)` (`+ latent_proj`, Keeping `gdp_wo` + `router_gate` BF16) Card Gate (`raw/q_var_f_plus_latent.json`)
+- **Sweet spot on the non-expert Pareto frontier (`1,049.24 MB/tok/chip` saved = `93.2%` of total non-expert savings):**
+  - **Pure device trace:** **`dev_M1 = 16.969 ms` (`58.93 tok/s`)**, **`dev_M4 = 26.309 ms`**, **`dev_MTP = 1.511 ms`** (only `+0.085 ms` behind `(g)` and `+0.188 ms` behind `(h)`).
+  - **Exactness:** `verify_m4 == plain: 0.0`, `rollback: 0.0`.
+  - **On-card statistical gate:** `p256_inst` **`PCC = 0.9863, top1 = True, rt = 89.973%`** (matching release BF16's `90.0%`!), `p256` haystack **`PCC = 0.9089, top1 = True, rt = 88.696%`** -> **aggregate `89.335%`** (`+0.83%` above `(g)`, `+1.57%` above `(h)`).
+- Added `(f)` alongside `(g)` and `(h)` in `quant/run_stage1_paired_v2.py` (100-prompt / 20.4K-token paired eval).
+- Stage 1.3 (`task-7140`, `run_stage1_experts.py`) progressing uncontended on CPU (passed layer 21 of 28 in on-disk BFP4 stats).

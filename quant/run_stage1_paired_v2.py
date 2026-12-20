@@ -113,6 +113,7 @@ def main():
 
     cands_cfg = {
         "ref_bf16_iface": (set(), True),
+        "f_no_gdpwo_router": (set(NONEXPERT_CLASSES) - {"gdp_wo", "router_gate"}, False),
         "g_no_router_gate": (set(NONEXPERT_CLASSES) - {"router_gate"}, False),
         "h_all_nonexpert": (set(NONEXPERT_CLASSES), False),
     }
@@ -129,7 +130,7 @@ def main():
         ref_bf16_b = run_eval_pass(model, batch, bf16_iface=True)
         vs_fp32["ref_bf16_iface"].update(per_prompt_metrics(ref_bf16_b, ref_fp32_b))
 
-        for cname in ("g_no_router_gate", "h_all_nonexpert"):
+        for cname in ("f_no_gdpwo_router", "g_no_router_gate", "h_all_nonexpert"):
             cls_set, bf16_if = cands_cfg[cname]
             store.set_classes(cls_set)
             cb = run_eval_pass(model, batch, bf16_iface=bf16_if)
@@ -141,6 +142,7 @@ def main():
         print(
             f"[batch {b_idx//batch_size + 1}/5 ({len(done_pids)} prompts) in {time.perf_counter()-t0:.1f}s] "
             f"bf16_rt={summarize_against(vs_fp32['ref_bf16_iface'], done_pids)['routing_agree_pct']['mean']:.2f}% | "
+            f"f_rt={summarize_against(vs_fp32['f_no_gdpwo_router'], done_pids)['routing_agree_pct']['mean']:.2f}% | "
             f"g_rt={summarize_against(vs_fp32['g_no_router_gate'], done_pids)['routing_agree_pct']['mean']:.2f}% | "
             f"h_rt={summarize_against(vs_fp32['h_all_nonexpert'], done_pids)['routing_agree_pct']['mean']:.2f}%",
             flush=True,
@@ -151,8 +153,10 @@ def main():
             "vs_fp32": {k: summarize_against(v, done_pids) for k, v in vs_fp32.items()},
             "vs_bf16": {k: summarize_against(v, done_pids) for k, v in vs_bf16.items()},
             "paired_deltas_vs_bf16_yardstick": {
+                "f_minus_bf16": summarize_paired_delta(vs_fp32["f_no_gdpwo_router"], vs_fp32["ref_bf16_iface"], done_pids),
                 "g_minus_bf16": summarize_paired_delta(vs_fp32["g_no_router_gate"], vs_fp32["ref_bf16_iface"], done_pids),
                 "h_minus_bf16": summarize_paired_delta(vs_fp32["h_all_nonexpert"], vs_fp32["ref_bf16_iface"], done_pids),
+                "f_minus_g": summarize_paired_delta(vs_fp32["f_no_gdpwo_router"], vs_fp32["g_no_router_gate"], done_pids),
                 "g_minus_h": summarize_paired_delta(vs_fp32["g_no_router_gate"], vs_fp32["h_all_nonexpert"], done_pids),
             },
             "elapsed_s": round(time.perf_counter() - t_all, 1),
