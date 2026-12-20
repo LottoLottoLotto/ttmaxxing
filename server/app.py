@@ -54,11 +54,6 @@ EOS_ID = 2
 class PrefixSnapshot:
     owner_tokens: Tuple[int, ...]
     length: int
-    gdp_S: Dict[int, torch.Tensor]
-    gdp_conv_q: Dict[int, List[torch.Tensor]]
-    gdp_conv_k: Dict[int, List[torch.Tensor]]
-    gdp_conv_v: Dict[int, List[torch.Tensor]]
-    gdp_conv_packed: Dict[int, torch.Tensor]
     mtp_mask_pt: torch.Tensor
     last_h_norm: torch.Tensor  # [1, 1, 1, 3072] BF16 at pos = length - 1
 
@@ -100,82 +95,27 @@ S = _ServerState()
 
 
 def _snapshot_prefix(runner: NemoChonkSpecRunner, tokens: List[int], last_h_override: Optional[torch.Tensor] = None) -> PrefixSnapshot:
-    """Capture all 32 GDP recurrent states + MTP state on host RAM (zero device allocation)."""
-    L = len(tokens)
-    gdp_S: Dict[int, torch.Tensor] = {}
-    gdp_cq: Dict[int, List[torch.Tensor]] = {}
-    gdp_ck: Dict[int, List[torch.Tensor]] = {}
-    gdp_cv: Dict[int, List[torch.Tensor]] = {}
-    gdp_cp: Dict[int, torch.Tensor] = {}
-    for mi in runner.gdp_ids:
-        st = runner.states[mi]
-        gdp_S[mi] = torch.cat([ttnn.to_torch(d)[0].float() for d in ttnn.get_device_tensors(st.S)], dim=0).unsqueeze(0).contiguous()
-        gdp_cp[mi] = torch.cat([ttnn.to_torch(d)[0].float() for d in ttnn.get_device_tensors(st.conv_packed)], dim=0).unsqueeze(0).contiguous()
-        gdp_cq[mi] = [
-            torch.cat([ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(b)], dim=0).reshape(1, 1, 1, 3072).contiguous()
-            for b in st.conv_q
-        ]
-        gdp_ck[mi] = [
-            torch.cat([ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(b)], dim=0).reshape(1, 1, 1, 9216).contiguous()
-            for b in st.conv_k
-        ]
-        gdp_cv[mi] = [
-            torch.cat([ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(b)], dim=0).reshape(1, 1, 1, 4608).contiguous()
-            for b in st.conv_v
-        ]
+    """Capture all 32 GDP recurrent states ON DEVICE (zero D2H, zero allocation) + tiny MTP h_norm."""
+    runner.snapshot_gdp_on_device()
     if last_h_override is not None:
         last_h = last_h_override.to(torch.bfloat16).reshape(1, 1, 1, 3072).contiguous()
     else:
         last_h = ttnn.to_torch(ttnn.get_device_tensors(runner.h_norm_m1)[0])[0, 0, :1, :].to(torch.bfloat16).reshape(1, 1, 1, 3072).contiguous()
     return PrefixSnapshot(
         owner_tokens=tuple(tokens),
-        length=L,
-        gdp_S=gdp_S,
-        gdp_conv_q=gdp_cq,
-        gdp_conv_k=gdp_ck,
-        gdp_conv_v=gdp_cv,
-        gdp_conv_packed=gdp_cp,
+        length=len(tokens),
         mtp_mask_pt=runner._mtp_mask_pt.clone(),
         last_h_norm=last_h,
     )
 
 
 def _restore_prefix(runner: NemoChonkSpecRunner, snap: PrefixSnapshot, new_tokens: List[int]) -> None:
-    """Restore GDP states + DSA/MTP masks with strict ownership assertions (zero device allocation)."""
+    """Restore GDP states ON DEVICE + DSA/MTP masks with strict ownership assertions (zero H2D, zero alloc)."""
     assert len(new_tokens) > snap.length, f"Cannot restore prefix len={snap.length} for prompt len={len(new_tokens)}"
     assert tuple(new_tokens[: snap.length]) == snap.owner_tokens, "Prefix ownership mismatch!"
     assert snap.length <= runner.max_seq_len, f"Snapshot len {snap.length} exceeds max_seq_len {runner.max_seq_len}"
 
-    col_m = ttnn.ShardTensor2dMesh(runner.md, runner.md.shape, dims=(None, -1))
-    h_m = ttnn.ShardTensor2dMesh(runner.md, runner.md.shape, dims=(None, 1))
-    for mi in runner.gdp_ids:
-        st = runner.states[mi]
-        st.pos = snap.length
-        if getattr(st, "conv_tail3_rm", None) is not None:
-            st.conv_tail3_rm.deallocate(True)
-            st.conv_tail3_rm = None
-        ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(snap.gdp_S[mi], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=h_m),
-            st.S,
-        )
-        if st.conv_packed is not None and mi in snap.gdp_conv_packed:
-            ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(snap.gdp_conv_packed[mi], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=h_m),
-                st.conv_packed,
-            )
-        for i in range(3):
-            ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(snap.gdp_conv_q[mi][i], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_m),
-                st.conv_q[i],
-            )
-            ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(snap.gdp_conv_k[mi][i], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_m),
-                st.conv_k[i],
-            )
-            ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(snap.gdp_conv_v[mi][i], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_m),
-                st.conv_v[i],
-            )
+    runner.restore_gdp_on_device(snap.length)
     for mi in runner.dsa_ids:
         runner.states[mi].cur_len = snap.length
         runner.states[mi]._host_synced_len = 0
@@ -219,6 +159,19 @@ async def lifespan(app: FastAPI):
             use_bfp8=bool(bfp8_classes and "mtp_head" in bfp8_classes),
         )
         S.runner = NemoChonkSpecRunner(S.model, S.mtp, S.sess, max_seq_len=MAX_SEQ_LEN, verify_widths=(2, 4))
+        # Warm chunked prefill kernel cache for common tile-aligned sizes (64, 512, 2048) so first requests hit 0 JIT
+        for warm_L in (64, 512, 2048):
+            if warm_L <= MAX_SEQ_LEN - 4:
+                S.runner.reset_states()
+                S.runner.prefill_chunked_suffix(
+                    [1] * warm_L,
+                    mtp_next_tokens=[1] * (warm_L - 1),
+                    chunk_size=PREFILL_CHUNK_SIZE,
+                    return_last_h_norm=True,
+                    compute_logits=True,
+                    aligned_wy_split=True,
+                )
+        S.runner.reset_states()
         S.startup_s = round(time.perf_counter() - t0, 2)
         print(f"NemoChonk server READY in {S.startup_s}s (max_seq_len={MAX_SEQ_LEN}).", flush=True)
         yield
@@ -298,6 +251,7 @@ def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
         t_pre0 = time.perf_counter()
 
         # Check prefix reuse (exact snapshot match with strict ownership assertion)
+        t_pr0 = time.perf_counter()
         snap = S.prefix_snap
         if (
             req.prefix_reuse
@@ -313,6 +267,7 @@ def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
         else:
             runner.reset_states()
             reused = 0
+        t_pr_ms = (time.perf_counter() - t_pr0) * 1000.0
 
         # Prefill suffix [reused .. len(prompt_ids) - 1]:
         # Above PREFILL_CHUNKED_CROSSOVER, run untraced prefill_chunked (releases traces, runs
@@ -320,23 +275,46 @@ def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
         # Below crossover (or when force_decode_prefill=True), run traced 4-row verify_m4 steps.
         cur_tok = -1
         last_lg = None
-        snap_point = len(prompt_ids) - 1  # snapshot right before final prompt token
+        snap_point = len(prompt_ids) - 1  # used only by decode_m4 path
         pos = reused
-        suffix_len = snap_point - reused
+        full_suffix_len = len(prompt_ids) - reused
         prefill_path = "decode_m4"
         recap_ms = 0.0
-        if (not req.force_decode_prefill) and suffix_len >= PREFILL_CHUNKED_CROSSOVER:
+        chunked_prefill_ms = 0.0
+        snap_ms = 0.0
+        pf_timers: Dict[str, float] = {
+            "embed": 0.0, "wide_norm": 0.0, "gdp_32": 0.0, "dsa_8": 0.0,
+            "dense_4": 0.0, "moe_28": 0.0, "lm_head": 0.0, "write_paged_kv": 0.0,
+            "mtp_prefill": 0.0,
+        }
+        if (not req.force_decode_prefill) and full_suffix_len >= PREFILL_CHUNKED_CROSSOVER:
             prefill_path = "chunked"
-            mtp_next = prompt_ids[reused + 1 : snap_point + 1] if K > 0 else None
-            last_h_pt, recap_s = runner.prefill_chunked_suffix(
-                prompt_ids[reused:snap_point],
+            mtp_next = prompt_ids[reused + 1 :] if K > 0 else None
+            t_cp0 = time.perf_counter()
+            last_lg, last_h_pt, recap_s = runner.prefill_chunked_suffix(
+                prompt_ids[reused:],
                 mtp_next_tokens=mtp_next,
                 chunk_size=PREFILL_CHUNK_SIZE,
                 return_last_h_norm=True,
+                compute_logits=True,
+                aligned_wy_split=True,
+                timers=pf_timers,
             )
             recap_ms = recap_s * 1000.0
-            pos = snap_point
-            S.prefix_snap = _snapshot_prefix(runner, prompt_ids[:snap_point], last_h_override=last_h_pt)
+            chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0 - recap_ms
+            cur_tok = int(last_lg.argmax().item())
+            # Seed runner.h_norm_m1 so runner._set_mtp_h_from_m1() works seamlessly for MTP drafting
+            h_dt = runner.h_norm_m1.dtype
+            h_pt = last_h_pt.float() if h_dt == ttnn.float32 else last_h_pt.to(torch.bfloat16)
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(h_pt, dtype=h_dt, layout=ttnn.TILE_LAYOUT, mesh_mapper=runner.rep),
+                runner.h_norm_m1,
+            )
+            pos = len(prompt_ids)
+            t_sn0 = time.perf_counter()
+            S.prefix_snap = _snapshot_prefix(runner, prompt_ids, last_h_override=last_h_pt)
+            snap_ms = (time.perf_counter() - t_sn0) * 1000.0
+        t_tail0 = time.perf_counter()
         while pos + 4 <= snap_point:
             # Leave at least 1 token before snap_point if we want snapshot at snap_point - 1,
             # or snapshot right after a 4-token batch that ends exactly at snap_point.
@@ -347,16 +325,21 @@ def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
                     runner.step_mtp(prompt_ids[pos + r_i + 1], pos + r_i)
             pos += 4
             if pos == snap_point:
+                t_sn0 = time.perf_counter()
                 S.prefix_snap = _snapshot_prefix(runner, prompt_ids[:snap_point])
+                snap_ms += (time.perf_counter() - t_sn0) * 1000.0
         while pos < len(prompt_ids):
             is_last = (pos == len(prompt_ids) - 1)
             cur_tok, last_lg = runner.step_m1(prompt_ids[pos], pos, return_logits=(is_last and sampled))
             if pos == snap_point - 1:
+                t_sn0 = time.perf_counter()
                 S.prefix_snap = _snapshot_prefix(runner, prompt_ids[:snap_point])
+                snap_ms += (time.perf_counter() - t_sn0) * 1000.0
             if not is_last and K > 0:
                 runner._set_mtp_h_from_m1()
                 runner.step_mtp(prompt_ids[pos + 1], pos)
             pos += 1
+        tail_and_first_ms = (time.perf_counter() - t_tail0) * 1000.0 - (snap_ms if prefill_path == "decode_m4" else 0.0)
         t_pre_s = time.perf_counter() - t_pre0
 
         if sampled:
@@ -498,6 +481,15 @@ def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
             "sampled": sampled,
             "prefill_path": prefill_path,
             "trace_recapture_ms": round(recap_ms, 2),
+            "timeline": {
+                "tokenize_ms": round(t_tok_s * 1000.0, 2),
+                "prefix_or_reset_ms": round(t_pr_ms, 2),
+                "chunked_prefill_ms": round(chunked_prefill_ms, 2),
+                "trace_recapture_ms": round(recap_ms, 2),
+                "snapshot_prefix_ms": round(snap_ms, 2),
+                "tail_and_first_tok_ms": round(tail_and_first_ms, 2),
+                "prefill_breakdown_ms": {k: round(v * 1000.0, 2) for k, v in pf_timers.items()},
+            },
             "tokenize_ms": round(t_tok_s * 1000.0, 2),
             "prefill_ms": round(t_pre_s * 1000.0, 2),
             "ttft_ms": round(ttft_s * 1000.0, 2),

@@ -212,12 +212,15 @@ class NemoChonkSpecRunner:
                 "in1": ttnn.empty([1, 1, M, 3072], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
             }
 
-        # Host zero templates
-        self._z0_q = ttnn.from_torch(torch.zeros((1, 1, 1, 768), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
-        self._z0_k = ttnn.from_torch(torch.zeros((1, 1, 1, 2304), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
-        self._z0_v = ttnn.from_torch(torch.zeros((1, 1, 1, 1152), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
-        self._z0_S = ttnn.from_torch(torch.zeros((1, 6, 128, 64), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
-        self._z0_cp = ttnn.from_torch(torch.zeros((1, 6, 96, 32), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        # Pre-allocated device buffers for zero-D2H reset, prefix snapshot, and trace recapture (~2.9 MiB/chip)
+        # Cloned from live sharded GDP states so MeshTensor logical shape & sharding match 100% identically!
+        first_gdp_st = self.states[self.gdp_ids[0]]
+        self._z0_S_dev = ttnn.clone(first_gdp_st.S)
+        self._z0_cp_dev = ttnn.clone(first_gdp_st.conv_packed)
+        self._snap_S = {mi: ttnn.clone(self.states[mi].S) for mi in self.gdp_ids}
+        self._snap_cp = {mi: ttnn.clone(self.states[mi].conv_packed) for mi in self.gdp_ids}
+        self._recap_S = {mi: ttnn.clone(self.states[mi].S) for mi in self.gdp_ids}
+        self._recap_cp = {mi: ttnn.clone(self.states[mi].conv_packed) for mi in self.gdp_ids}
 
         self._compile_all_traces()
 
@@ -592,15 +595,9 @@ class NemoChonkSpecRunner:
         for mi in self.gdp_ids:
             st = self.states[mi]
             st.pos = 0
-            for b in st.conv_q:
-                ttnn.copy_host_to_device_tensor(self._z0_q, b)
-            for b in st.conv_k:
-                ttnn.copy_host_to_device_tensor(self._z0_k, b)
-            for b in st.conv_v:
-                ttnn.copy_host_to_device_tensor(self._z0_v, b)
-            ttnn.copy_host_to_device_tensor(self._z0_S, st.S)
+            ttnn.copy(self._z0_S_dev, st.S)
             if st.conv_packed is not None:
-                ttnn.copy_host_to_device_tensor(self._z0_cp, st.conv_packed)
+                ttnn.copy(self._z0_cp_dev, st.conv_packed)
             if getattr(st, "conv_tail3_rm", None) is not None:
                 st.conv_tail3_rm.deallocate(True)
                 st.conv_tail3_rm = None
@@ -625,27 +622,45 @@ class NemoChonkSpecRunner:
         for M in self.verify_widths:
             self.vbufs[M]["mask_pt"].fill_(-1e9)
         self.mtp.reset_state()
-        ttnn.synchronize_device(self.md)
+
+    def snapshot_gdp_on_device(self) -> None:
+        """Copy all 32 GDP (S, conv_packed) states into pre-allocated device snapshot buffers (zero D2H, zero alloc)."""
+        for mi in self.gdp_ids:
+            st = self.states[mi]
+            ttnn.copy(st.S, self._snap_S[mi])
+            if st.conv_packed is not None:
+                ttnn.copy(st.conv_packed, self._snap_cp[mi])
+
+    def restore_gdp_on_device(self, length: int) -> None:
+        """Restore all 32 GDP (S, conv_packed) states from pre-allocated device snapshot buffers (zero H2D, zero alloc)."""
+        for mi in self.gdp_ids:
+            st = self.states[mi]
+            st.pos = length
+            if getattr(st, "conv_tail3_rm", None) is not None:
+                st.conv_tail3_rm.deallocate(True)
+                st.conv_tail3_rm = None
+            ttnn.copy(self._snap_S[mi], st.S)
+            if st.conv_packed is not None:
+                ttnn.copy(self._snap_cp[mi], st.conv_packed)
 
     def recapture_traces(self, preserve_state: bool = True) -> float:
         """Recapture all decode/verify/MTP/rollback traces after an untraced prefill_chunked call.
 
         When `preserve_state=True`:
-          - Saves the 32 GDP (S, conv_packed) tensors on host (~1.44 MiB/chip),
+          - Saves the 32 GDP (S, conv_packed) tensors ON DEVICE into `_recap_S`/`_recap_cp` (zero D2H/H2D!),
           - Points all trace capture dummy writes to reserved slots [max_seq_len - 4 .. max_seq_len - 1]
             so live DSA and MTP KV caches [0 .. cur_pos - 1] are NEVER touched,
-          - Captures all traces cleanly (programs already cached -> ~0.3-0.4s),
-          - Restores the 32 GDP (S, conv_packed) tensors back to device (zero device allocation).
+          - Captures all traces cleanly (programs already cached -> ~0.2s),
+          - Restores the 32 GDP (S, conv_packed) tensors back on device (zero allocation).
         """
         t0 = time.perf_counter()
         self.sess.assert_no_active_trace("recapture_traces")
-        h_m = ttnn.ShardTensor2dMesh(self.md, self.md.shape, dims=(None, 1))
-        saved_S, saved_cp = {}, {}
         if preserve_state:
             for mi in self.gdp_ids:
                 st = self.states[mi]
-                saved_S[mi] = torch.cat([ttnn.to_torch(d)[0].float() for d in ttnn.get_device_tensors(st.S)], dim=0).unsqueeze(0).contiguous()
-                saved_cp[mi] = torch.cat([ttnn.to_torch(d)[0].float() for d in ttnn.get_device_tensors(st.conv_packed)], dim=0).unsqueeze(0).contiguous()
+                ttnn.copy(st.S, self._recap_S[mi])
+                if st.conv_packed is not None:
+                    ttnn.copy(st.conv_packed, self._recap_cp[mi])
 
         dummy_pos = self.max_seq_len - max(self.max_M, 4)
         ttnn.copy_host_to_device_tensor(self._get_pos_h(dummy_pos), self.pos_m1)
@@ -678,14 +693,9 @@ class NemoChonkSpecRunner:
         if preserve_state:
             for mi in self.gdp_ids:
                 st = self.states[mi]
-                ttnn.copy_host_to_device_tensor(
-                    ttnn.from_torch(saved_S[mi], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=h_m),
-                    st.S,
-                )
-                ttnn.copy_host_to_device_tensor(
-                    ttnn.from_torch(saved_cp[mi], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=h_m),
-                    st.conv_packed,
-                )
+                ttnn.copy(self._recap_S[mi], st.S)
+                if st.conv_packed is not None:
+                    ttnn.copy(self._recap_cp[mi], st.conv_packed)
         ttnn.synchronize_device(self.md)
         return time.perf_counter() - t0
 
@@ -695,7 +705,10 @@ class NemoChonkSpecRunner:
         mtp_next_tokens: Optional[List[int]] = None,
         chunk_size: int = 2048,
         return_last_h_norm: bool = True,
-    ) -> Tuple[Optional[torch.Tensor], float]:
+        compute_logits: bool = False,
+        aligned_wy_split: bool = True,
+        timers: Optional[Dict[str, float]] = None,
+    ):
         """Run untraced `prefill_chunked` into this runner's live states, then recapture traces.
 
         Safe against the allocation-under-trace hang class: releases all active traces first,
@@ -706,7 +719,7 @@ class NemoChonkSpecRunner:
 
         self.sess.release_all_traces()
         try:
-            _, last_h_norm_pt = prefill_chunked(
+            last_logits, last_h_norm_pt = prefill_chunked(
                 self.model,
                 token_ids,
                 self.states,
@@ -714,14 +727,17 @@ class NemoChonkSpecRunner:
                 session=self.sess,
                 sync_final_device_state=True,
                 use_k3=True,
-                aligned_wy_split=False,
+                aligned_wy_split=aligned_wy_split,
                 mtp_head=self.mtp if mtp_next_tokens is not None else None,
                 mtp_next_tokens=mtp_next_tokens,
                 return_last_h_norm=return_last_h_norm,
-                compute_logits=False,
+                compute_logits=compute_logits,
+                timers=timers,
             )
         finally:
             recap_s = self.recapture_traces(preserve_state=True)
+        if compute_logits:
+            return last_logits, last_h_norm_pt, recap_s
         return last_h_norm_pt, recap_s
 
     def _get_pos_h(self, pos: int):
@@ -1001,6 +1017,8 @@ class NemoChonkSpecRunner:
         for kb2 in self.k2_bufs.values():
             for t in kb2.values():
                 t.deallocate(True)
+        for t in (self._z0_S_dev, self._z0_cp_dev, *self._snap_S.values(), *self._snap_cp.values(), *self._recap_S.values(), *self._recap_cp.values()):
+            t.deallocate(True)
         for t in (*self.gdp_snaps_S.values(), *self.gdp_snaps_C.values()):
             t.deallocate(True)
         for vb in self.vbufs.values():

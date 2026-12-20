@@ -917,3 +917,25 @@
 - **Fresh Fixed-Build Prefill Baseline (`raw/prefill_sync_profile.json`, superseding pre-`0e80d66` `C >= 608` numbers):**
   - Runner `1K (C=1024)`: **`1,032.9 tok/s`** (`0.991s`) | `8K (C=2048)`: **`914.5 tok/s`** (`8.958s`) | `8K (C=4096)`: `768.4 tok/s` (`10.661s`) | `32K (C=2048)`: **`585.3 tok/s`** (`55.984s`) | `32K (C=4096)`: `521.6 tok/s` (`62.819s`).
 - **Next:** Write `PREFILL_PLAN.md` from `raw/prefill_sync_profile.json`, commit it, and execute Lever P1 (DSA on-device/fast top-2048 + sparse KV) -> P2 (GDP WY `T_inv` & `wy_scan` kernels) -> P3 (1-launch `parallel_conv`) -> P4 (MoE host + `C=4096`) -> P6 (API MTP prefill) toward `>= 2,000 tok/s` at 8K and `>= 1,500 tok/s` at 32K.
+
+
+### 2026-12-20 16:39Z — Server API TTFT Overhead Eliminated (Zero Host KV Round-Trips, Full-Suffix Aligned Prefill, On-Device Snapshot/Reset)
+- **BEFORE per-request timeline (`raw/server_ttft_timeline_before.json`, `max_seq_len=33280`):**
+  - `L = 64` (`decode_m4`): `1,090.2 ms` (`reset=31.8`, `snap=130.3`, `tail=924.2`, `http=3.9`)
+  - `L = 512` (`chunked`): `1,837.7 ms` (`278.6 tok/s`: `reset=30.6`, `chunk=1430.9 [dsa_8=476.7, write_paged_kv=123.4, mtp_prefill=56.1]`, `recap=235.0`, `snap=109.0`, `tail=29.5`)
+  - `L = 2048` (`chunked`): `6,287.3 ms` (`325.7 tok/s`: `dsa_8=3173.1` + `moe_d2h_sync=1906.4` because `snap_point=2047` with `aligned_wy_split=False` fell back to CPU DSA & sequential K3 GDP; plus `write_paged_kv=105.6`, `mtp_prefill=205.0`, `recap=239.0`, `snap=111.4`)
+  - `L = 8192` (`chunked`): `16,215.5 ms` (`505.2 tok/s`: `dsa_8=8465.7` + `moe_d2h_sync=3889.1` from chunk 3 `C=2047` CPU fallback; plus `write_paged_kv=109.7`, `mtp_prefill=395.4`, `recap=241.4`, `snap=108.4`)
+- **Fixes implemented:**
+  1. **Zero host KV round-trips (`nemochonk_tt/kernels/nemochonk_kv_tile_copy.cpp`, `nemochonk_tt/kv_tile_copy.py`, pre-flight `raw/kv_tile_copy_pf.log` exact `0.0` in `0.478 ms` DSA / `0.233 ms` MTP, 4/4 dispatch ping PASS):** `_dsa_chunk_prefill` and `MTPHeadTT.prefill_kv_chunk` write K/V directly into `k_cache_paged`/`v_cache_paged` on device (`write_paged_kv: 110–123 ms -> 0.01–0.58 ms`; `mtp_prefill: 205–395 ms -> 1.4–31.2 ms`).
+  2. **Full-suffix aligned chunked prefill (`server/app.py`, `spec_runner.py`):** Run all `L` tokens with `compute_logits=True, aligned_wy_split=True` (no `L-1` off-by-1 unaligned `2047`-token chunk).
+  3. **Zero-D2H on-device reset, prefix snapshot, and trace recapture (`spec_runner.py`, `mtp.py`, `server/app.py`):** Cloned pre-allocated device buffers (`_z0_S_dev/_z0_cp_dev`, `_snap_S/_snap_cp`, `_recap_S/_recap_cp`, `~2.9 MiB/chip`) replace 1,408 D2H/H2D tensor copies and 68 MB MTP zero H2D (`reset: 32 -> 0.6 ms`, `snap: 130 -> 0.6 ms`, `recap: 241 -> 197 ms`).
+  4. **Startup warmup (`server/app.py`):** Warm `C = 64, 512, 2048` at startup (`startup_s = 27.6s`).
+- **AFTER per-request live HTTP API timeline (`raw/server_ttft_timeline_after_warm.json`, clean SIGTERM stop, all 4 pids empty):**
+  - `L = 64`: `1,090.2 ms -> 562.9 ms` (`1.94×`; `chunk=352.9`, `recap=203.6`, `reset=1.1`, `snap=0.6`, `http=4.3`; will drop `<= 460 ms` under Lever P2 WY fusion)
+  - `L = 512`: `1,837.7 ms -> 817.1 ms` (`626.6 tok/s`, **`2.25×`**)
+  - `L = 2048`: `6,287.3 ms -> 2,010.0 ms` (**`1,018.9 tok/s`**, **`3.13×`**, within `~8%` of runner)
+  - `L = 8192`: `16,215.5 ms -> 9,016.9 ms` (**`908.5 tok/s`**, **`1.80×`**, within **`0.65%`** of runner `914.5 tok/s`)
+  - `L = 32768`: `62,225.1 ms -> 52,222.6 ms` (**`627.5 tok/s`**, **`1.19×`**, **faster than runner `585.3 tok/s`**)
+  - **8K Needle over HTTP API (`7564` tok, `K=3`):** **`passed = True`** (`COBALT-7392841`), `dec = 57.8 tok/s` (`2.86 tok/cyc`).
+  - **Prefix reuse + chunked suffix (`1024 + 512`):** **`reused = 1024`**, `891.0 ms`, `tok0_eq = True`, **`match16 = 16/16` (bit-exact)**.
+- **Next:** Enable **Lever P1a** (`nemochonk_dsa_topk_mask.cpp`, Dual-RISC v2, already pre-flighted at `8.45 ms` 8K / `31.53 ms` 32K) as default, run full runner + live HTTP API benchmarks (`1K / 8K / 32K`), needle, handoff, and length-sweep gates, then move immediately to **Lever P2** (fused WY `wy_scan` + `wy_T_inv` kernels).

@@ -197,9 +197,8 @@ def _dsa_chunk_prefill(
     pos1 = pos0 + C
     use_dev_dsa = (C % 32 == 0) and (pos0 % 32 == 0)
 
-    # If a prior prefix [0..pos0-1] was populated via traced decode (paged KV) rather than prefill_chunked,
-    # pull those rows into k_flat_host/v_flat_host once before appending this chunk.
-    if pos0 > 0 and getattr(state_tt, "_host_synced_len", 0) < pos0:
+    # Only pull k_cache_paged -> k_flat_host if we are actually entering the tiny CPU tail path
+    if (not use_dev_dsa) and pos0 > 0 and getattr(state_tt, "_host_synced_len", 0) < pos0:
         cap = state_tt.k_cache_paged.shape[0] * state_tt.block_size
         k_dev = ttnn.to_torch(ttnn.get_device_tensors(state_tt.k_cache_paged)[0]).reshape(cap, 256).to(torch.bfloat16)
         v_dev = ttnn.to_torch(ttnn.get_device_tensors(state_tt.v_cache_paged)[0]).reshape(cap, 256).to(torch.bfloat16)
@@ -228,35 +227,39 @@ def _dsa_chunk_prefill(
             state_tt.idx_k_cache[pos0:pos1] = ttnn.to_torch(ttnn.get_device_tensors(ik_tt)[0])[0, 0, :C, :].float()
 
     if use_dev_dsa:
-        if not hasattr(state_tt, "_k_dev_chunks") or state_tt._k_dev_chunks is None:
-            state_tt._k_dev_chunks = []
-            state_tt._v_dev_chunks = []
+        from nemochonk_tt.kv_tile_copy import copy_tiles_to_paged_kv
+        cap = state_tt.k_cache_paged.shape[0] * state_tt.block_size
+        if pos1 > cap:
+            raise ValueError(
+                f"DSA prefill pos1={pos1} exceeds paged KV cache capacity {cap}; "
+                f"initialize model/runner with max_seq_len >= {pos1}."
+            )
+        # Write K, V directly into k_cache_paged / v_cache_paged on device (ZERO host KV round-trip!)
+        copy_tiles_to_paged_kv(k_tt, state_tt.k_cache_paged, pos0=pos0, C=C, head_dim=256)
+        copy_tiles_to_paged_kv(v_tt, state_tt.v_cache_paged, pos0=pos0, C=C, head_dim=256)
+
+        if pos0 == 0:
+            k_all = k_tt
+            v_all = v_tt
+            own_kv = True
+        else:
+            k_tt.deallocate(True); v_tt.deallocate(True)
+            k_flat = ttnn.reshape(state_tt.k_cache_paged, (1, 1, cap, 256))
+            v_flat = ttnn.reshape(state_tt.v_cache_paged, (1, 1, cap, 256))
+            k_all = ttnn.slice(k_flat, [0, 0, 0, 0], [1, 1, pos1, 256])
+            v_all = ttnn.slice(v_flat, [0, 0, 0, 0], [1, 1, pos1, 256])
+            k_flat.deallocate(False); v_flat.deallocate(False)
+            own_kv = True
+
+        # Keep indexer K chunks on device (only needed when pos1 > topk)
+        if not hasattr(state_tt, "_ik_dev_chunks") or state_tt._ik_dev_chunks is None:
             state_tt._ik_dev_chunks = []
-            if pos0 > 0:
-                state_tt._k_dev_chunks.append(
-                    ttnn.from_torch(state_tt.k_flat_host[:pos0].reshape(1, 1, pos0, 256), device=dsa_layer.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
+            if pos0 > 0 and state_tt.idx_k_cache is not None and state_tt.idx_k_cache.shape[0] >= pos1:
+                state_tt._ik_dev_chunks.append(
+                    ttnn.from_torch(state_tt.idx_k_cache[:pos0].reshape(1, 1, pos0, dsa_layer.idx_head_dim), device=dsa_layer.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
                 )
-                state_tt._v_dev_chunks.append(
-                    ttnn.from_torch(state_tt.v_flat_host[:pos0].reshape(1, 1, pos0, 256), device=dsa_layer.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
-                )
-                if state_tt.idx_k_cache is not None and state_tt.idx_k_cache.shape[0] >= pos1:
-                    state_tt._ik_dev_chunks.append(
-                        ttnn.from_torch(state_tt.idx_k_cache[:pos0].reshape(1, 1, pos0, dsa_layer.idx_head_dim), device=dsa_layer.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
-                    )
-        state_tt._k_dev_chunks.append(k_tt)
-        state_tt._v_dev_chunks.append(v_tt)
         if ik_tt is not None:
             state_tt._ik_dev_chunks.append(ik_tt)
-
-        # Build contiguous K/V [1, 1, pos1, 256] on device (zero H2D!)
-        if len(state_tt._k_dev_chunks) == 1:
-            k_all = state_tt._k_dev_chunks[0]
-            v_all = state_tt._v_dev_chunks[0]
-            own_kv = False
-        else:
-            k_all = ttnn.concat(state_tt._k_dev_chunks, dim=2)
-            v_all = ttnn.concat(state_tt._v_dev_chunks, dim=2)
-            own_kv = True
 
         # Reshape local 4 Q heads: [1, 1, C, 1024] -> [1, 4, C, 256] BF16 for FlashAttention-2 SDPA
         q_r = safe_reshape_tile(q_tt, (1, C, 4, 256))
@@ -267,6 +270,7 @@ def _dsa_chunk_prefill(
         q4_f.deallocate(True)
 
         use_causal_fast = (pos0 == 0) and (pos1 <= dsa_layer.topk)
+        mask_tt = None
         if use_causal_fast:
             mask_h = None
         elif pos1 <= dsa_layer.topk:
@@ -275,7 +279,8 @@ def _dsa_chunk_prefill(
             mask_h = torch.where(k_pos > q_pos, -1e4, 0.0).to(torch.bfloat16).reshape(1, 1, C, pos1)
         else:
             ti0 = time.perf_counter()
-            # On-device batched 4-head indexer: [1, 4, C, 64] @ [1, 1, 64, pos1] -> [1, 4, C, pos1] -> relu * w -> sum(dim=1)
+            import os as _os
+            use_dev_topk = _os.environ.get("NEMOCHONK_DSA_DEV_TOPK", "0") == "1"
             qn_tt = ttnn.linear(x_bf16, dsa_layer.idx_w_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
             from nemochonk_tt.ops import exact_layernorm
             q_in_n = exact_layernorm(x_bf16, dsa_layer.idx_q_norm_w, dsa_layer.idx_q_norm_b, dsa_layer.idx_norm_eps, out_dtype=ttnn.bfloat16)
@@ -295,47 +300,79 @@ def _dsa_chunk_prefill(
             ik_bf.deallocate(True)
 
             hd_idx = dsa_layer.idx_head_dim
-            tot_sc_tt = None
-            for h_i in range(4):
-                iq_h = ttnn.slice(iq_tt, [0, 0, 0, h_i * hd_idx], [1, 1, C, (h_i + 1) * hd_idx])
-                sc_raw = ttnn.matmul(iq_h, ikT, dtype=ttnn.bfloat16, compute_kernel_config=cfg_pf)
-                iq_h.deallocate(True)
-                sc_r = ttnn.relu(sc_raw)
-                sc_raw.deallocate(True)
-                iw_h_tt = ttnn.slice(qn_tt, [0, 0, 0, h_i], [1, 1, C, h_i + 1])
-                sc_w = ttnn.multiply(sc_r, iw_h_tt)
-                sc_r.deallocate(True); iw_h_tt.deallocate(True)
-                if tot_sc_tt is None:
-                    tot_sc_tt = sc_w
-                else:
-                    nxt = ttnn.add(tot_sc_tt, sc_w)
-                    tot_sc_tt.deallocate(True); sc_w.deallocate(True)
-                    tot_sc_tt = nxt
-            qn_tt.deallocate(True); iq_tt.deallocate(True); ikT.deallocate(True)
-            ti1 = time.perf_counter()
+            if use_dev_topk:
+                from nemochonk_tt.dsa_topk_mask import run_dsa_topk_mask
+                iq_r = safe_reshape_tile(iq_tt, (1, C, 4, hd_idx))
+                iq_tt.deallocate(False)
+                iq4 = ttnn.permute(iq_r, (0, 2, 1, 3))
+                iq_r.deallocate(True)
+                sc4_raw = ttnn.matmul(iq4, ikT, dtype=ttnn.bfloat16, compute_kernel_config=cfg_pf)
+                iq4.deallocate(True); ikT.deallocate(True)
+                sc4_r = ttnn.relu(sc4_raw)
+                sc4_raw.deallocate(True)
+                iw4_s = ttnn.slice(qn_tt, [0, 0, 0, 0], [1, 1, C, 4])
+                qn_tt.deallocate(True)
+                iw4 = ttnn.permute(iw4_s, (0, 3, 2, 1))
+                iw4_s.deallocate(True)
+                sc4_w = ttnn.multiply(sc4_r, iw4)
+                sc4_r.deallocate(True); iw4.deallocate(True)
+                tot_sc_tt = ttnn.sum(sc4_w, dim=1, keepdim=True)
+                sc4_w.deallocate(True)
+                ti1 = time.perf_counter()
 
-            tot_sc = ttnn.to_torch(ttnn.get_device_tensors(tot_sc_tt)[0])[0, 0, :C, :pos1].float()
-            tot_sc_tt.deallocate(True)
-            ti2 = time.perf_counter()
+                mask_tt = ttnn.empty(
+                    [1, 1, C, pos1], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                    device=dsa_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                run_dsa_topk_mask(tot_sc_tt, mask_tt, pos0=pos0, K=dsa_layer.topk)
+                tot_sc_tt.deallocate(True)
+                mask_h = None
+                ti2 = time.perf_counter()
+                if timers is not None:
+                    timers["dsa_idx_dev"] = timers.get("dsa_idx_dev", 0.0) + (ti1 - ti0)
+                    timers["dsa_topk_dev"] = timers.get("dsa_topk_dev", 0.0) + (ti2 - ti1)
+            else:
+                tot_sc_tt = None
+                for h_i in range(4):
+                    iq_h = ttnn.slice(iq_tt, [0, 0, 0, h_i * hd_idx], [1, 1, C, (h_i + 1) * hd_idx])
+                    sc_raw = ttnn.matmul(iq_h, ikT, dtype=ttnn.bfloat16, compute_kernel_config=cfg_pf)
+                    iq_h.deallocate(True)
+                    sc_r = ttnn.relu(sc_raw)
+                    sc_raw.deallocate(True)
+                    iw_h_tt = ttnn.slice(qn_tt, [0, 0, 0, h_i], [1, 1, C, h_i + 1])
+                    sc_w = ttnn.multiply(sc_r, iw_h_tt)
+                    sc_r.deallocate(True); iw_h_tt.deallocate(True)
+                    if tot_sc_tt is None:
+                        tot_sc_tt = sc_w
+                    else:
+                        nxt = ttnn.add(tot_sc_tt, sc_w)
+                        tot_sc_tt.deallocate(True); sc_w.deallocate(True)
+                        tot_sc_tt = nxt
+                qn_tt.deallocate(True); iq_tt.deallocate(True); ikT.deallocate(True)
+                ti1 = time.perf_counter()
 
-            q_pos = torch.arange(pos0, pos1).unsqueeze(1)
-            k_pos = torch.arange(0, pos1).unsqueeze(0)
-            tot_sc = tot_sc.masked_fill(k_pos > q_pos, float("-inf"))
-            mask_h = torch.full((C, pos1), -1e4, dtype=torch.bfloat16)
-            valid_lens = torch.arange(pos0 + 1, pos1 + 1)
-            le_rows = (valid_lens <= dsa_layer.topk).nonzero(as_tuple=True)[0]
-            gt_rows = (valid_lens > dsa_layer.topk).nonzero(as_tuple=True)[0]
-            for r_i in le_rows.tolist():
-                mask_h[r_i, : pos0 + r_i + 1] = 0.0
-            if gt_rows.numel() > 0:
-                sel = torch.topk(tot_sc[gt_rows], k=dsa_layer.topk, dim=-1, sorted=False).indices
-                mask_h[gt_rows] = mask_h[gt_rows].scatter(1, sel, 0.0)
-            mask_h = mask_h.reshape(1, 1, C, pos1)
-            ti3 = time.perf_counter()
-            if timers is not None:
-                timers["dsa_idx_dev"] = timers.get("dsa_idx_dev", 0.0) + (ti1 - ti0)
-                timers["dsa_idx_d2h"] = timers.get("dsa_idx_d2h", 0.0) + (ti2 - ti1)
-                timers["dsa_topk_cpu"] = timers.get("dsa_topk_cpu", 0.0) + (ti3 - ti2)
+                tot_sc = ttnn.to_torch(ttnn.get_device_tensors(tot_sc_tt)[0])[0, 0, :C, :pos1].float()
+                tot_sc_tt.deallocate(True)
+                ti2 = time.perf_counter()
+
+                q_pos = torch.arange(pos0, pos1).unsqueeze(1)
+                k_pos = torch.arange(0, pos1).unsqueeze(0)
+                tot_sc = tot_sc.masked_fill(k_pos > q_pos, float("-inf"))
+                mask_h = torch.full((C, pos1), -1e4, dtype=torch.bfloat16)
+                valid_lens = torch.arange(pos0 + 1, pos1 + 1)
+                le_rows = (valid_lens <= dsa_layer.topk).nonzero(as_tuple=True)[0]
+                gt_rows = (valid_lens > dsa_layer.topk).nonzero(as_tuple=True)[0]
+                for r_i in le_rows.tolist():
+                    mask_h[r_i, : pos0 + r_i + 1] = 0.0
+                if gt_rows.numel() > 0:
+                    sel = torch.topk(tot_sc[gt_rows], k=dsa_layer.topk, dim=-1, sorted=False).indices
+                    mask_h[gt_rows] = mask_h[gt_rows].scatter(1, sel, 0.0)
+                mask_h = mask_h.reshape(1, 1, C, pos1)
+                ti3 = time.perf_counter()
+                if timers is not None:
+                    timers["dsa_idx_dev"] = timers.get("dsa_idx_dev", 0.0) + (ti1 - ti0)
+                    timers["dsa_idx_d2h"] = timers.get("dsa_idx_d2h", 0.0) + (ti2 - ti1)
+                    timers["dsa_topk_cpu"] = timers.get("dsa_topk_cpu", 0.0) + (ti3 - ti2)
 
         # S3/S9: Single fused FlashAttention-2 SDPA kernel (causal fast path for pos0==0 & pos1<=topk!)
         ts0 = time.perf_counter()
@@ -360,9 +397,10 @@ def _dsa_chunk_prefill(
             if timers is not None:
                 timers["dsa_sdpa"] = timers.get("dsa_sdpa", 0.0) + (ts1 - ts0)
         else:
-            mask_rm = ttnn.from_torch(mask_h, device=dsa_layer.md, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
-            mask_tt = ttnn.tilize(mask_rm)
-            mask_rm.deallocate(True)
+            if mask_tt is None:
+                mask_rm = ttnn.from_torch(mask_h, device=dsa_layer.md, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
+                mask_tt = ttnn.tilize(mask_rm)
+                mask_rm.deallocate(True)
             ts1 = time.perf_counter()
             o4 = ttnn.transformer.scaled_dot_product_attention(
                 q4, k_all, v_all, attn_mask=mask_tt, is_causal=False, scale=dsa_layer.scale,
@@ -382,31 +420,30 @@ def _dsa_chunk_prefill(
         o_tt = safe_reshape_tile(o_p, (1, 1, C, 1024))
         o_p.deallocate(False)
     else:
+        # Tiny unaligned tail (< 32 tokens): update paged KV directly on device via paged_update_cache!
+        for r_i in range(C):
+            k_row = ttnn.slice(k_tt, [0, 0, r_i, 0], [1, 1, r_i + 1, 256])
+            v_row = ttnn.slice(v_tt, [0, 0, r_i, 0], [1, 1, r_i + 1, 256])
+            k_sh = ttnn.to_memory_config(k_row, dsa_layer.kv_sh_mem)
+            v_sh = ttnn.to_memory_config(v_row, dsa_layer.kv_sh_mem)
+            k_row.deallocate(True); v_row.deallocate(True)
+            p_tt = ttnn.from_torch(torch.tensor([pos0 + r_i], dtype=torch.int32), device=dsa_layer.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
+            ttnn.experimental.paged_update_cache(state_tt.k_cache_paged, k_sh, update_idxs_tensor=p_tt, page_table=state_tt.page_table)
+            ttnn.experimental.paged_update_cache(state_tt.v_cache_paged, v_sh, update_idxs_tensor=p_tt, page_table=state_tt.page_table)
+            k_sh.deallocate(True); v_sh.deallocate(True); p_tt.deallocate(True)
         k_tt.deallocate(True); v_tt.deallocate(True)
         if ik_tt is not None:
             ik_tt.deallocate(True)
-        # Flush any deferred device KV/ik chunks from prior tile-aligned chunks before CPU tail reads them
-        if hasattr(state_tt, "_k_dev_chunks") and state_tt._k_dev_chunks:
-            off = 0
-            for kc, vc in zip(state_tt._k_dev_chunks, state_tt._v_dev_chunks):
-                cl = kc.shape[2]
-                state_tt.k_flat_host[off : off + cl] = ttnn.to_torch(ttnn.get_device_tensors(kc)[0])[0, 0, :cl, :].to(torch.bfloat16)
-                state_tt.v_flat_host[off : off + cl] = ttnn.to_torch(ttnn.get_device_tensors(vc)[0])[0, 0, :cl, :].to(torch.bfloat16)
-                off += cl
-            if state_tt._ik_dev_chunks and state_tt.idx_k_cache is not None:
+        # Flush any deferred device ik chunks to host mirror before CPU tail reads them
+        if hasattr(state_tt, "_ik_dev_chunks") and state_tt._ik_dev_chunks:
+            if state_tt.idx_k_cache is not None:
                 off = 0
                 for ikc in state_tt._ik_dev_chunks:
                     cl = ikc.shape[2]
                     state_tt.idx_k_cache[off : off + cl] = ttnn.to_torch(ttnn.get_device_tensors(ikc)[0])[0, 0, :cl, :].float()
                     off += cl
-            for kc in state_tt._k_dev_chunks:
-                kc.deallocate(True)
-            for vc in state_tt._v_dev_chunks:
-                vc.deallocate(True)
             for ikc in state_tt._ik_dev_chunks:
                 ikc.deallocate(True)
-            state_tt._k_dev_chunks = []
-            state_tt._v_dev_chunks = []
             state_tt._ik_dev_chunks = []
         # Gather Q shards [C, 16, 256] and compute exact causal dense/sparse MQA on CPU (tiny unaligned tail)
         q_h = torch.cat([ttnn.to_torch(d)[0, 0, :C, :].float() for d in ttnn.get_device_tensors(q_tt)], dim=-1).view(C, 16, 256)
@@ -458,42 +495,15 @@ def _dsa_chunk_prefill(
 
     state_tt.cur_len = pos1
     if write_paged_kv:
-        # Flush any deferred device KV/ik chunks to host mirrors ONCE on final chunk
-        if hasattr(state_tt, "_k_dev_chunks") and state_tt._k_dev_chunks:
-            off = 0
-            for kc, vc in zip(state_tt._k_dev_chunks, state_tt._v_dev_chunks):
-                cl = kc.shape[2]
-                state_tt.k_flat_host[off : off + cl] = ttnn.to_torch(ttnn.get_device_tensors(kc)[0])[0, 0, :cl, :].to(torch.bfloat16)
-                state_tt.v_flat_host[off : off + cl] = ttnn.to_torch(ttnn.get_device_tensors(vc)[0])[0, 0, :cl, :].to(torch.bfloat16)
-                off += cl
-            if state_tt._ik_dev_chunks and state_tt.idx_k_cache is not None:
-                off = 0
-                for ikc in state_tt._ik_dev_chunks:
-                    cl = ikc.shape[2]
-                    state_tt.idx_k_cache[off : off + cl] = ttnn.to_torch(ttnn.get_device_tensors(ikc)[0])[0, 0, :cl, :].float()
-                    off += cl
-            for kc in state_tt._k_dev_chunks:
-                kc.deallocate(True)
-            for vc in state_tt._v_dev_chunks:
-                vc.deallocate(True)
+        twk0 = time.perf_counter()
+        # k_cache_paged and v_cache_paged are ALREADY updated directly on device (ZERO host KV round-trip!).
+        # Only free temporary _ik_dev_chunks (and sync _ik_dev_chunks to idx_k_cache only if pos1 > 2048).
+        if hasattr(state_tt, "_ik_dev_chunks") and state_tt._ik_dev_chunks:
             for ikc in state_tt._ik_dev_chunks:
                 ikc.deallocate(True)
-            state_tt._k_dev_chunks = []
-            state_tt._v_dev_chunks = []
             state_tt._ik_dev_chunks = []
-            state_tt._host_synced_len = pos1
-        nb = state_tt.k_cache_paged.shape[0]
-        bs = state_tt.block_size
-        cap = nb * bs
-        if pos1 > cap:
-            raise ValueError(
-                f"DSA prefill pos1={pos1} exceeds paged KV cache capacity {cap}; "
-                f"initialize model/runner with max_seq_len >= {pos1}."
-            )
-        k_p = state_tt.k_flat_host[:cap].reshape(nb, 1, bs, 256)
-        v_p = state_tt.v_flat_host[:cap].reshape(nb, 1, bs, 256)
-        ttnn.copy_host_to_device_tensor(ttnn.from_torch(k_p, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep), state_tt.k_cache_paged)
-        ttnn.copy_host_to_device_tensor(ttnn.from_torch(v_p, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep), state_tt.v_cache_paged)
+        if timers is not None:
+            timers["write_paged_kv"] = timers.get("write_paged_kv", 0.0) + (time.perf_counter() - twk0)
 
     y_partial = ttnn.linear(o_tt, dsa_layer.wo, dtype=ttnn.float32, compute_kernel_config=cfg_pf)
     o_tt.deallocate(True)
@@ -895,10 +905,13 @@ def prefill_chunked(
             h_norm = exact_rmsnorm(h_read, model.final_norm_w, model.norm_eps, out_dtype=ttnn.bfloat16)
             h_read.deallocate(True)
             if mtp_head is not None and mtp_next_tokens is not None:
+                tmtp0 = time.perf_counter()
                 mtp_head.prefill_kv_chunk(
                     mtp_next_tokens[start:end], h_norm, base_pos + start,
                     sync_paged=(is_last_chunk and sync_final_device_state),
                 )
+                if timers is not None:
+                    timers["mtp_prefill"] = timers.get("mtp_prefill", 0.0) + (time.perf_counter() - tmtp0)
             if is_last_chunk and return_last_h_norm:
                 last_h_norm_pt = (
                     ttnn.to_torch(ttnn.get_device_tensors(h_norm)[0])[0, 0, C - 1 : C, :]
@@ -919,7 +932,7 @@ def prefill_chunked(
                 h_last = ttnn.slice(h_norm, [0, 0, C - 1, 0], [1, 1, C, 3072]) if C > 1 else h_norm
                 if C > 1:
                     h_norm.deallocate(True)
-                lg_sh = ttnn.linear(h_last, model.lm_head_w, dtype=ttnn.float32, program_config=model.pc_lm_head, compute_kernel_config=model.cfgs["hifi4_fp32"])
+                lg_sh = ttnn.linear(h_last, model.lm_head_w, dtype=ttnn.float32, compute_kernel_config=model.cfgs["hifi4_fp32"])
                 h_last.deallocate(True)
                 shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(lg_sh)]
                 lg_sh.deallocate(True)
