@@ -40,9 +40,11 @@ def chat_prompt(tok: FastTekkenV15, user_msg: str) -> list[int]:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--classes", type=str, default="")
+    ap.add_argument("--q4-weights", type=str, default="")
     ap.add_argument("--out", type=str, default=str(OUT_PATH))
     args = ap.parse_args()
     bfp8_classes = {c.strip() for c in args.classes.split(",") if c.strip()} if args.classes.strip() else None
+    q4_weights = args.q4_weights.strip() or None
     out_file = Path(args.out)
 
     tok = FastTekkenV15(MODEL_DIR / "tekken.json")
@@ -55,7 +57,7 @@ def main():
         md = sess.mesh_device
         m = NemoChonkModelTT(
             md, MODEL_DIR, cache_dir=STOCK_CACHE, use_k1=True, k1_cache_dir=K1_CACHE, session=sess,
-            bfp8_classes=bfp8_classes,
+            bfp8_classes=bfp8_classes, q4_weights_path=q4_weights,
         )
         mtp = MTPHeadTT(
             md, m.store, m.params, m.cfgs, m.emb_w, m.lm_head_w, m.pc_lm_head, k1_cache_dir=K1_CACHE,
