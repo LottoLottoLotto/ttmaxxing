@@ -35,16 +35,16 @@
   },
   "bench_us": {
     "M1": {
-      "old_glue_us": 171.12,
-      "new_glue_us": 137.42,
-      "saved_us": 33.71,
-      "saved_28L_ms": 0.94
+      "old_glue_us": 171.17,
+      "new_glue_us": 138.32,
+      "saved_us": 32.85,
+      "saved_28L_ms": 0.92
     },
     "M4": {
-      "old_glue_us": 195.85,
-      "new_glue_us": 184.49,
-      "saved_us": 11.36,
-      "saved_28L_ms": 0.32
+      "old_glue_us": 196.66,
+      "new_glue_us": 150.63,
+      "saved_us": 46.03,
+      "saved_28L_ms": 1.29
     }
   }
 }

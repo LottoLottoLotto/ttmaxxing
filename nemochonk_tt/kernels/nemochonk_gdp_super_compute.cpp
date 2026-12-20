@@ -51,18 +51,22 @@ __attribute__((noinline)) void do_acq() { tile_regs_acquire(); }
 __attribute__((noinline)) void do_cw() { tile_regs_commit(); tile_regs_wait(); }
 __attribute__((noinline)) void do_rel() { tile_regs_release(); }
 
+__attribute__((noinline)) void do_copy_init(uint32_t cb) { copy_tile_to_dst_init_short(cb); }
+__attribute__((noinline)) void do_mul_init() { mul_binary_tile_init(); }
+__attribute__((noinline)) void do_add_init() { add_binary_tile_init(); }
+
 __attribute__((noinline)) void do_copy(uint32_t cb, uint32_t idx, uint32_t dst) {
-    copy_tile_to_dst_init_short(cb);
+    do_copy_init(cb);
     copy_tile(cb, idx, dst);
 }
 
 __attribute__((noinline)) void do_mul(uint32_t a, uint32_t b, uint32_t dst) {
-    mul_binary_tile_init();
+    do_mul_init();
     mul_binary_tile(a, b, dst);
 }
 
 __attribute__((noinline)) void do_add(uint32_t a, uint32_t b, uint32_t dst) {
-    add_binary_tile_init();
+    do_add_init();
     add_binary_tile(a, b, dst);
 }
 
@@ -104,39 +108,56 @@ __attribute__((noinline)) void copy_tiles_fp32(uint32_t in_cb, uint32_t out_cb, 
     cb_push_back(out_cb, count);
 }
 
-__attribute__((noinline)) void mul_sfpu_scalar_tile(uint32_t s_cb, uint32_t scalar_cb, uint32_t scalar_idx, uint32_t out_cb, uint32_t count) {
+__attribute__((noinline)) void mul_sfpu_scalar_tile_dual(
+    uint32_t s_cb, uint32_t scalar_cb, uint32_t scalar_idx, uint32_t out_cb, uint32_t mm_cb, uint32_t count) {
     cb_reserve_back(out_cb, count);
+    cb_reserve_back(mm_cb, count);
     for (uint32_t i = 0; i < count; i += 2u) {
         do_acq();
+        do_copy_init(s_cb);
 #pragma GCC unroll 1
-        for (uint32_t j = 0; j < 2u; ++j) do_copy(s_cb, i + j, j);
+        for (uint32_t j = 0; j < 2u; ++j) copy_tile(s_cb, i + j, j);
         do_copy(scalar_cb, scalar_idx, 2);
+        do_mul_init();
 #pragma GCC unroll 1
-        for (uint32_t j = 0; j < 2u; ++j) do_mul(j, 2, j);
+        for (uint32_t j = 0; j < 2u; ++j) mul_binary_tile(j, 2, j);
         do_cw();
 #pragma GCC unroll 1
-        for (uint32_t j = 0; j < 2u; ++j) do_pack(j, out_cb, i + j);
+        for (uint32_t j = 0; j < 2u; ++j) {
+            do_pack(j, out_cb, i + j);
+            do_pack(j, mm_cb, i + j);
+        }
         do_rel();
     }
     cb_push_back(out_cb, count);
+    cb_push_back(mm_cb, count);
 }
 
-__attribute__((noinline)) void add_sfpu_tiles(uint32_t a_cb, uint32_t b_cb, uint32_t out_cb, uint32_t count) {
+__attribute__((noinline)) void add_sfpu_tiles_dual(
+    uint32_t a_cb, uint32_t b_cb, uint32_t out_cb, uint32_t mm_cb, uint32_t count) {
     cb_reserve_back(out_cb, count);
+    cb_reserve_back(mm_cb, count);
     for (uint32_t i = 0; i < count; i += 2u) {
         do_acq();
+        do_copy_init(a_cb);
 #pragma GCC unroll 1
-        for (uint32_t j = 0; j < 2u; ++j) do_copy(a_cb, i + j, j);
+        for (uint32_t j = 0; j < 2u; ++j) copy_tile(a_cb, i + j, j);
+        do_copy_init(b_cb);
 #pragma GCC unroll 1
-        for (uint32_t j = 0; j < 2u; ++j) do_copy(b_cb, i + j, 2u + j);
+        for (uint32_t j = 0; j < 2u; ++j) copy_tile(b_cb, i + j, 2u + j);
+        do_add_init();
 #pragma GCC unroll 1
-        for (uint32_t j = 0; j < 2u; ++j) do_add(j, 2u + j, j);
+        for (uint32_t j = 0; j < 2u; ++j) add_binary_tile(j, 2u + j, j);
         do_cw();
 #pragma GCC unroll 1
-        for (uint32_t j = 0; j < 2u; ++j) do_pack(j, out_cb, i + j);
+        for (uint32_t j = 0; j < 2u; ++j) {
+            do_pack(j, out_cb, i + j);
+            do_pack(j, mm_cb, i + j);
+        }
         do_rel();
     }
     cb_push_back(out_cb, count);
+    cb_push_back(mm_cb, count);
 }
 
 __attribute__((noinline)) void sub_mul_sfpu_tiles(
@@ -335,14 +356,14 @@ void kernel_main() {
         // ============================================================
         // STAGE B: GDP Recurrence + Gated RMSNorm -> RNE BF16
         // ============================================================
-        // 1. Decay: S = S * exp_g[t] (overlaps with BRISC unpacking cb_y -> cb_q/k/v!)
+        // 1. Decay: S = S * exp_g[t] -> packs BOTH cb_S_b AND cb_S_mm (zero copy_tiles_fp32!)
         cb_wait_front(cb_S_a, S_tiles);
         cb_wait_front(cb_g, 1);
-        mul_sfpu_scalar_tile(cb_S_a, cb_g, 0, cb_S_b, S_tiles);
+        mul_sfpu_scalar_tile_dual(cb_S_a, cb_g, 0, cb_S_b, cb_S_mm, S_tiles);
         cb_pop_front(cb_S_a, S_tiles);
         cb_pop_front(cb_g, 1);
 
-        // 2. 3x Householder updates
+        // 2. 3x Householder updates (cb_S_mm already populated!)
         cb_wait_front(cb_k, Nh * Dk_tiles);
         cb_wait_front(cb_v, Nh * Dv_tiles);
         cb_wait_front(cb_beta, Nh);
@@ -352,7 +373,6 @@ void kernel_main() {
 
         for (uint32_t hh = 0; hh < Nh; ++hh) {
             cb_wait_front(cur_S, S_tiles);
-            copy_tiles_fp32(cur_S, cb_S_mm, S_tiles);
             cb_wait_front(cb_S_mm, S_tiles);
             mm_1_k_n(cb_k, hh * Dk_tiles, cb_S_mm, cb_vpred, Dk_tiles, Dv_tiles);
             cb_pop_front(cb_S_mm, S_tiles);
@@ -369,7 +389,7 @@ void kernel_main() {
             cb_pop_front(cb_delta, Dv_tiles);
 
             cb_wait_front(cb_upd, S_tiles);
-            add_sfpu_tiles(cur_S, cb_upd, nxt_S, S_tiles);
+            add_sfpu_tiles_dual(cur_S, cb_upd, nxt_S, cb_S_mm, S_tiles);
             cb_pop_front(cur_S, S_tiles);
             cb_pop_front(cb_upd, S_tiles);
 
@@ -379,10 +399,9 @@ void kernel_main() {
         cb_pop_front(cb_v, Nh * Dv_tiles);
         cb_pop_front(cb_beta, Nh);
 
-        // 3. Readout: o_raw = q[t] @ S -> cb_o_raw (FP32)
+        // 3. Readout: o_raw = q[t] @ S -> cb_o_raw (cb_S_mm already populated!)
         cb_wait_front(cb_q, Dk_tiles);
         cb_wait_front(cur_S, S_tiles);
-        copy_tiles_fp32(cur_S, cb_S_mm, S_tiles);
         cb_wait_front(cb_S_mm, S_tiles);
         mm_1_k_n(cb_q, 0, cb_S_mm, cb_o_raw, Dk_tiles, Dv_tiles);
         cb_pop_front(cb_q, Dk_tiles);

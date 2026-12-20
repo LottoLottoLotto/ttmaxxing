@@ -367,7 +367,9 @@ class NemoChonkFusedRouter:
 
         row_fp32_bytes = (self.num_experts // 32) * 128
         scratch_bytes = (
-            2 * self.rows * row_fp32_bytes
+            2 * row_fp32_bytes
+            + 128
+            + self.rows * 128
             + (self.rows + 1) * self.width * 2
             + ((self.num_experts + 31) // 32) * 32
             + 256
@@ -424,12 +426,17 @@ class NemoChonkFusedRouter:
         ]
         w_ct.extend(_accessor_args(selection))
         w_ct.extend(_accessor_args(weights))
+        row_xy = []
+        for r in range(self.rows):
+            rc = self.device.worker_core_from_logical_core(self.cores[r])
+            row_xy.extend([int(rc.x), int(rc.y)])
         w_common = [
             self._merge_core.x,
             self._merge_core.y,
             selection.buffer_address(),
             weights.buffer_address(),
             lat_bf16.buffer_address(),
+            *row_xy,
         ]
         writer = ttnn.KernelDescriptor(
             kernel_source=str(_ROUTING_FUSED_WRITER),
@@ -441,7 +448,10 @@ class NemoChonkFusedRouter:
         return ttnn.ProgramDescriptor(
             kernels=[reader, compute, writer],
             cbs=cbs,
-            semaphores=[ttnn.SemaphoreDescriptor(id=0, core_type=ttnn.CoreType.WORKER, core_ranges=cs, initial_value=0)],
+            semaphores=[
+                ttnn.SemaphoreDescriptor(id=0, core_type=ttnn.CoreType.WORKER, core_ranges=cs, initial_value=0),
+                ttnn.SemaphoreDescriptor(id=1, core_type=ttnn.CoreType.WORKER, core_ranges=cs, initial_value=0),
+            ],
         )
 
     def run(self, gd, bias32, selection, weights, lat_bf16):

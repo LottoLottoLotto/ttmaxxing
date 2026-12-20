@@ -5,10 +5,10 @@
     "C_diff": 0.0,
     "snapS_diff": 0.0,
     "snapC_diff": 0.0,
-    "old_us": 113.35,
-    "new_us": 75.71,
-    "saved_us": 37.64,
-    "saved_32L_ms": 1.2
+    "old_us": 113.4,
+    "new_us": 58.84,
+    "saved_us": 54.55,
+    "saved_32L_ms": 1.75
   },
   "M4": {
     "out_diff": 0.0,
@@ -16,9 +16,9 @@
     "C_diff": 0.0,
     "snapS_diff": 0.0,
     "snapC_diff": 0.0,
-    "old_us": 339.96,
-    "new_us": 267.99,
-    "saved_us": 71.98,
-    "saved_32L_ms": 2.3
+    "old_us": 340.0,
+    "new_us": 199.83,
+    "saved_us": 140.16,
+    "saved_32L_ms": 4.49
   }
 }

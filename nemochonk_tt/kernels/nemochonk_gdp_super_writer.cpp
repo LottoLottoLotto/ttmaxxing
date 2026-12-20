@@ -98,6 +98,17 @@ __attribute__((noinline)) void write_cb_f32_strided(uint32_t cb, uint32_t count,
     noc_async_write_barrier();
     cb_pop_front(cb, count);
 }
+__attribute__((noinline)) void peer_send16(uint32_t src_addr, uint32_t px, uint32_t py, uint32_t sem_addr) {
+    noc_async_write(src_addr, get_noc_addr(px, py, src_addr), 16);
+    noc_async_write_barrier();
+    noc_semaphore_inc(get_noc_addr(px, py, sem_addr), 1);
+    noc_async_atomic_barrier();
+}
+
+__attribute__((noinline)) void peer_wait(volatile tt_l1_ptr uint32_t* sem_ptr) {
+    noc_semaphore_wait(sem_ptr, 1);
+    noc_semaphore_set(sem_ptr, 0);
+}
 }  // namespace
 
 void kernel_main() {
@@ -151,18 +162,36 @@ void kernel_main() {
         const uint32_t r = t & 31u;
 
         // ============================================================
-        // STAGE A: L2 inv_norm + conv state write + in-core cb_y -> cb_q/k/v
+        // STAGE A: Parallel 2-core L2 inv_norm (2x faster!) + conv state + in-core cb_y -> cb_q/k/v
         // ============================================================
         cb_wait_front(30, 1);
         cb_reserve_back(31, 1);
         const uint32_t ysq_l1 = get_read_ptr(30);
         const uint32_t inv_l1 = get_write_ptr(31);
+        const uint32_t mbox = ostage_l1 + 1920u;
+        uint32_t inv4[4];
+        if (dv_half == 0u) {
+            inv4[0] = compute_inv_norm_bits(ysq_l1, 0u, Dk_tiles, l2_eps, q_scale);
+            inv4[1] = compute_inv_norm_bits(ysq_l1, Dk_tiles, Dk_tiles, l2_eps, 1.0f);
+            auto* mb_tx = reinterpret_cast<volatile uint32_t*>(mbox + 64u);
+            mb_tx[0] = inv4[0]; mb_tx[1] = inv4[1];
+            peer_send16(mbox + 64u, peer_x, peer_y, sem1_addr);
+            peer_wait(sem0_ptr);
+            auto* mb_rx = reinterpret_cast<volatile uint32_t*>(mbox);
+            inv4[2] = mb_rx[0]; inv4[3] = mb_rx[1];
+        } else {
+            inv4[2] = compute_inv_norm_bits(ysq_l1, 2u * Dk_tiles, Dk_tiles, l2_eps, 1.0f);
+            inv4[3] = compute_inv_norm_bits(ysq_l1, 3u * Dk_tiles, Dk_tiles, l2_eps, 1.0f);
+            auto* mb_tx = reinterpret_cast<volatile uint32_t*>(mbox);
+            mb_tx[0] = inv4[2]; mb_tx[1] = inv4[3];
+            peer_send16(mbox, peer_x, peer_y, sem0_addr);
+            peer_wait(sem1_ptr);
+            auto* mb_rx = reinterpret_cast<volatile uint32_t*>(mbox + 64u);
+            inv4[0] = mb_rx[0]; inv4[1] = mb_rx[1];
+        }
         uint32_t rr = 0;
-        const uint32_t q_inv = compute_inv_norm_bits(ysq_l1, rr, Dk_tiles, l2_eps, q_scale);
-        for (uint32_t d = 0; d < Dk_tiles; ++d) fill_row_bits(inv_l1, rr++, q_inv);
-        for (uint32_t hh = 0; hh < Nh; ++hh) {
-            const uint32_t k_inv = compute_inv_norm_bits(ysq_l1, rr, Dk_tiles, l2_eps, 1.0f);
-            for (uint32_t d = 0; d < Dk_tiles; ++d) fill_row_bits(inv_l1, rr++, k_inv);
+        for (uint32_t v = 0; v < 4u; ++v) {
+            for (uint32_t d = 0; d < Dk_tiles; ++d) fill_row_bits(inv_l1, rr++, inv4[v]);
         }
         for (uint32_t hh = 0; hh < Nh; ++hh) {
             for (uint32_t d = 0; d < kFullDvTiles; ++d) fill_row_bits(inv_l1, rr++, kOneBits);
@@ -225,27 +254,18 @@ void kernel_main() {
         cb_pop_front(30, 1);
 
         // 16-byte peer mailbox at end of ostage_l1 (offset 1920, unused for M<=4!)
-        const uint32_t mbox = ostage_l1 + 1920u;
         uint32_t inv_bits;
         if (dv_half == 1u) {
             reinterpret_cast<volatile float*>(mbox)[0] = sum_sq;
-            noc_async_write(mbox, get_noc_addr(peer_x, peer_y, mbox), 16);
-            noc_async_write_barrier();
-            noc_semaphore_inc(get_noc_addr(peer_x, peer_y, sem0_addr), 1);
-            noc_async_atomic_barrier();
-            noc_semaphore_wait(sem1_ptr, 1);
-            noc_semaphore_set(sem1_ptr, 0);
+            peer_send16(mbox, peer_x, peer_y, sem0_addr);
+            peer_wait(sem1_ptr);
             inv_bits = reinterpret_cast<volatile uint32_t*>(mbox + 64u)[0];
         } else {
-            noc_semaphore_wait(sem0_ptr, 1);
-            noc_semaphore_set(sem0_ptr, 0);
+            peer_wait(sem0_ptr);
             const float peer_sq = reinterpret_cast<volatile float*>(mbox)[0];
             inv_bits = f32_to_bits(1.0f / sqrtf((sum_sq + peer_sq) * inv_dv + norm_eps));
             reinterpret_cast<volatile uint32_t*>(mbox + 64u)[0] = inv_bits;
-            noc_async_write(mbox + 64u, get_noc_addr(peer_x, peer_y, mbox + 64u), 16);
-            noc_async_write_barrier();
-            noc_semaphore_inc(get_noc_addr(peer_x, peer_y, sem1_addr), 1);
-            noc_async_atomic_barrier();
+            peer_send16(mbox + 64u, peer_x, peer_y, sem1_addr);
         }
         auto* p0 = reinterpret_cast<volatile uint32_t*>(rinv_l1);
         auto* p1 = reinterpret_cast<volatile uint32_t*>(rinv_l1 + 1024u);

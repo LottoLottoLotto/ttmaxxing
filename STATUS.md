@@ -561,3 +561,12 @@
   - 2K free-run: `1,900` tokens, `max_repeated_8gram=1`, `no_degenerate_loop=True`.
   - Model-card 4/4 `k3_exact_eq=True` (`capital 67.33`, `math 68.06`, `code 65.89`, `haiku 55.19 tok/s`).
   - Note: `d4b_minp_exactness` draw-by-draw coupling showed `31/50` because `filter_sparse_to_probs` did not sort `cand_ids` ascending before `cumsum` (same distribution, different CDF order); fixed in `spec_sample.py`.
+
+### 2026-12-20 00:05Z — S6 v2 (`S6-GDP` dual-pack `cb_S_mm` + 2-core parallel L2 `inv_norm`; `S6-MoE` parallel M=4 router)
+- **1-chip pre-flights:**
+  - `S6-GDP v2` (`raw/s6_gdp_1chip_pf.json`): 100% bit-exact (`0.0` on out/S/C/snaps); M=1 `113.40 -> 58.84 us/L` (`-54.55 us/L` = `-1.75 ms/tok`, **1.93×**); M=4 `340.00 -> 199.83 us/L` (`-140.16 us/L` = `-4.49 ms/tok`, **1.70×**).
+  - `S6-MoE v2` (`raw/s6_moe_1chip_pf.json`): parallel per-row routing on cores `0..M-1`; 100% bit-exact (`ids_exact=True, wt_max_abs=0.0, lat_max_abs=0.0`); M=4 glue `196.66 -> 150.63 us/L` (`-46.03 us/L` = `-1.29 ms/tok`).
+- **4-chip full-model gate (`raw/s6_v2_full_gate.json`):**
+  - Plain M=1: **`20.961 ms` (`47.71 tok/s`)** (down from `23.66 ms` / `42.26 tok/s`, `-2.70 ms/tok`).
+  - Verify M=4: **`30.656 ms`** (down from `36.42 ms`, **`-5.76 ms`**!).
+  - Exactness: `verify_m4 == plain max_abs=0.0`, `rollback max_abs=0.0`, `audit M=2` zero-alloc PASS; statistical routing bit-identical to S6-GDP v1 (`89.978%` aggregate, `p256_inst 90.554% / 268/280`).
