@@ -99,7 +99,7 @@ def run_card_sweep(
     with DeviceSession(trace_region_size=256 * 1024 * 1024, deadline_s=900.0) as sess:
         md = sess.mesh_device
         model = NemoChonkModelTT(
-            md, MODEL_DIR, cache_dir=STOCK_CACHE, max_seq_len=4097,
+            md, MODEL_DIR, cache_dir=STOCK_CACHE, max_seq_len=4160,
             session=sess, use_k1=True, k1_cache_dir=K1_CACHE,
             bfp8_classes=bfp8_classes, q4_weights_path=q4_weights,
         )
@@ -110,7 +110,7 @@ def run_card_sweep(
 
         # 1. Single 4,097-token traced decode pass -> exact decode logits at all 276 target lengths
         t0 = time.perf_counter()
-        runner = NemoChonkK1MegaRunner(model, sess, max_seq_len=4097, capture_now=True)
+        runner = NemoChonkK1MegaRunner(model, sess, max_seq_len=4160, capture_now=True)
         runner.reset_states()
         dec_logits: Dict[int, torch.Tensor] = {}
         for pos, tid in enumerate(seq_4097):
@@ -121,7 +121,7 @@ def run_card_sweep(
                 dec_logits[pos + 1] = lg.clone()
         t_dec = time.perf_counter() - t0
         print(f"[1/4] 4,097-tok traced decode ref captured in {t_dec:.1f}s ({len(dec_logits)} target lengths)", flush=True)
-        runner.release_traces()
+        runner.close()
 
         # 2. Untraced token-by-token routing capture for pos 0..429 (covers prefix 1..130 & suffix 300..429)
         t0 = time.perf_counter()
@@ -141,7 +141,7 @@ def run_card_sweep(
         for L in PREFIX_LENGTHS:
             sess.check_health(f"pref_{L}")
             rlog = {fi: [] for fi in moe_layers} if L <= 130 else None
-            st = model.init_states(max_seq_len=max(512, L))
+            st = model.init_states(max_seq_len=max(512, ((L + 63) // 64) * 64))
             lg = prefill_chunked(
                 model, seq_4097[:L], st, chunk_size=2048, session=sess,
                 sync_final_device_state=False, routing_log_by_layer=rlog, use_k3=True,
