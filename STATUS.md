@@ -748,3 +748,24 @@
   - **`BFP4_B` max-exp:** `SQNR = 18.67 dB`, `exact_elem_frac = 74.89%`, `exact_block_frac = 9.16%`.
   - **`BFP4_B` min-MSE (4-exponent search per block):** **`SQNR = 21.11 dB` (`+2.44 dB`)**, **`exact_elem_frac = 82.06%` (`+7.17%`)**, `exact_block_frac = 9.16%`.
 - Fixed `tok.encode_text` typo in `quant/run_stage1_experts.py`; Q1 (`maxexp` vs `minmse`), Q2(a/b/c), and Q3 (28-layer sensitivity sweep) now running uncontended on CPU reusing `on_disk_stats`.
+
+### 2026-12-20 04:49Z — Q4 GPTQ+GSQ (`arm2f_kf_plus_gsq`) Capture, Non-Expert BFP8 Solve & Card Gates, Stage 1.3 Q1/Q2 Progress
+- **Q4 Balanced Calibration Corpus & 4-Chip Hessian Capture (`quant/cal_corpus_v1.json`, `raw/q4_capture_summary.json`, `c1a7414`, `205b2b5`):**
+  - Frozen 7-domain corpus (`256 × 512 = 131,072` tokens, `sha256=04eaf64d1a8ebebd...`, verified **0 overlapping 16-grams** with `eval_set_v1` & `eval_set_v2`).
+  - Captured on 4× Blackhole chips via untraced release-precision `prefill_chunked(C=512, use_k3=True)` in `1,745.87s` (`75.08 tok/s` under CPU load, exit `0`, all 4 pids empty): `116` non-expert FP64 Hessians (`gdp_wo`, `router_gate`/`down_proj`, `up_proj`) + `28` per-layer routed-activation files (`z_bf16`, `topk_ids`, `expert_counts`).
+  - **Expert coverage across all 14,336 experts:** `min=0, p5=112, p10=281, median=1,778, mean=2,560.0, max=51,306`; cold `<64` tok (`w1` fallback to min-MSE): **`482/14,336` (`3.362%`)**; cold `<128` tok (`w2` fallback to min-MSE): **`797/14,336` (`5.559%`)**; zero-token: `59/14,336` (`0.41%`).
+- **Q4 Non-Expert `BFP8_B` GPTQ+GSQ Solve (`quant/q4_gptq_gsq.py --mode nonexpert`, `b62a989`):**
+  - Solved all `116` matrices onto the exact hardware `BFP8_B` block-16 grid (`verify_on_bfp_grid == 0.0` on every matrix) in `1,045.6s`:
+    - `gdp_wo` (32): `41.111 dB` plain → `49.282 dB` GPTQ → **`49.363 dB` GPTQ+GSQ (`+8.252 dB`, 6.7× lower output MSE)**
+    - `router_gate` (28): `56.821 dB` plain → `63.865 dB` GPTQ → **`64.032 dB` GPTQ+GSQ (`+7.211 dB`, 5.3× lower output MSE)**
+    - `latent_proj` (56): `44.205 dB` plain → `49.698 dB` GPTQ → **`49.850 dB` GPTQ+GSQ (`+5.645 dB`, 3.7× lower output MSE)**
+- **Q4 Non-Expert `BFP8_B` Card Gates (flagged default-off `q4_weights_path`, `695f5b1`, `1fbdefd`, `aa2bb34`):**
+  - **`Q4 (h)` (`all_nonexpert_bfp8 + mtp_head + Q4`, `raw/q4_var_h_card.json`):** **`dev_M1 = 16.763 ms` (`59.65 tok/s`)**, `dev_M4 = 26.150 ms`, `dev_MTP = 1.524 ms`, `verify_m4==plain 0.0`, `rollback 0.0`, **`agg_routing = 89.004%` (`+1.236%` over plain `(h)` `87.768%`)** (`p256_inst 89.597% / PCC=0.9867 / top1=True`; `p256 88.411% / PCC=0.9109`), recovering 79% of the `(h)`-vs-`(f)` gap at `(h)`'s full speed with zero extra DRAM/latency.
+  - **`Q4 (g)` (`no_router_gate + mtp_head + Q4`, `raw/q4_var_g_card.json`):** **`dev_M1 = 16.888 ms` (`59.21 tok/s`)**, `dev_M4 = 26.251 ms`, `dev_MTP = 1.539 ms`, `verify_m4==plain 0.0`, `rollback 0.0`, `agg_routing = 88.619%` (`+0.110%` over plain `(g)` `88.509%`, `top1=True` on both `p256_inst` and `p256` with `PCC=0.9577` on haystack).
+- **Stage 1.3 Routed Experts Q1/Q2 Progress (`quant/run_stage1_experts.py`, running):**
+  - `q1_bfp4_maxexp`: `vs_fp32 rt=89.175%, top1=78.59%, kl=0.7269, p95=5.149, pcc_med=0.9731`.
+  - `q1_bfp4_minmse`: `vs_fp32 rt=90.441%, top1=80.58%, kl=0.6471, p95=4.375, pcc_med=0.9691`.
+  - `q2_usage_bfp8_25`: `vs_fp32 rt=92.298%, top1=83.27%, kl=0.5846, p95=4.177, pcc_med=0.9896`.
+  - `q2_usage_bfp8_50`: `vs_fp32 rt=93.570%, top1=84.62%, kl=0.4673, p95=3.095, pcc_med=0.9930`.
+  - `q2_usage_bfp8_75`: `vs_fp32 rt=94.699%, top1=85.96%, kl=0.4096, p95=2.647, pcc_med=0.9954`.
+  - Now finishing `Q2(b)` error-ranked stats (layer 57/66) and `Q2(b)`/`Q3` evals; 1-layer Q4 routed-expert `BFP4_B` pilot (`layer 5`) running in parallel (`task-7518`).
