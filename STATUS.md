@@ -619,3 +619,15 @@
   - Plain M=1 (`step_m1`): **`19.543 ms` (`51.17 tok/s`)** (**BEATS 50 tok/s plain target at release precision!** `-0.683 ms/tok`).
   - Verify M=4 (`step_verify_M`): **`29.034 ms`** (`-0.736 ms`, `-7.39 ms` total since S5).
   - Exactness: `verify_m4 == plain max_abs=0.0`, `rollback max_abs=0.0`, `audit M=2` zero-alloc PASS; both T=256 prompts `top1_eq=True` (`p256_inst PCC=0.9744, 266/280`; `p256 PCC=0.9686, 252/280`; aggregate `89.553%`).
+
+### 2026-12-20 00:40Z — FINAL Release-Precision Single-Stream Live HTTP Server Benchmark (`raw/s8_server_bench.json`)
+- Startup `23.71 s`, prefix-reuse gate `48/49` `75.8 ms` vs `656.4 ms` cold (`exact=True`), clean stop (`pids` empty).
+- **8/8 exact** for `K=1`, `K=3`, and `Adaptive K` (`spec_k=-1`) vs `plain`.
+- **Final Release-Precision Headline (Server decode / Client E2E vs pre-S6 `S2+S4` baseline):**
+  - `plain_m1_greedy`: **`49.92 / 47.43 tok/s`** (gap `5.0%`; runner `51.17 tok/s`, device trace `~52.6 tok/s`; was `41.08 / 39.16`, **`+21.5%`**)
+  - `mtp_k1_greedy`: **`67.24 / 61.89 tok/s`** (gap `8.0%`, `1.739 tok/cyc`; was `53.35 / 49.38`, **`+26.0%`**)
+  - `mtp_k3_greedy`: **`66.71 / 61.36 tok/s`** (gap `8.0%`, `2.474 tok/cyc`; was `51.09 / 47.43`, **`+30.6%`**)
+  - `mtp_adaptive_greedy`: **`69.15 / 63.39 tok/s`** (gap `8.3%`, `2.158 tok/cyc`; was `53.53 / 49.51`, **`+29.2%`**)
+  - `mtp_k3_sampled`: **`58.72 / 54.32 tok/s`** (gap `7.5%`, `2.202 tok/cyc`; was `47.60 / 44.16`, **`+23.4%`**)
+  - `mtp_adaptive_sampled`: **`64.27 / 59.19 tok/s`** (gap `7.9%`, `1.950 tok/cyc`; was `51.92 / 47.90`, **`+23.8%`**)
+- **Single-stream release-precision floor reached:** All remaining large buckets (`5.41 ms` TP=4 ring all-reduces, `~8.5 ms` BF16/BFP8 DRAM weight streaming at `250–320 GB/s`) require weight quantisation (BF16 -> BFP8 dense/GDP/shared weights, replicated BFP8 shared experts, mixed BFP4/BFP8 routed experts). Stopping single-stream release-precision work per reviewer Item 5 and reporting final numbers; ready for the quant phase (`QUANT_PLAN.md`) and then concurrency.
