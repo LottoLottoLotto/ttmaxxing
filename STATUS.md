@@ -1006,3 +1006,20 @@
 - **True root cause (found immediately by inspection):** `nemochonk_wy_tinv.cpp:69-70` declared `float n_blk[32][32]; float t_blk[32][32];` = **`8,192` bytes on NCRISC's stack**, overflowing Blackhole NCRISC's `8 KB` total Local Data RAM (LDM) on entry to `kernel_main()` and crashing NCRISC before it could push any tiles to TRISC.
 - **CPU-side fix committed (not run):** Moved `n_blk` and `t_blk` into an L1 scratchpad CB `cb_nc_scratch (c_3, 2 tiles = 8 KB in L1)` so NCRISC stack usage is `< 128 B`. Added rule: no stack arrays > 256 B on NCRISC/BRISC (all scratchpads must live in L1 CBs).
 - **ALL CARD WORK IS NOW STOPPED** (reset budget 3 of 3 exhausted) pending reviewer recovery and Lotto's decision.
+
+
+### 2026-12-20 17:30Z — Post-Recovery #7 Pointer (`raw/reviewer_recovery_20261220T172556Z.txt`) & CPU-Only Deliverables (Zero Card Access)
+- **Recovery pointer:** `raw/reviewer_recovery_20261220T172556Z.txt` (reset 3 of 3 used; 4 chips back at 41–44 C, pids empty). **ZERO card access of any kind** (no ping, no container, no server, no `tt-smi`) until Lotto decides.
+- **Deliverable 1 — Static DM-RISC Stack Guard in `preflight_check.py` (all 34 `.cpp` kernels audited):**
+  - Added `check_kernel_file()` to `preflight_check.py` (plus `--report-kernels` flag): parses all `.cpp` files under `nemochonk_tt/kernels/` (skipping TRISC-only `#if defined(COMPILE_FOR_TRISC)` / `*_compute.cpp` blocks and `constexpr`/`static` tables), estimates sizes of local C arrays, `std::array`, and local structs on data-movement RISCs (BRISC/NCRISC), and **refuses any local array/struct `> 256 B`**.
+  - **Audit result (`python3 preflight_check.py --report-kernels`):** **`PREFLIGHT OK (26 py files + 34 kernels checked, 0 violations)`**. Across all 34 kernels, 30 have `0 B` of DM-RISC local arrays; the 4 non-zero kernels are `nemochonk_dsa_topk_mask.cpp` (max `64 B`, total `192 B`), `nemochonk_shard_minp.cpp` (max `16 B`, total `128 B`), `nemochonk_shard_argmax.cpp` (max `16 B`, total `48 B`), and `nemochonk_gdp_super_writer.cpp` (max `16 B`, total `16 B`).
+  - **Regression self-test:** Running the checker against the pre-fix `git show 1ba8ed4:nemochonk_tt/kernels/nemochonk_wy_tinv.cpp` flags both `float n_blk[32][32]` (`4096 B > 256 B`) and `float t_blk[32][32]` (`4096 B > 256 B`).
+  - **Compile-time `-fstack-usage` check:** `riscv-tt-elf-g++` is **not installed on the host OS** (it lives only inside the TT-Metal Docker image); we did NOT launch a container to invoke it because zero container runs are permitted until Lotto decides. Once container runs resume, we can add an optional `--jit-stack-usage` check inside a CPU-only container build (no device open) to emit compiler `.su` stack-frame reports for every DM-RISC kernel.
+- **Deliverable 2 — Updated `PREFILL_PLAN.md` (Lotto Decision Table from Measured P1a API Baseline `1,075.9 tok/s` 8K / `1,033.5 tok/s` 32K):**
+  - Updated Sections 1 & 5 with measured P1a runner & live HTTP API numbers (`raw/p1a_full_gate.json`, `raw/p1a_server_ttft_short_fix.json`), exact per-lever arithmetic from `raw/prefill_sync_profile.json` and `raw/p2b_wy_scan_s3.log`, and risk levels:
+    - **`P1a + P2b`** (already passed S1–S3, LOW risk): **`~1,278–1,304 tok/s`** 8K API (`6.28s`), **`1,243 tok/s`** 32K API (`26.37s`).
+    - **`P1a + P2b + P4`** (zero new custom kernels, VERY LOW risk): **`~1,412–1,453 tok/s`** 8K API (`5.64s`), **`1,311 tok/s`** 32K API (`25.00s`).
+    - **`P1a + P2b(B=32) + P2a(stock B=32) + P4`** (zero new custom kernels fallback, LOW risk): **`~1,825–1,910 tok/s`** 8K API (`~2,000–2,095` w/ `Recap=0`), **`~1,605–1,670 tok/s`** 32K API.
+    - **`P1a + P2b + P2c + P4`** (`wy_tinv`, MEDIUM-HIGH risk, S1 pending): **`~2,010–2,185 tok/s`** 8K API (`3.75s` — **hits 2,000 target**), **`1,878 tok/s`** 32K API (`17.45s` — **hits 1,500 target**).
+    - **`P1a + P2b + P2c + P4 + P3`** (`parallel_conv` + glue, MEDIUM risk): **`~2,440–2,698 tok/s`** 8K API (`3.04s`), **`2,245 tok/s`** 32K API (`14.59s`).
+- **Status:** Standing by with zero card access pending Lotto's decision.
