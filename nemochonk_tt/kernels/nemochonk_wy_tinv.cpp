@@ -33,13 +33,14 @@ namespace {
 constexpr uint32_t kTileBytes = 4096; // FP32 32x32 tile
 
 // CB indices
-constexpr uint32_t cb_Tdiag    = 0;  // Lt tiles: T_diag[0..Lt-1]
-constexpr uint32_t cb_negTdiag = 1;  // Lt tiles: -T_diag[0..Lt-1]
-constexpr uint32_t cb_Noff     = 2;  // Lt*(Lt-1)/2 tiles: N[r, c] for r > c (packed order)
-constexpr uint32_t cb_T        = 16; // Lt*(Lt+1)/2 tiles: TRISC-private working buffer (NEVER popped by BRISC!)
-constexpr uint32_t cb_tmp      = 17; // 1 tile scratch
-constexpr uint32_t cb_Tout     = 24; // Lt*(Lt+1)/2 tiles output to BRISC (TRISC pushes once, BRISC pops once)
-constexpr uint32_t cb_zero     = 25; // 1 tile zeroed on BRISC
+constexpr uint32_t cb_Tdiag      = 0;  // Lt tiles: T_diag[0..Lt-1]
+constexpr uint32_t cb_negTdiag   = 1;  // Lt tiles: -T_diag[0..Lt-1]
+constexpr uint32_t cb_Noff       = 2;  // Lt*(Lt-1)/2 tiles: N[r, c] for r > c (packed order)
+constexpr uint32_t cb_nc_scratch = 3;  // 2 tiles (8 KB) NCRISC-private L1 scratchpad (n_blk + t_blk; NEVER on 8KB LDM stack!)
+constexpr uint32_t cb_T          = 16; // Lt*(Lt+1)/2 tiles: TRISC-private working buffer (NEVER popped by BRISC!)
+constexpr uint32_t cb_tmp        = 17; // 1 tile scratch
+constexpr uint32_t cb_Tout       = 24; // Lt*(Lt+1)/2 tiles output to BRISC (TRISC pushes once, BRISC pops once)
+constexpr uint32_t cb_zero       = 25; // 1 tile zeroed on BRISC
 
 inline uint32_t tri_idx(uint32_t r, uint32_t c) {
     return (r * (r + 1)) / 2 + c;
@@ -66,9 +67,10 @@ void kernel_main() {
     const uint32_t n_off = (Lt * (Lt - 1)) / 2;
     const uint32_t mat_tiles = Lt * Lt;
 
-    // Local 32x32 scratch in stack (4 KB) for diagonal inversion
-    float n_blk[32][32];
-    float t_blk[32][32];
+    // Use L1 scratchpad CB (8 KB) for 32x32 diagonal inversion — NEVER allocate >256B on NCRISC's 8 KB LDM stack!
+    const uint32_t sc_base = get_write_ptr(cb_nc_scratch);
+    float* n_blk = reinterpret_cast<float*>(sc_base);
+    float* t_blk = reinterpret_cast<float*>(sc_base + kTileBytes);
 
     for (uint32_t m = mat_begin; m < mat_end; ++m) {
         const uint32_t base_tile = m * mat_tiles;
@@ -99,25 +101,25 @@ void kernel_main() {
             float* ntd = reinterpret_cast<float*>(ntd_base + d * kTileBytes);
             for (uint32_t i = 0; i < 32; ++i) {
                 for (uint32_t j = 0; j < i; ++j) {
-                    n_blk[i][j] = td[tile_elem(i, j)];
+                    n_blk[i * 32 + j] = td[tile_elem(i, j)];
                 }
-                t_blk[i][i] = 1.0f;
+                t_blk[i * 32 + i] = 1.0f;
                 for (uint32_t j = i + 1; j < 32; ++j) {
-                    t_blk[i][j] = 0.0f;
+                    t_blk[i * 32 + j] = 0.0f;
                 }
             }
             for (uint32_t i = 1; i < 32; ++i) {
                 for (uint32_t j = 0; j < i; ++j) {
-                    float acc = -n_blk[i][j];
+                    float acc = -n_blk[i * 32 + j];
                     for (uint32_t k = j + 1; k < i; ++k) {
-                        acc -= n_blk[i][k] * t_blk[k][j];
+                        acc -= n_blk[i * 32 + k] * t_blk[k * 32 + j];
                     }
-                    t_blk[i][j] = acc;
+                    t_blk[i * 32 + j] = acc;
                 }
             }
             for (uint32_t i = 0; i < 32; ++i) {
                 for (uint32_t j = 0; j < 32; ++j) {
-                    float v = t_blk[i][j];
+                    float v = t_blk[i * 32 + j];
                     uint32_t idx = tile_elem(i, j);
                     td[idx] = v;
                     ntd[idx] = -v;

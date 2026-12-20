@@ -55,6 +55,7 @@ def run_wy_tinv_fused(
         (0, Lt),
         (1, Lt),
         (2, max(n_off, 1)),
+        (3, 2),
         (16, n_tri),
         (17, 1),
         (24, n_tri),

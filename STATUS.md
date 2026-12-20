@@ -967,3 +967,42 @@
   - Container `0371625e3bb71128763deb8299f1ac66737ac58434bf79ec5c6475d845f81cbe` ignored SIGTERM for 120s and was left untouched per card safety rules. All card work is STOPPED pending reviewer recovery.
   - **Exact root cause located immediately by inspection:** In `nemochonk_wy_tinv.cpp`, TRISC called `cb_push_back(cb_Tout, r + 1)` followed by `cb_wait_front(cb_Tout, tri_idx(r, r) + 1)` on the final row `r = Lt - 1` (`tri_idx(r, r) + 1 == n_tri`). Simultaneously, BRISC woke up on `cb_wait_front(cb_Tout, n_tri)`, wrote the tiles, and called `cb_pop_front(cb_Tout, n_tri)`, causing TRISC's `cb_wait_front(cb_Tout, n_tri)` to spin forever on a CB that BRISC had already popped.
   - **Fix applied on CPU (not yet run):** Separated TRISC's private working buffer `cb_T` (`c_16`, never touched by BRISC) from `cb_Tout` (`c_24`, single push by TRISC, single pop by BRISC).
+
+
+### 2026-12-20 17:22Z — Post-Recovery #6 Pointer (`raw/reviewer_recovery_20261220T172046Z.txt`) & CB Protocol Audit Tables
+- **Recovery pointer:** `raw/reviewer_recovery_20261220T172046Z.txt` (reset 2 of 3 used; 1 remains; 4 chips back at 41–44 C, pids empty).
+- **CB Protocol Table — `nemochonk_wy_tinv.cpp` (post-fix, verified 1-producer / 1-consumer, zero shared-CB wait/pop race):**
+  | CB | Size (tiles) | Producer RISC | Consumer RISC | Counts per Matrix (`m`) | Invariant Check |
+  |---|---|---|---|---|---|
+  | `cb_Tdiag (c_0)` | `Lt` | NCRISC (`reserve/push Lt`) | TRISC (`wait/pop Lt`) | `Lt` / `Lt` | 1P/1C balanced |
+  | `cb_negTdiag (c_1)` | `Lt` | NCRISC (`reserve/push Lt`) | TRISC (`wait/pop Lt`) | `Lt` / `Lt` | 1P/1C balanced |
+  | `cb_Noff (c_2)` | `n_off = Lt*(Lt-1)/2` | NCRISC (`reserve/push n_off`) | TRISC (`wait/pop n_off`) | `n_off` / `n_off` | 1P/1C balanced |
+  | `cb_T (c_16)` | `n_tri = Lt*(Lt+1)/2` | TRISC (`for r: reserve/push r+1`) | TRISC ONLY (`for r: wait tri(r,r)+1`; end: `pop n_tri`) | `sum(r+1)=n_tri` / `n_tri` | Private to TRISC; BRISC never touches `cb_T` |
+  | `cb_tmp (c_17)` | `1` | TRISC (`reserve/push 1` per `(r,c)`) | TRISC (`wait/pop 1` per `(r,c)`) | `1` / `1` per `(r,c)` | 1P/1C balanced |
+  | `cb_Tout (c_24)` | `n_tri` | TRISC (`reserve/push n_tri` once) | BRISC (`wait/pop n_tri` once) | `n_tri` / `n_tri` | 1P/1C; TRISC never calls `cb_wait_front` on `cb_Tout` |
+  | `cb_zero (c_25)` | `1` | BRISC scratchpad only | BRISC scratchpad only | No push/pop | Zero sync |
+- **CB Protocol Table — `nemochonk_wy_scan.cpp` (already passed S1/S2/S3):**
+  | CB | Size (tiles) | Producer RISC | Consumer RISC | Counts per Run / Block (`b`) | Invariant Check |
+  |---|---|---|---|---|---|
+  | `cb_Sin (c_0)` | `4` | NCRISC (`reserve/push 4` once) | TRISC (`wait/pop 4` once) | `4` / `4` per run | 1P/1C balanced |
+  | `cb_W (c_1)` | `Lt*4` | NCRISC (`reserve/push Lt*4`) | TRISC (`wait/pop Lt*4`) | `Lt*4` / `Lt*4` per `b` | 1P/1C balanced |
+  | `cb_U (c_2)` | `Lt` | NCRISC (`reserve/push Lt`) | TRISC (`wait/pop Lt`) | `Lt` / `Lt` per `b` | 1P/1C balanced |
+  | `cb_qd (c_3)` | `Bt*4` | NCRISC (`reserve/push Bt*4`) | TRISC (`wait/pop Bt*4`) | `Bt*4` / `Bt*4` per `b` | 1P/1C balanced |
+  | `cb_intra (c_4)` | `Bt*Lt` | NCRISC (`reserve/push Bt*Lt`) | TRISC (`wait/pop Bt*Lt`) | `Bt*Lt` / `Bt*Lt` per `b` | 1P/1C balanced |
+  | `cb_kdec (c_5)` | `4*Lt` | NCRISC (`reserve/push 4*Lt`) | TRISC (`wait/pop 4*Lt`) | `4*Lt` / `4*Lt` per `b` | 1P/1C balanced |
+  | `cb_gl (c_6)` | `1` | NCRISC (`reserve/push 1`) | TRISC (`wait/pop 1`) | `1` / `1` per `b` | 1P/1C balanced |
+  | `cb_Sa/Sb (c_16/17)` | `4` each | TRISC (`reserve/push 4`) | TRISC (`wait/pop 4`, ping-pong) | `4` / `4` per `b` | Private to TRISC |
+  | `cb_vnew (c_18)` | `Lt` | TRISC (`reserve/push Lt`) | TRISC (`wait/pop Lt`) | `Lt` / `Lt` per `b` | Private to TRISC |
+  | `cb_tmp (c_19)` | `4` | TRISC (`reserve/push 1, Bt, 4`) | TRISC (`wait/pop 1, Bt, 4`) | Balanced each sub-step | Private to TRISC |
+  | `cb_Smm (c_20)` | `4` | TRISC (`reserve/push 4`) | TRISC (`wait/pop 4`) | `4` / `4` per `b` | Private to TRISC |
+  | `cb_otmp (c_21)` | `Bt` | TRISC (`reserve/push Bt`) | TRISC (`wait/pop Bt`) | `Bt` / `Bt` per `b` | Private to TRISC |
+  | `cb_Oout (c_24)` | `Bt` | TRISC (`reserve/push Bt`) | BRISC (`wait/pop Bt`) | `Bt` / `Bt` per `b` | 1P/1C; TRISC never waits on `cb_Oout` |
+  | `cb_Sout (c_25)` | `4` | TRISC (`reserve/push 4` once) | BRISC (`wait/pop 4` once) | `4` / `4` per run | 1P/1C; TRISC never waits on `cb_Sout` |
+
+
+### 2026-12-20 17:25Z — HANG #7 (Reset 3 of 3): `p2c_wy_tinv_s1` NCRISC 8 KB Stack Overflow — ALL CARD WORK STOPPED PENDING LOTTO DECISION
+- **Post-reset ping (`raw/post_reset_ping_r6.log`):** 4/4 chips PASS (`exit=0`) before P2c launch.
+- **Hung container (left untouched, no `SIGKILL`):** `7acc71a2318523fcb1792ca52912e0fd209ed72420f4515864c75c746df0470b` (`nemochonk_p2c_wy_tinv_s1_1912157`, 1-chip tiny `L=96, nb=2`, 30s watchdog -> `SIGTERM`, did not exit within 120s, `exit=99`; log: `raw/p2c_wy_tinv_s1.log`).
+- **True root cause (found immediately by inspection):** `nemochonk_wy_tinv.cpp:69-70` declared `float n_blk[32][32]; float t_blk[32][32];` = **`8,192` bytes on NCRISC's stack**, overflowing Blackhole NCRISC's `8 KB` total Local Data RAM (LDM) on entry to `kernel_main()` and crashing NCRISC before it could push any tiles to TRISC.
+- **CPU-side fix committed (not run):** Moved `n_blk` and `t_blk` into an L1 scratchpad CB `cb_nc_scratch (c_3, 2 tiles = 8 KB in L1)` so NCRISC stack usage is `< 128 B`. Added rule: no stack arrays > 256 B on NCRISC/BRISC (all scratchpads must live in L1 CBs).
+- **ALL CARD WORK IS NOW STOPPED** (reset budget 3 of 3 exhausted) pending reviewer recovery and Lotto's decision.
