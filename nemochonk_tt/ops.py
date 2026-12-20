@@ -253,22 +253,47 @@ _HIFI4_FP32_CFG: Optional[object] = None
 
 def safe_sum_last_dim_fp32(x, scale: float = 1.0):
     """Exact FP32 sum(x, dim=-1, keepdim=True) * scale without triggering TT-Metal's
-    FillPadDeviceOperation 64-bit ttsl::hash collision on non-tile-multiple heights.
+    64-bit ttsl::hash program-cache collisions on FillPadDeviceOperation or MatmulDeviceOperation.
 
-    Root cause (upstream TT-Metal): ttnn.sum/ttnn.mean call ttnn::fill_implicit_tile_padding
-    in-place (generic_reductions.cpp:528) whenever logical_shape[-2] % 32 != 0. FillPadDeviceOperation
-    hashes reshaped 3D logical_shape via ttsl::hash::detail::hash_objects (reflection.hpp:1431),
-    which has 14,571 exact 64-bit hash collisions across model shapes (e.g. [6,11,64]==[6,12,128],
-    [6,43,64]==[6,44,128], [1,15,64]==[1,10,128]). A cache hit runs the wrong FillPad mask in-place
-    and zeroes live rows of the input tensor.
+    Root causes (upstream TT-Metal):
+    1. FillPadDeviceOperation (generic_reductions.cpp:528): ttnn.sum/mean call
+       fill_implicit_tile_padding in-place whenever logical_shape[-2] % 32 != 0. Its 3D shape hash
+       (ttsl::hash::detail::hash_objects, reflection.hpp:1431) has 14,571 exact 64-bit collisions
+       (e.g. [6,11,64]==[6,12,128], [6,43,64]==[6,44,128]), zeroing live rows in-place.
+    2. MatmulDeviceOperation (matmul_device_operation.cpp:2115): ttsl::hash collides across
+       different batch counts (B, M) with the same D (e.g. (1,6,189,64) == (1,1,513,64) when
+       multiplying by [1,1,64,1]). A cache hit runs the 36-tile batched program on a 17-tile output
+       buffer, writing 19 tiles past the end of the output tensor and corrupting adjacent DRAM.
 
-    When logical_shape[-2] % 32 == 0, fill_implicit_tile_padding is a no-op (fill_pad.cpp:22),
-    so stock ttnn.sum/mean is safe. When logical_shape[-2] % 32 != 0, we compute the exact FP32
-    last-dim reduction via HiFi4 FP32 matmul against a cached [1, 1, D, 1] vector of `scale`,
-    which never calls fill_pad and never mutates `x`.
+    Fix:
+    - Always flatten leading batch dims (B0*B1 > 1) to (1, 1, B*M, D) so only a single coordinate
+      (height) varies for a given D (hash_combine is strictly bijective on a single coordinate).
+    - When height % 32 == 0, fill_implicit_tile_padding is a no-op (fill_pad.cpp:22), so stock
+      ttnn.sum/mean is safe. Otherwise compute via HiFi4 FP32 matmul against a cached [1,1,D,1]
+      vector of `scale`, which never calls fill_pad and never mutates `x`.
     """
-    M = int(x.shape[-2])
-    D = int(x.shape[-1])
+    orig_shape = tuple(int(d) for d in x.shape)
+    M = orig_shape[-2]
+    D = orig_shape[-1]
+    batch_prod = 1
+    for d in orig_shape[:-2]:
+        batch_prod *= d
+
+    if batch_prod > 1:
+        flat_M = batch_prod * M
+        if M % 32 == 0 and D % 32 == 0:
+            x_flat = ttnn.reshape(x, (1, 1, flat_M, D))
+            own_flat = False
+        else:
+            x_flat = safe_reshape_tile(x, (1, 1, flat_M, D))
+            own_flat = True
+        out_flat = safe_sum_last_dim_fp32(x_flat, scale=scale)
+        if own_flat:
+            x_flat.deallocate(True)
+        out = safe_reshape_tile(out_flat, (*orig_shape[:-2], M, 1))
+        out_flat.deallocate(True)
+        return out
+
     if M % 32 == 0:
         if scale == 1.0:
             return ttnn.sum(x, dim=-1, keepdim=True)

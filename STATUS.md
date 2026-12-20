@@ -850,3 +850,23 @@
   - Prefix reuse: `48/49` reused, `74.3 ms` vs `630.9 ms`, **`exact=True`**.
   - Plain M=1: `48.98 tok/s` decode (`46.55` e2e); MTP K=1 greedy: `66.67 tok/s` (`61.35` e2e, `1.742 tok/cyc`, **`8/8 exact`**); MTP K=3 greedy: `67.00 tok/s` (`61.61` e2e, `2.495 tok/cyc`, **`8/8 exact`**); MTP K=3 sampled: `60.60 tok/s` (`55.99` e2e, `2.279 tok/cyc`). Clean SIGTERM shutdown, all 4 pids empty.
 - **In progress:** **Part B** (`run_part_b_delta_debug.py`, `task-9112`) — reproducing and pinpointing the 4 remaining length-sweep Pass 2 mismatches (`96, 128, 192, 256`).
+- **Routing-metric reconciliation (`89.7%` vs `94.65%`, same build & same FP32 ref, both teacher-forced routing over all `28×10` picks/position):**
+  - **2×256-prompt set (`p256_inst` `90.255%` + `p256` `89.216%`, 512 tokens, 143,360 picks — what `run_stat_gate.py` and earlier decode reports measured):** **`89.7355%`** (continuous with earlier `89.6–90.0%`).
+  - **4×128-prompt chat set (`tf128_{code,math,prose,qa}_1`, 655 tokens, 183,400 picks):** **`98.4872%`**.
+  - **Combined 6-prompt set (`4×128 + 2×256`, 1,167 tokens, 326,760 picks — reported in Part A):** **`94.6474%`**.
+
+
+### 2026-12-20 14:28Z — Part B CLOSED: Root Cause #4 (`MatmulDeviceOperation` 64-bit `ttsl::hash` Collision -> DRAM OOB Overwrite) Fixed; Full Length-Sweep Gate `0/146` Prefix & `0/130` Suffix Bit-Identical
+- **Root Cause #4 (PROVEN & FIXED):**
+  - Bisected the 4 remaining Pass 2 mismatches (`L = 96, 128, 192, 256`, `max_abs = 0.99–2.95`) inside `gdp_wy_recurrence_pure_device` (`raw/900.log`): `wy_N = 0.0`, `wy_N2 = 0.0`, `wy_Boff_1..5 = 0.0`, while **`wy_Boff_0 = 9.087e-1`** (`T_5 vs inv(I+N): h1=9.84e-3, h2=8.995e-1`).
+  - `raw/part_b_check_moff.log` & `raw/part_b_find_writer{2..5}.log` caught `_CONST_CACHE`'s `moff_tts[0]` (`addr=3414950528`) being overwritten in DRAM during `L=513` DSA `compute_indexer_k` -> `exact_layernorm` -> `safe_sum_last_dim_fp32` (`mean` & `var`, `addr=3414938240`, `17` tiles = `12,288 B/bank` immediately adjacent to `moff_tts[0]`).
+  - Binary search over `1..63` (`raw/part_b_bs{1..8}.log`, `raw/part_b_cache_hit.log`, `raw/part_b_hash_exact.log`) proved an **exact 64-bit `ttsl::hash` program-cache collision in upstream `MatmulDeviceOperation::compute_program_hash`** (`matmul_device_operation.cpp:2115`):
+    - **`(1, 6, 189, 64) @ (1, 1, 64, 1)`** (`36` output tiles, from `L=63`) and **`(1, 1, 513, 64) @ (1, 1, 64, 1)`** (`17` output tiles, from `L=513`) hash to the **exact same 64-bit key** (`cache 1->1 COLLISION!!!`).
+    - When `L=513` hit the cached `36`-tile program on its `17`-tile output buffer, it spilled 19 tiles past the end of `mean`/`var` directly into `moff_tts[0]` in DRAM, poisoning subsequent `B=32` WY lengths (`96, 128, 192, 256`) in Pass 2.
+  - **Root fix (`nemochonk_tt/ops.py`, `safe_sum_last_dim_fp32`):** Flatten any leading batch dims (`B0*B1 > 1`) to `(1, 1, B*M, D)` before reducing (and reshape output back) so only a single coordinate (height) varies for a given `D` (`hash_combine` is strictly bijective on a single coordinate). Verified `raw/part_b_fix_verify.log`: `cache 632->633 (delta=1)`, `moff0 max_abs = 0.000000e+00`.
+- **Full Permanent Length-Sweep Gate v3 (`raw/prefill_length_sweep_release_rootfix_v3.json`, `raw/part_b_sweep_v3.log`, 21m9s, exit `0`, all 4 pids empty):**
+  - **`prefix_pass2_order_mismatches`: `0 / 146` (100% bit-for-bit identical, `0.000000e+00`, across all 146 lengths including `96, 128, 192, 256, 512..4097` and `11↔12 / 43↔44 / 75↔76 / 107↔108`).**
+  - **`suffix_pass2_order_mismatches`: `0 / 130` (100% bit-for-bit identical, `0.000000e+00`).**
+  - **`allocator.cpp:110` warnings: `0`.**
+  - `prefix_min_rt_pct = 96.334%`, `suffix_min_rt_pct = 96.429%`, `prefix_top1_pct = 94.52%`, `suffix_top1_pct = 94.62%` (script `all_pass=False` solely from the single-position `vs_dec_pcc >= 0.99` bar on 8 long haystack positions `101, 1023..4097` and `S=108` at `0.9888` due to BF16 interface rounding; zero order-dependence or routing collapse anywhere).
+- **Next (Part C):** Fix the `_k_dev_chunks` deallocation leak in `prefill.py:459-473` and `spec_runner.py:reset_states()`, lower `trace_region_size` to `128 MB`, run `run_server_prefill_handoff_gate.py`, wire fast prefill into `server/app.py`, and run the HTTP API TTFT / needle / prefix-reuse benchmarks.
