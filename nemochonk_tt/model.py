@@ -39,6 +39,25 @@ from nemochonk_tt.ops import (
 )
 
 
+class _WeightOverlayStore:
+    """Thin WeightStore wrapper for flagged Q4 GPTQ+GSQ compensated weight overrides."""
+
+    def __init__(self, base: WeightStore, overrides: Dict[str, torch.Tensor]):
+        self.base = base
+        self.overrides = overrides
+
+    def keys(self):
+        return self.base.keys()
+
+    def has(self, name: str) -> bool:
+        return (name in self.overrides) or self.base.has(name)
+
+    def get(self, name: str) -> torch.Tensor:
+        if name in self.overrides:
+            return self.overrides[name]
+        return self.base.get(name)
+
+
 class NemoChonkModelTT:
     def __init__(
         self,
@@ -51,6 +70,7 @@ class NemoChonkModelTT:
         k1_cache_dir: Optional[str] = None,
         bfp8_classes: Optional[set] = None,
         rep_shared_bfp8: bool = False,
+        q4_weights_path: Optional[str] = None,
     ):
         self.md = mesh_device
         self.model_dir = Path(model_dir)
@@ -59,9 +79,17 @@ class NemoChonkModelTT:
         self.k1_cache_dir = k1_cache_dir
         self.bfp8_classes = set(bfp8_classes) if bfp8_classes else set()
         self.rep_shared_bfp8 = bool(rep_shared_bfp8)
+        self.q4_weights_path = q4_weights_path
         self.max_seq_len = max_seq_len
         self.params = json.loads((self.model_dir / "params.json").read_text())
-        self.store = WeightStore(model_dir=self.model_dir)
+        base_store = WeightStore(model_dir=self.model_dir)
+        if q4_weights_path:
+            qdata = torch.load(q4_weights_path, map_location="cpu", weights_only=False)
+            overrides = qdata["weights"] if isinstance(qdata, dict) and "weights" in qdata else qdata
+            self.store = _WeightOverlayStore(base_store, overrides)
+            print(f"Applied {len(overrides)} Q4 GPTQ+GSQ weight overrides from {q4_weights_path}", flush=True)
+        else:
+            self.store = base_store
         self.cfgs = make_compute_configs(mesh_device)
         self.norm_eps = self.params["norm_eps"]
         self.max_forget = self.params["residual"]["wide_residual"]["retention"]["max_forget"]

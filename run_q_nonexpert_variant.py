@@ -38,11 +38,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--classes", type=str, default=os.environ.get("NEMOCHONK_BFP8_CLASSES", ""))
     ap.add_argument("--rep-shared", action="store_true", default=(os.environ.get("NEMOCHONK_REP_SHARED_BFP8", "0") == "1"))
+    ap.add_argument("--q4-weights", type=str, default=os.environ.get("NEMOCHONK_Q4_WEIGHTS", ""))
     ap.add_argument("--out", type=str, default=os.environ.get("VARIANT_OUT", "/home/ttuser/work/nemochonk/raw/q_variant.json"))
     args = ap.parse_args()
 
     bfp8_classes = {c.strip() for c in args.classes.split(",") if c.strip()} if args.classes.strip() else set()
     rep_shared = bool(args.rep_shared)
+    q4_weights = args.q4_weights.strip() or None
     out_path = Path(args.out)
 
     ref_all = torch.load(REF_PT, map_location="cpu", weights_only=False)
@@ -50,6 +52,7 @@ def main():
         "variant": {
             "bfp8_classes": sorted(bfp8_classes),
             "rep_shared_bfp8": rep_shared,
+            "q4_weights": q4_weights,
         }
     }
 
@@ -59,6 +62,7 @@ def main():
             md, MODEL_DIR, cache_dir=STOCK_CACHE, max_seq_len=2048,
             session=sess, use_k1=True, k1_cache_dir=K1_CACHE,
             bfp8_classes=bfp8_classes, rep_shared_bfp8=rep_shared,
+            q4_weights_path=q4_weights,
         )
         mtp = MTPHeadTT(
             md, m.store, m.params, m.cfgs, m.emb_w, m.lm_head_w, m.pc_lm_head,
