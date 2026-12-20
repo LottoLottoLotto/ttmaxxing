@@ -581,3 +581,15 @@
   - `mtp_adaptive_greedy`: **`61.38 / 56.42 tok/s`** (gap `8.1%`, `2.093 tok/cyc`, was `53.53 / 49.51`, `+14.7%`)
   - `mtp_k3_sampled`: **`53.80 / 49.83 tok/s`** (gap `7.4%`, `2.255 tok/cyc`, was `47.60 / 44.16`, `+13.0%`)
   - `mtp_adaptive_sampled`: **`57.80 / 53.24 tok/s`** (gap `7.9%`, `1.923 tok/cyc`, was `51.92 / 47.90`, `+11.3%`)
+
+### 2026-12-20 00:18Z — S7 Host-Overhead Elimination (`spec_runner.py`, `raw/s7_host_gate.json`)
+- **4-chip micro-budget (`run_s7_budget.py`):** pure device traces are **`19.71 ms` (`50.73 tok/s`)** M=1, `23.01 ms` M=2, **`28.53 ms`** M=4, `2.25 ms` MTP-1 (`gdp_full 212.5 us × 32 = 6.80 ms`, `moe_full 262.1 us × 28 = 7.34 ms`, `d2 2.83 ms`, `dsa 2.15 ms`, `dense 0.72 ms`, sum `19.84 ms`).
+- **Eliminated host/PCIe waste in `nemochonk_tt/spec_runner.py`:**
+  - Chained `mtp_h_out -> mtp_h_in` on-device inside `mtp_step` trace (eliminated 2× D2H+tilize+H2D per K=3 cycle).
+  - Pre-captured tiny 1-2 op device traces `set_mtp_h_m1` / `set_mtp_h_v{M}_{r}` (eliminated D2H+tilize+H2D at start of every draft burst).
+  - Replaced 4-way `get_device_tensors + to_torch` loops with single batched `ConcatMeshToTensor` readbacks.
+  - Added lazy host caches for `pos_h` and `pos_f` tiles (eliminating per-step CPU tilization).
+- **4-chip full-model gate (`raw/s7_host_gate.json`):**
+  - Plain M=1 (`step_m1`): `20.961 -> 20.226 ms` (**`49.44 tok/s`**, `-0.735 ms/tok`; device trace `19.71 ms` / `50.73 tok/s`).
+  - Verify M=4 (`step_verify_M`): `30.656 -> 29.770 ms` (**`-6.65 ms`** since S5).
+  - Exactness: `verify_m4 == plain max_abs=0.0`, `rollback max_abs=0.0`, `audit M=2` zero-alloc PASS, statistical routing bit-identical (`89.978%`).

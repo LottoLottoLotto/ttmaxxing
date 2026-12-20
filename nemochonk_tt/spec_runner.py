@@ -52,6 +52,9 @@ class NemoChonkSpecRunner:
         self.sess = session
         self.md = model.md
         self.rep = rep_mapper(self.md)
+        self._am_comp = ttnn.ConcatMeshToTensor(self.md, dim=0)
+        self._pos_h_cache: Dict[int, ttnn.Tensor] = {}
+        self._pos_f_cache: Dict[int, ttnn.Tensor] = {}
         self.verify_widths = tuple(verify_widths)
         self.max_M = max(self.verify_widths) if self.verify_widths else 1
         self.max_seq_len = max_seq_len
@@ -498,6 +501,16 @@ class NemoChonkSpecRunner:
             self.mtp_tok, self.mtp_h_in, self.mtp_pos, self.mtp_mask, self.k1_bufs[1],
             self.mtp_h_out, self.mtp_logits, self.mtp_am_idx, self.mtp_am_val,
         )
+        # Chain mtp_h_out -> mtp_h_in on device (eliminates host D2H+tilize+H2D round-trip!)
+        ttnn.copy(self.mtp_h_out, self.mtp_h_in)
+
+    def _run_set_mtp_h_m1(self):
+        ttnn.typecast(self.h_norm_m1, ttnn.bfloat16, output_tensor=self.mtp_h_in)
+
+    def _run_set_mtp_h_verify(self, M: int, r: int):
+        row = ttnn.slice(self.vbufs[M]["h_norm"], [0, 0, r, 0], [1, 1, r + 1, 3072])
+        ttnn.typecast(row, ttnn.bfloat16, output_tensor=self.mtp_h_in)
+        row.deallocate(True)
 
     def _run_rollback_graph(self, r: int):
         for mi in self.gdp_ids:
@@ -525,6 +538,10 @@ class NemoChonkSpecRunner:
             self._run_verify_M_graph(M)
         self.sess.check_health("spec_warmup_mtp")
         self._run_mtp_graph()
+        self._run_set_mtp_h_m1()
+        for M in self.verify_widths:
+            for r in range(M):
+                self._run_set_mtp_h_verify(M, r)
         for r in range(max(self.max_M - 1, 1)):
             self._run_rollback_graph(r)
         ttnn.synchronize_device(self.md)
@@ -551,6 +568,12 @@ class NemoChonkSpecRunner:
         self.reset_states()
         with self.sess.capture_trace("mtp_step", cq_id=0):
             self._run_mtp_graph()
+        with self.sess.capture_trace("set_mtp_h_m1", cq_id=0):
+            self._run_set_mtp_h_m1()
+        for M in self.verify_widths:
+            for r in range(M):
+                with self.sess.capture_trace(f"set_mtp_h_v{M}_{r}", cq_id=0):
+                    self._run_set_mtp_h_verify(M, r)
         for r in range(max(self.max_M - 1, 1)):
             with self.sess.capture_trace(f"rollback_{r}", cq_id=0):
                 self._run_rollback_graph(r)
@@ -580,13 +603,25 @@ class NemoChonkSpecRunner:
         self.mtp.reset_state()
         ttnn.synchronize_device(self.md)
 
+    def _get_pos_h(self, pos: int):
+        t = self._pos_h_cache.get(pos)
+        if t is None:
+            t = ttnn.from_torch(torch.tensor([pos], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+            self._pos_h_cache[pos] = t
+        return t
+
+    def _get_pos_f(self, pos: int):
+        t = self._pos_f_cache.get(pos)
+        if t is None:
+            t = ttnn.from_torch(torch.tensor([[[[float(pos)]]]], dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+            self._pos_f_cache[pos] = t
+        return t
+
     def step_m1(self, token_id: int, pos: int, return_logits: bool = False) -> Tuple[int, Optional[torch.Tensor]]:
         th = ttnn.from_torch(torch.tensor([[token_id]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
-        ph = ttnn.from_torch(torch.tensor([pos], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
-        pfh = ttnn.from_torch(torch.tensor([[[[float(pos)]]]], dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         ttnn.copy_host_to_device_tensor(th, self.tok_m1)
-        ttnn.copy_host_to_device_tensor(ph, self.pos_m1)
-        ttnn.copy_host_to_device_tensor(pfh, self.pos_f_m1)
+        ttnn.copy_host_to_device_tensor(self._get_pos_h(pos), self.pos_m1)
+        ttnn.copy_host_to_device_tensor(self._get_pos_f(pos), self.pos_f_m1)
 
         self.sess.execute_trace("decode_m1", cq_id=0, blocking=False)
 
@@ -595,11 +630,11 @@ class NemoChonkSpecRunner:
             logits = torch.cat(shards, dim=-1)
             return int(logits.argmax().item()), logits
 
+        raw4 = ttnn.to_torch(self.am_out_m1, mesh_composer=self._am_comp).reshape(4, -1).to(torch.int64).tolist()
         best_tok, best_val = 0, float("-inf")
-        for c, d in enumerate(ttnn.get_device_tensors(self.am_out_m1)):
-            raw = ttnn.to_torch(d).reshape(-1).to(torch.int64)
-            idx_c = int(raw[0].item())
-            val_c = struct.unpack("<f", struct.pack("<I", int(raw[1].item()) & 0xFFFFFFFF))[0]
+        for c in range(4):
+            idx_c = int(raw4[c][0])
+            val_c = struct.unpack("<f", struct.pack("<I", int(raw4[c][1]) & 0xFFFFFFFF))[0]
             if val_c > best_val:
                 best_val = val_c
                 best_tok = c * 65536 + idx_c
@@ -616,12 +651,10 @@ class NemoChonkSpecRunner:
         assert len(token_ids) == M and M in self.vbufs
         vb = self.vbufs[M]
         th = ttnn.from_torch(torch.tensor([token_ids], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
-        pfh = ttnn.from_torch(torch.tensor([[[[float(start_pos)]]]], dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         ttnn.copy_host_to_device_tensor(th, vb["toks"])
-        ttnn.copy_host_to_device_tensor(pfh, vb["pos_f"])
+        ttnn.copy_host_to_device_tensor(self._get_pos_f(start_pos), vb["pos_f"])
         for r in range(M):
-            ph = ttnn.from_torch(torch.tensor([start_pos + r], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
-            ttnn.copy_host_to_device_tensor(ph, vb["pos_list"][r])
+            ttnn.copy_host_to_device_tensor(self._get_pos_h(start_pos + r), vb["pos_list"][r])
 
         self.sess.execute_trace(f"verify_m{M}", cq_id=0, blocking=False)
 
@@ -631,8 +664,8 @@ class NemoChonkSpecRunner:
             top1s = [int(logits[r].argmax().item()) for r in range(M)]
             return top1s, logits
 
-        # Read compact [M, 256] uint32 minp_out (4 KB/chip vs 1 MB/chip full logits!)
-        raws = [ttnn.to_torch(d)[0, 0].to(torch.int64).tolist() for d in ttnn.get_device_tensors(vb["minp_out"])]
+        # Single batched 4-chip readback of compact [M, 256] uint32 minp_out!
+        raws = ttnn.to_torch(vb["minp_out"], mesh_composer=self._am_comp).reshape(4, M, 256).to(torch.int64).tolist()
         top1s = []
         sparse_rows = [] if return_minp else None
         any_ovf = False
@@ -678,36 +711,28 @@ class NemoChonkSpecRunner:
         self.sess.execute_trace(f"rollback_{row_idx}", cq_id=0, blocking=False)
 
     def _set_mtp_h_from_m1(self):
-        # Host-side tiny 6 KB transfer from h_norm_m1 -> mtp_h_in (zero device allocation!)
-        h_pt = ttnn.to_torch(ttnn.get_device_tensors(self.h_norm_m1)[0])[0, 0, :1, :].to(torch.bfloat16)
-        hh = ttnn.from_torch(h_pt.view(1, 1, 1, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
-        ttnn.copy_host_to_device_tensor(hh, self.mtp_h_in)
+        self.sess.execute_trace("set_mtp_h_m1", cq_id=0, blocking=False)
 
     def _set_mtp_h_from_verify(self, M: int, row_idx: int):
-        h_pt = ttnn.to_torch(ttnn.get_device_tensors(self.vbufs[M]["h_norm"])[0])[0, 0, row_idx : row_idx + 1, :].to(torch.bfloat16)
-        hh = ttnn.from_torch(h_pt.view(1, 1, 1, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
-        ttnn.copy_host_to_device_tensor(hh, self.mtp_h_in)
+        self.sess.execute_trace(f"set_mtp_h_v{M}_{row_idx}", cq_id=0, blocking=False)
 
     def _chain_mtp_h(self):
-        h_pt = ttnn.to_torch(ttnn.get_device_tensors(self.mtp_h_out)[0])[0, 0, :1, :].to(torch.bfloat16)
-        hh = ttnn.from_torch(h_pt.view(1, 1, 1, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
-        ttnn.copy_host_to_device_tensor(hh, self.mtp_h_in)
+        # Already chained on-device at the end of mtp_step trace!
+        pass
 
     def step_mtp(self, token_id: int, mtp_pos: int) -> int:
         th = ttnn.from_torch(torch.tensor([[token_id]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
-        ph = ttnn.from_torch(torch.tensor([mtp_pos], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
-        pfh = ttnn.from_torch(torch.tensor([[[[float(mtp_pos)]]]], dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         ttnn.copy_host_to_device_tensor(th, self.mtp_tok)
-        ttnn.copy_host_to_device_tensor(ph, self.mtp_pos)
-        ttnn.copy_host_to_device_tensor(pfh, self.mtp_pos_f)
+        ttnn.copy_host_to_device_tensor(self._get_pos_h(mtp_pos), self.mtp_pos)
+        ttnn.copy_host_to_device_tensor(self._get_pos_f(mtp_pos), self.mtp_pos_f)
 
         self.sess.execute_trace("mtp_step", cq_id=0, blocking=False)
 
+        raw4 = ttnn.to_torch(self.mtp_am_out, mesh_composer=self._am_comp).reshape(4, -1).to(torch.int64).tolist()
         best_tok, best_val = 0, float("-inf")
-        for c, d in enumerate(ttnn.get_device_tensors(self.mtp_am_out)):
-            raw = ttnn.to_torch(d).reshape(-1).to(torch.int64)
-            idx_c = int(raw[0].item())
-            val_c = struct.unpack("<f", struct.pack("<I", int(raw[1].item()) & 0xFFFFFFFF))[0]
+        for c in range(4):
+            idx_c = int(raw4[c][0])
+            val_c = struct.unpack("<f", struct.pack("<I", int(raw4[c][1]) & 0xFFFFFFFF))[0]
             if val_c > best_val:
                 best_val = val_c
                 best_tok = c * 65536 + idx_c

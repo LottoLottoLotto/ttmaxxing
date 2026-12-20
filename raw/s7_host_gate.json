@@ -1,0 +1,25 @@
+{
+  "stage": "S5 D2-FP32-norms + 2-tile D3-GDP Full Gate",
+  "speed_and_exactness": {
+    "m1_ms": 20.226,
+    "m1_tok_s": 49.44,
+    "m4_ms": 29.77,
+    "verify_m4_vs_plain_max_abs": 0.0,
+    "rollback_max_abs": 0.0
+  },
+  "stat_gate_256": {
+    "p256_inst": {
+      "rt_all256_pct": 90.554,
+      "rt_last": "268/280",
+      "pcc": 0.986864,
+      "top1_eq": true
+    },
+    "p256": {
+      "rt_all256_pct": 89.402,
+      "rt_last": "177/280",
+      "pcc": 0.768387,
+      "top1_eq": false
+    },
+    "aggregate_rt_pct": 89.978
+  }
+}
