@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Evaluate Q4 GPTQ+GSQ compensated weights on held-out eval_set_v1 vs ref_fp32 and ref_bf16_iface."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Dict
+
+import torch
+
+sys.path.insert(0, "/home/ttuser/work/nemochonk")
+from nemochonk_ref import NemoChonkRef, WeightStore
+from quant.bfp_sim import classify_nonexpert_key, quantize_bfp8_b
+from quant.run_stage1_nonexpert import (
+    EVAL_SET,
+    MODEL_DIR,
+    REF_CACHE,
+    OverlayStore,
+    compute_metrics,
+    run_eval_pass,
+)
+
+NONEXPERT_Q_PATH = Path("/home/ttuser/work/scratch/q4_nonexpert_bfp8.pt")
+EXPERTS_Q_DIR = Path("/home/ttuser/work/scratch/q4_experts_bfp4")
+OUT_NONEXPERT = Path("/home/ttuser/work/nemochonk/quant/q4_nonexpert_eval_v1.json")
+OUT_EXPERTS = Path("/home/ttuser/work/nemochonk/quant/q4_experts_eval_v1.json")
+
+
+class Q4ExpertStore:
+    """WeightStore wrapper returning Q4-solved BFP4_B weights for routed experts."""
+
+    def __init__(self, base: WeightStore, q_dir: Path):
+        self.base = base
+        self.q_dir = q_dir
+        self._layers: Dict[int, dict] = {}
+
+    def _get_layer(self, fi: int) -> dict:
+        if fi not in self._layers:
+            p = self.q_dir / f"layer_{fi:02d}.pt"
+            self._layers[fi] = torch.load(p, map_location="cpu", weights_only=False)
+        return self._layers[fi]
+
+    def has(self, name: str) -> bool:
+        return self.base.has(name)
+
+    def keys(self):
+        return self.base.keys()
+
+    def get(self, name: str) -> torch.Tensor:
+        if ".experts." in name and name.endswith(".weight"):
+            # layers.{fi}.experts.{e}.w1.weight or w2.weight
+            parts = name.split(".")
+            fi = int(parts[1])
+            e = int(parts[3])
+            which = parts[4]  # w1 or w2
+            ld = self._get_layer(fi)
+            return ld["w1_q"][e].float() if which == "w1" else ld["w2_q"][e].float()
+        return self.base.get(name)
+
+
+def eval_nonexpert():
+    with open(EVAL_SET) as f:
+        prompts = json.load(f)["prompts"]
+    with open(MODEL_DIR / "params.json") as f:
+        params = json.load(f)
+    gdp_layers = {i for i, ch in enumerate(params["hybrid"]["pattern"]) if ch == "M"}
+
+    cache = torch.load(REF_CACHE, map_location="cpu", weights_only=False)
+    ref_fp32 = cache["ref_fp32"]
+    ref_bf16 = cache["ref_bf16_iface"]
+    base = WeightStore(MODEL_DIR)
+
+    qdata = torch.load(NONEXPERT_Q_PATH, map_location="cpu", weights_only=False)
+    q_weights = qdata["weights"]
+
+    # Build plain BFP8 overlay for all other non-expert classes
+    all_classes = {"lm_head", "gdp_qkvgdb", "dense_ffn", "shared_ffn", "dsa_proj", "latent_proj", "gdp_wo", "router_gate"}
+    results = {
+        "eval_set": str(EVAL_SET),
+        "q4_nonexpert_summary": qdata["summary"],
+        "q4_solve_s": qdata["solve_s"],
+        "variants": {},
+    }
+
+    for vname, active_cls, use_q4 in [
+        ("q4_h_all_nonexpert_bfp8", all_classes, True),
+        ("q4_g_no_router_gate_bfp8", all_classes - {"router_gate"}, True),
+        ("q4_only_router_gate_bfp8", {"router_gate"}, True),
+        ("q4_only_gdp_wo_bfp8", {"gdp_wo"}, True),
+        ("q4_only_latent_proj_bfp8", {"latent_proj"}, True),
+    ]:
+        t0 = time.perf_counter()
+        ov: Dict[str, torch.Tensor] = {}
+        for k in base.keys():
+            cls = classify_nonexpert_key(k, gdp_layers=gdp_layers)
+            if cls in active_cls:
+                if use_q4 and k in q_weights:
+                    ov[k] = q_weights[k]
+                else:
+                    ov[k] = quantize_bfp8_b(base.get(k).float(), block_dim=0)
+        model = NemoChonkRef(params, OverlayStore(base, ov))
+        cand = run_eval_pass(model, prompts, bf16_iface=False)
+        m_fp32 = compute_metrics(ref_fp32, cand)
+        m_bf16 = compute_metrics(ref_bf16, cand)
+        dt = time.perf_counter() - t0
+        results["variants"][vname] = {
+            "vs_fp32": m_fp32,
+            "vs_bf16_iface": m_bf16,
+            "elapsed_s": round(dt, 1),
+        }
+        print(
+            f"[{vname}] vs_fp32: rt={m_fp32['routing_agree_pct']}% top1={m_fp32['top1_agree_pct']}% "
+            f"kl={m_fp32['mean_kl']} p95={m_fp32['p95_kl']} pcc_med={m_fp32['last_pcc_median']} | "
+            f"vs_bf16: rt={m_bf16['routing_agree_pct']}% kl={m_bf16['mean_kl']} ({dt:.1f}s)",
+            flush=True,
+        )
+        with open(OUT_NONEXPERT, "w") as f:
+            json.dump(results, f, indent=2)
+
+
+def eval_experts():
+    with open(EVAL_SET) as f:
+        prompts = json.load(f)["prompts"]
+    with open(MODEL_DIR / "params.json") as f:
+        params = json.load(f)
+    cache = torch.load(REF_CACHE, map_location="cpu", weights_only=False)
+    ref_fp32 = cache["ref_fp32"]
+    ref_bf16 = cache["ref_bf16_iface"]
+    base = WeightStore(MODEL_DIR)
+
+    t0 = time.perf_counter()
+    model = NemoChonkRef(params, Q4ExpertStore(base, EXPERTS_Q_DIR))
+    cand = run_eval_pass(model, prompts, bf16_iface=False)
+    m_fp32 = compute_metrics(ref_fp32, cand)
+    m_bf16 = compute_metrics(ref_bf16, cand)
+    dt = time.perf_counter() - t0
+    out = {
+        "eval_set": str(EVAL_SET),
+        "variant": "q4_experts_bfp4_arm2f_kf_plus_gsq",
+        "vs_fp32": m_fp32,
+        "vs_bf16_iface": m_bf16,
+        "elapsed_s": round(dt, 1),
+    }
+    print(
+        f"[q4_experts_bfp4_gsq] vs_fp32: rt={m_fp32['routing_agree_pct']}% top1={m_fp32['top1_agree_pct']}% "
+        f"kl={m_fp32['mean_kl']} p95={m_fp32['p95_kl']} pcc_med={m_fp32['last_pcc_median']} | "
+        f"vs_bf16: rt={m_bf16['routing_agree_pct']}% kl={m_bf16['mean_kl']} ({dt:.1f}s)",
+        flush=True,
+    )
+    with open(OUT_EXPERTS, "w") as f:
+        json.dump(out, f, indent=2)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["nonexpert", "experts"], required=True)
+    args = ap.parse_args()
+    if args.mode == "nonexpert":
+        eval_nonexpert()
+    else:
+        eval_experts()
+
+
+if __name__ == "__main__":
+    main()
