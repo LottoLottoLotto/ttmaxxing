@@ -145,7 +145,8 @@ void kernel_main() {
 
     TridRing<cb_w, w_buffers, w_ahead, kt * cols, block_bytes> ring;
     ring.start();
-    noc_async_read_one_packet_set_state<false>(base, page_bytes, 0);
+    constexpr bool use_static_vc = get_named_compile_time_arg_val("use_static_vc") != 0;
+    noc_async_read_one_packet_set_state<use_static_vc>(base, page_bytes, use_static_vc ? vc : 0);
     const uint32_t first = fused ? part : 0;
     const uint32_t stride = fused ? splits : 1;
     const uint32_t column_offset = fused ? 0 : part * block_bytes;

@@ -8,6 +8,7 @@ Components:
 """
 from __future__ import annotations
 
+import os
 import struct
 from pathlib import Path
 from typing import Optional, Tuple
@@ -612,6 +613,7 @@ class NemoChonkBatchedExperts:
             ("fused_act", int(fused)),
             ("out_fp32", int(use_out_fp32)),
             ("inter_tiles", self.intermediate // 32),
+            ("use_static_vc", int(os.environ.get("NEMOCHONK_EXPERTS_STATIC_VC", "0"))),
         ]
         addrs = [t.buffer_address() for t in (x, selection, routing, out)]
         brisc_ct = []
