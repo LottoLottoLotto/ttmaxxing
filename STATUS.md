@@ -1146,3 +1146,16 @@
   - Config/tokenizer shim (`vllm_config/config.json` + `NemoChonkTokenizer(TokenizerLike)` wrapping `FastTekkenV15` via `TokenizerRegistry.register("nemochonk", ...)`) with CPU M0 token-ID equality gate.
   - Exact 7 plugin edits (`file:line`), trace-capture plan, M4 placement model (TP=4 wins; 2×2 DP×TP OOMs at release precision; PP=4 hurts `B=1` latency by ~40% with no throughput edge), and staged M0–M4 gates.
 - **Card state:** Idle (`0/3` resets used for this phase). Waiting for reviewer sign-off on `VLLM_PORT_PLAN.md` before building M0/M1.
+
+---
+
+### 2026-12-20T21:30Z — Pivot to Native Engine `ttmx` (`TTMX_PLAN.md` Replaces `VLLM_PORT_PLAN.md`, CPU-only)
+- **Direction change:** Lotto selected our own Tenstorrent-specific native engine **TTMaxxing (`ttmx`)** (`handoff/ref/native_engine__NATIVE_ENGINE_DESIGN.md`) over a vLLM port. Zero M1 work had started.
+- **Deliverable:** Replaced `VLLM_PORT_PLAN.md` with `/home/ttuser/work/nemochonk/TTMX_PLAN.md`:
+  - Maps our existing NemoChonk runtime (`NemoChonkModelTT`, `prefill_chunked`, `NemoChonkSpecRunner`, `DeviceSession`, `nemochonk_shard_minp.cpp`, `FastTekkenV15`) directly to `TTModelAdapter` (§3).
+  - Freezes all 5 `N`-chip interfaces (§10: `DeviceGroup`/`ChipGeometry`, `WeightShardPlan(N)`, `CollectivePlan(N)`, `TTModelAdapter`, `StepCmd`/`StepResult`).
+  - Specifies the full `emx` contract (`emx.engine/v1`, `/health`, `/v1/models` with `max_model_len`, `slots`, inherited `flock(2)` locks, `usage.prompt_tokens_details.cached_tokens`, `X-EMX-Tenant`, `/admin/*`, `/v1/sessions`).
+  - Designs the native hybrid scheduler + tenant-isolated KV block pool (ownership assert ON) + 2,048-aligned snapshot store + TP=4 batched placement model (`B=2/4/8`).
+  - Incorporates our `tt-quietbox` lessons (`DeviceSession` / zero-alloc-under-trace, `preflight_check.py` stack guard, program-cache hash & `override_runtime_arguments` hygiene, static-VC `<false>`, 276-length two-pass sweep gate, payload-aware CCL `num_links`).
+  - Defines M1 (single-seq behind `ttmx`, 8/8 64-tok identical, TTFT & decode within 5%), M2 (`emx` conformance + prefix reuse + tenant isolation), and M3 (`B=2/4/8` concurrency bit-identical to solo `B=1`).
+- **Card state:** Idle (`0/3` resets used). Awaiting reviewer sign-off on `TTMX_PLAN.md` before building M1.
