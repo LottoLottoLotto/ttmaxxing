@@ -31,7 +31,7 @@ _MCAST_CACHE: dict[tuple[int, int, int, int], object] = {}
 
 def make_1d_mcast_cfg(K: int, N: int, grid_x: int = 11, grid_y: int = 10, in0_block_w: int = 4):
     """Stock 11x10 1D-mcast MatmulMultiCoreReuseMultiCast1DProgramConfig for M=1 decode."""
-    key = (K, N, grid_x, grid_y)
+    key = (K, N, grid_x, grid_y, in0_block_w)
     if key in _MCAST_CACHE:
         return _MCAST_CACHE[key]
     Kt = K // 32

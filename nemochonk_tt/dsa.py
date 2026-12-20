@@ -78,8 +78,8 @@ class DSALayerTT:
         self.wk = to_weight_tile(mesh_device, store.get(f"{p}.wk.weight"), shard="rep", dtype=ttnn.bfloat16)
         self.wv = to_weight_tile(mesh_device, store.get(f"{p}.wv.weight"), shard="rep", dtype=ttnn.bfloat16)
         self.wo = to_weight_tile(mesh_device, store.get(f"{p}.wo.weight"), shard="row", dtype=ttnn.bfloat16)
-        self.pc_wq = make_1d_mcast_cfg(3072, 1024)
-        self.pc_wkv = make_1d_mcast_cfg(3072, 256)
+        self.pc_wq = make_1d_mcast_cfg(3072, 1024, in0_block_w=12)
+        self.pc_wkv = make_1d_mcast_cfg(3072, 256, in0_block_w=12)
         self.pc_wo = make_1d_mcast_cfg(1024, 3072)
         self.kv_sh_mem = ttnn.create_sharded_memory_config(
             shape=(32, self.head_dim),

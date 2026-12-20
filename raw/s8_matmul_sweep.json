@@ -1,0 +1,58 @@
+{
+  "sh_w1": {
+    "bytes_MB": 6.29,
+    "mcast_bw4_fp32in": 38.25,
+    "mcast_bw4_bf16in": 33.43,
+    "mcast_bw8_fp32in": 29.45,
+    "mcast_bw8_bf16in": 26.97,
+    "mcast_bw12_fp32in": 27.32,
+    "mcast_bw12_bf16in": 27.54,
+    "mcast_bw16_fp32in": 28.12,
+    "mcast_bw16_bf16in": 28.56,
+    "mcast_bw24_fp32in": 29.37,
+    "mcast_bw24_bf16in": 29.53,
+    "mcast_bw32_fp32in": 29.76,
+    "mcast_bw32_bf16in": 29.44,
+    "dramsh_bw2_bf16in": 42.14,
+    "dramsh_bw4_bf16in": 33.72
+  },
+  "w_gd": {
+    "bytes_MB": 7.86,
+    "mcast_bw4_fp32in": 39.82,
+    "mcast_bw4_bf16in": 34.94,
+    "mcast_bw8_fp32in": 32.17,
+    "mcast_bw8_bf16in": 32.29,
+    "mcast_bw12_fp32in": 32.88,
+    "mcast_bw12_bf16in": 33.03,
+    "mcast_bw16_fp32in": 33.59,
+    "mcast_bw16_bf16in": 33.62,
+    "mcast_bw24_fp32in": 33.67,
+    "mcast_bw24_bf16in": 33.62,
+    "mcast_bw32_fp32in": 34.38,
+    "mcast_bw32_bf16in": 34.09,
+    "dramsh_bw2_bf16in": 45.65,
+    "dramsh_bw4_bf16in": 38.44
+  },
+  "w_su": {
+    "bytes_MB": 11.01,
+    "mcast_bw4_fp32in": 41.22,
+    "mcast_bw4_bf16in": 41.09,
+    "mcast_bw8_fp32in": 41.87,
+    "mcast_bw8_bf16in": 41.74
+  },
+  "wqkvgdb": {
+    "bytes_MB": 28.7,
+    "mcast_bw4_fp32in": 87.62,
+    "mcast_bw4_bf16in": 87.54,
+    "mcast_bw8_fp32in": 87.3,
+    "mcast_bw8_bf16in": 86.96,
+    "mcast_bw12_fp32in": 87.67,
+    "mcast_bw12_bf16in": 87.84,
+    "mcast_bw16_fp32in": 88.36,
+    "mcast_bw16_bf16in": 87.92,
+    "mcast_bw24_fp32in": 87.85,
+    "mcast_bw24_bf16in": 87.81,
+    "mcast_bw32_fp32in": 88.87,
+    "mcast_bw32_bf16in": 88.76
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "cycle_breakdown": {
+    "K1": {
+      "set_mtp_h_ms": 0.141,
+      "draft_ms": 2.499,
+      "verify_ms": 23.348,
+      "rollback_ms": 0.58,
+      "total_cycle_ms": 26.568
+    },
+    "K3": {
+      "set_mtp_h_ms": 0.119,
+      "draft_ms": 7.445,
+      "verify_ms": 29.626,
+      "rollback_ms": 0.605,
+      "total_cycle_ms": 37.796
+    }
+  },
+  "reductions": {
+    "count_ar_3072": 72,
+    "count_ar_768": 28,
+    "total_all_reduces": 100,
+    "ar_768_us": 46.22,
+    "ar_3072_us": 57.23,
+    "total_ar_ms": 5.41
+  },
+  "moe_itemised_us": {
+    "sh_w1": 41.53,
+    "cr2_k": 15.52,
+    "w_gd": 42.52,
+    "rf_k": 21.65,
+    "k1_experts": 53.15,
+    "ar_768": 46.22,
+    "rnorm_k": 16.55,
+    "w_su": 43.92,
+    "ar_3072": 57.23,
+    "sum_us": 338.29,
+    "full_traced_us": 263.72
+  },
+  "gdp_itemised_us": {
+    "wqkvgdb": 91.16,
+    "s6_super": 61.68,
+    "wo": 20.28,
+    "ar_3072": 57.23,
+    "sum_us": 230.35,
+    "full_traced_us": 210.61
+  }
+}

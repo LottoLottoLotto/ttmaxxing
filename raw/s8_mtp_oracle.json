@@ -1,0 +1,101 @@
+{
+  "total_positions": 744,
+  "p_ge_1": 0.668,
+  "p_ge_2": 0.3911,
+  "p_ge_3": 0.2164,
+  "oracle_tok_per_cyc_K1": 1.668,
+  "oracle_tok_per_cyc_K2": 2.059,
+  "oracle_tok_per_cyc_K3": 2.276,
+  "server_actual_K1": 1.718,
+  "server_actual_K3": 2.43,
+  "per_prompt": [
+    {
+      "id": "code_1",
+      "n_pos": 93,
+      "p_ge_1": 0.624,
+      "p_ge_2": 0.301,
+      "p_ge_3": 0.14,
+      "oracle_k1": 1.624,
+      "oracle_k3": 2.065,
+      "server_k1_tok_per_cyc": 1.762,
+      "server_k3_tok_per_cyc": 2.621
+    },
+    {
+      "id": "code_2",
+      "n_pos": 93,
+      "p_ge_1": 0.688,
+      "p_ge_2": 0.409,
+      "p_ge_3": 0.29,
+      "oracle_k1": 1.688,
+      "oracle_k3": 2.387,
+      "server_k1_tok_per_cyc": 1.756,
+      "server_k3_tok_per_cyc": 2.568
+    },
+    {
+      "id": "math_1",
+      "n_pos": 93,
+      "p_ge_1": 0.763,
+      "p_ge_2": 0.538,
+      "p_ge_3": 0.312,
+      "oracle_k1": 1.763,
+      "oracle_k3": 2.613,
+      "server_k1_tok_per_cyc": 1.787,
+      "server_k3_tok_per_cyc": 2.661
+    },
+    {
+      "id": "math_2",
+      "n_pos": 93,
+      "p_ge_1": 0.774,
+      "p_ge_2": 0.581,
+      "p_ge_3": 0.376,
+      "oracle_k1": 1.774,
+      "oracle_k3": 2.731,
+      "server_k1_tok_per_cyc": 1.867,
+      "server_k3_tok_per_cyc": 3.131
+    },
+    {
+      "id": "prose_1",
+      "n_pos": 93,
+      "p_ge_1": 0.548,
+      "p_ge_2": 0.247,
+      "p_ge_3": 0.151,
+      "oracle_k1": 1.548,
+      "oracle_k3": 1.946,
+      "server_k1_tok_per_cyc": 1.544,
+      "server_k3_tok_per_cyc": 1.928
+    },
+    {
+      "id": "prose_2",
+      "n_pos": 93,
+      "p_ge_1": 0.527,
+      "p_ge_2": 0.247,
+      "p_ge_3": 0.086,
+      "oracle_k1": 1.527,
+      "oracle_k3": 1.86,
+      "server_k1_tok_per_cyc": 1.617,
+      "server_k3_tok_per_cyc": 2.004
+    },
+    {
+      "id": "qa_1",
+      "n_pos": 93,
+      "p_ge_1": 0.71,
+      "p_ge_2": 0.376,
+      "p_ge_3": 0.14,
+      "oracle_k1": 1.71,
+      "oracle_k3": 2.226,
+      "server_k1_tok_per_cyc": 1.831,
+      "server_k3_tok_per_cyc": 2.66
+    },
+    {
+      "id": "qa_2",
+      "n_pos": 93,
+      "p_ge_1": 0.71,
+      "p_ge_2": 0.43,
+      "p_ge_3": 0.237,
+      "oracle_k1": 1.71,
+      "oracle_k3": 2.376,
+      "server_k1_tok_per_cyc": 1.737,
+      "server_k3_tok_per_cyc": 2.687
+    }
+  ]
+}

@@ -604,3 +604,18 @@
   - `mtp_adaptive_greedy`: **`65.47 / 60.09 tok/s`** (gap `8.2%`, `2.093 tok/cyc`, was `61.38 / 56.42`)
   - `mtp_k3_sampled`: **`57.95 / 53.58 tok/s`** (gap `7.5%`, `2.255 tok/cyc`, was `53.80 / 49.83`)
   - `mtp_adaptive_sampled`: **`61.73 / 56.83 tok/s`** (gap `7.9%`, `1.923 tok/cyc`, was `57.80 / 53.24` — **exceeds 60 tok/s sampled target!**)
+
+### 2026-12-20 00:32Z — S8 Itemised Budget, MTP Oracle Bound & `in0_block_w` + `D2` MTP Tuning (`raw/s8_*.json`)
+- **Item 1 (Reductions, `raw/s8_itemise.json`):** `100` all-reduces/token (`72 × ar_3072 @ 57.23 us = 4.12 ms` + `28 × ar_768 @ 46.22 us = 1.29 ms`) = **`5.41 ms` (`27.4%` of device trace)**.
+  - MoE `ar_768` is mathematically irreducible at TP=4 (`routed_expert_norm` is nonlinear between experts and `up_proj`).
+  - Replicating `sh_w1 + sh_w2` at BF16 to eliminate MoE `ar_3072` adds `+77.5 us/L` of BF16 weight reads to save `57.2 us/L` (net `+20 us/L` slower at release precision; will win by `-19 us/L` in quant phase when BF16 -> BFP8).
+- **Item 2 (MoE `263.72 us/L` pre-tuning -> `~245 us/L` post-tuning):** `ar_3072 (57.23)`, `k1_experts (53.15, 314 GB/s)`, `ar_768 (46.22)`, `w_su (43.92)`, `w_gd (42.52 -> 32.17 @ bw=8)`, `sh_w1 (41.53 -> 27.32 @ bw=12)`, `rf_k (21.65)`, `rnorm_k (16.55)`, `cr2_k (15.52)`.
+- **Item 3 (GDP `210.61 us/L`):** `wqkvgdb (91.16 us, 315 GB/s — quant-phase lever)`, `s6_super (61.68 us)`, `wo (20.28 us)`, `ar_3072 (57.23 us)` (sum `230.35 us`, overlapped `210.61 us`).
+- **Item 4 (Speculation Cycle Breakdown & Real MTP Oracle Bound, `raw/s8_itemise.json` & `raw/s8_mtp_oracle.json`):**
+  - Cycle breakdown (post-S7): `K=1` `26.57 ms` (`set_mtp_h 0.14`, `draft 2.50`, `verify M=2 23.35`, `rollback 0.58`); `K=3` `37.80 ms` (`set_mtp_h 0.12`, `draft 7.45`, `verify M=4 29.63`, `rollback 0.61`).
+  - Real MTP oracle across 8 server prompts (744 positions, first 93 tokens/prompt): `P(match >= 1) = 66.8%`, `P(>= 2) = 39.1%`, `P(>= 3) = 21.6%` -> oracle `1.668 tok/cyc` (K=1), `2.276 tok/cyc` (K=3) vs full-response server `1.718` (K=1) and `2.430` (K=3). **Verdict:** 100% of oracle acceptance is already captured; speedup is bounded by cycle cost (`verify M=4` + `draft`), not acceptance.
+- **S8 Tuning (`ops.py`, `moe.py`, `dsa.py`, `mtp.py`, `raw/s8_tuned_gate.json`):**
+  - `in0_block_w` tuning (`sh_w1`/`wq`/`wkv` `bw=12`, `w_gd` `bw=8`) + `D2` RMSNorms in `mtp.py` (`-17` launches/MTP step).
+  - Plain M=1 (`step_m1`): **`19.543 ms` (`51.17 tok/s`)** (**BEATS 50 tok/s plain target at release precision!** `-0.683 ms/tok`).
+  - Verify M=4 (`step_verify_M`): **`29.034 ms`** (`-0.736 ms`, `-7.39 ms` total since S5).
+  - Exactness: `verify_m4 == plain max_abs=0.0`, `rollback max_abs=0.0`, `audit M=2` zero-alloc PASS; both T=256 prompts `top1_eq=True` (`p256_inst PCC=0.9744, 266/280`; `p256 PCC=0.9686, 252/280`; aggregate `89.553%`).

@@ -30,6 +30,7 @@ import torch.nn.functional as F
 import ttnn
 
 from nemochonk_ref import decode_mxfp4, rms_norm, sigmoid_bias_topk
+from nemochonk_tt.d2_wide import NemoChonkWideRMSNorm
 from nemochonk_tt.dsa import DSAStateTT
 from nemochonk_tt.k1_moe import (
     NemoChonkBatchedExperts,
@@ -281,15 +282,20 @@ class MTPHeadTT:
             rows=1, up_splits=2, down_splits=1, out_fp32=True,
         )
 
-        # 1D-mcast configs for M=1
+        # 1D-mcast configs for M=1 (S8 tuned in0_block_w)
         self.pc_lin = make_1d_mcast_cfg(3072, 3072)
-        self.pc_wq = make_1d_mcast_cfg(3072, 1024)
-        self.pc_wkv = make_1d_mcast_cfg(3072, 128)
+        self.pc_wq = make_1d_mcast_cfg(3072, 1024, in0_block_w=12)
+        self.pc_wkv = make_1d_mcast_cfg(3072, 128, in0_block_w=12)
         self.pc_wo = make_1d_mcast_cfg(1024, 3072)
-        self.pc_sh1 = make_1d_mcast_cfg(3072, 1024)
+        self.pc_sh1 = make_1d_mcast_cfg(3072, 1024, in0_block_w=12)
         self.pc_sh2 = make_1d_mcast_cfg(1024, 3072)
-        self.pc_gd = make_1d_mcast_cfg(3072, 1280)
+        self.pc_gd = make_1d_mcast_cfg(3072, 1280, in0_block_w=8)
         self.pc_su = make_1d_mcast_cfg(1792, 3072)
+        # D2 fused RMSNorm kernels for MTP FP32 residuals (cuts 20 stock norm launches -> 3!)
+        self.d2_r1 = NemoChonkWideRMSNorm(mesh_device, dim=3072, rows=1, do_write=False, num_outs=1, eps=self.eps, out_fp32=False)
+        self.d2_r2 = NemoChonkWideRMSNorm(mesh_device, dim=3072, rows=1, do_write=False, num_outs=2, eps=self.eps, out_fp32=False)
+        self._mtp_n0 = ttnn.empty([1, 1, 1, 3072], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device, memory_config=ttnn.L1_MEMORY_CONFIG)
+        self._mtp_n1 = ttnn.empty([1, 1, 1, 3072], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device, memory_config=ttnn.L1_MEMORY_CONFIG)
         self.pc_gate = make_1d_mcast_cfg(3072, 512)
         self.pc_down = make_1d_mcast_cfg(3072, 768)
         self.pc_up = make_1d_mcast_cfg(768, 3072)
@@ -351,14 +357,17 @@ class MTPHeadTT:
         residual = ttnn.add(xe, xh, memory_config=ttnn.L1_MEMORY_CONFIG)
         xe.deallocate(True); xh.deallocate(True)
 
-        # 2. MTP DSA layer (NoPE, exact FP32 MQA)
-        normed_attn = exact_rmsnorm(residual, self.attn_norm_w, self.eps, out_dtype=ttnn.bfloat16)
-        routed_in = exact_rmsnorm(residual, self.sc_norm_w, self.eps, out_dtype=ttnn.bfloat16)
+        # 2. MTP DSA layer (NoPE, exact FP32 MQA; 1-launch D2 dual RMSNorm!)
+        self.d2_r2.run(
+            [residual, residual, residual], self.attn_norm_w, self._mtp_n0, (1.0, 0.0, 0.0),
+            w1=self.sc_norm_w, out1=self._mtp_n1, r1_facs=(1.0, 0.0, 0.0),
+        )
+        normed_attn = self._mtp_n0
+        routed_in = self._mtp_n1
 
         q_flat = ttnn.linear(normed_attn, self.wq, dtype=ttnn.float32, program_config=self.pc_wq, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=cfg)
         k_tok = ttnn.linear(normed_attn, self.wk, dtype=ttnn.bfloat16, program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         v_tok = ttnn.linear(normed_attn, self.wv, dtype=ttnn.bfloat16, program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-        normed_attn.deallocate(True)
 
         k_sh = ttnn.to_memory_config(k_tok, self.kv_sh_mem)
         v_sh = ttnn.to_memory_config(v_tok, self.kv_sh_mem)
@@ -388,15 +397,14 @@ class MTPHeadTT:
         res2 = ttnn.add(residual, attn_out, memory_config=ttnn.L1_MEMORY_CONFIG)
         residual.deallocate(True); attn_out.deallocate(True)
 
-        # 3. MTP S6-MoE / K1 MoE layer
-        normed_ffn = exact_rmsnorm(res2, self.ffn_norm_w, self.eps, out_dtype=ttnn.bfloat16)
+        # 3. MTP S6-MoE / K1 MoE layer (1-launch D2 RMSNorm!)
+        self.d2_r1.run([res2, res2, res2], self.ffn_norm_w, self._mtp_n0, (1.0, 0.0, 0.0))
+        normed_ffn = self._mtp_n0
         if "rf_k" in k1_bufs and "su_in" in k1_bufs:
             sh_h = ttnn.linear(normed_ffn, self.sh_w1, dtype=ttnn.float32, program_config=self.pc_sh1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-            normed_ffn.deallocate(True)
             k1_bufs["cr2_k"].run(sh_h, k1_bufs["su_in"], out_tile_offset=0)
             sh_h.deallocate(False)
             gd = ttnn.linear(routed_in, self.w_gd, dtype=ttnn.float32, program_config=self.pc_gd, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-            routed_in.deallocate(True)
             k1_bufs["rf_k"].run(gd, self.router_biases_32_tt, k1_bufs["sel"], k1_bufs["rw"], k1_bufs["lat"])
             gd.deallocate(False)
             self.k1_experts.run(k1_bufs["lat"], k1_bufs["sel"], k1_bufs["rw"], k1_bufs["h"], k1_bufs["out"])
@@ -409,7 +417,6 @@ class MTPHeadTT:
             ffn_out = all_reduce_tp(comb, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
         else:
             sh_h = ttnn.linear(normed_ffn, self.sh_w1, dtype=ttnn.float32, program_config=self.pc_sh1, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-            normed_ffn.deallocate(True)
             sh_a = clamped_relu2_tt(sh_h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16); sh_h.deallocate(True)
             sh_p = ttnn.linear(sh_a, self.sh_w2, dtype=ttnn.float32, program_config=self.pc_sh2, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
             sh_a.deallocate(True)
@@ -418,7 +425,6 @@ class MTPHeadTT:
             ttnn.add(k1_bufs["scores"], self.router_biases_tt, output_tensor=k1_bufs["keys"])
             self.k1_router.run(k1_bufs["keys"], k1_bufs["scores"], k1_bufs["sel"], k1_bufs["rw"])
             lat = ttnn.linear(routed_in, self.down_proj, dtype=ttnn.bfloat16, program_config=self.pc_down, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
-            routed_in.deallocate(True)
             self.k1_experts.run(lat, k1_bufs["sel"], k1_bufs["rw"], k1_bufs["h"], k1_bufs["out"])
             lat.deallocate(True)
             routed_lat = ttnn.all_reduce(
@@ -434,16 +440,14 @@ class MTPHeadTT:
         res3 = ttnn.add(res2, ffn_out, memory_config=ttnn.L1_MEMORY_CONFIG)
         res2.deallocate(True); ffn_out.deallocate(True)
 
-        # 4. mtp_norm -> h_out_buf + shared lm_head -> argmax
-        h_out = exact_rmsnorm(res3, self.mtp_norm_w, self.eps, out_dtype=ttnn.bfloat16)
-        res3.deallocate(True)
-        ttnn.copy(h_out, h_out_buf)
+        # 4. mtp_norm (1-launch D2!) -> h_out_buf + shared lm_head -> argmax
+        self.d2_r1.run([res3, res3, res3], self.mtp_norm_w, h_out_buf, (1.0, 0.0, 0.0))
+        res3.deallocate(False)
 
         lg_sh = ttnn.linear(
-            h_out, self.lm_head_w, dtype=ttnn.float32,
+            h_out_buf, self.lm_head_w, dtype=ttnn.float32,
             program_config=self.pc_lm_head, compute_kernel_config=cfg,
         )
-        h_out.deallocate(True)
         if "am_k" in k1_bufs and "mtp_am_out" in k1_bufs:
             k1_bufs["am_k"].run(lg_sh, k1_bufs["mtp_am_out"])
             lg_sh.deallocate(False)
