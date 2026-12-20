@@ -686,6 +686,7 @@ def prefill_chunked(
     routing_log_by_layer: Optional[Dict[int, List[List[int]]]] = None,
     use_k3: bool = True,
     hessian_hook=None,
+    return_all_logits: bool = False,
 ) -> torch.Tensor:
     """Prefill `token_ids` in chunks of `chunk_size`, updating `states`, and return last-position FP32 logits [262144].
     When use_k3=True (default): GDP conv1d + 3x Householder recurrence runs 100% on-device via K3 (zero host CPU!).
@@ -724,6 +725,7 @@ def prefill_chunked(
         k1_prefill_bufs = {"sel": sel_b, "rw": rw_b, "h": h_b, "out": out_b}
 
     last_logits = None
+    all_logits_chunks = [] if return_all_logits else None
     try:
       for start in range(0, T, chunk_size):
         if session is not None:
@@ -837,7 +839,24 @@ def prefill_chunked(
                 if timers is not None:
                     timers["wide_norm"] += time.perf_counter() - tw3
 
-        if is_last_chunk:
+        if return_all_logits:
+            tl0 = time.perf_counter()
+            h_read = wide_read_tt(streams, model.readout_facs)
+            for s in streams:
+                s.deallocate(True)
+            h_norm = exact_rmsnorm(h_read, model.final_norm_w, model.norm_eps, out_dtype=ttnn.bfloat16)
+            h_read.deallocate(True)
+            pc = model.pc_lm_head if C == 1 else None
+            lg_sh = ttnn.linear(h_norm, model.lm_head_w, dtype=ttnn.float32, program_config=pc, compute_kernel_config=model.cfgs["hifi4_fp32"])
+            h_norm.deallocate(True)
+            shards = [ttnn.to_torch(d)[0, 0, :C, :].float() for d in ttnn.get_device_tensors(lg_sh)]
+            lg_sh.deallocate(True)
+            chunk_logits = torch.cat(shards, dim=-1)  # [C, 262144]
+            all_logits_chunks.append(chunk_logits)
+            last_logits = chunk_logits[-1]
+            if timers is not None:
+                timers["lm_head"] += time.perf_counter() - tl0
+        elif is_last_chunk:
             tl0 = time.perf_counter()
             if C > 1:
                 last_s = [ttnn.slice(s, [0, 0, C - 1, 0], [1, 1, C, 3072]) for s in streams]
@@ -877,4 +896,4 @@ def prefill_chunked(
                             t.deallocate(True)
                     setattr(st, attr, None)
 
-    return last_logits
+    return torch.cat(all_logits_chunks, dim=0) if return_all_logits else last_logits
