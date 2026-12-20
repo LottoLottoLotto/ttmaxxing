@@ -570,3 +570,14 @@
   - Plain M=1: **`20.961 ms` (`47.71 tok/s`)** (down from `23.66 ms` / `42.26 tok/s`, `-2.70 ms/tok`).
   - Verify M=4: **`30.656 ms`** (down from `36.42 ms`, **`-5.76 ms`**!).
   - Exactness: `verify_m4 == plain max_abs=0.0`, `rollback max_abs=0.0`, `audit M=2` zero-alloc PASS; statistical routing bit-identical to S6-GDP v1 (`89.978%` aggregate, `p256_inst 90.554% / 268/280`).
+
+### 2026-12-20 00:13Z — S6 v2 Live HTTP Server Benchmark (`bench_server_s2_s4.py`, `raw/s6_server_bench.json`)
+- Startup `23.6 s`, prefix-reuse gate `48/49` `77.1 ms` vs `726.3 ms` cold (`exact=True`), clean stop (`pids` empty).
+- **8/8 exact** for `K=1`, `K=3`, and `Adaptive K` (`spec_k=-1`) vs `plain`.
+- **Server decode / client E2E (vs previous `S2+S4` baseline):**
+  - `plain_m1_greedy`: **`46.34 / 44.06 tok/s`** (gap `4.9%`, was `41.08 / 39.16`, `+12.8%`)
+  - `mtp_k1_greedy`: **`60.61 / 55.75 tok/s`** (gap `8.0%`, `1.718 tok/cyc`, was `53.35 / 49.38`, `+13.6%`)
+  - `mtp_k3_greedy`: **`58.81 / 54.28 tok/s`** (gap `7.7%`, `2.430 tok/cyc`, was `51.09 / 47.43`, `+15.1%`)
+  - `mtp_adaptive_greedy`: **`61.38 / 56.42 tok/s`** (gap `8.1%`, `2.093 tok/cyc`, was `53.53 / 49.51`, `+14.7%`)
+  - `mtp_k3_sampled`: **`53.80 / 49.83 tok/s`** (gap `7.4%`, `2.255 tok/cyc`, was `47.60 / 44.16`, `+13.0%`)
+  - `mtp_adaptive_sampled`: **`57.80 / 53.24 tok/s`** (gap `7.9%`, `1.923 tok/cyc`, was `51.92 / 47.90`, `+11.3%`)
