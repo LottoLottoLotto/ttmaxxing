@@ -166,8 +166,9 @@ async def lifespan(app: FastAPI):
             use_bfp8=bool(bfp8_classes and "mtp_head" in bfp8_classes),
         )
         S.runner = NemoChonkSpecRunner(S.model, S.mtp, S.sess, max_seq_len=MAX_SEQ_LEN, verify_widths=(2, 4))
-        # Warm chunked prefill kernel cache for common tile-aligned sizes so first requests hit 0 JIT
-        for warm_L in (64, 512, 1024, 2048, 4096):
+        # Warm chunked prefill kernel cache in DESCENDING order so the last warmup (64) ends with need_short=True
+        # (keeping verify_m4_short / decode_m1_short captured for <=560ms short-prompt TTFT!)
+        for warm_L in (4096, 2048, 1024, 512, 64):
             if warm_L <= MAX_SEQ_LEN - 4:
                 S.runner.reset_states()
                 S.runner.prefill_chunked_suffix(

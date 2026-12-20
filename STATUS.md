@@ -1080,3 +1080,19 @@
 - **Two-pass 276-length sweep on exact served config (`raw/prefill_length_sweep_p2c_served.json`, `0` `allocator.cpp:110`, including `C=4096` at `L=4097` & suffix router-margin support):**
   - **`all_pass = TRUE`!! `146 / 146` prefix PASS (`0` bad, `0` flagged noise, `min_pcc = 0.990968`, `0/146` Pass 2 mismatches) AND `130 / 130` suffix PASS (`0` bad, `0` flagged noise, `min_pcc = 0.991934`, `0/130` Pass 2 mismatches; `S=73` closed!) — 276/276 bit-identical & `>= 0.99`!**
 - **Next:** Step 6 — Lever **P4** (MoE O(N) counting-sort metadata + `shared_expert` overlap, zero custom device kernels) and Lever **P3** (`parallel_conv` + GDP glue) to cross **`>= 2,000 tok/s` at 8K** through the live HTTP API!
+
+
+### 2026-12-20 19:45Z — Lever P4 (C O(N) MoE Metadata + `shared_expert` Overlap) + `L=64` TTFT Fix — All Gates `all_pass=True` & Commit
+- **Changes (zero custom device kernels):**
+  - `nemochonk_tt/moe_meta_fast.c` (`_moe_meta_fast.so`, wired into `grouped_experts.py`): O(N) 512-bucket counting sort replacing `np.argsort` — verified bit-exact (`17.0×` faster at `C=2048`: `1.22 -> 0.07 ms`; `18.6×` faster at `C=4096`: `2.11 -> 0.11 ms`).
+  - `nemochonk_tt/prefill.py`: Launch `w_gd` before `shared_expert`, perform `rl_tt` D2H, then launch `shared_expert` on device IN PARALLEL while host computes `sigmoid_bias_topk` + C metadata + H2D.
+  - `server/app.py`: Reversed startup warmup order to descending `(4096, 2048, 1024, 512, 64)` so the last warmup ends with `need_short=True` (keeping `verify_m4_short` captured -> restores `L=64` TTFT `738 -> 564 ms`, `server_ttft_ms = 560.5 ms`, `tail = 558.1 ms`, `recap = 0.0 ms`).
+- **Runner (`raw/p4_full_gate.json`, `0` `allocator.cpp:110`):**
+  - `1K_C1024`: **`1,225.4 tok/s`** (`0.836s`), `8K_C2048`: **`1,749.9 tok/s`** (`4.681s`), **`8K_C4096`: `1,863.2 tok/s` (`4.397s`)**, `32K_C2048`: **`1,549.3 tok/s`** (`21.150s`), **`32K_C4096`: `1,670.9 tok/s` (`19.611s`)**; `det_4097 = 0.0`, 8K needle `passed=True`.
+- **Live HTTP API (`raw/p4_server_ttft.json`, `NEMOCHONK_MAX_SEQ_LEN=33280`, `0` `allocator.cpp:110`, clean stop, pids empty):**
+  - **`L=64`: `564.4 ms`** (`recap=0.0`, restored from `738.1 ms`), `L=1024`: `957.6 tok/s` (`1.069s`), `L=2048`: `1,505.2 tok/s` (`1.361s`), **`L=8192`: `1,738.7 tok/s` (`4.712s`)**, **`L=32768`: `1,637.2 tok/s` (`20.014s`)**.
+  - 8K Needle over HTTP (`K=3`): **`passed=True`** (`COBALT-7392841`, `5.68s` TTFT, `48.9 tok/s`).
+  - Prefix reuse (`1024 + 512`): **`reused=1024`, `941.6 ms` vs `1,519.7 ms`, `tok0_eq=True`, `match16=16/16` exact**.
+- **Handoff (`raw/p4_handoff_gate.json`, `0` `allocator.cpp:110`):** `128/256/1K/8K` `PCC = 0.9971–0.9992`, `4/4 spec_k3_eq_plain=True`.
+- **Two-pass 276-length sweep on served config (`raw/prefill_length_sweep_p4_served.json`, `0` `allocator.cpp:110`):** **`all_pass = TRUE`**, `146/146` prefix PASS (`min_pcc=0.9910`, `0` bad, `0` noise), `130/130` suffix PASS (`min_pcc=0.9919`, `0` bad, `0` noise), `276/276` Pass 2 bit-identical.
+- **Next:** Fresh synchronized profile of the `4.40s` `8K_C4096` step, then **Lever P3** (`parallel_conv` + GDP glue / WY prep) to push live HTTP API **8K `>= 2,000 tok/s` (`<= 4.096s`)**!

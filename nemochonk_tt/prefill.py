@@ -528,15 +528,7 @@ def _moe_chunk_prefill(
     cfg = moe_layer.cfgs["hifi2_fp32"] if C >= 64 else moe_layer.cfgs["hifi4_fp32"]
     out_dt = ttnn.bfloat16 if C >= 64 else ttnn.float32
 
-    # 1. Batched shared expert on all C tokens
-    sh_h = ttnn.linear(ffn_in_bf16, moe_layer.sh_w1, dtype=out_dt, compute_kernel_config=cfg)
-    sh_a = clamped_relu2_tt(sh_h, clamp_scale=moe_layer.clamp_scale, out_dtype=ttnn.bfloat16)
-    sh_h.deallocate(True)
-    sh_p = ttnn.linear(sh_a, moe_layer.sh_w2, dtype=out_dt, compute_kernel_config=cfg)
-    sh_a.deallocate(True)
-    shared_out = sh_p if getattr(moe_layer, "rep_shared_bfp8", False) else all_reduce_tp(sh_p, consume_input=True)
-
-    # 2. Batched router + latent down_proj on all C tokens (stacked w_gd when tile-aligned C>=64)
+    # 1. Batched router + latent down_proj FIRST so rl_tt D2H starts before shared_expert!
     if C >= 64 and (C % 32 == 0):
         gd_tt = ttnn.linear(shortcut_in_bf16, moe_layer.w_gd, dtype=ttnn.float32, compute_kernel_config=cfg)
         rl_tt = ttnn.slice(gd_tt, [0, 0, 0, 0], [1, 1, C, 512])
@@ -547,6 +539,14 @@ def _moe_chunk_prefill(
     else:
         rl_tt = ttnn.linear(shortcut_in_bf16, moe_layer.gate_w, dtype=ttnn.float32, compute_kernel_config=cfg)
         z_tt = ttnn.linear(shortcut_in_bf16, moe_layer.down_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+
+    def _launch_shared_expert():
+        sh_h = ttnn.linear(ffn_in_bf16, moe_layer.sh_w1, dtype=out_dt, compute_kernel_config=cfg)
+        sh_a = clamped_relu2_tt(sh_h, clamp_scale=moe_layer.clamp_scale, out_dtype=ttnn.bfloat16)
+        sh_h.deallocate(True)
+        sh_p = ttnn.linear(sh_a, moe_layer.sh_w2, dtype=out_dt, compute_kernel_config=cfg)
+        sh_a.deallocate(True)
+        return sh_p if getattr(moe_layer, "rep_shared_bfp8", False) else all_reduce_tp(sh_p, consume_input=True)
 
     if moe_layer.use_k1 and C > 16:
         # S3: Expert-grouped prefill (handles any C > 16 cleanly without unaligned B=16 tile slice/concat!)
@@ -559,6 +559,9 @@ def _moe_chunk_prefill(
         r_logits = ttnn.to_torch(ttnn.get_device_tensors(rl_tt)[0])[0, 0, :C, :].float()
         rl_tt.deallocate(True)
         t_m1 = time.perf_counter()
+        # Lever P4: launch shared_expert on device IMMEDIATELY after rl_tt D2H so the 4 chips execute
+        # sh_w1 -> clamped_relu2 -> sh_w2 -> all_reduce IN PARALLEL while host computes topk + metadata!
+        shared_out = _launch_shared_expert()
         topk_ids, topk_weights = sigmoid_bias_topk(
             r_logits, moe_layer.router_biases, topk=moe_layer.topk, routed_scale=moe_layer.routed_scale
         )
@@ -611,6 +614,7 @@ def _moe_chunk_prefill(
             timers["moe_up"] = timers.get("moe_up", 0.0) + (t_m6 - t_m5)
         return out
 
+    shared_out = _launch_shared_expert()
     if moe_layer.use_k1:
         B = 16
         router_b, experts_b = moe_layer.get_k1_for_rows(B)

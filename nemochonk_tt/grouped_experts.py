@@ -39,6 +39,27 @@ def _workers(device, work: int):
     return cores, ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
 
 
+_MOE_META_LIB = None
+try:
+    import ctypes as _ctypes
+    _so_path = Path(__file__).resolve().parent / "_moe_meta_fast.so"
+    if _so_path.exists():
+        _MOE_META_LIB = _ctypes.CDLL(str(_so_path))
+        _MOE_META_LIB.build_group_metadata_c.argtypes = [
+            _ctypes.POINTER(_ctypes.c_int32),
+            _ctypes.POINTER(_ctypes.c_uint16),
+            _ctypes.c_int32,
+            _ctypes.c_int32,
+            _ctypes.c_int32,
+            _ctypes.POINTER(_ctypes.c_int32),
+            _ctypes.POINTER(_ctypes.c_int32),
+            _ctypes.POINTER(_ctypes.c_int32),
+            _ctypes.POINTER(_ctypes.c_int32),
+        ]
+except OSError:
+    _MOE_META_LIB = None
+
+
 def build_group_metadata_cpu(
     topk_ids: torch.Tensor,
     topk_w: torch.Tensor,
@@ -50,6 +71,37 @@ def build_group_metadata_cpu(
       - inverse_idx  [1, 1, C, 32]           uint32: inverse[tok, k] = g*32 + r (0xffffffff for k>=K)
     """
     C, K = topk_ids.shape
+    if _MOE_META_LIB is not None and num_experts <= 1024:
+        import ctypes as _ct
+        ids_i32 = topk_ids.to(torch.int32).contiguous()
+        wb_u16 = topk_w.to(torch.bfloat16).view(torch.uint16).contiguous()
+        # Worst-case upper bound on G: min(C*K, num_experts + (C*K)//32)
+        max_G = min(C * K, num_experts + (C * K) // 32 + 1)
+        max_G_buf = max(128, ((max_G + 127) // 128) * 128)
+        max_ew = max(1024, ((max_G + 1 + 1023) // 1024) * 1024)
+        experts_meta_t = torch.zeros((1, 1, 1, max_ew), dtype=torch.int32)
+        group_map_t = torch.empty((1, 1, max_G_buf, 64), dtype=torch.int32)
+        inverse_t = torch.empty((1, 1, C, 32), dtype=torch.int32)
+        G_c = _ct.c_int32(0)
+        _MOE_META_LIB.build_group_metadata_c(
+            _ct.cast(ids_i32.data_ptr(), _ct.POINTER(_ct.c_int32)),
+            _ct.cast(wb_u16.data_ptr(), _ct.POINTER(_ct.c_uint16)),
+            int(C), int(K), int(num_experts),
+            _ct.cast(experts_meta_t.data_ptr(), _ct.POINTER(_ct.c_int32)),
+            _ct.cast(group_map_t.data_ptr(), _ct.POINTER(_ct.c_int32)),
+            _ct.cast(inverse_t.data_ptr(), _ct.POINTER(_ct.c_int32)),
+            _ct.byref(G_c),
+        )
+        G = int(G_c.value)
+        G_buf = max(128, ((G + 127) // 128) * 128)
+        ew = max(1024, ((G + 1 + 1023) // 1024) * 1024)
+        return (
+            experts_meta_t[:, :, :, :ew].contiguous(),
+            group_map_t[:, :, :G_buf, :].contiguous(),
+            inverse_t,
+            G_buf,
+        )
+
     flat_e = topk_ids.reshape(-1).to(torch.int32).numpy()
     flat_wb = topk_w.reshape(-1).to(torch.bfloat16).view(torch.uint16).to(torch.int32).numpy()
     idx_all = np.arange(C * K, dtype=np.int32)
