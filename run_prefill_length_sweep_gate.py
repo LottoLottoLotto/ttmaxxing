@@ -108,32 +108,26 @@ def run_card_sweep(
         dsa_layers = sorted(blk.mixer_idx for blk in model.blocks if blk.mixer_type != "M")
         assert len(moe_layers) == 28
 
-        # 1. Single 4,097-token traced decode pass -> exact decode logits at all 276 target lengths
+        # 1. Single 4,097-token decode pass -> exact decode logits at all 276 target lengths + routing for pos 0..429
         t0 = time.perf_counter()
         runner = NemoChonkK1MegaRunner(model, sess, max_seq_len=4160, capture_now=True)
         runner.reset_states()
         dec_logits: Dict[int, torch.Tensor] = {}
+        dec_routing: Dict[int, List[List[int]]] = {fi: [] for fi in moe_layers}
+        rt_lim = SUFFIX_PREFIX_LEN + max(SUFFIX_LENGTHS)
         for pos, tid in enumerate(seq_4097):
             sess.check_health(f"dec_{pos}")
             need_lg = (pos + 1) in target_set
-            _, lg, _ = runner.step(tid, pos, return_logits=need_lg)
+            need_rt = pos < rt_lim
+            _, lg, r_pos = runner.step(tid, pos, return_logits=need_lg, record_routing=need_rt)
             if need_lg:
                 dec_logits[pos + 1] = lg.clone()
+            if need_rt:
+                for fi in moe_layers:
+                    dec_routing[fi].append(r_pos[fi])
         t_dec = time.perf_counter() - t0
-        print(f"[1/4] 4,097-tok traced decode ref captured in {t_dec:.1f}s ({len(dec_logits)} target lengths)", flush=True)
+        print(f"[1/3] 4,097-tok decode ref + 430-tok routing captured in {t_dec:.1f}s ({len(dec_logits)} target lengths)", flush=True)
         runner.close()
-
-        # 2. Untraced token-by-token routing capture for pos 0..429 (covers prefix 1..130 & suffix 300..429)
-        t0 = time.perf_counter()
-        dec_routing: Dict[int, List[List[int]]] = {fi: [] for fi in moe_layers}
-        st_rt = model.init_states(max_seq_len=512)
-        for pos in range(SUFFIX_PREFIX_LEN + max(SUFFIX_LENGTHS)):
-            sess.check_health(f"dec_rt_{pos}")
-            _, r_pos = model.forward_token(seq_4097[pos], st_rt, compute_logits=False, record_routing=True)
-            for fi in moe_layers:
-                dec_routing[fi].append(r_pos[fi])
-        model.free_states(st_rt)
-        print(f"[2/4] 430-tok decode routing captured in {time.perf_counter()-t0:.1f}s", flush=True)
 
         # 3. Prefix sweep: 1..130 + 191,192,193,255,256,257,511,512,513,1023,1024,1025,2047,2048,2049,4097
         t0 = time.perf_counter()
