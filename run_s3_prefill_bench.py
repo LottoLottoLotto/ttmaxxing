@@ -34,6 +34,8 @@ def main():
     ap.add_argument("--classes", type=str, default="")
     ap.add_argument("--q4-weights", type=str, default="")
     ap.add_argument("--out", type=str, default=str(OUT_PATH))
+    ap.add_argument("--include-32k", action="store_true")
+    ap.add_argument("--only-32k", action="store_true")
     args = ap.parse_args()
     bfp8_classes = {c.strip() for c in args.classes.split(",") if c.strip()} if args.classes.strip() else None
     q4_weights = args.q4_weights.strip() or None
@@ -121,7 +123,13 @@ def main():
                 st.idx_k_cache = torch.zeros((32768, st.idx_k_cache.shape[1]), dtype=torch.float32)
 
         bench = {}
-        for label, seq, sync_kv in [("1K", seq_8k[:1024], True), ("8K_cold", seq_8k[:8192], True), ("8K", seq_8k[:8192], True)]:
+        if args.only_32k:
+            bench_items = [("32K", seq_32k, False)]
+        elif args.include_32k:
+            bench_items = [("1K", seq_8k[:1024], True), ("8K_cold", seq_8k[:8192], True), ("8K", seq_8k[:8192], True), ("32K", seq_32k, False)]
+        else:
+            bench_items = [("1K", seq_8k[:1024], True), ("8K_cold", seq_8k[:8192], True), ("8K", seq_8k[:8192], True)]
+        for label, seq, sync_kv in bench_items:
             timers = {"embed": 0.0, "wide_norm": 0.0, "gdp_32": 0.0, "gdp_dev": 0.0, "dsa_8": 0.0, "dense_4": 0.0, "moe_28": 0.0, "lm_head": 0.0}
             runner.reset_states()
             t0 = time.perf_counter()

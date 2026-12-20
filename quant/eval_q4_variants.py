@@ -31,17 +31,35 @@ OUT_EXPERTS = Path("/home/ttuser/work/nemochonk/quant/q4_experts_eval_v1.json")
 
 
 class Q4ExpertStore:
-    """WeightStore wrapper returning Q4-solved BFP4_B weights for routed experts."""
+    """WeightStore wrapper returning Q4-solved BFP4_B weights for routed experts,
+    with optional top-`exact_bfp8_top_frac` most-used experts per layer kept in exact BFP8 (base MXFP4).
+    Uses a 2-layer LRU cache to keep host RAM < 15 GiB.
+    """
 
-    def __init__(self, base: WeightStore, q_dir: Path):
+    def __init__(self, base: WeightStore, q_dir: Path, exact_bfp8_top_frac: float = 0.0):
         self.base = base
         self.q_dir = q_dir
+        self.exact_bfp8_top_frac = float(exact_bfp8_top_frac)
         self._layers: Dict[int, dict] = {}
+        self._order: list[int] = []
+        self._keep_exact: Dict[int, set[int]] = {}
 
     def _get_layer(self, fi: int) -> dict:
         if fi not in self._layers:
             p = self.q_dir / f"layer_{fi:02d}.pt"
-            self._layers[fi] = torch.load(p, map_location="cpu", weights_only=False)
+            ld = torch.load(p, map_location="cpu", weights_only=False)
+            self._layers[fi] = ld
+            self._order.append(fi)
+            if len(self._order) > 2:
+                evict = self._order.pop(0)
+                self._layers.pop(evict, None)
+            if fi not in self._keep_exact:
+                k_keep = int(round(512 * self.exact_bfp8_top_frac))
+                if k_keep > 0:
+                    top_idx = torch.topk(ld["counts"].long(), k_keep).indices.tolist()
+                    self._keep_exact[fi] = set(top_idx)
+                else:
+                    self._keep_exact[fi] = set()
         return self._layers[fi]
 
     def has(self, name: str) -> bool:
@@ -52,12 +70,13 @@ class Q4ExpertStore:
 
     def get(self, name: str) -> torch.Tensor:
         if ".experts." in name and name.endswith(".weight"):
-            # layers.{fi}.experts.{e}.w1.weight or w2.weight
             parts = name.split(".")
             fi = int(parts[1])
             e = int(parts[3])
             which = parts[4]  # w1 or w2
             ld = self._get_layer(fi)
+            if e in self._keep_exact[fi]:
+                return self.base.get(name)  # exact MXFP4 == lossless BFP8_B
             return ld["w1_q"][e].float() if which == "w1" else ld["w2_q"][e].float()
         return self.base.get(name)
 
@@ -132,27 +151,36 @@ def eval_experts():
     ref_bf16 = cache["ref_bf16_iface"]
     base = WeightStore(MODEL_DIR)
 
-    t0 = time.perf_counter()
-    model = NemoChonkRef(params, Q4ExpertStore(base, EXPERTS_Q_DIR))
-    cand = run_eval_pass(model, prompts, bf16_iface=False)
-    m_fp32 = compute_metrics(ref_fp32, cand)
-    m_bf16 = compute_metrics(ref_bf16, cand)
-    dt = time.perf_counter() - t0
-    out = {
+    results = {
         "eval_set": str(EVAL_SET),
-        "variant": "q4_experts_bfp4_arm2f_kf_plus_gsq",
-        "vs_fp32": m_fp32,
-        "vs_bf16_iface": m_bf16,
-        "elapsed_s": round(dt, 1),
+        "q_dir": str(EXPERTS_Q_DIR),
+        "variants": {},
     }
-    print(
-        f"[q4_experts_bfp4_gsq] vs_fp32: rt={m_fp32['routing_agree_pct']}% top1={m_fp32['top1_agree_pct']}% "
-        f"kl={m_fp32['mean_kl']} p95={m_fp32['p95_kl']} pcc_med={m_fp32['last_pcc_median']} | "
-        f"vs_bf16: rt={m_bf16['routing_agree_pct']}% kl={m_bf16['mean_kl']} ({dt:.1f}s)",
-        flush=True,
-    )
-    with open(OUT_EXPERTS, "w") as f:
-        json.dump(out, f, indent=2)
+    for vname, keep_frac in [
+        ("q4_experts_bfp4_gptq_all", 0.0),
+        ("q4_experts_bfp4_gptq_usage_bfp8_25", 0.25),
+        ("q4_experts_bfp4_gptq_usage_bfp8_50", 0.50),
+    ]:
+        t0 = time.perf_counter()
+        model = NemoChonkRef(params, Q4ExpertStore(base, EXPERTS_Q_DIR, exact_bfp8_top_frac=keep_frac))
+        cand = run_eval_pass(model, prompts, bf16_iface=False)
+        m_fp32 = compute_metrics(ref_fp32, cand)
+        m_bf16 = compute_metrics(ref_bf16, cand)
+        dt = time.perf_counter() - t0
+        results["variants"][vname] = {
+            "exact_bfp8_top_frac": keep_frac,
+            "vs_fp32": m_fp32,
+            "vs_bf16_iface": m_bf16,
+            "elapsed_s": round(dt, 1),
+        }
+        print(
+            f"[{vname}] vs_fp32: rt={m_fp32['routing_agree_pct']}% top1={m_fp32['top1_agree_pct']}% "
+            f"kl={m_fp32['mean_kl']} p95={m_fp32['p95_kl']} pcc_med={m_fp32['last_pcc_median']} | "
+            f"vs_bf16: rt={m_bf16['routing_agree_pct']}% kl={m_bf16['mean_kl']} ({dt:.1f}s)",
+            flush=True,
+        )
+        with open(OUT_EXPERTS, "w") as f:
+            json.dump(results, f, indent=2)
 
 
 def main():

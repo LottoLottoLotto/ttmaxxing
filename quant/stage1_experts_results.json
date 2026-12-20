@@ -45,6 +45,160 @@
     "minmse_exact_block_frac": 0.0916,
     "elapsed_s": 3592.4
   },
-  "candidates": {},
+  "candidates": {
+    "q1_bfp4_maxexp": {
+      "mode": "maxexp",
+      "bfp8_frac": 0.0,
+      "elapsed_s": 387.9,
+      "vs_fp32": {
+        "routing_agree_pct": 89.175,
+        "tf_top1_pct": 78.59,
+        "mean_kl": 0.72687,
+        "p95_kl": 5.149029,
+        "last_pcc_min": 0.703162,
+        "last_pcc_med": 0.973083,
+        "last_pcc_mean": 0.94012
+      },
+      "vs_bf16": {
+        "routing_agree_pct": 89.199,
+        "tf_top1_pct": 79.103,
+        "mean_kl": 0.738943,
+        "p95_kl": 5.396417,
+        "last_pcc_min": 0.780279,
+        "last_pcc_med": 0.975144,
+        "last_pcc_mean": 0.948937
+      }
+    },
+    "q1_bfp4_minmse": {
+      "mode": "minmse",
+      "bfp8_frac": 0.0,
+      "elapsed_s": 891.6,
+      "vs_fp32": {
+        "routing_agree_pct": 90.441,
+        "tf_top1_pct": 80.577,
+        "mean_kl": 0.647081,
+        "p95_kl": 4.375307,
+        "last_pcc_min": 0.746063,
+        "last_pcc_med": 0.969093,
+        "last_pcc_mean": 0.944334
+      },
+      "vs_bf16": {
+        "routing_agree_pct": 90.448,
+        "tf_top1_pct": 80.321,
+        "mean_kl": 0.688201,
+        "p95_kl": 4.60836,
+        "last_pcc_min": 0.810803,
+        "last_pcc_med": 0.971842,
+        "last_pcc_mean": 0.957946
+      }
+    },
+    "q2_exact_block_lossless": {
+      "mode": "exact_block",
+      "bfp4_block_frac_maxexp": 0.0916,
+      "bfp4_block_frac_minmse": 0.0916,
+      "note": "Exact blocks (0.0 error in BFP4) stored as BFP4, remaining blocks as BFP8 -> bit-exact to release MXFP4.",
+      "vs_fp32": {
+        "routing_agree_pct": 100.0,
+        "tf_top1_pct": 100.0,
+        "mean_kl": 0.0,
+        "p95_kl": 0.0,
+        "last_pcc_min": 1.0,
+        "last_pcc_med": 1.0,
+        "last_pcc_mean": 1.0
+      }
+    },
+    "q2_usage_bfp8_25": {
+      "mode": "hybrid_set",
+      "bfp8_frac": 0.25,
+      "elapsed_s": 1040.6,
+      "vs_fp32": {
+        "routing_agree_pct": 92.298,
+        "tf_top1_pct": 83.269,
+        "mean_kl": 0.584584,
+        "p95_kl": 4.17668,
+        "last_pcc_min": 0.78164,
+        "last_pcc_med": 0.989627,
+        "last_pcc_mean": 0.963204
+      },
+      "vs_bf16": {
+        "routing_agree_pct": 92.231,
+        "tf_top1_pct": 83.782,
+        "mean_kl": 0.6482,
+        "p95_kl": 4.851019,
+        "last_pcc_min": 0.770146,
+        "last_pcc_med": 0.991789,
+        "last_pcc_mean": 0.967236
+      }
+    },
+    "q2_usage_bfp8_50": {
+      "mode": "hybrid_set",
+      "bfp8_frac": 0.5,
+      "elapsed_s": 860.9,
+      "vs_fp32": {
+        "routing_agree_pct": 93.57,
+        "tf_top1_pct": 84.615,
+        "mean_kl": 0.467336,
+        "p95_kl": 3.095299,
+        "last_pcc_min": 0.782825,
+        "last_pcc_med": 0.992967,
+        "last_pcc_mean": 0.966814
+      },
+      "vs_bf16": {
+        "routing_agree_pct": 93.469,
+        "tf_top1_pct": 85.064,
+        "mean_kl": 0.490884,
+        "p95_kl": 3.422019,
+        "last_pcc_min": 0.767325,
+        "last_pcc_med": 0.994935,
+        "last_pcc_mean": 0.971437
+      }
+    },
+    "q2_usage_bfp8_75": {
+      "mode": "hybrid_set",
+      "bfp8_frac": 0.75,
+      "elapsed_s": 588.2,
+      "vs_fp32": {
+        "routing_agree_pct": 94.699,
+        "tf_top1_pct": 85.962,
+        "mean_kl": 0.409599,
+        "p95_kl": 2.647298,
+        "last_pcc_min": 0.813841,
+        "last_pcc_med": 0.995359,
+        "last_pcc_mean": 0.977768
+      },
+      "vs_bf16": {
+        "routing_agree_pct": 94.592,
+        "tf_top1_pct": 85.897,
+        "mean_kl": 0.463576,
+        "p95_kl": 3.153269,
+        "last_pcc_min": 0.904392,
+        "last_pcc_med": 0.996207,
+        "last_pcc_mean": 0.981871
+      }
+    },
+    "q2_err_bfp8_25": {
+      "mode": "hybrid_set",
+      "bfp8_frac": 0.25,
+      "elapsed_s": 865.8,
+      "vs_fp32": {
+        "routing_agree_pct": 91.215,
+        "tf_top1_pct": 80.128,
+        "mean_kl": 0.627166,
+        "p95_kl": 4.75329,
+        "last_pcc_min": 0.688676,
+        "last_pcc_med": 0.979115,
+        "last_pcc_mean": 0.943333
+      },
+      "vs_bf16": {
+        "routing_agree_pct": 91.216,
+        "tf_top1_pct": 79.679,
+        "mean_kl": 0.640128,
+        "p95_kl": 4.929092,
+        "last_pcc_min": 0.783378,
+        "last_pcc_med": 0.980323,
+        "last_pcc_mean": 0.952829
+      }
+    }
+  },
   "q3_per_layer": {}
 }
