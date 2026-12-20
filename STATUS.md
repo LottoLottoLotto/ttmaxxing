@@ -787,3 +787,7 @@
   - `gsq_sweeps=0` (GPTQ only): wall **`0.379 s/expert`** (`cpu_s`: `w1=0.926s, w2=1.783s`) → **`1.51 hours` for all 14,336 experts** (`3.2 min/layer`).
   - `gsq_sweeps=1` (GPTQ + 1× GSQ): wall **`1.540 s/expert`** (`cpu_s`: `w1=9.280s, w2=2.708s`) → **`6.13 hours` for all 14,336 experts** (`13.1 min/layer`).
   - Transfer sizes for RTX 3090 box: `q4_cal_acts/` **`5.4 GB`** + model checkpoint **`59 GB`** (`64.4 GB` total to copy over).
+- **Clean Idle-CPU `32K` v7 Prefill (`raw/s9_prefill_32k_release.json`, `raw/s9_prefill_32k_q4h.json`):**
+  - Release precision: **`32K = 590.2 tok/s` (`55.52s`)**, `top1=2391`, `needle_2504=PASS (569.0 tok/s)`, `t256_det=0.0`.
+  - `Q4(h)`: **`32K = 618.1 tok/s` (`53.02s`)**, `top1=2391` (exact match), `needle_2504=PASS (576.7 tok/s)`, `t256_det=0.0`.
+- **Q4 Routed-Expert `BFP4_B` GPTQ-Only Solve (`task-7685`):** Running uncontended on all 8 physical cores (`--workers 8 --gsq-sweeps 0`, `1.51 h` measured; dropped remaining `Q2(b)` error-ranked tail).

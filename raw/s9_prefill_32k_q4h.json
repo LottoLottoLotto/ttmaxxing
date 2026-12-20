@@ -1,0 +1,83 @@
+{
+  "stage": "S9 v7 (GroupedExperts + FlashSDPA + K3 WY GDP, chunk_size=2048)",
+  "bfp8_classes": [
+    "dense_ffn",
+    "dsa_proj",
+    "gdp_qkvgdb",
+    "gdp_wo",
+    "latent_proj",
+    "lm_head",
+    "mtp_head",
+    "router_gate",
+    "shared_ffn"
+  ],
+  "q4_weights": "/scratch/q4_nonexpert_bfp8.pt",
+  "t16_vs_ref": {
+    "pcc": 0.9961612,
+    "max_abs": 0.915009,
+    "mean_abs": 0.11029,
+    "rms_ratio": 1.003368,
+    "top1_match": true,
+    "top5_exact": true
+  },
+  "t256_det": {
+    "max_abs_repeat": 0.0,
+    "top1": 34
+  },
+  "needle_2504": {
+    "pass": true,
+    "prefill_s": 4.342,
+    "tok_s": 576.7,
+    "repeat_max_abs": 0.0,
+    "decoded": "[THINK]I need respond only title. Should inspect text. Archival note: favorite book title ... ORBITAL-VELVET-9412. I'll output exactly. No extra.[/THINK]ORBITAL-VELVET-9412</s>"
+  },
+  "bench_prefill": {
+    "32K": {
+      "tokens": 32768,
+      "total_s": 53.015,
+      "tok_s": 618.1,
+      "top1": 2391,
+      "timers_s": {
+        "embed": 0.007,
+        "wide_norm": 0.809,
+        "gdp_32": 9.285,
+        "gdp_dev": 9.285,
+        "dsa_8": 28.765,
+        "dense_4": 0.029,
+        "moe_28": 14.034,
+        "lm_head": 0.072,
+        "dsa_sdpa": 0.069,
+        "moe_d2h_sync": 10.993,
+        "moe_meta_h2d": 1.42,
+        "moe_pack": 0.432,
+        "moe_experts": 0.328,
+        "moe_combine": 0.307,
+        "moe_up": 0.193,
+        "dsa_idx_dev": 0.262,
+        "dsa_idx_d2h": 10.747,
+        "dsa_topk_cpu": 13.896,
+        "dsa_mask_h2d": 2.427
+      },
+      "shares_pct": {
+        "embed": 0.0,
+        "wide_norm": 1.5,
+        "gdp_32": 17.5,
+        "dsa_8": 54.3,
+        "dense_4": 0.1,
+        "moe_28": 26.5,
+        "lm_head": 0.1,
+        "dsa_sdpa": 0.1,
+        "moe_d2h_sync": 20.7,
+        "moe_meta_h2d": 2.7,
+        "moe_pack": 0.8,
+        "moe_experts": 0.6,
+        "moe_combine": 0.6,
+        "moe_up": 0.4,
+        "dsa_idx_dev": 0.5,
+        "dsa_idx_d2h": 20.3,
+        "dsa_topk_cpu": 26.2,
+        "dsa_mask_h2d": 4.6
+      }
+    }
+  }
+}

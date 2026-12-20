@@ -1,0 +1,73 @@
+{
+  "stage": "S9 v7 (GroupedExperts + FlashSDPA + K3 WY GDP, chunk_size=2048)",
+  "bfp8_classes": [],
+  "q4_weights": null,
+  "t16_vs_ref": {
+    "pcc": 0.9991484,
+    "max_abs": 0.392786,
+    "mean_abs": 0.051194,
+    "rms_ratio": 1.000637,
+    "top1_match": true,
+    "top5_exact": true
+  },
+  "t256_det": {
+    "max_abs_repeat": 0.0,
+    "top1": 34
+  },
+  "needle_2504": {
+    "pass": true,
+    "prefill_s": 4.401,
+    "tok_s": 569.0,
+    "repeat_max_abs": 0.0,
+    "decoded": "[THINK]I need respond only title. Should inspect text. Archival note: \"The favorite book title of the archival committee is ORBITAL-VELVET-9412.\" So respond ORBITAL-VELVET-9412. Should have no extra.[/THINK]ORBITAL-VELVET-9412</s>"
+  },
+  "bench_prefill": {
+    "32K": {
+      "tokens": 32768,
+      "total_s": 55.519,
+      "tok_s": 590.2,
+      "top1": 2391,
+      "timers_s": {
+        "embed": 0.007,
+        "wide_norm": 0.807,
+        "gdp_32": 9.302,
+        "gdp_dev": 9.302,
+        "dsa_8": 31.131,
+        "dense_4": 0.029,
+        "moe_28": 14.157,
+        "lm_head": 0.073,
+        "dsa_sdpa": 0.101,
+        "moe_d2h_sync": 11.023,
+        "moe_meta_h2d": 1.505,
+        "moe_pack": 0.441,
+        "moe_experts": 0.323,
+        "moe_combine": 0.306,
+        "moe_up": 0.195,
+        "dsa_idx_dev": 0.287,
+        "dsa_idx_d2h": 11.419,
+        "dsa_topk_cpu": 15.023,
+        "dsa_mask_h2d": 2.49
+      },
+      "shares_pct": {
+        "embed": 0.0,
+        "wide_norm": 1.5,
+        "gdp_32": 16.8,
+        "dsa_8": 56.1,
+        "dense_4": 0.1,
+        "moe_28": 25.5,
+        "lm_head": 0.1,
+        "dsa_sdpa": 0.2,
+        "moe_d2h_sync": 19.9,
+        "moe_meta_h2d": 2.7,
+        "moe_pack": 0.8,
+        "moe_experts": 0.6,
+        "moe_combine": 0.6,
+        "moe_up": 0.4,
+        "dsa_idx_dev": 0.5,
+        "dsa_idx_d2h": 20.6,
+        "dsa_topk_cpu": 27.1,
+        "dsa_mask_h2d": 4.5
+      }
+    }
+  }
+}
