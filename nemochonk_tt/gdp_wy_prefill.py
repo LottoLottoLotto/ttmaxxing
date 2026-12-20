@@ -23,13 +23,14 @@ def _get_wy_constants(device, B: int = 32, Nh: int = 3, mesh_mapper=None):
         eye = torch.eye(L, dtype=torch.float32).reshape(1, 1, L, L)
         q_idx = torch.arange(B) * Nh + (Nh - 1)
         q_mask = (torch.arange(L).unsqueeze(0) <= q_idx.unsqueeze(1)).float().reshape(1, 1, B, L)
-        # Constant matmul operators in RHS form [1, 1, B, L/B/1] so ttnn.matmul broadcasts B!
+        # Stack g_cum_mat_T [B,L], q_cum_mat_T [B,B], and g_last_1_T [B,1] (padded to 32) into ONE matmul!
         i_idx = torch.arange(L).unsqueeze(1)
         t_idx = torch.arange(B).unsqueeze(0)
-        g_cum_mat_T = (i_idx >= t_idx * Nh).float().T.contiguous().reshape(1, 1, B, L)
-        q_cum_mat_T = torch.tril(torch.ones((B, B), dtype=torch.float32)).T.contiguous().reshape(1, 1, B, B)
-        g_last_mat_T = torch.ones((1, 1, B, L), dtype=torch.float32)
-        g_last_1_T = torch.ones((1, 1, B, 1), dtype=torch.float32)
+        g_cum_mat_T = (i_idx >= t_idx * Nh).float().T.contiguous()
+        q_cum_mat_T = torch.tril(torch.ones((B, B), dtype=torch.float32)).T.contiguous()
+        g_last_pad = torch.zeros((B, 32), dtype=torch.float32)
+        g_last_pad[:, 0] = 1.0
+        g_all_mat_T = torch.cat([g_cum_mat_T, q_cum_mat_T, g_last_pad], dim=1).contiguous().reshape(1, 1, B, L + B + 32)
         kw = dict(device=device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
         if mesh_mapper is not None:
             kw["mesh_mapper"] = mesh_mapper
@@ -48,10 +49,7 @@ def _get_wy_constants(device, B: int = 32, Nh: int = 3, mesh_mapper=None):
             ttnn.from_torch(stril, **kw),
             ttnn.from_torch(eye, **kw),
             ttnn.from_torch(q_mask, **kw),
-            ttnn.from_torch(g_cum_mat_T, **kw),
-            ttnn.from_torch(q_cum_mat_T, **kw),
-            ttnn.from_torch(g_last_mat_T, **kw),
-            ttnn.from_torch(g_last_1_T, **kw),
+            ttnn.from_torch(g_all_mat_T, **kw),
             ttnn.from_torch(m2, **kw),
             tuple(moffs),
         )
@@ -81,7 +79,7 @@ def gdp_wy_recurrence_pure_device(
     nb = C // B
     L = B * Nh
 
-    stril_tt, eye_tt, q_mask_tt, g_cum_mat_T, q_cum_mat_T, g_last_mat_T, g_last_1_T, m2_tt, moff_tts = _get_wy_constants(
+    stril_tt, eye_tt, q_mask_tt, g_all_mat_T, m2_tt, moff_tts = _get_wy_constants(
         device, B=B, Nh=Nh, mesh_mapper=rep_mapper
     )
 
@@ -95,23 +93,21 @@ def gdp_wy_recurrence_pure_device(
     g_blk_T = safe_reshape_tile(g_m, (H_local, nb, 1, B))
     beta_sub = safe_reshape_tile(beta_m, (H_local, nb, L, 1))
 
-    # On-device cumsums via RHS-broadcasted constant matmuls (ZERO host round-trips!)
-    g_cum_T = ttnn.matmul(g_blk_T, g_cum_mat_T, dtype=ttnn.float32, compute_kernel_config=cfg)    # [H, nb, 1, L]
-    q_g_T = ttnn.matmul(g_blk_T, q_cum_mat_T, dtype=ttnn.float32, compute_kernel_config=cfg)      # [H, nb, 1, B]
-    g_last_L_T = ttnn.matmul(g_blk_T, g_last_mat_T, dtype=ttnn.float32, compute_kernel_config=cfg)# [H, nb, 1, L]
-    g_last_s = ttnn.matmul(g_blk_T, g_last_1_T, dtype=ttnn.float32, compute_kernel_config=cfg)    # [H, nb, 1, 1]
+    # On-device cumsums via ONE stacked RHS-broadcasted constant matmul (4x fewer launches!)
+    g_all_T = ttnn.matmul(g_blk_T, g_all_mat_T, dtype=ttnn.float32, compute_kernel_config=cfg)  # [H, nb, 1, L+B+32]
     g_blk_T.deallocate(False)
+    g_cum_T = ttnn.slice(g_all_T, [0, 0, 0, 0], [H_local, nb, 1, L])
+    q_g_T = ttnn.slice(g_all_T, [0, 0, 0, L], [H_local, nb, 1, L + B])
+    g_last_s = ttnn.slice(g_all_T, [0, 0, 0, L + B], [H_local, nb, 1, L + B + 1])
+    g_all_T.deallocate(True)
 
     g_cum_tt = ttnn.permute(g_cum_T, (0, 1, 3, 2))      # [H, nb, L, 1]
     q_g_tt = ttnn.permute(q_g_T, (0, 1, 3, 2))          # [H, nb, B, 1]
     q_g_T.deallocate(True)
-    g_last_L = ttnn.permute(g_last_L_T, (0, 1, 3, 2))   # [H, nb, L, 1]
-    g_last_L_T.deallocate(True)
 
     g_exp_tt = ttnn.exp(g_cum_tt, fast_and_approximate_mode=False)
     q_exp_tt = ttnn.exp(q_g_tt, fast_and_approximate_mode=False)
-    k_dec_diff = ttnn.subtract(g_last_L, g_cum_tt)
-    g_last_L.deallocate(True)
+    k_dec_diff = ttnn.subtract(g_last_s, g_cum_tt)
     k_dec_sc_tt = ttnn.exp(k_dec_diff, fast_and_approximate_mode=False)
     k_dec_diff.deallocate(True)
     g_last_exp_tt = ttnn.exp(g_last_s, fast_and_approximate_mode=False)
@@ -124,12 +120,16 @@ def gdp_wy_recurrence_pure_device(
     # L_mask = exp(clamp(g_cum - g_cum^T, max=0)) * stril_L
     diff = ttnn.subtract(g_cum_tt, g_cum_T)
     diff_c = ttnn.clamp(diff, max=0.0); diff.deallocate(True)
-    e_diff = ttnn.exp(diff_c, fast_and_approximate_mode=False); diff_c.deallocate(True)
+    e_diff = ttnn.exp(diff_c, fast_and_approximate_mode=True); diff_c.deallocate(True)
     lmask = ttnn.multiply(e_diff, stril_tt); e_diff.deallocate(True)
 
-    # N = (k_beta @ k_sub^T) * lmask  [H_local, nb, L, L]
-    k_sub_T = ttnn.permute(k_sub, (0, 1, 3, 2))
-    kk = ttnn.matmul(k_beta, k_sub_T, dtype=ttnn.float32, compute_kernel_config=cfg)
+    # N = (k_beta @ k_sub^T) * lmask  [H_local, nb, L, L] (BF16 inputs -> FP32 HiFi2 matmul = 2x faster!)
+    k_sub_bf = ttnn.typecast(k_sub, ttnn.bfloat16)
+    k_sub_T_bf = ttnn.permute(k_sub_bf, (0, 1, 3, 2))
+    k_sub_bf.deallocate(True)
+    k_beta_bf = ttnn.typecast(k_beta, ttnn.bfloat16)
+    kk = ttnn.matmul(k_beta_bf, k_sub_T_bf, dtype=ttnn.float32, compute_kernel_config=cfg)
+    k_beta_bf.deallocate(True)
     N = ttnn.multiply(kk, lmask)
     kk.deallocate(True); lmask.deallocate(True)
 
@@ -158,25 +158,29 @@ def gdp_wy_recurrence_pure_device(
             T = T_nxt
         N.deallocate(True)
 
-    # U = T @ v_beta, W = T @ (k_beta * g_exp)
+    # [U, W] = T @ [v_beta, k_beta * g_exp] via ONE stacked matmul (reads T_bf ONCE instead of twice!)
     T_bf = ttnn.typecast(T, ttnn.bfloat16); T.deallocate(True)
     vb_bf = ttnn.typecast(v_beta, ttnn.bfloat16); v_beta.deallocate(True)
-    U = ttnn.matmul(T_bf, vb_bf, dtype=ttnn.float32, compute_kernel_config=cfg)
-    vb_bf.deallocate(True)
     kb_g = ttnn.multiply(k_beta, g_exp_tt)
     k_beta.deallocate(True); g_exp_tt.deallocate(True)
     kbg_bf = ttnn.typecast(kb_g, ttnn.bfloat16); kb_g.deallocate(True)
-    W = ttnn.matmul(T_bf, kbg_bf, dtype=ttnn.float32, compute_kernel_config=cfg)
-    T_bf.deallocate(True); kbg_bf.deallocate(True)
+    vk_bf = ttnn.concat([vb_bf, kbg_bf], dim=3)
+    vb_bf.deallocate(True); kbg_bf.deallocate(True)
+    UW = ttnn.matmul(T_bf, vk_bf, dtype=ttnn.float32, compute_kernel_config=cfg)
+    T_bf.deallocate(True); vk_bf.deallocate(True)
+    U = ttnn.slice(UW, [0, 0, 0, 0], [H_local, nb, L, Dv])
+    W = ttnn.slice(UW, [0, 0, 0, Dv], [H_local, nb, L, Dv + Dk])
+    UW.deallocate(True)
 
     # Intra-chunk: (q_blk @ k_sub^T) * exp(clamp(q_g - g_cum^T, max=0)) * q_mask
     q_diff = ttnn.subtract(q_g_tt, g_cum_T)
     q_g_tt.deallocate(True); g_cum_tt.deallocate(True); g_cum_T.deallocate(True)
     q_dc = ttnn.clamp(q_diff, max=0.0); q_diff.deallocate(True)
-    q_ed = ttnn.exp(q_dc, fast_and_approximate_mode=False); q_dc.deallocate(True)
+    q_ed = ttnn.exp(q_dc, fast_and_approximate_mode=True); q_dc.deallocate(True)
     q_lm = ttnn.multiply(q_ed, q_mask_tt); q_ed.deallocate(True)
-    qk = ttnn.matmul(q_blk, k_sub_T, dtype=ttnn.float32, compute_kernel_config=cfg)
-    k_sub_T.deallocate(True)
+    q_blk_bf = ttnn.typecast(q_blk, ttnn.bfloat16)
+    qk = ttnn.matmul(q_blk_bf, k_sub_T_bf, dtype=ttnn.float32, compute_kernel_config=cfg)
+    q_blk_bf.deallocate(True); k_sub_T_bf.deallocate(True)
     intra = ttnn.multiply(qk, q_lm)
     qk.deallocate(True); q_lm.deallocate(True)
 
@@ -328,9 +332,13 @@ def gdp_wy_recurrence_device(
     lmask = ttnn.multiply(e_diff, stril_tt)
     e_diff.deallocate(True)
 
-    # N = (k_beta @ k_sub^T) * lmask  [H_local, nb, L, L]
-    k_sub_T = ttnn.permute(k_sub, (0, 1, 3, 2))
-    kk = ttnn.matmul(k_beta, k_sub_T, dtype=ttnn.float32, compute_kernel_config=cfg)
+    # N = (k_beta @ k_sub^T) * lmask  [H_local, nb, L, L] (BF16 inputs -> FP32 HiFi2 matmul = 2x faster!)
+    k_sub_bf = ttnn.typecast(k_sub, ttnn.bfloat16)
+    k_sub_T_bf = ttnn.permute(k_sub_bf, (0, 1, 3, 2))
+    k_sub_bf.deallocate(True)
+    k_beta_bf = ttnn.typecast(k_beta, ttnn.bfloat16)
+    kk = ttnn.matmul(k_beta_bf, k_sub_T_bf, dtype=ttnn.float32, compute_kernel_config=cfg)
+    k_beta_bf.deallocate(True)
     N = ttnn.multiply(kk, lmask)
     kk.deallocate(True); lmask.deallocate(True)
 
@@ -367,8 +375,9 @@ def gdp_wy_recurrence_device(
     q_dc.deallocate(True)
     q_lm = ttnn.multiply(q_ed, q_mask_tt)
     q_ed.deallocate(True)
-    qk = ttnn.matmul(q_blk, k_sub_T, dtype=ttnn.float32, compute_kernel_config=cfg)
-    k_sub_T.deallocate(True)
+    q_blk_bf = ttnn.typecast(q_blk, ttnn.bfloat16)
+    qk = ttnn.matmul(q_blk_bf, k_sub_T_bf, dtype=ttnn.float32, compute_kernel_config=cfg)
+    q_blk_bf.deallocate(True); k_sub_T_bf.deallocate(True)
     intra = ttnn.multiply(qk, q_lm)
     qk.deallocate(True); q_lm.deallocate(True)
 

@@ -378,22 +378,24 @@ def run_card_sweep(
         suf_margin_by_S: Dict[int, Dict] = {}
         if need_suf_margin:
             import nemochonk_ref as ref_mod
-            ref_s = ref_mod.NemoChonkRef(MODEL_DIR)
-            moe_layers_ref = [i for i in range(ref_s.n_layers) if ref_s.layer_types[i] == "moe"]
+            from nemochonk_ref import NemoChonkRef, WeightStore
+            params_s = json.loads((MODEL_DIR / "params.json").read_text())
+            ref_s = NemoChonkRef(params_s, WeightStore(MODEL_DIR))
+            moe_layers_ref = sorted(blk.ffn_idx for blk in ref_s.blocks if blk.ffn_type == "E")
             orig_ref_sbt = ref_mod.sigmoid_bias_topk
+            torch.set_num_threads(8)
             for r in need_suf_margin:
                 S_len = r["S"]
                 end_pos = SUFFIX_PREFIX_LEN + S_len
                 cpu_keys_S: Dict[int, torch.Tensor] = {}
                 cpu_topk_S: Dict[int, List[int]] = {}
                 call_idx = [0]
-                def _hook_s(logits, bias, k=10):
+                def _hook_s(router_logits, router_biases, topk=10, routed_scale=3.16):
                     fi = moe_layers_ref[call_idx[0]]
                     call_idx[0] += 1
-                    probs = torch.sigmoid(logits.float())
-                    keys = probs + bias.float()
-                    cpu_keys_S[fi] = keys[-1].clone()
-                    ids, w = orig_ref_sbt(logits, bias, k=k)
+                    keys = torch.sigmoid(router_logits.float()) + router_biases.float().unsqueeze(0)
+                    cpu_keys_S[fi] = keys[-1].detach().clone()
+                    ids, w = orig_ref_sbt(router_logits, router_biases, topk=topk, routed_scale=routed_scale)
                     cpu_topk_S[fi] = ids[-1].tolist()
                     return ids, w
                 ref_mod.sigmoid_bias_topk = _hook_s

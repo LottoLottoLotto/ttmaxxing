@@ -919,14 +919,19 @@ def prefill_chunked(
                 )
                 if timers is not None:
                     timers["mtp_prefill"] = timers.get("mtp_prefill", 0.0) + (time.perf_counter() - tmtp0)
+            h_last = None
+            if is_last_chunk and (return_last_h_norm or (compute_logits and not return_all_logits)):
+                h_last = ttnn.slice(h_norm, [0, 0, C - 1, 0], [1, 1, C, 3072]) if C > 1 else h_norm
             if is_last_chunk and return_last_h_norm:
                 last_h_norm_pt = (
-                    ttnn.to_torch(ttnn.get_device_tensors(h_norm)[0])[0, 0, C - 1 : C, :]
+                    ttnn.to_torch(ttnn.get_device_tensors(h_last)[0])[0, 0, :1, :]
                     .to(torch.bfloat16)
                     .reshape(1, 1, 1, 3072)
                     .contiguous()
                 )
             if return_all_logits:
+                if h_last is not None and C > 1:
+                    h_last.deallocate(True)
                 pc = model.pc_lm_head if C == 1 else None
                 lg_sh = ttnn.linear(h_norm, model.lm_head_w, dtype=ttnn.float32, program_config=pc, compute_kernel_config=model.cfgs["hifi4_fp32"])
                 h_norm.deallocate(True)
@@ -936,15 +941,16 @@ def prefill_chunked(
                 all_logits_chunks.append(chunk_logits)
                 last_logits = chunk_logits[-1]
             elif is_last_chunk and compute_logits:
-                h_last = ttnn.slice(h_norm, [0, 0, C - 1, 0], [1, 1, C, 3072]) if C > 1 else h_norm
                 if C > 1:
                     h_norm.deallocate(True)
-                lg_sh = ttnn.linear(h_last, model.lm_head_w, dtype=ttnn.float32, compute_kernel_config=model.cfgs["hifi4_fp32"])
+                lg_sh = ttnn.linear(h_last, model.lm_head_w, dtype=ttnn.float32, program_config=model.pc_lm_head, compute_kernel_config=model.cfgs["hifi4_fp32"])
                 h_last.deallocate(True)
                 shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(lg_sh)]
                 lg_sh.deallocate(True)
                 last_logits = torch.cat(shards, dim=-1)
             else:
+                if h_last is not None and C > 1:
+                    h_last.deallocate(True)
                 h_norm.deallocate(True)
             if timers is not None:
                 timers["lm_head"] += time.perf_counter() - tl0

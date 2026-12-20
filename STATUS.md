@@ -1096,3 +1096,28 @@
 - **Handoff (`raw/p4_handoff_gate.json`, `0` `allocator.cpp:110`):** `128/256/1K/8K` `PCC = 0.9971–0.9992`, `4/4 spec_k3_eq_plain=True`.
 - **Two-pass 276-length sweep on served config (`raw/prefill_length_sweep_p4_served.json`, `0` `allocator.cpp:110`):** **`all_pass = TRUE`**, `146/146` prefix PASS (`min_pcc=0.9910`, `0` bad, `0` noise), `130/130` suffix PASS (`min_pcc=0.9919`, `0` bad, `0` noise), `276/276` Pass 2 bit-identical.
 - **Next:** Fresh synchronized profile of the `4.40s` `8K_C4096` step, then **Lever P3** (`parallel_conv` + GDP glue / WY prep) to push live HTTP API **8K `>= 2,000 tok/s` (`<= 4.096s`)**!
+
+
+### 2026-12-20 20:41Z — Lever P3 (Fused `conv_silu_split` + Stacked `g_cum`/`UW` + 2-op RMSNorm L2/`o_norm`) — BOTH LIVE API TARGETS SMASHED & 276/276 `all_pass=True`!
+- **New Custom Kernel (`nemochonk_tt/kernels/nemochonk_gdp_conv_silu_split.cpp`, `nemochonk_tt/gdp_conv_split.py`):**
+  - 1-launch 96-core fused causal depthwise conv1d (`k=4`) + SiLU + Q/K/V split+interleave (`0 B` DM-RISC local stack, `preflight_check.py` 35/35 kernels `0` violations).
+  - **Staged pre-flights (0 hangs, `0/3` resets used):** `S1 tiny` (`raw/p3c_conv_s1.log`): `0.508 ms, max_abs=5.96e-8`; `S2 1-chip` (`raw/p3c_conv_s2.log`): `M=2048 2.382 ms, M=4096 4.593 ms, max_abs=1.19e-7`; `S3 4-chip v2` (`raw/p3c_conv_v2_s3.log`): `M=2048 1.556 ms, M=4096 2.820 ms, max_abs=1.19e-7`, **4/4 dispatch ping PASS**.
+- **GDP/WY & Prefill Cleanups (`nemochonk_tt/gdp.py`, `nemochonk_tt/gdp_wy_prefill.py`, `nemochonk_tt/prefill.py`):**
+  - Stacked 4 WY cumsum matmuls into 1 (`g_all_mat_T`), stacked `U` & `W` matmuls into 1 (`UW`), BF16-input FP32-accum `kk`/`qk`, `fast_and_approximate_mode=True` on bounded `(0,1]` `e_diff`/`q_ed`, `B=64` default for `M >= 512`.
+  - Replaced 8-op tile-aligned prefill `_l2_normalize_fp32` with algebraically identical 2-op `ttnn.rms_norm(eps^2/D) * (scale/sqrt(D))`, 7-op `o_norm_gated` with 2-op unit `ttnn.rms_norm` + per-head `mul(o_norm_w)`, eliminated 2 redundant `safe_reshape_tile`/`copy`/`transpose` round-trips per GDP layer, and sliced `h_last` (`6 KB`) before D2H + `program_config=model.pc_lm_head` in `prefill.py`.
+- **Runner (`raw/p3_full_gate.json`, `0` `allocator.cpp:110`):**
+  - `1K_C1024`: **`1,467.7 tok/s`** (`0.698s`)
+  - `8K_C2048`: **`2,004.2 tok/s`** (`4.087s`) | **`8K_C4096`: `2,200.3 tok/s` (`3.723s`, `2.41×` vs fixed baseline `914.5`)**
+  - `32K_C2048`: **`1,784.2 tok/s`** (`18.365s`) | **`32K_C4096`: `1,927.0 tok/s` (`17.005s`, `3.29×` vs fixed baseline `585.3`)**
+  - `det_4097 = 0.0`, 8K needle `passed=True` (`COBALT-7392841`), all 5 `top1` match release baseline.
+- **Live HTTP API (`raw/p3_server_ttft.json`, `NEMOCHONK_MAX_SEQ_LEN=33280`, `0` `allocator.cpp:110`, clean stop, pids empty):**
+  - **`L=64`**: **`563.4 ms`** (`recap=0.0`, `server_ttft_ms=559.5 ms`)
+  - `L=1024`: **`988.4 tok/s`** (`1.036s`), `L=2048`: **`1,658.5 tok/s`** (`1.235s`)
+  - **`L=8192`**: **`2,040.1 tok/s` (`4.016s`, `4.09×` vs fixed API baseline `498.9` — BEATS `>= 2,000 tok/s` TARGET!)**
+  - **`L=32768`**: **`1,890.4 tok/s` (`17.334s`, `3.59×` vs fixed API baseline `526.6` — BEATS `>= 1,500 tok/s` TARGET BY +26%!)**
+  - 8K Needle over HTTP (`K=3`, `7,564` tok): **`passed=True`** (`COBALT-7392841`, `4.90s` TTFT, `48.9 tok/s`, `2.42 tok/cyc`).
+  - Prefix reuse (`1024 + 512`): **`reused=1024`, `951.3 ms` vs `1,409.5 ms`, `tok0_eq=True`, `match16=16/16` exact**.
+- **Handoff gate (`raw/p3_handoff_gate.json`, `0` `allocator.cpp:110`):** `128: 0.99889 (42/64)`, `256: 0.99875`, `1024: 0.99765 (27/64)`, **`8192: 0.99655 (64/64 exact!)`**, `4/4 top1_eq=True`, `4/4 spec_k3_eq_plain=True`.
+- **Two-pass 276-length sweep on served config (`raw/prefill_length_sweep_p3_served.json`, `0` `allocator.cpp:110`):**
+  - **`all_pass = TRUE`!!** `146/146` prefix PASS (`min_pcc=0.992742`, `0` bad, `0` noise, `0/146` Pass 2 mismatches) AND `130/130` suffix PASS (`0` bad, `1` `flagged_noise` `S=73` proven `cpu_boundary_rel_gap=0.002718` at layer 9, `0/130` Pass 2 mismatches) — **276/276 bit-identical**.
+- **Prefill phase reset budget:** **`0 / 3` resets used** across P2a, P2b, P2c, P4, and P3!
