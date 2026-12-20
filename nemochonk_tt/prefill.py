@@ -726,11 +726,24 @@ def prefill_chunked(
 
     last_logits = None
     all_logits_chunks = [] if return_all_logits else None
+    # Build tile-aligned chunk spans: any chunk > 32 is split into an exact multiple of 32
+    # plus a <= 31 tail chunk. Avoids the K2/K3 program-cache collision on non-tile-multiple
+    # M > 32 (43<->44, 75<->76, 107<->108), caps JIT shapes, and unlocks parallel conv1d + WY GDP.
+    spans = []
+    pos_s = 0
+    while pos_s < T:
+        rem = min(chunk_size, T - pos_s)
+        if rem > 32 and (rem % 32 != 0):
+            aligned = (rem // 32) * 32
+            spans.append((pos_s, pos_s + aligned))
+            pos_s += aligned
+        else:
+            spans.append((pos_s, pos_s + rem))
+            pos_s += rem
     try:
-      for start in range(0, T, chunk_size):
+      for start, end in spans:
         if session is not None:
             session.check_health(f"prefill_chunk_{start}")
-        end = min(start + chunk_size, T)
         C = end - start
         is_last_chunk = end == T
 
