@@ -594,6 +594,9 @@ class NemoChonkSpecRunner:
             ttnn.copy_host_to_device_tensor(self._z0_S, st.S)
             if st.conv_packed is not None:
                 ttnn.copy_host_to_device_tensor(self._z0_cp, st.conv_packed)
+            if getattr(st, "conv_tail3_rm", None) is not None:
+                st.conv_tail3_rm.deallocate(True)
+                st.conv_tail3_rm = None
         for mi in self.dsa_ids:
             self.states[mi].cur_len = 0
         self._mask_m1_pt.fill_(-1e9)

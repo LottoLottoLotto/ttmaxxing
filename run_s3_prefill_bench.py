@@ -24,7 +24,7 @@ K1_CACHE = "/home/ttuser/work/scratch/nemochonk_k1_cache"
 REF_SHORT_PATH = Path("/home/ttuser/work/scratch/n3_ref_short.pt")
 NEEDLE_BENIGN_PATH = Path("/home/ttuser/work/scratch/step5_needle_benign.json")
 STEP6A_PROMPTS_PATH = Path("/home/ttuser/work/scratch/step6a_prompts.json")
-OUT_PATH = Path("/home/ttuser/work/nemochonk/raw/s3_prefill_bench.json")
+OUT_PATH = Path("/home/ttuser/work/nemochonk/raw/s9_prefill_v7.json")
 EOS_ID = 2
 
 
@@ -70,10 +70,10 @@ def main():
         results["t256_det"] = {"max_abs_repeat": det_256, "top1": int(lg_256_a.argmax().item())}
         print(f"[S3 T=256 det] repeat max_abs={det_256:.8f} top1={int(lg_256_a.argmax().item())}", flush=True)
 
-        # 3. Needle-2504 (sparse DSA > 2048, chunk_size=512)
+        # 3. Needle-2504 (sparse DSA > 2048, chunk_size=1024)
         runner.reset_states()
         t0 = time.perf_counter()
-        lg_n1 = prefill_chunked(model, nb_ids, runner.states, chunk_size=512, session=sess, use_k3=True)
+        lg_n1 = prefill_chunked(model, nb_ids, runner.states, chunk_size=2048, session=sess, use_k3=True)
         dt_n1 = time.perf_counter() - t0
         gen_n = [int(lg_n1.argmax().item())]
         for s in range(128):
@@ -85,7 +85,7 @@ def main():
         needle_hit = "ORBITAL-VELVET-9412" in txt_n
 
         runner.reset_states()
-        lg_n2 = prefill_chunked(model, nb_ids, runner.states, chunk_size=512, session=sess, use_k3=True)
+        lg_n2 = prefill_chunked(model, nb_ids, runner.states, chunk_size=2048, session=sess, use_k3=True)
         det_needle = float((lg_n1 - lg_n2).abs().max().item())
         results["needle_2504"] = {
             "pass": needle_hit,
@@ -106,12 +106,12 @@ def main():
                 st.idx_k_cache = torch.zeros((32768, st.idx_k_cache.shape[1]), dtype=torch.float32)
 
         bench = {}
-        for label, seq, sync_kv in [("1K", seq_8k[:1024], True), ("8K", seq_8k[:8192], True), ("32K", seq_32k, False)]:
+        for label, seq, sync_kv in [("1K", seq_8k[:1024], True), ("8K_cold", seq_8k[:8192], True), ("8K", seq_8k[:8192], True)]:
             timers = {"embed": 0.0, "wide_norm": 0.0, "gdp_32": 0.0, "gdp_dev": 0.0, "dsa_8": 0.0, "dense_4": 0.0, "moe_28": 0.0, "lm_head": 0.0}
             runner.reset_states()
             t0 = time.perf_counter()
             lg_b = prefill_chunked(
-                model, seq, runner.states, chunk_size=512, session=sess,
+                model, seq, runner.states, chunk_size=2048, session=sess,
                 sync_final_device_state=sync_kv, timers=timers, use_k3=True,
             )
             ttnn.synchronize_device(md)

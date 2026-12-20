@@ -127,6 +127,7 @@ class GDPStateTT:
     conv_v: List  # 3 tensors [1, 1, 1, 1152] FP32
     S: object     # [1, 6, 128, 64] FP32
     conv_packed: Optional[object] = None  # [1, 6, 96, 32] FP32 for K2/K3 fused conv1d
+    conv_tail3_rm: Optional[object] = None  # [1, 1, 3, 4224] FP32 RM for parallel chunked prefill conv1d
 
     def deallocate(self):
         for lst in (self.conv_q, self.conv_k, self.conv_v):
@@ -135,6 +136,9 @@ class GDPStateTT:
         self.S.deallocate(True)
         if self.conv_packed is not None:
             self.conv_packed.deallocate(True)
+        if self.conv_tail3_rm is not None:
+            self.conv_tail3_rm.deallocate(True)
+            self.conv_tail3_rm = None
 
 
 class GDPLayerTT:
@@ -188,6 +192,8 @@ class GDPLayerTT:
         self.q_conv = _upload_conv_weights(mesh_device, store.get(f"{p}.q_conv1d.weight"))
         self.k_conv = _upload_conv_weights(mesh_device, store.get(f"{p}.k_conv1d.weight"))
         self.v_conv = _upload_conv_weights(mesh_device, store.get(f"{p}.v_conv1d.weight"))
+        self.qkv_conv_4 = [ttnn.typecast(ttnn.concat([self.q_conv[k], self.k_conv[k], self.v_conv[k]], dim=3), ttnn.bfloat16) for k in range(4)]
+        self._conv32_dummy = None
 
         # Decay params: precompute -exp(A_log) [1, 6, 1, 1] and dt_bias [1, 6, 1, 1] FP32
         neg_exp_A = -torch.exp(store.get(f"{p}.decay.A_log").float())
@@ -769,11 +775,70 @@ class GDPLayerTT:
         qkvg = ttnn.linear(x_bf16, self.wqkvg, dtype=ttnn.float32, program_config=pc_qkvg, memory_config=mem_act, compute_kernel_config=cfg)
         db = ttnn.linear(x_bf16, self.w_db, dtype=ttnn.float32, program_config=pc_db, memory_config=mem_act, compute_kernel_config=cfg)
 
-        # 1. Fused causal conv1d (k=4) + SiLU for all M rows in 1 launch!
-        self.get_k2_conv(M, save_snaps=save_snaps).run(
-            qkvg, self.conv_w_k2, state.conv_packed,
-            bufs["q_c"], bufs["k_c"], bufs["v_c"], snaps_conv,
-        )
+        # 1. Causal conv1d (k=4) + SiLU: 110-core parallel for prefill (M>=64), 6-core fused K2 for decode/verify!
+        use_parallel_conv = (not save_snaps) and M >= 64 and (M % 32 == 0)
+        if use_parallel_conv:
+            qkv_raw = ttnn.slice(qkvg, [0, 0, 0, 0], [1, 1, M, 4224])
+            qkv_bf = ttnn.typecast(qkv_raw, ttnn.bfloat16); qkv_raw.deallocate(True)
+            qkv_rm = ttnn.to_layout(qkv_bf, ttnn.ROW_MAJOR_LAYOUT); qkv_bf.deallocate(True)
+            if state.conv_tail3_rm is None:
+                prev3 = ttnn.zeros((1, 1, 3, 4224), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md)
+            else:
+                prev3 = state.conv_tail3_rm
+            qkv_ext = ttnn.concat([prev3, qkv_rm], dim=2)
+            prev3.deallocate(True)
+            state.conv_tail3_rm = ttnn.slice(qkv_rm, [0, 0, M - 3, 0], [1, 1, M, 4224])
+            qkv_rm.deallocate(True)
+
+            acc = None
+            for tap in range(4):
+                sl_rm = ttnn.slice(qkv_ext, [0, 0, tap, 0], [1, 1, tap + M, 4224])
+                sl_t = ttnn.tilize(sl_rm); sl_rm.deallocate(True)
+                prod = ttnn.mul(sl_t, self.qkv_conv_4[tap]); sl_t.deallocate(True)
+                if acc is None:
+                    acc = prod
+                else:
+                    nxt = ttnn.add(acc, prod); acc.deallocate(True); prod.deallocate(True)
+                    acc = nxt
+            qkv_ext.deallocate(True)
+            qkv_c_b = ttnn.silu(acc); acc.deallocate(True)
+            qkv_c = ttnn.typecast(qkv_c_b, ttnn.float32); qkv_c_b.deallocate(True)
+
+            q_sl = ttnn.slice(qkv_c, [0, 0, 0, 0], [1, 1, M, 768])
+            q_r = ttnn.reshape(q_sl, (1, M, self.H, self.Dk)); q_sl.deallocate(False)
+            q_c_t = ttnn.transpose(q_r, 1, 2); q_r.deallocate(False)
+
+            k_sl = ttnn.slice(qkv_c, [0, 0, 0, 768], [1, 1, M, 3072])
+            k_r = ttnn.reshape(k_sl, (1, M, self.H, self.Nh * self.Dk)); k_sl.deallocate(False)
+            k_tr = ttnn.transpose(k_r, 1, 2); k_r.deallocate(False)
+            k_c_t = ttnn.reshape(k_tr, (1, self.H, M * self.Nh, self.Dk)); k_tr.deallocate(False)
+
+            v_sl = ttnn.slice(qkv_c, [0, 0, 0, 3072], [1, 1, M, 4224])
+            qkv_c.deallocate(True)
+            v_r = ttnn.reshape(v_sl, (1, M, self.H, self.Nh * self.Dv)); v_sl.deallocate(False)
+            v_tr = ttnn.transpose(v_r, 1, 2); v_r.deallocate(False)
+            v_c_t = ttnn.reshape(v_tr, (1, self.H, M * self.Nh, self.Dv)); v_tr.deallocate(False)
+
+            # Sync state.conv_packed from last 32 rows of qkvg so post-prefill decode/verify is bit-exact!
+            if self._conv32_dummy is None:
+                rep = ttnn.ReplicateTensorToMesh(self.md)
+                self._conv32_dummy = (
+                    ttnn.from_torch(torch.zeros((1, self.H, 32, self.Dk), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
+                    ttnn.from_torch(torch.zeros((1, self.H, 96, self.Dk), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
+                    ttnn.from_torch(torch.zeros((1, self.H, 96, self.Dv), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
+                )
+            qkvg_tail32 = ttnn.slice(qkvg, [0, 0, M - 32, 0], [1, 1, M, 4608])
+            self.get_k2_conv(32, save_snaps=False).run(
+                qkvg_tail32, self.conv_w_k2, state.conv_packed,
+                self._conv32_dummy[0], self._conv32_dummy[1], self._conv32_dummy[2], None,
+            )
+            qkvg_tail32.deallocate(False)
+        else:
+            self.get_k2_conv(M, save_snaps=save_snaps).run(
+                qkvg, self.conv_w_k2, state.conv_packed,
+                bufs["q_c"], bufs["k_c"], bufs["v_c"], snaps_conv,
+            )
+            q_c_t, k_c_t, v_c_t = bufs["q_c"], bufs["k_c"], bufs["v_c"]
 
         # Slice gate [1, 1, M, 384] -> silu, then free qkvg (force=False so in-flight generic_op finishes!)
         gate_M = ttnn.slice(qkvg, [0, 0, 0, 4224], [1, 1, M, 4608])
@@ -781,8 +846,10 @@ class GDPLayerTT:
         g_s_M = ttnn.silu(gate_M); gate_M.deallocate(False)
 
         # 2. Batched L2-norm on q_c [1, 6, M, 128] and k_c [1, 6, M*3, 128]
-        q_n = _l2_normalize_fp32(bufs["q_c"], eps=1e-6, scale=self.q_scale)
-        k_n = _l2_normalize_fp32(bufs["k_c"], eps=1e-6, scale=1.0)
+        q_n = _l2_normalize_fp32(q_c_t, eps=1e-6, scale=self.q_scale)
+        k_n = _l2_normalize_fp32(k_c_t, eps=1e-6, scale=1.0)
+        if use_parallel_conv:
+            q_c_t.deallocate(True); k_c_t.deallocate(True)
 
         # 3. Batched FP32 decay exp_g [1, 6, M, 1] and beta [1, 6, M*3, 1]
         decay_M = ttnn.slice(db, [0, 0, 0, 0], [1, 1, M, self.H])
@@ -805,10 +872,12 @@ class GDPLayerTT:
             wy_B = 64 if (M >= 512 and M % 64 == 0) else 32
             wy_cfg = self.cfgs["hifi2_fp32"]
             o_wy = gdp_wy_recurrence_pure_device(
-                q_n, k_n, bufs["v_c"], g_m, b_all_M, state.S, wy_cfg,
+                q_n, k_n, v_c_t, g_m, b_all_M, state.S, wy_cfg,
                 H_local=self.H, Dk=self.Dk, Dv=self.Dv, B=wy_B, Nh=self.Nh,
                 rep_mapper=ttnn.ReplicateTensorToMesh(self.md),
             )
+            if use_parallel_conv:
+                v_c_t.deallocate(True)
             ttnn.copy(o_wy, bufs["k2_out"])
             o_wy.deallocate(True)
             q_n.deallocate(False); k_n.deallocate(False)

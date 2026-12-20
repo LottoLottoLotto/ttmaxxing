@@ -1,0 +1,17 @@
+{
+  "C": 2048,
+  "gdp_1layer_ms": 45.18,
+  "gdp_32x4chunks_8k_s": 5.78,
+  "moe_1layer": {
+    "shared_ms": 1.01,
+    "w_gd_ms": 0.37,
+    "route_meta_h2d_ms": 4.25,
+    "G": 896,
+    "grouped_pack_ms": 1.32,
+    "grouped_experts_ms": 5.74,
+    "grouped_combine_ms": 1.14,
+    "ar_norm_up_ms": 0.59
+  },
+  "moe_1layer_total_ms": 14.41,
+  "moe_28x4chunks_8k_s": 1.61
+}
