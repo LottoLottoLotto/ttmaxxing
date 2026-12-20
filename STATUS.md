@@ -735,3 +735,10 @@
   - **On-card statistical gate:** `p256_inst` **`PCC = 0.9863, top1 = True, rt = 89.973%`** (matching release BF16's `90.0%`!), `p256` haystack **`PCC = 0.9089, top1 = True, rt = 88.696%`** -> **aggregate `89.335%`** (`+0.83%` above `(g)`, `+1.57%` above `(h)`).
 - Added `(f)` alongside `(g)` and `(h)` in `quant/run_stage1_paired_v2.py` (100-prompt / 20.4K-token paired eval).
 - Stage 1.3 (`task-7140`, `run_stage1_experts.py`) progressing uncontended on CPU (passed layer 21 of 28 in on-disk BFP4 stats).
+
+### 2026-12-20 03:08Z — Variant `(b)` Card Gate & `quant/STAGE1_REPORT.md`
+- **Variant `(b)` (`lm_head + gdp_qkvgdb + mtp_head`, `615.63 MB/tok/chip` saved, `raw/q_var_b_lm_gdp.json`):**
+  - `dev_M1 = 17.801 ms` (`56.18 tok/s`, vs predicted `17.60 ms`), `dev_M4 = 27.119 ms`, `dev_MTP = 1.515 ms`, `verify_m4==plain 0.0`, `rollback 0.0`.
+  - On-card statistical gate: `p256_inst PCC=0.9891 / top1=True / rt=89.852%`, `p256 PCC=0.9662 / top1=True / rt=88.832%` (**aggregate `89.342%`**, matching `(f)`'s `89.335%` while `(f)` saves `+434 MB/tok/chip` and runs `0.83 ms/tok` faster!).
+- Consolidated all Stage 1.1, 1.2, 1.2b, matmul microbenchmark, and measured card Pareto results into `quant/STAGE1_REPORT.md`.
+- Stage 1.3 (`task-7140`, `run_stage1_experts.py`) past layer 39/66 of on-disk BFP4 stats, running uncontended on CPU.
