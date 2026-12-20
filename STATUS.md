@@ -769,3 +769,21 @@
   - `q2_usage_bfp8_50`: `vs_fp32 rt=93.570%, top1=84.62%, kl=0.4673, p95=3.095, pcc_med=0.9930`.
   - `q2_usage_bfp8_75`: `vs_fp32 rt=94.699%, top1=85.96%, kl=0.4096, p95=2.647, pcc_med=0.9954`.
   - Now finishing `Q2(b)` error-ranked stats (layer 57/66) and `Q2(b)`/`Q3` evals; 1-layer Q4 routed-expert `BFP4_B` pilot (`layer 5`) running in parallel (`task-7518`).
+
+### 2026-12-20 05:25Z — Clean Idle-CPU Live Server Benchmark for `Q4(h)`, v7 Prefill Confirmations, & Measured Q4 Expert Solve Timing
+- **CPU sim (`PID 1236068`, `task-7329`) paused (`SIGSTOP`) during idle-CPU runs and resumed (`SIGCONT`, confirmed `RNl+ 873%` CPU).**
+- **1. Live HTTP Server Benchmark (`Q4(h)` vs Release S8, idle CPU, `raw/q4_var_h_server_bench_clean.json` vs `raw/s8_server_bench.json`, `cc0aaec`):**
+  - `plain_m1_greedy`: **`56.04` dec / `53.00` e2e** (`+6.12` / `+5.57` vs S8 `49.92` / `47.43`), TTFT `463ms` vs `491ms`
+  - `mtp_k1_greedy`: **`75.23` dec / `68.95` e2e** (`+7.99` / `+7.06` vs S8 `67.24` / `61.89`), TTFT `545ms` vs `595ms`
+  - `mtp_k3_greedy`: **`73.30` dec / `67.31` e2e** (`+6.59` / `+5.95` vs S8 `66.71` / `61.36`), TTFT `553ms` vs `615ms`
+  - `mtp_adaptive_greedy`: **`76.00` dec / `69.57` e2e** (`+6.85` / `+6.18` vs S8 `69.15` / `63.39`), TTFT `549ms` vs `603ms`
+  - `mtp_k3_sampled`: **`66.18` dec / `61.26` e2e** (`+7.46` / `+6.94` vs S8 `58.72` / `54.32`), TTFT `555ms` vs `619ms`
+  - `mtp_adaptive_sampled`: **`71.68` dec / `65.86` e2e** (`+7.41` / `+6.67` vs S8 `64.27` / `59.19`), TTFT `556ms` vs `607ms`
+  - Exactness: **8/8 exact** for K=1, K=3, and adaptive greedy vs plain; prefix reuse **`69.8ms` vs `579.6ms` (`exact=True`)**; clean SIGTERM stop, pids empty.
+- **2. Clean Idle-CPU v7 Prefill Confirmations (`raw/s9_prefill_v7_clean.json`, `raw/q4_var_h_prefill_clean.json`):**
+  - Release precision: `1K 706.1 tok/s`, `8K_cold 900.8 tok/s`, **`8K warm 910.7 tok/s`** (`t16_vs_ref PCC=0.9991484 top1=True top5=True`, `t256_det=0.0`, `needle_2504=PASS repeat_max_abs=0.0`).
+  - `Q4(h)`: `1K 179.2 tok/s` (first-time BFP8 prefill JIT), `8K_cold 851.4 tok/s`, **`8K warm 913.3 tok/s`** (`t16_vs_ref PCC=0.9961612 top1=True top5=True`, `t256_det=0.0`, `needle_2504=PASS repeat_max_abs=0.0`).
+- **3. Measured Q4 Routed-Expert `BFP4_B` Solve Timing (`quant/q4_gptq_gsq.py`, CUDA-ready `--device cpu|cuda`, 16 real layer-5 experts, `workers=8`, idle CPU):**
+  - `gsq_sweeps=0` (GPTQ only): wall **`0.379 s/expert`** (`cpu_s`: `w1=0.926s, w2=1.783s`) → **`1.51 hours` for all 14,336 experts** (`3.2 min/layer`).
+  - `gsq_sweeps=1` (GPTQ + 1× GSQ): wall **`1.540 s/expert`** (`cpu_s`: `w1=9.280s, w2=2.708s`) → **`6.13 hours` for all 14,336 experts** (`13.1 min/layer`).
+  - Transfer sizes for RTX 3090 box: `q4_cal_acts/` **`5.4 GB`** + model checkpoint **`59 GB`** (`64.4 GB` total to copy over).
