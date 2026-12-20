@@ -366,7 +366,7 @@ _MP_SHARED: Dict[str, object] = {}
 
 def _solve_expert_chunk(args):
     """Worker function (runs unchanged on CPU or CUDA; float64 Hessian/Cholesky on both)."""
-    fi, e_list, clamp_scale, tp4_block_w2, gsq_sweeps, device_str, model_dir_str = args
+    fi, e_list, clamp_scale, tp4_block_w2, gsq_sweeps, device_str, model_dir_str, w1_reg_w2_plain = args
     dev = torch.device(device_str)
     if dev.type == "cpu":
         torch.set_num_threads(1)
@@ -378,6 +378,8 @@ def _solve_expert_chunk(args):
     sorted_tok = _MP_SHARED["sorted_tok"]
     offsets = _MP_SHARED["offsets"]
     counts = _MP_SHARED["counts"]
+    H_layer = _MP_SHARED.get("H_layer")
+    tr_layer = float(_MP_SHARED.get("tr_layer", 1.0))
 
     out = []
     for e in e_list:
@@ -393,42 +395,57 @@ def _solve_expert_chunk(args):
 
         st1 = None
         X1_dev = None
-        if c < 64:
-            w1_q = quantize_bfp4_b(w1, block_dim=0, min_mse=True)
-        else:
-            tok_idx = sorted_tok[offsets[e] : offsets[e + 1]]
-            X1_dev = z_bf16[tok_idx].to(device=dev, dtype=torch.float32)
-            H1 = (X1_dev.T @ X1_dev).double()
-            w1_q, st1 = gptq_gsq_bfp(w1.to(dev), H1, mantissa_bits=3, min_mse=True, gsq_sweeps=gsq_sweeps, device=dev)
-
-        st2 = None
-        if c < 128:
-            w2_q = quantize_bfp4_b(w2, block_dim=0, min_mse=True)
-        else:
-            if X1_dev is None:
+        if w1_reg_w2_plain:
+            # Winner from held-out diagnosis: w1 regularized GPTQ (damp=0.05 + adapt_k512 shrinkage toward H_layer)
+            if c > 0:
                 tok_idx = sorted_tok[offsets[e] : offsets[e + 1]]
                 X1_dev = z_bf16[tok_idx].to(device=dev, dtype=torch.float32)
-            w1_q_dev = w1_q.to(dev)
-            h_act = clamped_relu2(X1_dev @ w1_q_dev.T, clamp_scale=clamp_scale)
-            w2_dev = w2.to(dev)
-            if tp4_block_w2:
-                w2_shards = []
-                sg, sp, sq = [], [], []
-                for s in range(4):
-                    hs = h_act[:, s * 1024 : (s + 1) * 1024]
-                    H2s = (hs.T @ hs).double()
-                    w2s_q, st2s = gptq_gsq_bfp(
-                        w2_dev[:, s * 1024 : (s + 1) * 1024], H2s, mantissa_bits=3, min_mse=True, gsq_sweeps=gsq_sweeps, device=dev
-                    )
-                    w2_shards.append(w2s_q)
-                    sg.append(st2s["gain_db"])
-                    sp.append(st2s["sqnr_plain"])
-                    sq.append(st2s["sqnr_gsq"])
-                w2_q = torch.cat(w2_shards, dim=1)
-                st2 = {"gain_db": sum(sg) / 4.0, "sqnr_plain": sum(sp) / 4.0, "sqnr_gsq": sum(sq) / 4.0}
+                H1_e = (X1_dev.T @ X1_dev).double()
+                tr_e = float(torch.trace(H1_e).item())
+                a = 512.0 / (c + 512.0)
+                H1 = (1.0 - a) * H1_e + a * (tr_e / max(tr_layer, 1e-12)) * H_layer.to(dev)
             else:
-                H2 = (h_act.T @ h_act).double()
-                w2_q, st2 = gptq_gsq_bfp(w2_dev, H2, mantissa_bits=3, min_mse=True, gsq_sweeps=gsq_sweeps, device=dev)
+                H1 = H_layer.to(dev)
+            w1_q, st1 = gptq_gsq_bfp(w1.to(dev), H1, mantissa_bits=3, damp_frac=0.05, min_mse=True, gsq_sweeps=gsq_sweeps, device=dev)
+            w2_q = quantize_bfp4_b(w2, block_dim=0, min_mse=True)
+            st2 = None
+        else:
+            if c < 64:
+                w1_q = quantize_bfp4_b(w1, block_dim=0, min_mse=True)
+            else:
+                tok_idx = sorted_tok[offsets[e] : offsets[e + 1]]
+                X1_dev = z_bf16[tok_idx].to(device=dev, dtype=torch.float32)
+                H1 = (X1_dev.T @ X1_dev).double()
+                w1_q, st1 = gptq_gsq_bfp(w1.to(dev), H1, mantissa_bits=3, min_mse=True, gsq_sweeps=gsq_sweeps, device=dev)
+
+            st2 = None
+            if c < 128:
+                w2_q = quantize_bfp4_b(w2, block_dim=0, min_mse=True)
+            else:
+                if X1_dev is None:
+                    tok_idx = sorted_tok[offsets[e] : offsets[e + 1]]
+                    X1_dev = z_bf16[tok_idx].to(device=dev, dtype=torch.float32)
+                w1_q_dev = w1_q.to(dev)
+                h_act = clamped_relu2(X1_dev @ w1_q_dev.T, clamp_scale=clamp_scale)
+                w2_dev = w2.to(dev)
+                if tp4_block_w2:
+                    w2_shards = []
+                    sg, sp, sq = [], [], []
+                    for s in range(4):
+                        hs = h_act[:, s * 1024 : (s + 1) * 1024]
+                        H2s = (hs.T @ hs).double()
+                        w2s_q, st2s = gptq_gsq_bfp(
+                            w2_dev[:, s * 1024 : (s + 1) * 1024], H2s, mantissa_bits=3, min_mse=True, gsq_sweeps=gsq_sweeps, device=dev
+                        )
+                        w2_shards.append(w2s_q)
+                        sg.append(st2s["gain_db"])
+                        sp.append(st2s["sqnr_plain"])
+                        sq.append(st2s["sqnr_gsq"])
+                    w2_q = torch.cat(w2_shards, dim=1)
+                    st2 = {"gain_db": sum(sg) / 4.0, "sqnr_plain": sum(sp) / 4.0, "sqnr_gsq": sum(sq) / 4.0}
+                else:
+                    H2 = (h_act.T @ h_act).double()
+                    w2_q, st2 = gptq_gsq_bfp(w2_dev, H2, mantissa_bits=3, min_mse=True, gsq_sweeps=gsq_sweeps, device=dev)
 
         out.append((e, w1_q.cpu().to(torch.bfloat16), w2_q.cpu().to(torch.bfloat16), st1, st2))
     # Stack per-worker into 2 contiguous tensors (avoids passing 1024+ PyTorch shm FDs over pipe!)
@@ -450,6 +467,7 @@ def run_experts_mode(
     model_dir_str: str = "/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview",
     acts_dir: str = ACTS_DIR,
     out_dir: str = EXPERTS_Q_DIR,
+    w1_reg_w2_plain: bool = False,
 ):
     """Solve routed-expert BFP4_B (arm2f_kf_plus_gsq) layer by layer on CPU (fork pool) or CUDA."""
     import multiprocessing as mp
@@ -503,9 +521,14 @@ def run_experts_mode(
         _MP_SHARED["sorted_tok"] = sorted_tok
         _MP_SHARED["offsets"] = offsets
         _MP_SHARED["counts"] = counts
+        if w1_reg_w2_plain:
+            Xf = z_bf16.float()
+            H_layer = (Xf.T @ Xf).double()
+            _MP_SHARED["H_layer"] = H_layer
+            _MP_SHARED["tr_layer"] = float(torch.trace(H_layer).item())
 
         chunks = [list(range(w, 512, workers)) for w in range(workers)]
-        tasks = [(fi, ch, clamp_scale, tp4_block_w2, gsq_sweeps, device, model_dir_str) for ch in chunks if ch]
+        tasks = [(fi, ch, clamp_scale, tp4_block_w2, gsq_sweeps, device, model_dir_str, w1_reg_w2_plain) for ch in chunks if ch]
         if workers <= 1:
             results = [_solve_expert_chunk(t) for t in tasks]
         else:
@@ -571,6 +594,7 @@ def main():
     ap.add_argument("--out-dir", type=str, default=EXPERTS_Q_DIR)
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--full-w2", action="store_true", help="Use full 4096x4096 w2 Hessian instead of 4x1024 TP blocks")
+    ap.add_argument("--w1-reg-w2-plain", action="store_true", help="Held-out winner: w1 regularized GPTQ (damp=0.05 + adapt_k512 H_layer) + w2 plain min-MSE")
     args = ap.parse_args()
     if args.self_test:
         run_self_test()
@@ -587,6 +611,7 @@ def main():
             model_dir_str=args.model_dir,
             acts_dir=args.acts_dir,
             out_dir=args.out_dir,
+            w1_reg_w2_plain=args.w1_reg_w2_plain,
         )
     else:
         ap.print_help()
