@@ -487,6 +487,7 @@ def _moe_chunk_prefill(
     k1_prefill_bufs: Optional[dict] = None,
     routing_log: Optional[List[List[int]]] = None,
     timers: Optional[Dict[str, float]] = None,
+    hessian_hook=None,
 ):
     """Chunked Shortcut MoE prefill for [1, 1, C, 3072] BF16 -> [1, 1, C, 3072] FP32.
     When moe_layer.use_k1 is True: runs K1 (rows=8) directly on device (ZERO host expert loop!).
@@ -538,6 +539,9 @@ def _moe_chunk_prefill(
         inv_tt = ttnn.from_torch(inv_h, device=moe_layer.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
         t_m2 = time.perf_counter()
 
+        if hessian_hook is not None:
+            sc_h_cap = ttnn.to_torch(ttnn.get_device_tensors(shortcut_in_bf16)[0])[0, 0, :C, :].float()
+            z_h_cap = ttnn.to_torch(ttnn.get_device_tensors(z_tt)[0])[0, 0, :C, :].float()
         xp, rp = grouped_pack(z_tt, gmap_tt, meta_tt, G)
         z_tt.deallocate(True); gmap_tt.deallocate(True)
         t_m3 = time.perf_counter()
@@ -555,6 +559,9 @@ def _moe_chunk_prefill(
         rlat_tt.deallocate(True)
         rlat_n = ttnn.typecast(rlat_n_f, ttnn.bfloat16)
         rlat_n_f.deallocate(True)
+        if hessian_hook is not None:
+            rlat_h_cap = ttnn.to_torch(ttnn.get_device_tensors(rlat_n)[0])[0, 0, :C, :].float()
+            hessian_hook("moe", moe_layer.idx, sc_h_cap, z_h_cap, topk_ids, rlat_h_cap)
         routed_out = ttnn.linear(rlat_n, moe_layer.up_proj, dtype=out_dt, compute_kernel_config=cfg)
         rlat_n.deallocate(True)
         out_b = ttnn.add(routed_out, shared_out)
@@ -678,6 +685,7 @@ def prefill_chunked(
     timers: Optional[dict] = None,
     routing_log_by_layer: Optional[Dict[int, List[List[int]]]] = None,
     use_k3: bool = True,
+    hessian_hook=None,
 ) -> torch.Tensor:
     """Prefill `token_ids` in chunks of `chunk_size`, updating `states`, and return last-position FP32 logits [262144].
     When use_k3=True (default): GDP conv1d + 3x Householder recurrence runs 100% on-device via K3 (zero host CPU!).
@@ -762,7 +770,8 @@ def prefill_chunked(
             if blk.mixer_type == "M":
                 if use_k3:
                     mixer_out = model.mixers[mi].forward_k2_k3_inplace(
-                        attn_in, states[mi], C, _get_k3_bufs(C), save_snaps=False
+                        attn_in, states[mi], C, _get_k3_bufs(C), save_snaps=False,
+                        gdp_wo_hook=hessian_hook,
                     )
                     if timers is not None:
                         timers["gdp_dev"] = timers.get("gdp_dev", 0.0) + (time.perf_counter() - tm0)
@@ -814,6 +823,7 @@ def prefill_chunked(
                     ffn_out = _moe_chunk_prefill(
                         model.ffns[fi], ffn_in, shortcut_in, C, rep,
                         k1_prefill_bufs=k1_prefill_bufs, routing_log=rlog, timers=timers,
+                        hessian_hook=hessian_hook,
                     )
                     shortcut_in.deallocate(True)
                     if timers is not None:

@@ -761,6 +761,7 @@ class GDPLayerTT:
         save_snaps: bool = False,
         snaps_S=None,
         snaps_conv=None,
+        gdp_wo_hook=None,
     ):
         """Unified K2 (M=1 decode, M=2/4 verify) & K3 (M=C prefill) fused FP32 GDP forward.
         Uses NemoChonkGDPConv + NemoChonkGDPRecurrence (100% on device, zero per-row Python loop,
@@ -902,6 +903,9 @@ class GDPLayerTT:
         n_hm = exact_rmsnorm(gated_hm, self.o_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16); gated_hm.deallocate(False)
         n_h = ttnn.transpose(n_hm, 1, 2); n_hm.deallocate(False)
         normed_all = ttnn.reshape(n_h, (1, 1, M, self.H * self.Dv)); n_h.deallocate(False)
+        if gdp_wo_hook is not None:
+            shards = [ttnn.to_torch(d)[0, 0, :M, :].float() for d in ttnn.get_device_tensors(normed_all)]
+            gdp_wo_hook("gdp_wo", self.idx, torch.cat(shards, dim=-1))
         yp = ttnn.linear(normed_all, self.wo, dtype=ttnn.float32, program_config=pc_wo, memory_config=mem_act, compute_kernel_config=cfg)
         normed_all.deallocate(False)
         return all_reduce_tp(yp, memory_config=mem_act, consume_input=True)
