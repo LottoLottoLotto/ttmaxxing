@@ -1023,3 +1023,19 @@
     - **`P1a + P2b + P2c + P4`** (`wy_tinv`, MEDIUM-HIGH risk, S1 pending): **`~2,010–2,185 tok/s`** 8K API (`3.75s` — **hits 2,000 target**), **`1,878 tok/s`** 32K API (`17.45s` — **hits 1,500 target**).
     - **`P1a + P2b + P2c + P4 + P3`** (`parallel_conv` + glue, MEDIUM risk): **`~2,440–2,698 tok/s`** 8K API (`3.04s`), **`2,245 tok/s`** 32K API (`14.59s`).
 - **Status:** Standing by with zero card access pending Lotto's decision.
+
+
+### 2026-12-20 18:38Z — Post-Reset Ping (4/4 PASS) & Lever P2a (`B=32` Stock WY) — Full Gates & Commit
+- **4-Chip Post-Reset Dispatch Ping (`raw/post_reset_ping_r7.log`):** 4/4 chips `PASS` (`max_err=0.000000`). Reset budget: `0 / 3` used.
+- **Change (`nemochonk_tt/gdp.py:897-901`):** Switched default chunked WY block size from `B=64` to `B=32` (`NEMOCHONK_WY_B=32` default; `L=96`, `3×3` tiles instead of `6×6` tiles).
+- **Runner (`raw/p2a_full_gate.json`, `0` `allocator.cpp:110`):**
+  - `1K_C1024`: `385.7 tok/s` (`2.655s`, cold JIT), `8K_C2048`: **`1,155.8 tok/s`** (`7.088s`, vs `1,131.3` P1a), `8K_C4096`: **`1,216.2 tok/s`** (`6.736s`, vs `1,180.1` P1a), `32K_C2048`: **`1,067.4 tok/s`** (`30.698s`, vs `1,031.0` P1a), `32K_C4096`: **`1,123.2 tok/s`** (`29.174s`, vs `1,000.0` P1a).
+  - Key diagnostic: `moe_d2h_sync` (device queue wait) dropped **`-1.24s` at `8K_C2048`** (`3.708 -> 2.472s`) and **`-2.76s` at `8K_C4096`** (`3.967 -> 1.206s`), while stock `wy_scan` Python dispatch doubled (`2.404 -> 3.547s` at `C=2048`, `2.169 -> 4.842s` at `C=4096`) — confirming P2b (`wy_scan` custom kernel) will unlock the full `B=32` gain.
+  - `det_4097 = 0.0`, 8K needle `passed=True` (`COBALT-7392841`).
+- **Live HTTP API (`raw/p2a_server_ttft.json`, `NEMOCHONK_MAX_SEQ_LEN=33280`, `0` `allocator.cpp:110`, clean stop, pids empty):**
+  - `L=1024`: `607.9 tok/s` (`1.685s`, cold JIT), `L=2048`: `1,020.1 tok/s` (`2.008s`), **`L=8192`: `1,115.4 tok/s` (`7.344s`, vs `1,075.9` P1a)**, **`L=32768`: `1,059.2 tok/s` (`30.935s`, vs `1,033.5` P1a)**.
+  - 8K Needle over HTTP (`K=3`): **`passed=True`** (`COBALT-7392841`, `57.9 tok/s`, `2.86 tok/cyc`).
+  - Prefix reuse (`1024 + 512`): **`reused=1024`, `tok0_eq=True`, `match16=16/16`**.
+- **Handoff gate (`raw/p2a_handoff_gate.json`, `0` `allocator.cpp:110`):** `128: 0.9988`, `256: 0.9974`, `1024: 0.9978`, `8192: 0.9971` (`4/4 top1_eq=True`, `4/4 spec_k3_eq_plain=True`).
+- **Two-pass 276-length sweep on served config (`raw/prefill_length_sweep_p2a_served.json`, `0` `allocator.cpp:110`):** **`0/146` prefix & `0/130` suffix Pass 2 mismatches (276/276 bit-identical)**, `0/130` suffix bad (`min_pcc=0.9919`, `min_rt=96.43%`), all 7 long lengths (`1023..4097`) PASS `>= 0.99`; same 1 pre-existing `L=101` (`0.9523` / `cpu_rel_gap=0.0148`).
+- **Next:** Integrate Lever **P2b (`nemochonk_wy_scan.cpp`, already passed S1–S3)** into `gdp_wy_prefill.py` and run full gates.

@@ -37,7 +37,7 @@ def main():
             time.sleep(1)
 
     rows = []
-    for L in (64, 512, 2048, 8192, 32768):
+    for L in (64, 512, 1024, 2048, 8192, 32768):
         body, wall_ms = post_chat({
             "model": "NemoChonk-Nano-95B-A7B-Preview",
             "prompt_token_ids": seq_32k[:L],

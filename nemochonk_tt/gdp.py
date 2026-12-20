@@ -897,7 +897,9 @@ class GDPLayerTT:
         # 4. Fused FP32 3-Householder recurrence + readout (or Chunked WY Parallel for M >= 64!)
         if (not save_snaps) and M >= 64 and (M % 32 == 0):
             from nemochonk_tt.gdp_wy_prefill import gdp_wy_recurrence_pure_device
-            wy_B = 64 if (M >= 512 and M % 64 == 0) else 32
+            import os as _os
+            _wy_b_env = int(_os.environ.get("NEMOCHONK_WY_B", "32"))
+            wy_B = 64 if (_wy_b_env == 64 and M >= 512 and M % 64 == 0) else 32
             wy_cfg = self.cfgs["hifi2_fp32"]
             o_wy = gdp_wy_recurrence_pure_device(
                 q_n, k_n, v_c_t, g_m, b_all_M, state.S, wy_cfg,

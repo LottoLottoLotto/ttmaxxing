@@ -24,7 +24,7 @@ MODEL_DIR = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
 STOCK_CACHE = "/home/ttuser/work/scratch/nemochonk_tt_cache"
 K1_CACHE = "/home/ttuser/work/scratch/nemochonk_k1_cache"
 STEP6A_PROMPTS = Path("/home/ttuser/work/scratch/step6a_prompts.json")
-OUT_JSON = Path("/home/ttuser/work/nemochonk/raw/p1a_full_gate.json")
+OUT_JSON = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/home/ttuser/work/nemochonk/raw/p1a_full_gate.json")
 
 
 def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
