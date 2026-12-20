@@ -742,3 +742,9 @@
   - On-card statistical gate: `p256_inst PCC=0.9891 / top1=True / rt=89.852%`, `p256 PCC=0.9662 / top1=True / rt=88.832%` (**aggregate `89.342%`**, matching `(f)`'s `89.335%` while `(f)` saves `+434 MB/tok/chip` and runs `0.83 ms/tok` faster!).
 - Consolidated all Stage 1.1, 1.2, 1.2b, matmul microbenchmark, and measured card Pareto results into `quant/STAGE1_REPORT.md`.
 - Stage 1.3 (`task-7140`, `run_stage1_experts.py`) past layer 39/66 of on-disk BFP4 stats, running uncontended on CPU.
+
+### 2026-12-20 03:16Z — Stage 1.3 Routed Experts: Full 90.19B-Param On-Disk BFP4 Exactness Stats (`quant/stage1_experts_results.json`)
+- Measured across **all 14,336 routed experts** (`28 layers × 512 experts × w1/w2`, **`90,194,313,216` elements**, `5,637,144,576` 16-element blocks along `dim=0`):
+  - **`BFP4_B` max-exp:** `SQNR = 18.67 dB`, `exact_elem_frac = 74.89%`, `exact_block_frac = 9.16%`.
+  - **`BFP4_B` min-MSE (4-exponent search per block):** **`SQNR = 21.11 dB` (`+2.44 dB`)**, **`exact_elem_frac = 82.06%` (`+7.17%`)**, `exact_block_frac = 9.16%`.
+- Fixed `tok.encode_text` typo in `quant/run_stage1_experts.py`; Q1 (`maxexp` vs `minmse`), Q2(a/b/c), and Q3 (28-layer sensitivity sweep) now running uncontended on CPU reusing `on_disk_stats`.

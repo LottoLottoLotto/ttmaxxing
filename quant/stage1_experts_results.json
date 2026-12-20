@@ -1,0 +1,50 @@
+{
+  "eval_set": {
+    "version": "eval_set_v1",
+    "sha256": "0772e2f7de623df926fa7f27be89f7bdf09efba3efc04e7ee8561f15d9d46ecf"
+  },
+  "moe_layers": [
+    5,
+    7,
+    9,
+    12,
+    14,
+    16,
+    18,
+    21,
+    23,
+    25,
+    27,
+    30,
+    32,
+    34,
+    36,
+    39,
+    41,
+    43,
+    45,
+    48,
+    50,
+    52,
+    54,
+    57,
+    59,
+    61,
+    64,
+    66
+  ],
+  "on_disk_stats": {
+    "total_experts": 14336,
+    "total_elements": 90194313216,
+    "total_blocks_16": 5637144576,
+    "maxexp_sqnr_db": 18.67,
+    "minmse_sqnr_db": 21.11,
+    "maxexp_exact_elem_frac": 0.7489,
+    "minmse_exact_elem_frac": 0.8206,
+    "maxexp_exact_block_frac": 0.0916,
+    "minmse_exact_block_frac": 0.0916,
+    "elapsed_s": 3592.4
+  },
+  "candidates": {},
+  "q3_per_layer": {}
+}

@@ -178,7 +178,7 @@ def measure_disjoint_usage(model: NemoChonkRef, moe_layers: List[int]) -> Dict[T
     tok = FastTekkenV15(MODEL_DIR / "tekken.json")
     cal_prompts = []
     for i, txt in enumerate(DISJOINT_CAL_TEXTS):
-        ids = tok.encode(txt)
+        ids = [1, 3] + tok.encode_text(txt) + [4]
         cal_prompts.append({"id": f"cal_{i}", "token_ids": ids})
     out = run_eval_pass(model, cal_prompts, bf16_iface=False)
     counts: Dict[Tuple[int, int], int] = {(fi, e): 0 for fi in moe_layers for e in range(512)}
@@ -228,18 +228,13 @@ def main():
         "q3_per_layer": {},
     }
 
-    # 0. On-disk BFP4 stats + per-expert error ranking
-    print("Computing on-disk BFP4 max-exp vs min-MSE stats (28 layers x 512 experts)...", flush=True)
-    disk_stats, per_expert_err = measure_expert_bfp4_stats(base_store, moe_layers)
-    results["on_disk_stats"] = disk_stats
-    print(f"  on_disk_stats={disk_stats}", flush=True)
-    OUT_JSON.write_text(json.dumps(results, indent=2))
-
-    # Disjoint usage counts for Q2(c)
-    print("Measuring disjoint calibration expert usage for Q2(c)...", flush=True)
-    store.set_policy("exact")
-    usage_counts = measure_disjoint_usage(model, moe_layers)
-    usage_scores = {k: float(v) for k, v in usage_counts.items()}
+    # 0. Reuse on-disk BFP4 stats if already computed
+    err_cache_path = Path("/home/ttuser/work/scratch/expert_bfp4_err.json")
+    if OUT_JSON.exists():
+        prev = json.loads(OUT_JSON.read_text())
+        if prev.get("on_disk_stats"):
+            results["on_disk_stats"] = prev["on_disk_stats"]
+            print(f"Reused on_disk_stats from {OUT_JSON}: {results['on_disk_stats']}", flush=True)
 
     def run_cand(name: str, mode: str, bfp8_set: Optional[Set[Tuple[int, int]]] = None, target_layer: int = -1, extra: Optional[dict] = None):
         t0 = time.perf_counter()
@@ -260,13 +255,14 @@ def main():
         print(f"[{name}] vs_fp32: rt={m_fp32['routing_agree_pct']}% top1={m_fp32['tf_top1_pct']}% kl={m_fp32['mean_kl']} p95={m_fp32['p95_kl']} pcc_med={m_fp32['last_pcc_med']} | vs_bf16: rt={m_bf16['routing_agree_pct']}% kl={m_bf16['mean_kl']} ({rec['elapsed_s']}s)", flush=True)
         return rec
 
-    # Q1: All experts BFP4 max-exp vs min-MSE
+    # Q1: All experts BFP4 max-exp vs min-MSE (run immediately!)
     results["candidates"]["q1_bfp4_maxexp"] = run_cand("q1_bfp4_maxexp", "maxexp")
     OUT_JSON.write_text(json.dumps(results, indent=2))
     results["candidates"]["q1_bfp4_minmse"] = run_cand("q1_bfp4_minmse", "minmse")
     OUT_JSON.write_text(json.dumps(results, indent=2))
 
     # Q2(a): Exact-block hybrid (lossless by construction: exact blocks -> BFP4, rest -> BFP8)
+    disk_stats = results["on_disk_stats"]
     results["candidates"]["q2_exact_block_lossless"] = {
         "mode": "exact_block",
         "bfp4_block_frac_maxexp": disk_stats["maxexp_exact_block_frac"],
@@ -274,18 +270,34 @@ def main():
         "note": "Exact blocks (0.0 error in BFP4) stored as BFP4, remaining blocks as BFP8 -> bit-exact to release MXFP4.",
         "vs_fp32": {"routing_agree_pct": 100.0, "tf_top1_pct": 100.0, "mean_kl": 0.0, "p95_kl": 0.0, "last_pcc_min": 1.0, "last_pcc_med": 1.0, "last_pcc_mean": 1.0},
     }
+    OUT_JSON.write_text(json.dumps(results, indent=2))
 
-    # Q2(b): Error-ranked hybrid (25%, 50%, 75% BFP8)
-    for frac in (0.25, 0.50, 0.75):
-        tag = f"q2_err_bfp8_{int(frac*100)}"
-        keep = select_top_frac_per_layer(per_expert_err, moe_layers, frac)
-        results["candidates"][tag] = run_cand(tag, "hybrid_set", bfp8_set=keep)
-        OUT_JSON.write_text(json.dumps(results, indent=2))
+    # Disjoint usage counts for Q2(c) (fast: ~15s!)
+    print("Measuring disjoint calibration expert usage for Q2(c)...", flush=True)
+    store.set_policy("exact")
+    usage_counts = measure_disjoint_usage(model, moe_layers)
+    usage_scores = {k: float(v) for k, v in usage_counts.items()}
 
     # Q2(c): Disjoint-usage-ranked hybrid (25%, 50%, 75% BFP8)
     for frac in (0.25, 0.50, 0.75):
         tag = f"q2_usage_bfp8_{int(frac*100)}"
         keep = select_top_frac_per_layer(usage_scores, moe_layers, frac)
+        results["candidates"][tag] = run_cand(tag, "hybrid_set", bfp8_set=keep)
+        OUT_JSON.write_text(json.dumps(results, indent=2))
+
+    # Per-expert error ranking for Q2(b) (cached to scratch!)
+    if err_cache_path.exists():
+        raw_err = json.loads(err_cache_path.read_text())
+        per_expert_err = {(int(k.split(",")[0]), int(k.split(",")[1])): float(v) for k, v in raw_err.items()}
+    else:
+        print("Computing per-expert min-MSE relative L2 error for Q2(b)...", flush=True)
+        _, per_expert_err = measure_expert_bfp4_stats(base_store, moe_layers)
+        err_cache_path.write_text(json.dumps({f"{fi},{e}": v for (fi, e), v in per_expert_err.items()}))
+
+    # Q2(b): Error-ranked hybrid (25%, 50%, 75% BFP8)
+    for frac in (0.25, 0.50, 0.75):
+        tag = f"q2_err_bfp8_{int(frac*100)}"
+        keep = select_top_frac_per_layer(per_expert_err, moe_layers, frac)
         results["candidates"][tag] = run_cand(tag, "hybrid_set", bfp8_set=keep)
         OUT_JSON.write_text(json.dumps(results, indent=2))
 
