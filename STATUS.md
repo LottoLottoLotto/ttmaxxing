@@ -1135,3 +1135,14 @@
   - Lotto's forks **already solved all four walls** found in the stock plugin (`_req_state_slot` in `model_runner.py:243-246, 913-1047`; MTP-1/2/3 + `mtp_step_b2` + sampled MTP in `platform.py:676-777`, `model_runner.py:1269-1334`; 2,048-aligned chunked prefill in `scheduler.py:124-160`; exact recurrent-state `PrefixResume` in `prefix_resume.py:1-120`; exact `min_p` device sampling in `model_runner.py:305-316, 1561-1605`; and `"P300x2": (1, 4)` in `worker.py:741`).
   - vLLM's reported `~2.2–2.3 ms` host loop (`+2.0 ms` vs `~0.2 ms`) is a **`5.3%` tax on MTP-3 (`37.8 ms/cycle`)**, **`6.7–9.1%` on batched decode (`22–30 ms`)**, and **`10.2–11.9%` on single-stream plain decode (`16.8–19.5 ms`)**.
   - Revised Route A effort on top of Lotto's forks drops to **~3–5 days** (vs ~2–3 days for Route B), with core device batching (`B=2..4` kernels + per-slot pool) 100% shared between both routes.
+
+---
+
+### 2026-12-20T21:25Z — `VLLM_PORT_PLAN.md` Written (CPU-only, Awaiting Reviewer Sign-Off Before M1)
+- **Decision recorded:** Serving NemoChonk via vLLM + Tenstorrent plugin is now the concurrency vehicle; our `server/app.py` remains the default server.
+- **Deliverable:** Wrote `/home/ttuser/work/nemochonk/VLLM_PORT_PLAN.md` covering:
+  - Base chosen: Lotto's P150 forks (`LottoLottoLotto/tt-model-plugins` `d2c9d04` + 4-file `LottoLottoLotto/vllm` `637ba0880a` overlay), local branches only (nothing pushed).
+  - `TTNemoChonkForCausalLM` interface (`initialize_vllm_model`, `get_max_tokens_all_users`, `get_kv_cache_spec`, `allocate_kv_cache_per_layer`, `prefill_forward`, `decode_forward`, `mtp_step`, `warmup_model_*`), co-paged DSA KV + DSA indexer-K + MTP KV under one uniform `block_ids[0]` pool, per-slot GDP/conv state (`49.5 MiB/slot/chip`), adaptive-K MTP-3 via 4 relaxed checks in `model_runner.py`, `PrefixResume`, decoupled on-device `min_p`, and `DeviceSession.adopt()` trace safety.
+  - Config/tokenizer shim (`vllm_config/config.json` + `NemoChonkTokenizer(TokenizerLike)` wrapping `FastTekkenV15` via `TokenizerRegistry.register("nemochonk", ...)`) with CPU M0 token-ID equality gate.
+  - Exact 7 plugin edits (`file:line`), trace-capture plan, M4 placement model (TP=4 wins; 2×2 DP×TP OOMs at release precision; PP=4 hurts `B=1` latency by ~40% with no throughput edge), and staged M0–M4 gates.
+- **Card state:** Idle (`0/3` resets used for this phase). Waiting for reviewer sign-off on `VLLM_PORT_PLAN.md` before building M0/M1.
