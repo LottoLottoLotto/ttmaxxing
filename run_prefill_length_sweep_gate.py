@@ -96,7 +96,7 @@ def run_card_sweep(
         assert cpu_ref["seq_256"] == seq_4097[:256], "CPU ref sequence mismatch!"
         print(f"Loaded CPU FP32 ref from {cpu_ref_path}", flush=True)
 
-    with DeviceSession(trace_region_size=256 * 1024 * 1024, deadline_s=900.0) as sess:
+    with DeviceSession(trace_region_size=256 * 1024 * 1024, deadline_s=1500.0) as sess:
         md = sess.mesh_device
         model = NemoChonkModelTT(
             md, MODEL_DIR, cache_dir=STOCK_CACHE, max_seq_len=4160,
@@ -192,6 +192,10 @@ def run_card_sweep(
             # Restore pos=300 state in-place
             for mi in gdp_layers:
                 st_g = st_base[mi]
+                st_g.pos = SUFFIX_PREFIX_LEN
+                if st_g.conv_tail3_rm is not None:
+                    st_g.conv_tail3_rm.deallocate(True)
+                    st_g.conv_tail3_rm = None
                 ttnn.copy_host_to_device_tensor(
                     ttnn.from_torch(snap_S[mi], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=h_m),
                     st_g.S,

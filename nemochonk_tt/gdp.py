@@ -128,6 +128,7 @@ class GDPStateTT:
     S: object     # [1, 6, 128, 64] FP32
     conv_packed: Optional[object] = None  # [1, 6, 96, 32] FP32 for K2/K3 fused conv1d
     conv_tail3_rm: Optional[object] = None  # [1, 1, 3, 4224] FP32 RM for parallel chunked prefill conv1d
+    pos: int = 0  # number of tokens processed into this state (guards parallel conv1d when conv_tail3_rm is None)
 
     def deallocate(self):
         for lst in (self.conv_q, self.conv_k, self.conv_v):
@@ -780,7 +781,10 @@ class GDPLayerTT:
         db = ttnn.linear(x_bf16, self.w_db, dtype=ttnn.float32, program_config=pc_db, memory_config=mem_act, compute_kernel_config=cfg)
 
         # 1. Causal conv1d (k=4) + SiLU: 110-core parallel for prefill (M>=64), 6-core fused K2 for decode/verify!
-        use_parallel_conv = (not save_snaps) and M >= 64 and (M % 32 == 0)
+        # Guard: parallel conv1d uses state.conv_tail3_rm (3-row RM history); if state already has tokens
+        # (state.pos > 0) from a non-parallel path and conv_tail3_rm is None, fall back to K2 conv1d
+        # which reads the exact 3-token history from state.conv_packed!
+        use_parallel_conv = (not save_snaps) and M >= 64 and (M % 32 == 0) and (state.pos == 0 or state.conv_tail3_rm is not None)
         if use_parallel_conv:
             qkv_raw = ttnn.slice(qkvg, [0, 0, 0, 0], [1, 1, M, 4224])
             qkv_bf = ttnn.typecast(qkv_raw, ttnn.bfloat16); qkv_raw.deallocate(True)
@@ -908,6 +912,7 @@ class GDPLayerTT:
             gdp_wo_hook("gdp_wo", self.idx, torch.cat(shards, dim=-1))
         yp = ttnn.linear(normed_all, self.wo, dtype=ttnn.float32, program_config=pc_wo, memory_config=mem_act, compute_kernel_config=cfg)
         normed_all.deallocate(False)
+        state.pos += M
         return all_reduce_tp(yp, memory_config=mem_act, consume_input=True)
 
     def forward_d3_inplace(
