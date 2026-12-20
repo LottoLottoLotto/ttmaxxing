@@ -1121,3 +1121,9 @@
 - **Two-pass 276-length sweep on served config (`raw/prefill_length_sweep_p3_served.json`, `0` `allocator.cpp:110`):**
   - **`all_pass = TRUE`!!** `146/146` prefix PASS (`min_pcc=0.992742`, `0` bad, `0` noise, `0/146` Pass 2 mismatches) AND `130/130` suffix PASS (`0` bad, `1` `flagged_noise` `S=73` proven `cpu_boundary_rel_gap=0.002718` at layer 9, `0/130` Pass 2 mismatches) — **276/276 bit-identical**.
 - **Prefill phase reset budget:** **`0 / 3` resets used** across P2a, P2b, P2c, P4, and P3!
+
+
+### 2026-12-20 20:45Z — CPU-Only Feasibility Study: `VLLM_PLUGIN_FEASIBILITY.md` (Zero Card Access)
+- Inspected `vllm` (`0.1.dev14163+gf52987ac0`) and `vllm-tt-plugin` inside the pinned image (`--rm`, no `--device`) and wrote `VLLM_PLUGIN_FEASIBILITY.md` with exact `file:line` citations.
+- **Four hard walls in `vllm-tt-plugin` as-is:** (1) `platform.py:342-344` hard-asserts `assert not vllm_config.speculative_config` (blocks MTP-3 speculative decode); (2) `model_runner.py:444-448` hard-rejects non-`AttentionSpec` KV groups (blocks upstream `MambaSpec` for GDP/conv recurrent state; `slot_remap` is only passed when `perform_device_sampling=True` in `async_decode.py:434-454`); (3) `enable_chunked_prefill` is forced `False` (`platform.py:339-341`, `model_runner.py:252`) and `TTScheduler` (`scheduler.py:67-142`) already runs strict prefill-or-decode turns; (4) `platform.py:394-411` mutates `hf_config.architectures` and `vllm/tokenizers/mistral.py:15` imports `InstructTokenizerV13` (`transformers 4.57.1`, `mistral_common 1.11.4` — Tekken v15 unverified).
+- **Recommendation (`[INFERRED]`):** Extend `server/app.py` with a lightweight continuous-batching scheduler (~200 LOC, same prefill-or-decode turn policy) + per-slot GDP/DSA/MTP pool + `/metrics` + `[TOOL_CALLS]` parser (~2–3 days, low risk, keeps MTP-3, `min_p`, `2,040 tok/s` 8K prefill, and transfers to Qwen3.8 Flash-Next), rather than carrying a private fork of `vllm-tt-plugin`.
