@@ -116,7 +116,7 @@ def run_card_sweep(
         for pos, tid in enumerate(seq_4097):
             sess.check_health(f"dec_{pos}")
             need_lg = (pos + 1) in target_set
-            lg = runner.step(tid, pos, return_logits=need_lg)
+            _, lg, _ = runner.step(tid, pos, return_logits=need_lg)
             if need_lg:
                 dec_logits[pos + 1] = lg.clone()
         t_dec = time.perf_counter() - t0

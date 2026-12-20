@@ -90,7 +90,7 @@ def eval_nonexpert():
 
     cache = torch.load(REF_CACHE, map_location="cpu", weights_only=False)
     ref_fp32 = cache["ref_fp32"]
-    ref_bf16 = cache["ref_bf16_iface"]
+    ref_bf16 = cache["ref_bf16"]
     base = WeightStore(MODEL_DIR)
 
     qdata = torch.load(NONEXPERT_Q_PATH, map_location="cpu", weights_only=False)
@@ -148,7 +148,7 @@ def eval_experts():
         params = json.load(f)
     cache = torch.load(REF_CACHE, map_location="cpu", weights_only=False)
     ref_fp32 = cache["ref_fp32"]
-    ref_bf16 = cache["ref_bf16_iface"]
+    ref_bf16 = cache["ref_bf16"]
     base = WeightStore(MODEL_DIR)
 
     results = {
