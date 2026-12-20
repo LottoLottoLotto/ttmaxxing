@@ -44,40 +44,41 @@ NONEXPERT_Q_OUT = "/home/ttuser/work/scratch/q4_nonexpert_bfp8.pt"
 EXPERTS_Q_DIR = "/home/ttuser/work/scratch/q4_experts_bfp4"
 
 
+_POW2_LUT = torch.pow(2.0, torch.arange(-126, 128, dtype=torch.float32))
+_DELTAS = torch.tensor([-2, -1, 0, 1], dtype=torch.int32)
+
+
 def quantize_bfp_col(
     col: torch.Tensor,
     mantissa_bits: int,
     block_size: int = 16,
     min_mse: bool = True,
 ) -> torch.Tensor:
-    """Quantize a 1D column vector [N_out] onto the TT BFP block-16 grid."""
+    """Quantize a 1D column vector [N_out] onto the TT BFP block-16 grid (IEEE-754 LUT, bit-exact)."""
     n = col.shape[0]
     pad = (block_size - (n % block_size)) % block_size
-    if pad:
-        c = torch.nn.functional.pad(col, (0, pad))
-    else:
-        c = col
+    c = torch.nn.functional.pad(col, (0, pad)) if pad else col
     blk = c.view(-1, block_size)  # [B, 16]
     qmax = (1 << mantissa_bits) - 1
-    max_abs = blk.abs().amax(dim=-1, keepdim=True)
-    nonzero = max_abs > 0
-    _, exp_i = torch.frexp(torch.where(nonzero, max_abs, torch.ones_like(max_abs)))
-    shared_exp = (exp_i - 1).float()
+    max_abs = blk.abs().amax(dim=-1)  # [B]
+    exp = ((max_abs.view(torch.int32) >> 23) & 0xFF) - 127
 
-    def _q_exp(exp_f: torch.Tensor) -> torch.Tensor:
-        step = torch.ldexp(torch.ones_like(exp_f), (exp_f - (mantissa_bits - 1)).to(torch.int32))
-        q = torch.round(blk / step).clamp(-qmax, qmax)
-        return torch.where(nonzero, q * step, torch.zeros_like(blk))
-
-    out = _q_exp(shared_exp)
-    if min_mse:
-        best_err = (blk - out).pow(2).sum(dim=-1, keepdim=True)
-        for delta in (-2.0, -1.0, 1.0):
-            cand = _q_exp(shared_exp + delta)
-            err = (blk - cand).pow(2).sum(dim=-1, keepdim=True)
-            better = err < best_err
-            out = torch.where(better, cand, out)
-            best_err = torch.where(better, err, best_err)
+    if not min_mse:
+        e_idx = (exp - (mantissa_bits - 1) + 126).clamp(0, 253)
+        step = _POW2_LUT[e_idx].unsqueeze(-1)
+        inv_step = _POW2_LUT[252 - e_idx].unsqueeze(-1)
+        out = torch.round(blk * inv_step).clamp_(-qmax, qmax) * step
+        out[max_abs == 0] = 0.0
+    else:
+        e_idx = (exp.unsqueeze(1) + _DELTAS - (mantissa_bits - 1) + 126).clamp(0, 253)
+        steps = _POW2_LUT[e_idx].unsqueeze(-1)
+        inv_steps = _POW2_LUT[252 - e_idx].unsqueeze(-1)
+        b3 = blk.unsqueeze(1)
+        cand = torch.round(b3 * inv_steps).clamp_(-qmax, qmax) * steps
+        err = (b3 - cand).pow_(2).sum(dim=-1)
+        best_i = err.argmin(dim=-1)
+        out = cand[torch.arange(blk.shape[0]), best_i]
+        out[max_abs == 0] = 0.0
 
     out = out.view(-1)
     return out[:n] if pad else out
@@ -357,15 +358,88 @@ def run_nonexpert_mode():
     print(f"Saved -> {NONEXPERT_Q_OUT}", flush=True)
 
 
-def run_experts_mode(layers_arg: Optional[str] = None, tp4_block_w2: bool = True):
-    """Solve routed-expert BFP4_B (arm2f_kf_plus_gsq) layer by layer."""
+_MP_SHARED: Dict[str, object] = {}
+
+
+def _solve_expert_chunk(args):
+    """Worker function (forked on Linux; reads shared z_bf16/sorted_tok/offsets copy-on-write)."""
+    fi, e_list, clamp_scale, tp4_block_w2, gsq_sweeps = args
+    torch.set_num_threads(1)
     from pathlib import Path
     from nemochonk_ref import WeightStore, clamped_relu2, decode_mxfp4
+
+    store = WeightStore(Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview"))
+    z_bf16 = _MP_SHARED["z_bf16"]
+    sorted_tok = _MP_SHARED["sorted_tok"]
+    offsets = _MP_SHARED["offsets"]
+    counts = _MP_SHARED["counts"]
+
+    out = []
+    for e in e_list:
+        c = int(counts[e].item())
+        p = f"layers.{fi}.experts.{e}"
+        w1_raw = store.get(f"{p}.w1.weight")
+        w2_raw = store.get(f"{p}.w2.weight")
+        if w1_raw.dtype == torch.uint8:
+            w1 = decode_mxfp4(w1_raw, store.get(f"{p}.w1.weight_scale"))
+            w2 = decode_mxfp4(w2_raw, store.get(f"{p}.w2.weight_scale"))
+        else:
+            w1, w2 = w1_raw.float(), w2_raw.float()
+
+        st1 = None
+        if c < 64:
+            w1_q = quantize_bfp4_b(w1, block_dim=0, min_mse=True)
+        else:
+            tok_idx = sorted_tok[offsets[e] : offsets[e + 1]]
+            X1 = z_bf16[tok_idx].float()
+            H1 = (X1.T @ X1).double()
+            w1_q, st1 = gptq_gsq_bfp(w1, H1, mantissa_bits=3, min_mse=True, gsq_sweeps=gsq_sweeps)
+
+        st2 = None
+        if c < 128:
+            w2_q = quantize_bfp4_b(w2, block_dim=0, min_mse=True)
+        else:
+            if c < 64:
+                tok_idx = sorted_tok[offsets[e] : offsets[e + 1]]
+                X1 = z_bf16[tok_idx].float()
+            h_act = clamped_relu2(X1 @ w1_q.T, clamp_scale=clamp_scale)
+            if tp4_block_w2:
+                w2_shards = []
+                sg, sp, sq = [], [], []
+                for s in range(4):
+                    hs = h_act[:, s * 1024 : (s + 1) * 1024]
+                    H2s = (hs.T @ hs).double()
+                    w2s_q, st2s = gptq_gsq_bfp(
+                        w2[:, s * 1024 : (s + 1) * 1024], H2s, mantissa_bits=3, min_mse=True, gsq_sweeps=gsq_sweeps
+                    )
+                    w2_shards.append(w2s_q)
+                    sg.append(st2s["gain_db"])
+                    sp.append(st2s["sqnr_plain"])
+                    sq.append(st2s["sqnr_gsq"])
+                w2_q = torch.cat(w2_shards, dim=1)
+                st2 = {"gain_db": sum(sg) / 4.0, "sqnr_plain": sum(sp) / 4.0, "sqnr_gsq": sum(sq) / 4.0}
+            else:
+                H2 = (h_act.T @ h_act).double()
+                w2_q, st2 = gptq_gsq_bfp(w2, H2, mantissa_bits=3, min_mse=True, gsq_sweeps=gsq_sweeps)
+
+        out.append((e, w1_q.to(torch.bfloat16), w2_q.to(torch.bfloat16), st1, st2))
+    return out
+
+
+def run_experts_mode(
+    layers_arg: Optional[str] = None,
+    tp4_block_w2: bool = True,
+    workers: int = 8,
+    gsq_sweeps: int = 1,
+    overwrite: bool = False,
+):
+    """Solve routed-expert BFP4_B (arm2f_kf_plus_gsq) layer by layer using multiprocessing."""
+    import multiprocessing as mp
+    from pathlib import Path
 
     model_dir = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
     with open(model_dir / "params.json") as f:
         params = json.load(f)
-    store = WeightStore(model_dir)
     os.makedirs(EXPERTS_Q_DIR, exist_ok=True)
     clamp_scale = float(params.get("moe", {}).get("routed_expert_clamp_scale", 16.0))
 
@@ -378,17 +452,23 @@ def run_experts_mode(layers_arg: Optional[str] = None, tp4_block_w2: bool = True
             if fn.startswith("layer_") and fn.endswith(".pt")
         )
 
-    all_summary = {}
+    summary_path = "/home/ttuser/work/nemochonk/quant/q4_experts_solve_summary.json"
+    all_summary = json.load(open(summary_path)) if os.path.exists(summary_path) else {}
     t0_all = time.perf_counter()
+    ctx = mp.get_context("fork")
+
     for fi in layer_list:
+        out_p = os.path.join(EXPERTS_Q_DIR, f"layer_{fi:02d}.pt")
+        if os.path.exists(out_p) and not overwrite:
+            print(f"[layer {fi:02d}] already exists -> skipping ({out_p})", flush=True)
+            continue
         t0 = time.perf_counter()
         act_path = os.path.join(ACTS_DIR, f"layer_{fi:02d}.pt")
         adata = torch.load(act_path, map_location="cpu", weights_only=False)
-        z_bf16 = adata["z_bf16"]         # [N, 768] BF16
-        topk_ids = adata["topk_ids"]     # [N, 10] int16
-        counts = adata["expert_counts"]  # [512] int64
+        z_bf16 = adata["z_bf16"]
+        topk_ids = adata["topk_ids"]
+        counts = adata["expert_counts"]
 
-        # Build inverted index: expert_id -> token indices (fast sort!)
         flat_e = topk_ids.reshape(-1).long()
         flat_tok = torch.arange(z_bf16.shape[0], dtype=torch.int64).unsqueeze(1).expand(-1, topk_ids.shape[1]).reshape(-1)
         order = torch.argsort(flat_e, stable=True)
@@ -396,76 +476,48 @@ def run_experts_mode(layers_arg: Optional[str] = None, tp4_block_w2: bool = True
         offsets = torch.zeros(513, dtype=torch.int64)
         offsets[1:] = torch.cumsum(counts, dim=0)
 
-        w1_q_list = []
-        w2_q_list = []
+        _MP_SHARED["z_bf16"] = z_bf16
+        _MP_SHARED["sorted_tok"] = sorted_tok
+        _MP_SHARED["offsets"] = offsets
+        _MP_SHARED["counts"] = counts
+
+        chunks = [list(range(w, 512, workers)) for w in range(workers)]
+        tasks = [(fi, ch, clamp_scale, tp4_block_w2, gsq_sweeps) for ch in chunks if ch]
+        if workers <= 1:
+            results = [_solve_expert_chunk(t) for t in tasks]
+        else:
+            with ctx.Pool(processes=workers) as pool:
+                results = pool.map(_solve_expert_chunk, tasks)
+
+        w1_q_list = [None] * 512
+        w2_q_list = [None] * 512
         w1_gains, w2_gains = [], []
         w1_plain_sq, w1_gsq_sq, w2_plain_sq, w2_gsq_sq = [], [], [], []
         n_cold_w1, n_cold_w2 = 0, 0
 
-        for e in range(512):
-            c = int(counts[e].item())
-            p = f"layers.{fi}.experts.{e}"
-            w1_raw = store.get(f"{p}.w1.weight")
-            w2_raw = store.get(f"{p}.w2.weight")
-            if w1_raw.dtype == torch.uint8:
-                w1 = decode_mxfp4(w1_raw, store.get(f"{p}.w1.weight_scale"))
-                w2 = decode_mxfp4(w2_raw, store.get(f"{p}.w2.weight_scale"))
-            else:
-                w1, w2 = w1_raw.float(), w2_raw.float()
-
-            if c < 64:
-                n_cold_w1 += 1
-                w1_q = quantize_bfp4_b(w1, block_dim=0, min_mse=True)
-            else:
-                tok_idx = sorted_tok[offsets[e] : offsets[e + 1]]
-                X1 = z_bf16[tok_idx].float()  # [c, 768]
-                H1 = (X1.T @ X1).double()
-                w1_q, st1 = gptq_gsq_bfp(w1, H1, mantissa_bits=3, min_mse=True, gsq_sweeps=2)
-                w1_gains.append(st1["gain_db"])
-                w1_plain_sq.append(st1["sqnr_plain"])
-                w1_gsq_sq.append(st1["sqnr_gsq"])
-
-            if c < 128:
-                n_cold_w2 += 1
-                w2_q = quantize_bfp4_b(w2, block_dim=0, min_mse=True)
-            else:
-                if c < 64:
-                    tok_idx = sorted_tok[offsets[e] : offsets[e + 1]]
-                    X1 = z_bf16[tok_idx].float()
-                # Sequential propagation through ALREADY-QUANTIZED w1_q!
-                h_act = clamped_relu2(X1 @ w1_q.T, clamp_scale=clamp_scale)
-                if tp4_block_w2:
-                    w2_shards = []
-                    sg, sp, sq = [], [], []
-                    for s in range(4):
-                        hs = h_act[:, s * 1024 : (s + 1) * 1024]
-                        H2s = (hs.T @ hs).double()
-                        w2s_q, st2s = gptq_gsq_bfp(
-                            w2[:, s * 1024 : (s + 1) * 1024], H2s, mantissa_bits=3, min_mse=True, gsq_sweeps=2
-                        )
-                        w2_shards.append(w2s_q)
-                        sg.append(st2s["gain_db"])
-                        sp.append(st2s["sqnr_plain"])
-                        sq.append(st2s["sqnr_gsq"])
-                    w2_q = torch.cat(w2_shards, dim=1)
-                    w2_gains.append(sum(sg) / 4.0)
-                    w2_plain_sq.append(sum(sp) / 4.0)
-                    w2_gsq_sq.append(sum(sq) / 4.0)
+        for chunk_res in results:
+            for e, w1q, w2q, st1, st2 in chunk_res:
+                w1_q_list[e] = w1q
+                w2_q_list[e] = w2q
+                if st1 is None:
+                    n_cold_w1 += 1
                 else:
-                    H2 = (h_act.T @ h_act).double()
-                    w2_q, st2 = gptq_gsq_bfp(w2, H2, mantissa_bits=3, min_mse=True, gsq_sweeps=2)
+                    w1_gains.append(st1["gain_db"])
+                    w1_plain_sq.append(st1["sqnr_plain"])
+                    w1_gsq_sq.append(st1["sqnr_gsq"])
+                if st2 is None:
+                    n_cold_w2 += 1
+                else:
                     w2_gains.append(st2["gain_db"])
                     w2_plain_sq.append(st2["sqnr_plain"])
                     w2_gsq_sq.append(st2["sqnr_gsq"])
 
-            w1_q_list.append(w1_q.to(torch.bfloat16))
-            w2_q_list.append(w2_q.to(torch.bfloat16))
-
         dt = time.perf_counter() - t0
-        out_p = os.path.join(EXPERTS_Q_DIR, f"layer_{fi:02d}.pt")
         torch.save({"w1_q": torch.stack(w1_q_list), "w2_q": torch.stack(w2_q_list), "counts": counts}, out_p)
         all_summary[str(fi)] = {
             "elapsed_s": round(dt, 1),
+            "workers": workers,
+            "gsq_sweeps": gsq_sweeps,
             "cold_w1": n_cold_w1,
             "cold_w2": n_cold_w2,
             "w1_plain_db": round(sum(w1_plain_sq) / max(len(w1_plain_sq), 1), 3),
@@ -475,10 +527,10 @@ def run_experts_mode(layers_arg: Optional[str] = None, tp4_block_w2: bool = True
             "w2_gsq_db": round(sum(w2_gsq_sq) / max(len(w2_gsq_sq), 1), 3),
             "w2_gain_db": round(sum(w2_gains) / max(len(w2_gains), 1), 3),
         }
+        with open(summary_path, "w") as f:
+            json.dump(all_summary, f, indent=2)
         print(f"[layer {fi:02d}] {all_summary[str(fi)]}", flush=True)
 
-    with open("/home/ttuser/work/nemochonk/quant/q4_experts_solve_summary.json", "w") as f:
-        json.dump(all_summary, f, indent=2)
     print(f"All {len(layer_list)} layers done in {time.perf_counter() - t0_all:.1f}s", flush=True)
 
 
@@ -487,6 +539,9 @@ def main():
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--mode", choices=["nonexpert", "experts"], default=None)
     ap.add_argument("--layers", type=str, default=None)
+    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--gsq-sweeps", type=int, default=1)
+    ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--full-w2", action="store_true", help="Use full 4096x4096 w2 Hessian instead of 4x1024 TP blocks")
     args = ap.parse_args()
     if args.self_test:
@@ -494,7 +549,13 @@ def main():
     elif args.mode == "nonexpert":
         run_nonexpert_mode()
     elif args.mode == "experts":
-        run_experts_mode(layers_arg=args.layers, tp4_block_w2=not args.full_w2)
+        run_experts_mode(
+            layers_arg=args.layers,
+            tp4_block_w2=not args.full_w2,
+            workers=args.workers,
+            gsq_sweeps=args.gsq_sweeps,
+            overwrite=args.overwrite,
+        )
     else:
         ap.print_help()
 
