@@ -53,11 +53,16 @@ def run_wy_tinv_fused(
     tb = 4096
     cb_specs = [
         (0, Lt),
-        (1, Lt),
-        (2, max(n_off, 1)),
-        (3, 2),
+        (1, max(n_off, 1)),
+        (2, 6),
+        (3, Lt),
+        (4, Lt),
         (16, n_tri),
         (17, 1),
+        (18, 2),
+        (19, 2),
+        (20, 1),
+        (21, 1),
         (24, n_tri),
         (25, 1),
     ]
@@ -86,6 +91,7 @@ def run_wy_tinv_fused(
         runtime_args=rt_brisc,
         config=ttnn.WriterConfigDescriptor(),
     )
+    fp32_dest_cbs = {0, 2, 3, 17, 18}
     comp_cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest_acc_en=True,
@@ -93,7 +99,7 @@ def run_wy_tinv_fused(
         dst_full_sync_en=False,
     )
     comp_cfg.unpack_to_dest_mode = [
-        ttnn.UnpackToDestMode.UnpackToDestFp32 if i == 0 else ttnn.UnpackToDestMode.Default
+        ttnn.UnpackToDestMode.UnpackToDestFp32 if i in fp32_dest_cbs else ttnn.UnpackToDestMode.Default
         for i in range(64)
     ]
     k_trisc = ttnn.KernelDescriptor(

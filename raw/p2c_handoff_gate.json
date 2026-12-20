@@ -1,0 +1,110 @@
+{
+  "crossover": [
+    {
+      "N": 64,
+      "decode_m4_ms": 686.4,
+      "chunked_total_ms": 778.3,
+      "recapture_ms": 393.4,
+      "chunked_faster": false,
+      "speedup": 0.88
+    },
+    {
+      "N": 96,
+      "decode_m4_ms": 1006.4,
+      "chunked_total_ms": 1047.2,
+      "recapture_ms": 392.1,
+      "chunked_faster": false,
+      "speedup": 0.96
+    },
+    {
+      "N": 128,
+      "decode_m4_ms": 1326.7,
+      "chunked_total_ms": 1074.9,
+      "recapture_ms": 406.5,
+      "chunked_faster": true,
+      "speedup": 1.23
+    },
+    {
+      "N": 192,
+      "decode_m4_ms": 1963.9,
+      "chunked_total_ms": 1119.2,
+      "recapture_ms": 388.0,
+      "chunked_faster": true,
+      "speedup": 1.75
+    },
+    {
+      "N": 256,
+      "decode_m4_ms": 2604.3,
+      "chunked_total_ms": 1132.5,
+      "recapture_ms": 382.4,
+      "chunked_faster": true,
+      "speedup": 2.3
+    },
+    {
+      "N": 512,
+      "decode_m4_ms": 5166.6,
+      "chunked_total_ms": 1171.9,
+      "recapture_ms": 384.3,
+      "chunked_faster": true,
+      "speedup": 4.41
+    },
+    {
+      "N": 1024,
+      "decode_m4_ms": 10297.5,
+      "chunked_total_ms": 1408.5,
+      "recapture_ms": 402.3,
+      "chunked_faster": true,
+      "speedup": 7.31
+    }
+  ],
+  "handoff": [
+    {
+      "N": 128,
+      "last_pos_pcc": 0.998932,
+      "last_pos_top1_eq": true,
+      "cont64_match": 14,
+      "cont64_prefix_eq": 14,
+      "spec_k3_eq_plain": true,
+      "spec_k3_tok_per_cycle": 2.1,
+      "decode_prefill_s": 1.018,
+      "chunked_prefill_s": 1.109,
+      "recapture_s": 0.389
+    },
+    {
+      "N": 256,
+      "last_pos_pcc": 0.999204,
+      "last_pos_top1_eq": true,
+      "cont64_match": 7,
+      "cont64_prefix_eq": 6,
+      "spec_k3_eq_plain": true,
+      "spec_k3_tok_per_cycle": 1.62,
+      "decode_prefill_s": 1.978,
+      "chunked_prefill_s": 1.157,
+      "recapture_s": 0.393
+    },
+    {
+      "N": 1024,
+      "last_pos_pcc": 0.997086,
+      "last_pos_top1_eq": true,
+      "cont64_match": 31,
+      "cont64_prefix_eq": 31,
+      "spec_k3_eq_plain": true,
+      "spec_k3_tok_per_cycle": 1.5,
+      "decode_prefill_s": 7.734,
+      "chunked_prefill_s": 1.408,
+      "recapture_s": 0.406
+    },
+    {
+      "N": 8192,
+      "last_pos_pcc": 0.997383,
+      "last_pos_top1_eq": false,
+      "cont64_match": 2,
+      "cont64_prefix_eq": 0,
+      "spec_k3_eq_plain": true,
+      "spec_k3_tok_per_cycle": 2.52,
+      "decode_prefill_s": 64.238,
+      "chunked_prefill_s": 6.112,
+      "recapture_s": 0.204
+    }
+  ]
+}

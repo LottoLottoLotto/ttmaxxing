@@ -46,6 +46,13 @@ K1_CACHE = os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemoc
 MAX_SEQ_LEN = int(os.environ.get("NEMOCHONK_MAX_SEQ_LEN", "4096"))
 PREFILL_CHUNKED_CROSSOVER = int(os.environ.get("NEMOCHONK_PREFILL_CROSSOVER", "65"))
 PREFILL_CHUNK_SIZE = int(os.environ.get("NEMOCHONK_PREFILL_CHUNK_SIZE", "2048"))
+PREFILL_LARGE_CHUNK_SIZE = int(os.environ.get("NEMOCHONK_PREFILL_LARGE_CHUNK_SIZE", "4096"))
+
+
+def _choose_chunk_size(suffix_len: int) -> int:
+    if suffix_len >= PREFILL_LARGE_CHUNK_SIZE and MAX_SEQ_LEN >= PREFILL_LARGE_CHUNK_SIZE:
+        return PREFILL_LARGE_CHUNK_SIZE
+    return PREFILL_CHUNK_SIZE
 MODEL_NAME = "NemoChonk-Nano-95B-A7B-Preview"
 EOS_ID = 2
 
@@ -159,14 +166,14 @@ async def lifespan(app: FastAPI):
             use_bfp8=bool(bfp8_classes and "mtp_head" in bfp8_classes),
         )
         S.runner = NemoChonkSpecRunner(S.model, S.mtp, S.sess, max_seq_len=MAX_SEQ_LEN, verify_widths=(2, 4))
-        # Warm chunked prefill kernel cache for common tile-aligned sizes (64, 512, 2048) so first requests hit 0 JIT
-        for warm_L in (64, 512, 2048):
+        # Warm chunked prefill kernel cache for common tile-aligned sizes so first requests hit 0 JIT
+        for warm_L in (64, 512, 1024, 2048, 4096):
             if warm_L <= MAX_SEQ_LEN - 4:
                 S.runner.reset_states()
                 S.runner.prefill_chunked_suffix(
                     [1] * warm_L,
                     mtp_next_tokens=[1] * (warm_L - 1),
-                    chunk_size=PREFILL_CHUNK_SIZE,
+                    chunk_size=_choose_chunk_size(warm_L),
                     return_last_h_norm=True,
                     compute_logits=True,
                     aligned_wy_split=True,
@@ -294,7 +301,7 @@ def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
             last_lg, last_h_pt, recap_s = runner.prefill_chunked_suffix(
                 prompt_ids[reused:],
                 mtp_next_tokens=mtp_next,
-                chunk_size=PREFILL_CHUNK_SIZE,
+                chunk_size=_choose_chunk_size(full_suffix_len),
                 return_last_h_norm=True,
                 compute_logits=True,
                 aligned_wy_split=True,

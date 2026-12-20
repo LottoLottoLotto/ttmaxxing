@@ -133,22 +133,30 @@ def gdp_wy_recurrence_pure_device(
     N = ttnn.multiply(kk, lmask)
     kk.deallocate(True); lmask.deallocate(True)
 
-    # Exact recursive block-triangular inverse: base 2x2 (N2^2=0), merge 2->4->8->16->32->64->128 via T <- T - (T @ B_off) @ T
-    N2 = ttnn.multiply(N, m2_tt)
-    T = ttnn.subtract(eye_tt, N2)
-    N2.deallocate(True)
-    for moff_tt in moff_tts:
-        B_off = ttnn.multiply(N, moff_tt)
-        T_b = ttnn.typecast(T, ttnn.bfloat16)
-        B_b = ttnn.typecast(B_off, ttnn.bfloat16); B_off.deallocate(True)
-        TB_b = ttnn.matmul(T_b, B_b, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
-        B_b.deallocate(True)
-        TBT = ttnn.matmul(TB_b, T_b, dtype=ttnn.float32, compute_kernel_config=cfg)
-        TB_b.deallocate(True); T_b.deallocate(True)
-        T_nxt = ttnn.subtract(T, TBT)
-        T.deallocate(True); TBT.deallocate(True)
-        T = T_nxt
-    N.deallocate(True)
+    # Exact recursive block-triangular inverse: 1-launch all-core TRISC-FPU kernel (23x faster than stock!)
+    import os as _os
+    if _os.environ.get("NEMOCHONK_WY_TINV", "1") == "1" and L % 32 == 0 and L >= 64:
+        from nemochonk_tt.wy_tinv import run_wy_tinv_fused
+        T = ttnn.empty((H_local, nb, L, L), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        run_wy_tinv_fused(N, T, H_local=H_local, nb=nb, L=L)
+        N.deallocate(False)
+    else:
+        # Stock recursive block-triangular inverse: base 2x2 (N2^2=0), merge 2->4->8->16->32->64->128 via T <- T - (T @ B_off) @ T
+        N2 = ttnn.multiply(N, m2_tt)
+        T = ttnn.subtract(eye_tt, N2)
+        N2.deallocate(True)
+        for moff_tt in moff_tts:
+            B_off = ttnn.multiply(N, moff_tt)
+            T_b = ttnn.typecast(T, ttnn.bfloat16)
+            B_b = ttnn.typecast(B_off, ttnn.bfloat16); B_off.deallocate(True)
+            TB_b = ttnn.matmul(T_b, B_b, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+            B_b.deallocate(True)
+            TBT = ttnn.matmul(TB_b, T_b, dtype=ttnn.float32, compute_kernel_config=cfg)
+            TB_b.deallocate(True); T_b.deallocate(True)
+            T_nxt = ttnn.subtract(T, TBT)
+            T.deallocate(True); TBT.deallocate(True)
+            T = T_nxt
+        N.deallocate(True)
 
     # U = T @ v_beta, W = T @ (k_beta * g_exp)
     T_bf = ttnn.typecast(T, ttnn.bfloat16); T.deallocate(True)

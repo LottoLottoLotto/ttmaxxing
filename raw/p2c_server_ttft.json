@@ -1,0 +1,231 @@
+{
+  "rows": [
+    {
+      "L": 64,
+      "prefill_path": "decode_m4",
+      "client_wall_ms": 738.13,
+      "server_ttft_ms": 734.19,
+      "http_overhead_ms": 3.94,
+      "tok_s": 86.7,
+      "first_tok": 11312,
+      "timeline": {
+        "tokenize_ms": 0.0,
+        "prefix_or_reset_ms": 1.08,
+        "chunked_prefill_ms": 0.0,
+        "trace_recapture_ms": 0.0,
+        "snapshot_prefix_ms": 1.17,
+        "tail_and_first_tok_ms": 731.9,
+        "prefill_breakdown_ms": {
+          "embed": 0.0,
+          "wide_norm": 0.0,
+          "gdp_32": 0.0,
+          "dsa_8": 0.0,
+          "dense_4": 0.0,
+          "moe_28": 0.0,
+          "lm_head": 0.0,
+          "write_paged_kv": 0.0,
+          "mtp_prefill": 0.0
+        }
+      }
+    },
+    {
+      "L": 512,
+      "prefill_path": "chunked",
+      "client_wall_ms": 864.3,
+      "server_ttft_ms": 862.56,
+      "http_overhead_ms": 1.74,
+      "tok_s": 592.4,
+      "first_tok": 43560,
+      "timeline": {
+        "tokenize_ms": 0.02,
+        "prefix_or_reset_ms": 0.66,
+        "chunked_prefill_ms": 457.09,
+        "trace_recapture_ms": 403.68,
+        "snapshot_prefix_ms": 0.6,
+        "tail_and_first_tok_ms": 0.0,
+        "prefill_breakdown_ms": {
+          "embed": 2.48,
+          "wide_norm": 44.89,
+          "gdp_32": 160.68,
+          "dsa_8": 10.93,
+          "dense_4": 1.81,
+          "moe_28": 215.47,
+          "lm_head": 19.46,
+          "write_paged_kv": 0.01,
+          "mtp_prefill": 1.69,
+          "gdp_dev": 160.66,
+          "dsa_sdpa": 0.32,
+          "moe_d2h_sync": 66.04,
+          "moe_meta_h2d": 46.43,
+          "moe_pack": 19.35,
+          "moe_experts": 16.23,
+          "moe_combine": 44.17,
+          "moe_up": 8.23
+        }
+      }
+    },
+    {
+      "L": 1024,
+      "prefill_path": "chunked",
+      "client_wall_ms": 1072.14,
+      "server_ttft_ms": 1070.39,
+      "http_overhead_ms": 1.75,
+      "tok_s": 955.1,
+      "first_tok": 78010,
+      "timeline": {
+        "tokenize_ms": 0.07,
+        "prefix_or_reset_ms": 0.83,
+        "chunked_prefill_ms": 682.08,
+        "trace_recapture_ms": 386.39,
+        "snapshot_prefix_ms": 0.59,
+        "tail_and_first_tok_ms": 0.0,
+        "prefill_breakdown_ms": {
+          "embed": 0.59,
+          "wide_norm": 45.01,
+          "gdp_32": 170.27,
+          "dsa_8": 11.51,
+          "dense_4": 1.71,
+          "moe_28": 416.85,
+          "lm_head": 33.42,
+          "write_paged_kv": 0.01,
+          "mtp_prefill": 1.81,
+          "gdp_dev": 170.24,
+          "dsa_sdpa": 0.36,
+          "moe_d2h_sync": 263.96,
+          "moe_meta_h2d": 46.72,
+          "moe_pack": 18.73,
+          "moe_experts": 15.97,
+          "moe_combine": 46.33,
+          "moe_up": 8.8
+        }
+      }
+    },
+    {
+      "L": 2048,
+      "prefill_path": "chunked",
+      "client_wall_ms": 1381.81,
+      "server_ttft_ms": 1380.03,
+      "http_overhead_ms": 1.78,
+      "tok_s": 1482.1,
+      "first_tok": 32879,
+      "timeline": {
+        "tokenize_ms": 0.11,
+        "prefix_or_reset_ms": 0.82,
+        "chunked_prefill_ms": 1179.02,
+        "trace_recapture_ms": 198.99,
+        "snapshot_prefix_ms": 0.63,
+        "tail_and_first_tok_ms": 0.0,
+        "prefill_breakdown_ms": {
+          "embed": 0.76,
+          "wide_norm": 46.3,
+          "gdp_32": 194.48,
+          "dsa_8": 11.61,
+          "dense_4": 1.69,
+          "moe_28": 859.78,
+          "lm_head": 62.67,
+          "write_paged_kv": 0.01,
+          "mtp_prefill": 1.9,
+          "gdp_dev": 194.46,
+          "dsa_sdpa": 0.37,
+          "moe_d2h_sync": 668.12,
+          "moe_meta_h2d": 77.16,
+          "moe_pack": 20.34,
+          "moe_experts": 17.22,
+          "moe_combine": 48.49,
+          "moe_up": 10.43
+        }
+      }
+    },
+    {
+      "L": 8192,
+      "prefill_path": "chunked",
+      "client_wall_ms": 4843.56,
+      "server_ttft_ms": 4841.55,
+      "http_overhead_ms": 2.01,
+      "tok_s": 1691.3,
+      "first_tok": 2227,
+      "timeline": {
+        "tokenize_ms": 0.21,
+        "prefix_or_reset_ms": 0.59,
+        "chunked_prefill_ms": 4639.23,
+        "trace_recapture_ms": 200.48,
+        "snapshot_prefix_ms": 0.59,
+        "tail_and_first_tok_ms": 0.0,
+        "prefill_breakdown_ms": {
+          "embed": 1.2,
+          "wide_norm": 97.93,
+          "gdp_32": 443.39,
+          "dsa_8": 58.95,
+          "dense_4": 3.3,
+          "moe_28": 3875.93,
+          "lm_head": 157.23,
+          "write_paged_kv": 0.04,
+          "mtp_prefill": 33.55,
+          "gdp_dev": 443.33,
+          "dsa_idx_dev": 21.4,
+          "dsa_topk_dev": 6.79,
+          "dsa_mask_h2d": 0.1,
+          "dsa_sdpa": 5.66,
+          "moe_d2h_sync": 3303.74,
+          "moe_meta_h2d": 302.43,
+          "moe_pack": 59.56,
+          "moe_experts": 40.31,
+          "moe_combine": 99.88,
+          "moe_up": 28.54
+        }
+      }
+    },
+    {
+      "L": 32768,
+      "prefill_path": "chunked",
+      "client_wall_ms": 20805.71,
+      "server_ttft_ms": 20802.9,
+      "http_overhead_ms": 2.81,
+      "tok_s": 1575.0,
+      "first_tok": 2227,
+      "timeline": {
+        "tokenize_ms": 0.78,
+        "prefix_or_reset_ms": 0.62,
+        "chunked_prefill_ms": 20601.92,
+        "trace_recapture_ms": 198.55,
+        "snapshot_prefix_ms": 0.61,
+        "tail_and_first_tok_ms": 0.0,
+        "prefill_breakdown_ms": {
+          "embed": 5.68,
+          "wide_norm": 392.04,
+          "gdp_32": 1682.76,
+          "dsa_8": 833.58,
+          "dense_4": 13.81,
+          "moe_28": 17530.24,
+          "lm_head": 141.16,
+          "write_paged_kv": 0.2,
+          "mtp_prefill": 13.9,
+          "gdp_dev": 1682.55,
+          "dsa_idx_dev": 500.3,
+          "dsa_topk_dev": 27.88,
+          "dsa_mask_h2d": 0.37,
+          "dsa_sdpa": 25.69,
+          "moe_d2h_sync": 15524.51,
+          "moe_meta_h2d": 1176.18,
+          "moe_pack": 234.42,
+          "moe_experts": 161.94,
+          "moe_combine": 153.42,
+          "moe_up": 113.61
+        }
+      }
+    }
+  ],
+  "needle_8k": {
+    "tokens": 7564,
+    "passed": true,
+    "ttft_ms": 29793.01,
+    "decode_tok_s": 48.94
+  },
+  "prefix_reuse": {
+    "reused_tokens": 1024,
+    "reuse_ttft_ms": 915.39,
+    "fresh_ttft_ms": 1642.44,
+    "tok0_eq": true,
+    "match16": 16
+  }
+}

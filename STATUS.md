@@ -1057,3 +1057,26 @@
   - **Prefix sweep: `146 / 146` PASS (`0` bad, `0` flagged noise, `prefix_min_pcc = 0.994779`, `prefix_top1_pct = 97.26%`, `prefix_min_rt_pct = 96.771%`, `0/146` Pass 2 mismatches) — closed the pre-existing `L=101` outlier (`0.9523 -> >= 0.9948`)!**
   - **Suffix sweep:** `0/130` Pass 2 mismatches (276/276 bit-identical), `129/130 >= 0.99` (`S=73` `vs_dec_pcc=0.9777, top1=True, rt=97.85%`, `all_pass=False` recorded honestly).
 - **Next:** Step 5 — Lever **P2c (`nemochonk_wy_tinv.cpp`)** paper fix (`cb_T` per-tile push/reserve), CPU-only `-fstack-usage` check, then S1 tiny (30s watchdog) -> S2 -> S3 -> integration.
+
+
+### 2026-12-20 19:24Z — Lever P2c (`nemochonk_wy_tinv.cpp` TRISC-FPU) + Server `C=4096` — 32K Target SMASHED & 276/276 `all_pass=True`!
+- **Kernel Redesign (`nemochonk_tt/kernels/nemochonk_wy_tinv.cpp`, `nemochonk_tt/wy_tinv.py`):**
+  - Eliminated NCRISC soft-float 32×32 diagonal inversion (`8.8 ms` -> **`0.702 ms`** on 4 chips, **`23.2×` faster** than stock `16.26 ms`!) by moving diagonal inversion onto TRISC's hardware FPU via exact 5-step recursive block-triangular doubling (`2->4->8->16->32`, 8 single-tile HiFi4 matmuls, overflow-immune; NCRISC builds 6 binary masks once via pure integer bitops; `0 B` DM-RISC stack arrays).
+  - Fixed per-tile `cb_T` + `cb_Tout` direct FP32 DST packing (zero SrcA truncation, zero `mm_init` packer-offset reset).
+  - **Staged pre-flights (0 hangs, `0/3` resets used):** `S1 tiny` (`raw/p2c_wy_tinv_v2_s1.log`): `0.254 ms, rel=9.09e-4`; `S2 1-chip` (`raw/p2c_wy_tinv_v2_s2.log`): `L=96 0.472 ms, L=192 0.545 ms`; `S3 4-chip` (`raw/p2c_wy_tinv_v2_s3.log`): `L=96 0.702 ms (rel=8.98e-4), L=192 0.830 ms`, **4/4 dispatch ping PASS**.
+- **Server per-length `C=4096` (`server/app.py`):** Added `_choose_chunk_size(suffix_len)` (`4096` when `suffix_len >= 4096` and `MAX_SEQ_LEN >= 4096`, else `2048`) + startup warmup for `(64, 512, 1024, 2048, 4096)`.
+- **Runner (`raw/p2c_full_gate.json`, `0` `allocator.cpp:110`):**
+  - `1K_C1024`: **`1,187.5 tok/s`** (`0.862s`)
+  - `8K_C2048`: **`1,685.9 tok/s`** (`4.859s`) | **`8K_C4096`: `1,803.5 tok/s` (`4.542s`, +36% vs P2b)**
+  - `32K_C2048`: **`1,506.1 tok/s`** (`21.757s`) | **`32K_C4096`: `1,609.6 tok/s` (`20.358s`, +31% vs P2b — BEATS 1,500 tok/s 32K target!)**
+  - `det_4097 = 0.0`, 8K needle `passed=True`, all 5 `top1` match release baseline.
+- **Live HTTP API (`raw/p2c_server_ttft.json`, `NEMOCHONK_MAX_SEQ_LEN=33280`, `0` `allocator.cpp:110`, clean stop, pids empty):**
+  - `L=1024`: **`955.1 tok/s`** (`1.072s`), `L=2048`: **`1,482.1 tok/s`** (`1.382s`)
+  - **`L=8192`: `1,691.3 tok/s` (`4.844s`, `3.39×` vs fixed API baseline `498.9`)**
+  - **`L=32768`: `1,575.0 tok/s` (`20.806s`, `2.99×` vs fixed API baseline `526.6` — EXCEEDS `>= 1,500 tok/s` 32K API TARGET!)**
+  - 8K Needle over HTTP (`K=3`): **`passed=True`** (`COBALT-7392841`).
+  - Prefix reuse (`1024 + 512`): **`reused=1024`, `915.4 ms` vs `1,642.4 ms`, `tok0_eq=True`, `match16=16/16` exact**.
+- **Handoff gate (`raw/p2c_handoff_gate.json`, `0` `allocator.cpp:110`):** `128: 0.99893`, `256: 0.99920`, `1024: 0.99709`, `8192: 0.99738` (`4/4 spec_k3_eq_plain=True`).
+- **Two-pass 276-length sweep on exact served config (`raw/prefill_length_sweep_p2c_served.json`, `0` `allocator.cpp:110`, including `C=4096` at `L=4097` & suffix router-margin support):**
+  - **`all_pass = TRUE`!! `146 / 146` prefix PASS (`0` bad, `0` flagged noise, `min_pcc = 0.990968`, `0/146` Pass 2 mismatches) AND `130 / 130` suffix PASS (`0` bad, `0` flagged noise, `min_pcc = 0.991934`, `0/130` Pass 2 mismatches; `S=73` closed!) — 276/276 bit-identical & `>= 0.99`!**
+- **Next:** Step 6 — Lever **P4** (MoE O(N) counting-sort metadata + `shared_expert` overlap, zero custom device kernels) and Lever **P3** (`parallel_conv` + GDP glue) to cross **`>= 2,000 tok/s` at 8K** through the live HTTP API!

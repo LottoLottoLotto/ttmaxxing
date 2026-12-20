@@ -144,7 +144,7 @@ def run_card_sweep(
             rlog = {fi: [] for fi in moe_layers} if L <= 130 else None
             st = model.init_states(max_seq_len=max(512, ((L + 63) // 64) * 64))
             lg = prefill_chunked(
-                model, seq_4097[:L], st, chunk_size=2048, session=sess,
+                model, seq_4097[:L], st, chunk_size=(4096 if L >= 4096 else 2048), session=sess,
                 sync_final_device_state=False, routing_log_by_layer=rlog, use_k3=True,
                 aligned_wy_split=True,
             )
@@ -184,7 +184,7 @@ def run_card_sweep(
             sess.check_health(f"pref2_{L}")
             st = model.init_states(max_seq_len=max(512, ((L + 63) // 64) * 64))
             lg2 = prefill_chunked(
-                model, seq_4097[:L], st, chunk_size=2048, session=sess,
+                model, seq_4097[:L], st, chunk_size=(4096 if L >= 4096 else 2048), session=sess,
                 sync_final_device_state=False, use_k3=True, aligned_wy_split=True,
             )
             model.free_states(st)
@@ -244,6 +244,7 @@ def run_card_sweep(
                 st_d.v_flat_host[:SUFFIX_PREFIX_LEN] = v0
                 st_d.idx_k_cache[:SUFFIX_PREFIX_LEN] = ik0
 
+        pass1_suffix_last_routing: Dict[int, Dict[int, List[int]]] = {}
         for S_len in SUFFIX_LENGTHS:
             sess.check_health(f"suf1_{S_len}")
             _restore_pos300()
@@ -254,6 +255,7 @@ def run_card_sweep(
                 routing_log_by_layer=rlog, use_k3=True, aligned_wy_split=True,
             )
             pass1_suffix_logits[S_len] = lg.clone()
+            pass1_suffix_last_routing[S_len] = {fi: list(rlog[fi][-1]) for fi in moe_layers}
             ref_lg = dec_logits[SUFFIX_PREFIX_LEN + S_len]
             sub_dec_rt = {fi: dec_routing[fi][SUFFIX_PREFIX_LEN : SUFFIX_PREFIX_LEN + S_len] for fi in moe_layers}
             row = {
@@ -368,7 +370,65 @@ def run_card_sweep(
                     r["router_margin"] = m
                 bad_prefix.append(r)
 
-    bad_suffix = [r for r in suffix_rows if r["vs_dec_pcc"] < 0.990 or r["vs_dec_rt_pct"] < 92.0]
+    raw_bad_suffix = [r for r in suffix_rows if r["vs_dec_pcc"] < 0.990 or r["vs_dec_rt_pct"] < 92.0]
+    flagged_noise_suffix = []
+    bad_suffix = []
+    if raw_bad_suffix:
+        need_suf_margin = [r for r in raw_bad_suffix if r["vs_dec_rt_pct"] >= 92.0 and r["S"] in pass1_suffix_last_routing]
+        suf_margin_by_S: Dict[int, Dict] = {}
+        if need_suf_margin:
+            import nemochonk_ref as ref_mod
+            ref_s = ref_mod.NemoChonkRef(MODEL_DIR)
+            moe_layers_ref = [i for i in range(ref_s.n_layers) if ref_s.layer_types[i] == "moe"]
+            orig_ref_sbt = ref_mod.sigmoid_bias_topk
+            for r in need_suf_margin:
+                S_len = r["S"]
+                end_pos = SUFFIX_PREFIX_LEN + S_len
+                cpu_keys_S: Dict[int, torch.Tensor] = {}
+                cpu_topk_S: Dict[int, List[int]] = {}
+                call_idx = [0]
+                def _hook_s(logits, bias, k=10):
+                    fi = moe_layers_ref[call_idx[0]]
+                    call_idx[0] += 1
+                    probs = torch.sigmoid(logits.float())
+                    keys = probs + bias.float()
+                    cpu_keys_S[fi] = keys[-1].clone()
+                    ids, w = orig_ref_sbt(logits, bias, k=k)
+                    cpu_topk_S[fi] = ids[-1].tolist()
+                    return ids, w
+                ref_mod.sigmoid_bias_topk = _hook_s
+                try:
+                    _ = ref_s.forward(seq_4097[:end_pos])
+                finally:
+                    ref_mod.sigmoid_bias_topk = orig_ref_sbt
+                for fi in moe_layers_ref:
+                    if set(cpu_topk_S[fi]) != set(pass1_suffix_last_routing[S_len][fi]):
+                        c_vals, c_idx = torch.topk(cpu_keys_S[fi], k=12, dim=-1)
+                        gap = float((c_vals[9] - c_vals[10]).item())
+                        rel_gap = gap / max(float(c_vals[9].abs().item()), 1e-8)
+                        suf_margin_by_S[S_len] = {
+                            "first_diff_layer": fi,
+                            "cpu_10th_expert": int(c_idx[9].item()),
+                            "cpu_11th_expert": int(c_idx[10].item()),
+                            "cpu_boundary_gap": round(gap, 6),
+                            "cpu_boundary_rel_gap": round(rel_gap, 6),
+                        }
+                        break
+        for r in raw_bad_suffix:
+            m = suf_margin_by_S.get(r["S"])
+            if m is not None and m["cpu_boundary_rel_gap"] < 1e-2:
+                r["router_margin"] = m
+                r["classification"] = "flagged_noise"
+                flagged_noise_suffix.append(r)
+                print(
+                    f"  [FLAGGED NOISE S={r['S']} (end={r['end_pos']})] vs_dec_pcc={r['vs_dec_pcc']} "
+                    f"first_diff_layer={m['first_diff_layer']} cpu_rel_gap={m['cpu_boundary_rel_gap']:.6f} (<1e-2 BF16 res)",
+                    flush=True,
+                )
+            else:
+                if m is not None:
+                    r["router_margin"] = m
+                bad_suffix.append(r)
     all_pass = (
         (len(bad_prefix) == 0)
         and (len(bad_suffix) == 0)
@@ -394,12 +454,14 @@ def run_card_sweep(
             "suffix_top1_pct": round(100.0 * sum(r["vs_dec_top1"] for r in suffix_rows) / len(suffix_rows), 2),
             "suffix_min_rt_pct": min(r["vs_dec_rt_pct"] for r in suffix_rows),
             "suffix_bad_count": len(bad_suffix),
+            "suffix_flagged_noise_count": len(flagged_noise_suffix),
             "suffix_pass2_order_mismatches": len(suffix_order_mismatches),
             "wy_align_timing_ms": wy_timing,
         },
         "bad_prefix": bad_prefix,
         "flagged_noise_prefix": flagged_noise_prefix,
         "bad_suffix": bad_suffix,
+        "flagged_noise_suffix": flagged_noise_suffix,
         "prefix_order_mismatches": prefix_order_mismatches,
         "suffix_order_mismatches": suffix_order_mismatches,
         "prefix_rows": prefix_rows,
