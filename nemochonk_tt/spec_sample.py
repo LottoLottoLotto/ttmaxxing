@@ -139,6 +139,10 @@ def filter_sparse_to_probs(
         keep = probs >= thresh
         ids_t = ids_t[keep]
         probs = probs[keep]
+    if ids_t.numel() > 1:
+        ord_i = torch.argsort(ids_t)
+        ids_t = ids_t[ord_i]
+        probs = probs[ord_i]
     probs = probs / probs.sum()
     if 0.0 < top_p < 1.0 and probs.numel() > 1:
         sp, si = torch.sort(probs, descending=True)

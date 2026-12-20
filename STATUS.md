@@ -546,3 +546,18 @@
   - Plain M=1: `23.66 -> 22.737 ms` (**`43.98 tok/s`**, `-0.923 ms/tok`); Verify M=4: `36.42 -> 36.295 ms`; `verify_m4 == plain max_abs=0.0`, `rollback max_abs=0.0`, `audit M=2` zero-alloc PASS.
   - **Accuracy jump** (FP32 `k1_experts` output + FP32 `su_in` into `w_su`): `p256_inst` `90.539% (266/280, PCC=0.9797, top1=True)`; `p256` haystack `89.600% (255/280, PCC=0.9730, top1=True)` (up from `181/280, PCC=0.7910`); aggregate routing **`90.069%`** (up from `89.580%`).
 - **MTP Oracle Bound (from `raw/s2_s4_server_bench.json`, 8 prompts, 3,746 tokens):** Empirical tokens/cycle = `1.727` (`K=1` greedy), `2.423` (`K=3` greedy), `2.276` (`K=3` sampled).
+
+### 2026-12-20 00:01Z — S6-GDP 12-Core Dv-Split Super-Kernel (`NemoChonkGDPSuper`, 4 launches/layer)
+- **Pre-flight (`run_s6_gdp_1chip_pf.py`, `raw/s6_gdp_1chip_pf.json`):** 1-chip 12-core (`6 heads × 2 Dv-halves`, `S_tiles=4`, in-core L1 `cb_y -> cb_q/k/v` zero NOC, 16-byte peer RMSNorm sync, 4-tile `copy_tiles_fp32`, 4-row `mm_m_1_n`, row-0-only `beta`) vs old 2-kernel (`d3_conv_l2 + d3_fused_rec`):
+  - **100% bit-exact** (`out_diff=0.0, S_diff=0.0, C_diff=0.0, snapS_diff=0.0, snapC_diff=0.0` at both M=1 and M=4).
+  - M=1: `113.35 -> 75.71 us/L` (`-37.64 us/L` = `-1.20 ms/tok`); M=4: `339.96 -> 267.99 us/L` (`-71.98 us/L` = `-2.30 ms/tok`).
+- **4-chip full-model gate (`run_s5_fp32_norms_gate.py`, `raw/s6_gdp_full_gate.json`):**
+  - GDP launches cut `5 -> 4` per layer (`-32` launches/token; `-200` total with S6-MoE).
+  - Plain M=1: `22.74 -> 21.56 ms` (**`46.38 tok/s`**, `-1.18 ms/tok`); Verify M=4: `36.30 -> 33.95 ms` (`-2.35 ms`).
+  - `verify_m4 == plain max_abs=0.0`, `rollback max_abs=0.0`, `audit M=2` zero-alloc PASS.
+  - Statistical routing: `p256_inst` `90.554% (268/280, PCC=0.9869, top1=True)`, `p256` `89.402%`, aggregate **`89.978%`**.
+- **8,192-token drift gate + model-card prompts (`run_d3_8k_drift_and_gates.py`, `raw/s6_gdp_8k_drift.json`):**
+  - `@8192`: `has_nan=False, has_inf=False, S_norm=[8.308, 89.795] mean=24.047` (`176.3 s` = **`46.47 tok/s`** sustained).
+  - 2K free-run: `1,900` tokens, `max_repeated_8gram=1`, `no_degenerate_loop=True`.
+  - Model-card 4/4 `k3_exact_eq=True` (`capital 67.33`, `math 68.06`, `code 65.89`, `haiku 55.19 tok/s`).
+  - Note: `d4b_minp_exactness` draw-by-draw coupling showed `31/50` because `filter_sparse_to_probs` did not sort `cand_ids` ascending before `cumsum` (same distribution, different CDF order); fixed in `spec_sample.py`.

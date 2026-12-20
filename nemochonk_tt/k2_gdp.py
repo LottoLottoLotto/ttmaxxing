@@ -26,6 +26,9 @@ _CONV_L2_WRITER_KERNEL = _KERNELS_DIR / "nemochonk_gdp_conv_l2_writer.cpp"
 _FUSED_READER_KERNEL = _KERNELS_DIR / "nemochonk_gdp_fused_reader.cpp"
 _FUSED_COMPUTE_KERNEL = _KERNELS_DIR / "nemochonk_gdp_fused_compute.cpp"
 _FUSED_WRITER_KERNEL = _KERNELS_DIR / "nemochonk_gdp_fused_writer.cpp"
+_SUPER_READER_KERNEL = _KERNELS_DIR / "nemochonk_gdp_super_reader.cpp"
+_SUPER_COMPUTE_KERNEL = _KERNELS_DIR / "nemochonk_gdp_super_compute.cpp"
+_SUPER_WRITER_KERNEL = _KERNELS_DIR / "nemochonk_gdp_super_writer.cpp"
 
 _FP32_TILE_BYTES = 4096
 _BF16_TILE_BYTES = 2048
@@ -552,5 +555,158 @@ class NemoChonkGDPFusedRecurrence:
     def run(self, q, k, v, db, db_params, qkvg, o_norm_w, state_S, out_bf16, snaps_S=None):
         snap_arg = snaps_S if snaps_S is not None else state_S
         tensors = [q, k, v, db, db_params, qkvg, o_norm_w, state_S, out_bf16, snap_arg]
+        self._cache.run(tensors, lambda: self._build(*tensors))
+        return out_bf16
+
+
+class NemoChonkGDPSuper:
+    """S6-GDP: 1-launch fused Conv1d+SiLU+L2 + Decay+3xHouseholder+Readout+GatedRMSNorm -> RNE BF16.
+
+    Eliminates 32 launches/token and ALL q_c/k_c/v_c L1/DRAM round-trips!
+    """
+
+    def __init__(
+        self,
+        device,
+        *,
+        num_heads: int = 6,
+        d_k: int = 128,
+        d_v: int = 64,
+        num_householder: int = 3,
+        steps: int = 1,
+        qkvg_col_tiles: int = 146,
+        gate_col_tile0: int = 132,
+        db_col_tile0: int = 144,
+        save_snaps: bool = False,
+        l2_eps: float = 1e-6,
+        norm_eps: float = 1e-5,
+    ):
+        assert d_k % 32 == 0 and d_v % 32 == 0 and steps >= 1
+        self.device = device
+        self.num_heads = num_heads
+        self.dk_tiles = d_k // 32
+        assert d_v == 64, "12-core Dv-split NemoChonkGDPSuper requires d_v=64"
+        self.dv_tiles = 1  # 2 cores per head (dv_half in {0, 1}) -> S_tiles = 4!
+        self.s_tiles = self.dk_tiles * self.dv_tiles
+        self.nh = num_householder
+        self.steps = steps
+        self.qkvg_col_tiles = qkvg_col_tiles
+        self.gate_col_tile0 = gate_col_tile0
+        self.db_col_tile0 = db_col_tile0
+        self.save_snaps = bool(save_snaps) and steps > 1
+        self.q_scale_bits = _f32_bits(1.0 / (d_k ** 0.5))
+        self.l2_eps_bits = _f32_bits(l2_eps)
+        self.inv_dv_bits = _f32_bits(1.0 / float(d_v))
+        self.norm_eps_bits = _f32_bits(norm_eps)
+        # 6x2 grid: (h, 0) and (h, 1) for each head h in 0..num_heads-1
+        self.cores = [(ttnn.CoreCoord(h, c), h, c) for c in (0, 1) for h in range(num_heads)]
+        self._peer_noc = {
+            (h, c): device.worker_core_from_logical_core(ttnn.CoreCoord(h, 1 - c))
+            for h in range(num_heads) for c in (0, 1)
+        }
+        self.core_range_set = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_heads - 1, 1))]
+        )
+        self._cache = _CachedProgram()
+
+    def _build(self, qkvg, conv_w, conv_st, state_S, db_params, o_norm_w, out_bf16, snaps_S, snaps_C):
+        cs = self.core_range_set
+        dkt, dvt, st, nh, T = self.dk_tiles, self.dv_tiles, self.s_tiles, self.nh, self.steps
+        save = 1 if self.save_snaps else 0
+        tile32 = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
+
+        def _cb_f32(idx: int, pages: int) -> ttnn.CBDescriptor:
+            return ttnn.CBDescriptor(
+                total_size=pages * _FP32_TILE_BYTES,
+                core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(idx, ttnn.float32, _FP32_TILE_BYTES, tile32)],
+            )
+
+        def _cb_bf16(idx: int, pages: int) -> ttnn.CBDescriptor:
+            return ttnn.CBDescriptor(
+                total_size=pages * _BF16_TILE_BYTES,
+                core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(idx, ttnn.bfloat16, _BF16_TILE_BYTES, tile32)],
+            )
+
+        cbs = [
+            _cb_f32(0, st), _cb_f32(1, 4), _cb_f32(2, 3), _cb_f32(3, 1),
+            _cb_f32(4, 2), _cb_f32(5, nh), _cb_f32(6, 1), _cb_f32(7, dvt), _cb_f32(8, dvt),
+            _cb_f32(9, dkt), _cb_f32(10, nh * dkt), _cb_f32(11, nh * dvt),
+            _cb_f32(12, 1), _cb_f32(13, 1), _cb_f32(14, 1), _cb_f32(15, 1),
+            _cb_f32(16, st), _cb_f32(17, st), _cb_f32(18, dvt), _cb_f32(19, dvt),
+            _cb_f32(20, dkt), _cb_f32(21, st), _cb_f32(22, dvt), _cb_f32(23, st),
+            _cb_bf16(24, dvt), _cb_f32(25, st), _cb_bf16(26, dvt),
+            _cb_f32(27, 1), _cb_f32(28, 3), _cb_f32(29, dvt), _cb_f32(30, 1), _cb_f32(31, 1),
+        ]
+
+        r_ct = [
+            self.num_heads, dkt, dvt, nh, T,
+            self.qkvg_col_tiles, self.gate_col_tile0, self.db_col_tile0,
+            _is_dram(qkvg), _is_dram(conv_w), _is_dram(conv_st),
+            _is_dram(state_S), _is_dram(db_params), _is_dram(o_norm_w),
+        ]
+        r_addrs = [
+            qkvg.buffer_address(), conv_w.buffer_address(), conv_st.buffer_address(),
+            state_S.buffer_address(), db_params.buffer_address(), o_norm_w.buffer_address(),
+        ]
+        reader = ttnn.KernelDescriptor(
+            kernel_source=str(_SUPER_READER_KERNEL),
+            core_ranges=cs,
+            compile_time_args=r_ct,
+            runtime_args=[(core, [h] + r_addrs + [c]) for core, h, c in self.cores],
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+
+        # UnpackToDestFp32 on all SFPU FP32 CBs; Default on matmul/transpose inputs (9=q, 10=k, 19=delta, 20=kt, 23=S_mm, 24=out)
+        fp32_dest_cbs = {0, 1, 2, 3, 4, 5, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18, 21, 22, 27, 28, 29, 30, 31}
+        comp_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            dst_full_sync_en=False,
+        )
+        comp_cfg.unpack_to_dest_mode = [
+            ttnn.UnpackToDestMode.UnpackToDestFp32 if i in fp32_dest_cbs else ttnn.UnpackToDestMode.Default
+            for i in range(64)
+        ]
+        compute = ttnn.KernelDescriptor(
+            kernel_source=str(_SUPER_COMPUTE_KERNEL),
+            core_ranges=cs,
+            compile_time_args=[dkt, dvt, nh, T, save],
+            runtime_args=[],
+            config=comp_cfg,
+        )
+
+        w_ct = [
+            dkt, dvt, nh, T, save,
+            _is_dram(out_bf16), _is_dram(state_S), _is_dram(snaps_S),
+            _is_dram(conv_st), _is_dram(snaps_C),
+        ]
+        w_addrs = [
+            out_bf16.buffer_address(), state_S.buffer_address(), snaps_S.buffer_address(),
+            conv_st.buffer_address(), snaps_C.buffer_address(),
+            self.q_scale_bits, self.l2_eps_bits, self.inv_dv_bits, self.norm_eps_bits,
+        ]
+        writer = ttnn.KernelDescriptor(
+            kernel_source=str(_SUPER_WRITER_KERNEL),
+            core_ranges=cs,
+            compile_time_args=w_ct,
+            runtime_args=[
+                (core, [h, self.num_heads] + w_addrs + [c, int(self._peer_noc[(h, c)].x), int(self._peer_noc[(h, c)].y)])
+                for core, h, c in self.cores
+            ],
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        sems = [
+            ttnn.SemaphoreDescriptor(id=0, core_type=ttnn.CoreType.WORKER, core_ranges=cs, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=1, core_type=ttnn.CoreType.WORKER, core_ranges=cs, initial_value=0),
+        ]
+        return ttnn.ProgramDescriptor(kernels=[reader, compute, writer], cbs=cbs, semaphores=sems)
+
+    def run(self, qkvg, conv_w, conv_st, state_S, db_params, o_norm_w, out_bf16, snaps_S=None, snaps_C=None):
+        ss = snaps_S if snaps_S is not None else state_S
+        sc = snaps_C if snaps_C is not None else conv_st
+        tensors = [qkvg, conv_w, conv_st, state_S, db_params, o_norm_w, out_bf16, ss, sc]
         self._cache.run(tensors, lambda: self._build(*tensors))
         return out_bf16

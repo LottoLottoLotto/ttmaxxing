@@ -22,6 +22,7 @@ from nemochonk_tt.k2_gdp import (
     NemoChonkGDPConvL2,
     NemoChonkGDPFusedRecurrence,
     NemoChonkGDPRecurrence,
+    NemoChonkGDPSuper,
     pack_conv_weights_for_k2,
 )
 from nemochonk_tt.ops import (
@@ -238,6 +239,17 @@ class GDPLayerTT:
         self._k2_conv_kernels: dict[tuple[int, bool], NemoChonkGDPConv] = {}
         self._d3_conv_kernels: dict[tuple[int, bool], NemoChonkGDPConvL2] = {}
         self._d3_rec_kernels: dict[tuple[int, bool], NemoChonkGDPFusedRecurrence] = {}
+        self._s6_super_kernels: dict[tuple[int, bool], NemoChonkGDPSuper] = {}
+
+    def get_s6_super(self, steps: int, save_snaps: bool = False) -> NemoChonkGDPSuper:
+        key = (steps, bool(save_snaps and steps > 1))
+        if key not in self._s6_super_kernels:
+            self._s6_super_kernels[key] = NemoChonkGDPSuper(
+                self.md, num_heads=self.H, d_k=self.Dk, d_v=self.Dv, num_householder=self.Nh,
+                steps=steps, qkvg_col_tiles=146, gate_col_tile0=132, db_col_tile0=144,
+                save_snaps=key[1], l2_eps=1e-6, norm_eps=self.norm_eps,
+            )
+        return self._s6_super_kernels[key]
 
     def get_d3_conv(self, steps: int, save_snaps: bool = False) -> NemoChonkGDPConvL2:
         key = (steps, bool(save_snaps and steps > 1))
@@ -833,7 +845,7 @@ class GDPLayerTT:
         snaps_conv=None,
         ar_links: int = 1,
     ):
-        """D3-GDP: 5-launch fully fused FP32 GDP forward (wqkvgdb + conv_l2 + rec_fused + wo + ar1!)."""
+        """S6-GDP: 4-launch fully fused FP32 GDP forward (wqkvgdb + 12-core super + wo + ar1!)."""
         cfg = self.cfgs["hifi4_fp32"]
         is_small = M <= 32
         pc_qkvgdb = self.pc_qkvgdb if is_small else None
@@ -842,20 +854,14 @@ class GDPLayerTT:
 
         qkvgdb = ttnn.linear(x_bf16, self.wqkvgdb, dtype=ttnn.float32, program_config=pc_qkvgdb, memory_config=mem_act, compute_kernel_config=cfg)
 
-        # 1. Fused Conv1d + SiLU + Hardware-SFPU L2-Norm -> L1 (q_c, k_c, v_c)
-        self.get_d3_conv(M, save_snaps=save_snaps).run(
-            qkvgdb, self.conv_w_k2, state.conv_packed,
-            bufs["q_c"], bufs["k_c"], bufs["v_c"], snaps_conv,
-        )
-
-        # 2. Fused 3-HH Recurrence + Decay/Beta + Hardware-SFPU SiLU(gate)*o + Exact RMSNorm -> L1 BF16 normed_all
-        self.get_d3_rec(M, save_snaps=save_snaps).run(
-            bufs["q_c"], bufs["k_c"], bufs["v_c"], qkvgdb, self.db_params_tt, qkvgdb, self.o_norm_w,
-            state.S, bufs["d3_norm"], snaps_S,
+        # 1. Single 12-core Dv-split Super-Kernel: Conv1d+SiLU+L2 + Decay+3xHH+Readout+GatedRMSNorm -> L1 BF16 d3_norm!
+        self.get_s6_super(M, save_snaps=save_snaps).run(
+            qkvgdb, self.conv_w_k2, state.conv_packed, state.S, self.db_params_tt, self.o_norm_w,
+            bufs["d3_norm"], snaps_S=snaps_S, snaps_C=snaps_conv,
         )
         qkvgdb.deallocate(False)
 
-        # 3. Output projection + TP all-reduce
+        # 2. Output projection + TP all-reduce
         yp = ttnn.linear(bufs["d3_norm"], self.wo, dtype=ttnn.float32, program_config=pc_wo, memory_config=mem_act, compute_kernel_config=cfg)
         return all_reduce_tp(yp, num_links=ar_links if is_small else 2, memory_config=mem_act, consume_input=True)
 
