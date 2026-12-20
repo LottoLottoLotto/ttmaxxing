@@ -956,3 +956,14 @@
   - Server handoff gate (`raw/server_prefill_handoff_gate.json`): `128: 0.9988 (top1=True)`, `256: 0.9974 (top1=True)`, `1024: 0.9978 (top1=True, cont64=42/64)`, `8192: 0.9969`; **`spec_k3_eq_plain = True` on all 4**.
   - Permanent 276-length two-pass sweep on **EXACT served config** (`aligned_wy_split=True`, `kv_tile_copy`, `nemochonk_dsa_topk_mask`, `raw/prefill_length_sweep_p1a_served.json`): **`0/146` prefix & `0/130` suffix Pass 2 mismatches (276/276 bit-identical)**, `0/130` suffix bad (`min_pcc=0.9919`, `min_rt=96.43%`), all 7 long lengths (`1023..4097`) PASS `>= 0.99`. Honest `all_pass = False` on 1 marginal row `L=101` (`vs_dec=0.9523`, `vs_cpu=0.9721`, `top1=True`, `rt=96.57%`, `cpu_rel_gap=0.0148` at layer 39; `L=72` `0.0072` & `L=97` `0.00077` auto-classified `flagged_noise`).
 - **Next:** Staged pre-flight & integration of **Lever P2b (`nemochonk_wy_scan.cpp`)** and **Lever P2c (`nemochonk_wy_tinv.cpp`)** — targeting `>= 2,000 tok/s` at 8K and `>= 1,500 tok/s` at 32K!
+
+
+### 2026-12-20 17:20Z — HANG ON P2c STAGE 1 TINY PRE-FLIGHT (`nemochonk_wy_tinv.cpp`): Card Work Stopped Pending Reviewer Recovery
+- **Lever P2b (`nemochonk_wy_scan.cpp`) PASSED all 3 staged pre-flights cleanly before this:**
+  - `S1 tiny` (`raw/p2b_wy_scan_s1.log`): `0.252 ms`, `O rel=1.90e-3`, `S rel=2.14e-3`.
+  - `S2 real 1-chip` (`raw/p2b_wy_scan_s2.log`): `exit=0`.
+  - `S3 4-chip real` (`raw/p2b_wy_scan_s3.log`): **`C=2048 B=64 = 1.091 ms`** (`10.6×` faster than `11.51 ms` stock; `O rel=1.50e-3, S rel=1.20e-3`), **`B=32 = 1.225 ms`** (`16.8×` faster), **4/4 dispatch ping PASS**.
+- **Hang (`p2c_wy_tinv_s1`, 1-chip tiny `L=96, nb=2`, 60s watchdog -> `exit=99`):**
+  - Container `0371625e3bb71128763deb8299f1ac66737ac58434bf79ec5c6475d845f81cbe` ignored SIGTERM for 120s and was left untouched per card safety rules. All card work is STOPPED pending reviewer recovery.
+  - **Exact root cause located immediately by inspection:** In `nemochonk_wy_tinv.cpp`, TRISC called `cb_push_back(cb_Tout, r + 1)` followed by `cb_wait_front(cb_Tout, tri_idx(r, r) + 1)` on the final row `r = Lt - 1` (`tri_idx(r, r) + 1 == n_tri`). Simultaneously, BRISC woke up on `cb_wait_front(cb_Tout, n_tri)`, wrote the tiles, and called `cb_pop_front(cb_Tout, n_tri)`, causing TRISC's `cb_wait_front(cb_Tout, n_tri)` to spin forever on a CB that BRISC had already popped.
+  - **Fix applied on CPU (not yet run):** Separated TRISC's private working buffer `cb_T` (`c_16`, never touched by BRISC) from `cb_Tout` (`c_24`, single push by TRISC, single pop by BRISC).
