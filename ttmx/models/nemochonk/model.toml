@@ -15,7 +15,7 @@ default_model_dir = "/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview"
 recurrent_state = true
 spec_decode = true
 vision = false
-max_ctx = 262144
+max_ctx = 33024
 kv_block_size = 64
 
 [memory_plan]

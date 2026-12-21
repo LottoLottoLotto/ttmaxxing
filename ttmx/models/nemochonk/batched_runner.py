@@ -42,15 +42,20 @@ class NemoChonkBatchedRunner:
         max_slots: int = 8,
         slot_ctx_len: int = 2048,
         batch_buckets: Sequence[int] = (2, 4, 8),
+        use_batched_paged_sdpa: bool = False,
     ) -> None:
         self.model = model
         self.md = model.md
         self.session = session
         self.max_slots = int(max_slots)
         self.slot_ctx_len = int(slot_ctx_len)
-        tiers = [k for k in (2048, 8192) if k < self.slot_ctx_len]
-        tiers.append(self.slot_ctx_len)
-        self.kv_tiers: Tuple[int, ...] = tuple(tiers)
+        self.use_batched_paged_sdpa = bool(use_batched_paged_sdpa)
+        if self.use_batched_paged_sdpa:
+            self.kv_tiers = (self.slot_ctx_len,)
+        else:
+            tiers = [k for k in (2048, 8192) if k < self.slot_ctx_len]
+            tiers.append(self.slot_ctx_len)
+            self.kv_tiers = tuple(tiers)
         self.fast_kv_len: int = self.kv_tiers[0]
         self.batch_buckets = tuple(int(b) for b in batch_buckets)
         self.rep = rep_mapper(self.md)
@@ -59,8 +64,20 @@ class NemoChonkBatchedRunner:
         # 1. Per-layer indexed GDP state pools: [1, max_slots * 6, 128, 64] FP32 and [1, max_slots * 6, 96, 32] FP32
         self.gdp_S_pool: Dict[int, ttnn.Tensor] = {}
         self.gdp_conv_pool: Dict[int, ttnn.Tensor] = {}
-        # 2. Per-slot DSA states: dsa_states[slot][mi]
+        # 2. Per-slot DSA states OR shared paged KV pool (M3b-2 Step A)
         self.dsa_states: List[Dict[int, object]] = [{} for _ in range(self.max_slots)]
+        self.dsa_k_pool: Dict[int, ttnn.Tensor] = {}
+        self.dsa_v_pool: Dict[int, ttnn.Tensor] = {}
+        self._blocks_per_slot = (self.slot_ctx_len + 63) // 64
+        self.dsa_pt_rows: List[ttnn.Tensor] = []
+        if self.use_batched_paged_sdpa:
+            for s in range(self.max_slots):
+                self.dsa_pt_rows.append(
+                    ttnn.from_torch(
+                        torch.arange(s * self._blocks_per_slot, (s + 1) * self._blocks_per_slot, dtype=torch.int32).reshape(1, self._blocks_per_slot),
+                        dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md, mesh_mapper=self.rep,
+                    )
+                )
 
         for blk in model.blocks:
             mi = blk.mixer_idx
@@ -78,8 +95,21 @@ class NemoChonkBatchedRunner:
                 )
             else:
                 mx = model.mixers[mi]
-                for s in range(self.max_slots):
-                    self.dsa_states[s][mi] = mx.init_state(max_seq_len=self.slot_ctx_len)
+                if self.use_batched_paged_sdpa:
+                    tot_b = self.max_slots * self._blocks_per_slot
+                    self.dsa_k_pool[mi] = ttnn.from_torch(
+                        torch.zeros((tot_b, 1, 64, mx.head_dim), dtype=torch.bfloat16),
+                        dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
+                        mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    self.dsa_v_pool[mi] = ttnn.from_torch(
+                        torch.zeros((tot_b, 1, 64, mx.head_dim), dtype=torch.bfloat16),
+                        dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
+                        mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                else:
+                    for s in range(self.max_slots):
+                        self.dsa_states[s][mi] = mx.init_state(max_seq_len=self.slot_ctx_len)
 
         # Reusable dummy source for pre-warming pool_slot_op mode=1 before trace capture
         self._warm_S_src = ttnn.from_torch(
@@ -177,6 +207,16 @@ class NemoChonkBatchedRunner:
                     )
                     for _ in range(B)
                 ],
+                "pos_B": ttnn.from_torch(
+                    torch.zeros((B,), dtype=torch.int32),
+                    dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md,
+                    mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                ),
+                "pt_B": ttnn.from_torch(
+                    torch.arange(B * self._blocks_per_slot, dtype=torch.int32).reshape(B, self._blocks_per_slot),
+                    dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md,
+                    mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                ),
                 "arange_by_k": arange_by_k,
                 "mask_list_by_k": {
                     k: [
@@ -223,7 +263,8 @@ class NemoChonkBatchedRunner:
         # Pre-warm DSA KV zeroing + on-device pool_slot_op BEFORE trace capture (0 alloc warns!)
         first_dsa = next(b.mixer_idx for b in model.blocks if b.mixer_type != "M")
         first_gdp = next(b.mixer_idx for b in model.blocks if b.mixer_type == "M")
-        ttnn.mul(self.dsa_states[0][first_dsa].k_cache_paged, 0.0, output_tensor=self.dsa_states[0][first_dsa].k_cache_paged)
+        if not self.use_batched_paged_sdpa:
+            ttnn.mul(self.dsa_states[0][first_dsa].k_cache_paged, 0.0, output_tensor=self.dsa_states[0][first_dsa].k_cache_paged)
         run_pool_slot_op(self.md, mode=0, src=self.gdp_S_pool[first_gdp], dst=self.gdp_S_pool[first_gdp], dst_tile_offset=0, num_tiles=48, max_tiles=64)
         run_pool_slot_op(self.md, mode=1, src=self._warm_S_src, dst=self.gdp_S_pool[first_gdp], dst_tile_offset=0, num_tiles=48, max_tiles=64)
         run_pool_slot_op(self.md, mode=0, src=self.gdp_conv_pool[first_gdp], dst=self.gdp_conv_pool[first_gdp], dst_tile_offset=0, num_tiles=18, max_tiles=64)
@@ -238,10 +279,11 @@ class NemoChonkBatchedRunner:
         kv_lim = self.fast_kv_len if kv_len_limit is None else int(kv_len_limit)
         arange_t = vb["arange_by_k"][kv_lim]
         mask_list = vb["mask_list_by_k"][kv_lim]
-        for b in range(B):
-            gt_v = ttnn.gt(arange_t, vb["pos_f_list"][b])
-            ttnn.mul(gt_v, -1e9, output_tensor=mask_list[b])
-            gt_v.deallocate(True)
+        if not self.use_batched_paged_sdpa:
+            for b in range(B):
+                gt_v = ttnn.gt(arange_t, vb["pos_f_list"][b])
+                ttnn.mul(gt_v, -1e9, output_tensor=mask_list[b])
+                gt_v.deallocate(True)
 
         emb_sh = ttnn.embedding(vb["toks"], m.emb_w, layout=ttnn.TILE_LAYOUT)
         emb_4d = ttnn.reshape(emb_sh, (1, 1, B, 768)); emb_sh.deallocate(False)
@@ -285,11 +327,17 @@ class NemoChonkBatchedRunner:
                     B, self.max_slots, self.k2_bufs[B],
                 )
             else:
-                slot_states = [self.dsa_states[b][mi] for b in range(B)]
-                mixer_out = m.mixers[mi].forward_batched_decode_inplace(
-                    in0, slot_states, B, vb["pos_list"], mask_list, vb["dsa_o_flat"],
-                    kv_len_limit=kv_lim,
-                )
+                if self.use_batched_paged_sdpa:
+                    mixer_out = m.mixers[mi].forward_batched_paged_sdpa_inplace(
+                        in0, self.dsa_k_pool[mi], self.dsa_v_pool[mi], B,
+                        vb["pos_list"], self.dsa_pt_rows[:B], vb["pos_B"], vb["pt_B"],
+                    )
+                else:
+                    slot_states = [self.dsa_states[b][mi] for b in range(B)]
+                    mixer_out = m.mixers[mi].forward_batched_decode_inplace(
+                        in0, slot_states, B, vb["pos_list"], mask_list, vb["dsa_o_flat"],
+                        kv_len_limit=kv_lim,
+                    )
 
             if blk.ffn_idx is not None:
                 fi = blk.ffn_idx
@@ -401,7 +449,7 @@ class NemoChonkBatchedRunner:
             if blk.mixer_type == "M":
                 run_pool_slot_op(self.md, mode=0, src=self.gdp_S_pool[mi], dst=self.gdp_S_pool[mi], dst_tile_offset=s_off, num_tiles=48, max_tiles=64)
                 run_pool_slot_op(self.md, mode=0, src=self.gdp_conv_pool[mi], dst=self.gdp_conv_pool[mi], dst_tile_offset=c_off, num_tiles=18, max_tiles=64)
-            else:
+            elif not self.use_batched_paged_sdpa:
                 dst = self.dsa_states[slot][mi]
                 ttnn.mul(dst.k_cache_paged, 0.0, output_tensor=dst.k_cache_paged)
                 ttnn.mul(dst.v_cache_paged, 0.0, output_tensor=dst.v_cache_paged)
@@ -436,13 +484,19 @@ class NemoChonkBatchedRunner:
         sids_h = ttnn.from_torch(sids_arr, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         ttnn.copy_host_to_device_tensor(sids_h, vb["slot_ids"])
 
+        eff_pos_list = []
         for b, pos in enumerate(positions):
             # Inactive/padded lanes (slot_id < 0) pass update_idx = -1 so paged_update_cache skips writing!
             eff_pos = -1 if int(slot_ids[b]) < 0 else int(pos)
+            eff_pos_list.append(eff_pos)
             ph = ttnn.from_torch(torch.tensor([eff_pos], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
-            pf = ttnn.from_torch(torch.full((1, 1, 1, 1), float(max(eff_pos, 0)), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
             ttnn.copy_host_to_device_tensor(ph, vb["pos_list"][b])
-            ttnn.copy_host_to_device_tensor(pf, vb["pos_f_list"][b])
+            if not self.use_batched_paged_sdpa:
+                pf = ttnn.from_torch(torch.full((1, 1, 1, 1), float(max(eff_pos, 0)), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+                ttnn.copy_host_to_device_tensor(pf, vb["pos_f_list"][b])
+        if self.use_batched_paged_sdpa:
+            pb_h = ttnn.from_torch(torch.tensor(eff_pos_list, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+            ttnn.copy_host_to_device_tensor(pb_h, vb["pos_B"])
 
         self.session.execute_trace(self._trace_names[(B, kv_lim)], blocking=False)
 

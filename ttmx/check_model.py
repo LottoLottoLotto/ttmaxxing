@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 from typing import Dict, List
 
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
@@ -55,8 +56,13 @@ def check_model(name: str, mode: str = "fake") -> Dict[str, object]:
 
         adapter.close()
         checks["clean_close"] = True
+        checks["long_context_semantics_gate_registered"] = (
+            (Path(__file__).resolve().parent / "tests" / "run_lc_semantics_gate.py").is_file()
+        )
     else:
-        raise NotImplementedError("Use ttmx/tests/run_m1_gate.py for full 4-chip card check-model execution")
+        raise NotImplementedError(
+            "Run ttmx/tests/run_m1_gate.py and ttmx/tests/run_lc_semantics_gate.py for full 4-chip card check-model execution"
+        )
 
     report["checks"] = checks
     report["all_pass"] = all(checks.values())

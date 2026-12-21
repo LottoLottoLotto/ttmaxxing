@@ -8,12 +8,12 @@
 | **Release (pre-Q2b interleaved FP32)** | `v0.86.0` (`33a2dc1c`) | `52.78` | `66.10` / `66.46` | `64.41` | `539 ms` / `1.08 s` / `3.49 s` (`2,350/s`) / `15.19 s` (`2,157/s`) | `93.87% / 84.87% / 0.494` | *(reference)* | `8/8` exact, `0` alloc warns |
 | **Release (legacy)** | `v0.17.0` (`8c48a109`) | `48.67` | `61.83` / `61.93` | `60.52` | `578 ms` / `1.27 s` / `4.05 s` (`2,022/s`) / `17.50 s` (`1,872/s`) | `92.76% / 84.10% / 0.523` | *(legacy pin)* | `8/8` exact, `0` alloc warns |
 
-### Long-Context Scaling (`BFP8+GPTQ` Default, `max_seq_len = 262,144`, `use_paged_sdpa = True`, `0` Alloc Warns)
-| Context Depth | Warm Prefill TTFT (`tok/s`) | Plain Decode AT Depth (`tok/s`) | Adaptive MTP AT Depth (`tok/s`, exact vs plain) | Needles (Early / Middle / Late) | Raw Artifact |
+### Long-Context Scaling (`BFP8+GPTQ` — **SUPERSEDED: dense-attention variant, NOT model semantics; awaiting LC1 sparse top-2048 decode**)
+| Context Depth | Warm Prefill TTFT (`tok/s`) | Plain Decode AT Depth (`tok/s`) | Adaptive MTP AT Depth (`tok/s`) | Status | Raw Artifact |
 |---:|---:|---:|---:|---|---|
-| **`59K`** (`58,721` tok) | **`38.1 s`** (`1,541/s`) | **`63.1`** | **`65.7`** (`true`) | **3/3 PASS** (`+ 65K` prefix reuse `35.18×` exact) | `raw/d3_ctx_65k_131k.json` |
-| **`122K`** (`122,417` tok) | **`156.9 s`** (`780/s`) | **`54.4`** | **`52.1`** (`true`) | **3/3 PASS** | `raw/d3_ctx_65k_131k.json` |
-| **`250K`** (`249,761` tok) | **`605.3 s`** (`413/s`) | **`43.3`** | **`38.1`** (`true`) | **3/3 PASS** (`verify_m4 == plain 0.0`, `rollback == 0.0`) | `raw/d3_ctx_262k.json` |
+| **`59K`** (`58,721` tok) | `38.1 s` (`1,541/s`) | `63.1` *(dense)* | `65.7` *(dense)* | **SUPERSEDED** — dense-attention variant, NOT model semantics (`16K` dense decode vs sparse prefill `PCC=0.9626`, `max_abs=3.98`) | `raw/d3_ctx_65k_131k.json` |
+| **`122K`** (`122,417` tok) | `156.9 s` (`780/s`) | `54.4` *(dense)* | `52.1` *(dense)* | **SUPERSEDED** — dense-attention variant, NOT model semantics | `raw/d3_ctx_65k_131k.json` |
+| **`250K`** (`249,761` tok) | `605.3 s` (`413/s`) | `43.3` *(dense)* | `38.1` *(dense)* | **SUPERSEDED** — dense-attention variant, NOT model semantics; default reverted to `33,024` FP32-MQA | `raw/d3_ctx_262k.json` |
 
 ### M3a Concurrency Scaling (`v0.86.0`, `TT_METAL_TRACE_ALLOC_TRACKING=1`, `0` Alloc Warns) — **PARTIAL (Served 8-client decode accepted; 2 open items)**
 | Path / Build | `B` | `ms/step` | Per-Stream `tok/s` | Aggregate `tok/s` | Speedup vs `B=1` | Bit-Identity vs Solo `B=1` | Notes |
@@ -1575,3 +1575,16 @@
 - **Host Tier H1a & H1b (`docs/HOST_TIER.md`, `raw/h1_host_drafter_eval.json`):**
   - H1a suffix lookup (`1.0–2.4 µs/pos`): code-editing `99.9%` hit, `P(>=1/2/3/4/8) = 92.3/87.8/85.3/83.1/79.6%` (`3.63` at `K=3` / `6.65 tok/cyc` at `K=7`); JSON/tool `46.9/24.7/9.9%` (`1.65/1.80`); RAG `42.8/26.1/4.4%` (`1.58/1.73`).
   - H1b CPU MTP head (8 cores, `42.4 GB/s` DDR5): body `177 MB` BF16 = `4.59 ms`; `lm_head` BF16 `262K/65K/32K` = `38.02 / 9.67 / 4.89 ms` → `14.26 ms/draft` BF16 (`65K`) or `~3.8 ms/draft` projected in AVX-512 `Q4_K_M` (`3` drafts = `11.4 ms <= 26 ms` verify).
+
+---
+
+## 2026-12-21 13:56Z — Item 1 (Default Restored to `33,024` FP32-MQA) & Item 2 (Long-Context Semantics Gate Registered)
+- **Item 1 (Correctness restored on default):**
+  - Reverted default `--max-seq-len` to `33,024` (`ttmx/cli.py`, `ttmx/models/nemochonk/model.toml`) and gated `use_paged_sdpa` behind `NEMOCHONK_EXPERIMENTAL_DENSE_PAGED_SDPA=1` (default `False` = gated FP32-MQA) in `ttmx/models/nemochonk/spec_runner.py`. Marked D3 `59K/122K/250K` rows in Headline Table as **`SUPERSEDED — dense-attention variant, NOT model semantics`**.
+  - `M3b-2 Step A` full-model run (`raw/m3b2_step_a_full_gate.json`: `299.9 agg tok/s` at `B=8`, `0.0` vs dense `paged_sdpa` solo) is recorded as a dense prototype only and **NOT enabled by default** (`use_batched_paged_sdpa = False`).
+  - Restored-default gates PASS: `item1_verify_restored` (`run_q2d_verify_gate.py`, exit `0`), `raw/item1_emx_m2_restored.json` (`m2_all_pass = True`, `ctx = 33024`, `6/6` dialects, `3/3` prefix exactness, 20-abort leak=0, needle PASS, `stop_s = 1.42 s`, `pids_empty = True`, `alloc_warns = 0`), `raw/point_b_paged_sdpa_stat14.json` (`fp32_mqa_vs_ref_fp32`: `86.92%` top-1, `0.402` KL, `5/567` HC flips), and all 7 `ttmx test` CPU suites + preflight (`123` py + `36` kernels, `0` violations).
+- **Item 2 (Permanent Long-Context Semantics Gate registered in `ttmx/check_model.py`, `ttmx/tests/run_lc_semantics_gate.py`, `raw/item2_lc_semantics_gate.json`):**
+  - Fails closed as intended on today's traced dense decode (`all_pass = False`):
+    - **Unit top-2048 overlap:** `unit_pass = False` (`traced_decode_uses_sparse_topk = False`, `extra_unselected_positions = 6,144` at `8K` and `30,720` at `32K`).
+    - **Decode (16 teacher-forced steps) vs sparse prefill (`corpus_sha256 = c7123a28a0a5a289`):** `3K: PCC 0.99906`, `8K: 0.99735`, **`16K: 0.85961 (max_abs 6.154, FAIL < 0.995)`**, `32K: 0.99614` (`top1_match = True` at all 4 lengths; `pcc_pass = False`).
+- **Items 3 & 4 Design Ready:** `docs/LC1_SPARSE_DECODE_DESIGN.md` specifies ONE unified on-device sparse top-2048 gather + FP32 MQA kernel (`nemochonk_dsa_topk_indices.cpp` + `nemochonk_sparse_mqa_decode.cpp`) serving `B=1`, `verify_M`, `MTP`, and `B=2/4/8` batched lanes (exact model semantics, `0.0` `verify==plain` and `lane==solo`, `O(2048)` at 250K, and 110-core `topk_mask` for 250K prefill).

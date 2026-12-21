@@ -72,8 +72,8 @@ class NemoChonkSpecRunner:
                 model.mixers[mi].init_state() for _ in range(max(self.max_M - 1, 1))
             ]
 
-        # Pre-allocate M=1 buffers (at max_seq_len > 33024 use O(cur_pos) paged SDPA -> zero 262K masks/ladders!)
-        self.use_paged_sdpa: bool = (max_seq_len > 33024)
+        # Pre-allocate M=1 buffers (default keeps gated FP32-MQA; dense paged_sdpa is opt-in only, NOT default!)
+        self.use_paged_sdpa: bool = (os.environ.get("NEMOCHONK_EXPERIMENTAL_DENSE_PAGED_SDPA", "0") == "1")
         self._short_kv_len: Optional[int] = (2048 if (max_seq_len > 2048 and not self.use_paged_sdpa) else None)
         mask_alloc_len = 32 if self.use_paged_sdpa else max_seq_len
         self.tok_m1 = ttnn.from_torch(torch.zeros((1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)

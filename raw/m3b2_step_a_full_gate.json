@@ -1,0 +1,67 @@
+{
+  "stage": "M3b2_Step_A_Full_Batched_Paged_SDPA_BFP8_Default",
+  "parity_vs_solo_B1": {
+    "B2": {
+      "max_abs_vs_solo": 0.0,
+      "per_lane": [
+        0.0,
+        0.0
+      ],
+      "bit_exact_0": true
+    },
+    "B4": {
+      "max_abs_vs_solo": 0.0,
+      "per_lane": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "bit_exact_0": true
+    },
+    "B8": {
+      "max_abs_vs_solo": 0.0,
+      "per_lane": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "bit_exact_0": true
+    },
+    "B8_padded_5act": {
+      "max_abs_vs_solo": 0.0,
+      "per_lane": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "bit_exact_0": true
+    }
+  },
+  "throughput": {
+    "B2": {
+      "ms_per_step": 15.819,
+      "per_stream_tok_s": 63.22,
+      "agg_tok_s": 126.43
+    },
+    "B4": {
+      "ms_per_step": 19.321,
+      "per_stream_tok_s": 51.76,
+      "agg_tok_s": 207.02
+    },
+    "B8": {
+      "ms_per_step": 26.673,
+      "per_stream_tok_s": 37.49,
+      "agg_tok_s": 299.92
+    }
+  },
+  "all_pass": true,
+  "elapsed_s": 33.9
+}
