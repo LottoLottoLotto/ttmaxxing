@@ -346,12 +346,32 @@ class NemoChonkAdapter(TTModelAdapter):
 
         t0 = time.perf_counter()
         if st.cur_k == 0 or cmd.mode == "plain":
-            nxt, lg = self.runner.step_m1(cur_tok, cur_pos, return_logits=sampled)
-            if sampled:
-                p = _sampling.filter_logits_to_probs(
-                    lg, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
-                )
-                nxt = _sampling.sample_position_keyed(p, seed=sampling.seed, abs_pos=cur_pos)
+            use_fast_minp_m1 = (
+                sampled
+                and (sampling.min_p > 0.0)
+                and (sampling.temperature > 0.0)
+                and (sampling.temperature * (-math.log(sampling.min_p)) <= self.runner._minp_margin)
+            )
+            if use_fast_minp_m1:
+                nxt, m1_pay = self.runner.step_m1(cur_tok, cur_pos, return_minp=True)
+                if m1_pay[0] == "sparse":
+                    c_ids, c_vals = m1_pay[1]
+                    ids_t, p_t = _sampling.filter_sparse_to_probs(
+                        c_ids, c_vals, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
+                    )
+                    nxt = _sampling.sample_position_keyed_sparse(ids_t, p_t, seed=sampling.seed, abs_pos=cur_pos)
+                else:
+                    p = _sampling.filter_logits_to_probs(
+                        m1_pay[1], temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
+                    )
+                    nxt = _sampling.sample_position_keyed(p, seed=sampling.seed, abs_pos=cur_pos)
+            else:
+                nxt, lg = self.runner.step_m1(cur_tok, cur_pos, return_logits=sampled)
+                if sampled:
+                    p = _sampling.filter_logits_to_probs(
+                        lg, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
+                    )
+                    nxt = _sampling.sample_position_keyed(p, seed=sampling.seed, abs_pos=cur_pos)
             return StepResult(
                 slot_ids=(slot,),
                 emitted_tokens=((nxt,),),

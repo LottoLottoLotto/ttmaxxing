@@ -1,0 +1,138 @@
+{
+  "eval_activations": "held-out eval_set_v2 (20,446 tokens; selector used 80/20 split of cal_corpus_v1 ONLY)",
+  "elapsed_s": 545.7,
+  "single_arm_sec_per_expert_8T": 4.358,
+  "projected_full_28layer_14336_experts_hours_8T": 17.36,
+  "cal_selector_picks_total": {
+    "blend": 70,
+    "plain": 2
+  },
+  "overall": {
+    "plain_bfp4": {
+      "w1_db": 21.597,
+      "w2_db": 25.43,
+      "e2e_db": 19.872
+    },
+    "fitq_blend_2d": {
+      "w1_db": 28.257,
+      "w2_db": 28.781,
+      "e2e_db": 25.06
+    },
+    "cal_selected_w2": {
+      "w1_db": 28.257,
+      "w2_db": 28.787,
+      "e2e_db": 25.062
+    },
+    "fitq_blend_4d": {
+      "w1_db": 28.257,
+      "w2_db": 28.799,
+      "e2e_db": 25.067
+    },
+    "fitq_blend_8d": {
+      "w1_db": 28.257,
+      "w2_db": 28.767,
+      "e2e_db": 25.05
+    }
+  },
+  "per_layer": {
+    "5": {
+      "cal_selector_picks": {
+        "blend": 24,
+        "plain": 0
+      },
+      "arms": {
+        "plain_bfp4": {
+          "w1_db": 20.94,
+          "w2_db": 22.467,
+          "e2e_db": 17.674
+        },
+        "fitq_blend_2d": {
+          "w1_db": 27.125,
+          "w2_db": 23.56,
+          "e2e_db": 19.76
+        },
+        "cal_selected_w2": {
+          "w1_db": 27.125,
+          "w2_db": 23.56,
+          "e2e_db": 19.76
+        },
+        "fitq_blend_4d": {
+          "w1_db": 27.125,
+          "w2_db": 23.608,
+          "e2e_db": 19.772
+        },
+        "fitq_blend_8d": {
+          "w1_db": 27.125,
+          "w2_db": 23.611,
+          "e2e_db": 19.765
+        }
+      }
+    },
+    "34": {
+      "cal_selector_picks": {
+        "blend": 24,
+        "plain": 0
+      },
+      "arms": {
+        "plain_bfp4": {
+          "w1_db": 21.656,
+          "w2_db": 23.143,
+          "e2e_db": 17.122
+        },
+        "fitq_blend_2d": {
+          "w1_db": 26.902,
+          "w2_db": 21.609,
+          "e2e_db": 19.027
+        },
+        "cal_selected_w2": {
+          "w1_db": 26.902,
+          "w2_db": 21.609,
+          "e2e_db": 19.027
+        },
+        "fitq_blend_4d": {
+          "w1_db": 26.902,
+          "w2_db": 21.717,
+          "e2e_db": 19.083
+        },
+        "fitq_blend_8d": {
+          "w1_db": 26.902,
+          "w2_db": 21.733,
+          "e2e_db": 19.081
+        }
+      }
+    },
+    "66": {
+      "cal_selector_picks": {
+        "blend": 22,
+        "plain": 2
+      },
+      "arms": {
+        "plain_bfp4": {
+          "w1_db": 21.631,
+          "w2_db": 25.491,
+          "e2e_db": 19.929
+        },
+        "fitq_blend_2d": {
+          "w1_db": 28.481,
+          "w2_db": 29.034,
+          "e2e_db": 25.265
+        },
+        "cal_selected_w2": {
+          "w1_db": 28.481,
+          "w2_db": 29.04,
+          "e2e_db": 25.267
+        },
+        "fitq_blend_4d": {
+          "w1_db": 28.481,
+          "w2_db": 29.047,
+          "e2e_db": 25.27
+        },
+        "fitq_blend_8d": {
+          "w1_db": 28.481,
+          "w2_db": 29.012,
+          "e2e_db": 25.252
+        }
+      }
+    }
+  }
+}

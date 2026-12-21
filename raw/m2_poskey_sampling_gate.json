@@ -1,0 +1,98 @@
+{
+  "stage": "M2 Audit Finding #4: Live 4-Chip Position-Keyed Sampling Gate (Pinned Build)",
+  "plain_sampled_agg_tok_s": 45.15,
+  "adaptive_sampled_agg_tok_s": 60.28,
+  "all_8_prompts_k0_k1_k3_adaptive_identical": true,
+  "draw_coupling_50_of_50": 50,
+  "all_pass": true,
+  "prompts": [
+    {
+      "id": "p1_tcp",
+      "n_tok": 64,
+      "plain_tok_s": 44.44,
+      "k1_tok_s": 44.61,
+      "k3_tok_s": 49.03,
+      "adaptive_tok_s": 58.81,
+      "k1_eq_plain": true,
+      "k3_eq_plain": true,
+      "adaptive_eq_plain": true
+    },
+    {
+      "id": "p2_py",
+      "n_tok": 64,
+      "plain_tok_s": 45.38,
+      "k1_tok_s": 59.33,
+      "k3_tok_s": 61.38,
+      "adaptive_tok_s": 64.71,
+      "k1_eq_plain": true,
+      "k3_eq_plain": true,
+      "adaptive_eq_plain": true
+    },
+    {
+      "id": "p3_math",
+      "n_tok": 64,
+      "plain_tok_s": 45.23,
+      "k1_tok_s": 61.22,
+      "k3_tok_s": 69.02,
+      "adaptive_tok_s": 66.86,
+      "k1_eq_plain": true,
+      "k3_eq_plain": true,
+      "adaptive_eq_plain": true
+    },
+    {
+      "id": "p4_sql",
+      "n_tok": 64,
+      "plain_tok_s": 45.23,
+      "k1_tok_s": 59.44,
+      "k3_tok_s": 52.22,
+      "adaptive_tok_s": 60.61,
+      "k1_eq_plain": true,
+      "k3_eq_plain": true,
+      "adaptive_eq_plain": true
+    },
+    {
+      "id": "p5_hist",
+      "n_tok": 64,
+      "plain_tok_s": 45.03,
+      "k1_tok_s": 59.09,
+      "k3_tok_s": 54.24,
+      "adaptive_tok_s": 57.74,
+      "k1_eq_plain": true,
+      "k3_eq_plain": true,
+      "adaptive_eq_plain": true
+    },
+    {
+      "id": "p6_json",
+      "n_tok": 64,
+      "plain_tok_s": 45.09,
+      "k1_tok_s": 61.21,
+      "k3_tok_s": 60.56,
+      "adaptive_tok_s": 66.15,
+      "k1_eq_plain": true,
+      "k3_eq_plain": true,
+      "adaptive_eq_plain": true
+    },
+    {
+      "id": "p7_rust",
+      "n_tok": 64,
+      "plain_tok_s": 45.42,
+      "k1_tok_s": 57.74,
+      "k3_tok_s": 52.0,
+      "adaptive_tok_s": 56.4,
+      "k1_eq_plain": true,
+      "k3_eq_plain": true,
+      "adaptive_eq_plain": true
+    },
+    {
+      "id": "p8_phys",
+      "n_tok": 64,
+      "plain_tok_s": 45.36,
+      "k1_tok_s": 55.85,
+      "k3_tok_s": 57.64,
+      "adaptive_tok_s": 53.69,
+      "k1_eq_plain": true,
+      "k3_eq_plain": true,
+      "adaptive_eq_plain": true
+    }
+  ]
+}

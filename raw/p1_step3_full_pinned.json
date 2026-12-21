@@ -1,0 +1,43 @@
+{
+  "pin": "pinned",
+  "stock_cache": "/home/ttuser/work/scratch/nemochonk_tt_cache",
+  "k1_cache": "/home/ttuser/work/scratch/nemochonk_k1_cache",
+  "load_and_capture_s": 65.84,
+  "plain_m1": {
+    "ms_per_tok": 21.348,
+    "tok_s": 46.84,
+    "first_8_toks": [
+      34,
+      1073,
+      2731,
+      14852,
+      1376,
+      3236,
+      1058,
+      114556
+    ]
+  },
+  "verify_m4": {
+    "ms_per_call": 31.181,
+    "verify_eq_plain_4tok": true,
+    "v_top1s": [
+      1073,
+      2731,
+      14852,
+      1376
+    ],
+    "plain_ref": [
+      1073,
+      2731,
+      14852,
+      1376
+    ]
+  },
+  "prefill_8k_warm": {
+    "total_s": 5.953,
+    "recap_s": 0.937,
+    "tok_s": 1376.2,
+    "top1": 25902
+  },
+  "total_elapsed_s": 84.4
+}

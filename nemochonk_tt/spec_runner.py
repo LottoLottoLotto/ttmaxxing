@@ -100,6 +100,7 @@ class NemoChonkSpecRunner:
         self.am_idx_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.am_val_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.am_out_m1 = ttnn.empty([1, 1, 1, 16], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)
+        self.minp_out_m1 = ttnn.empty([1, 1, 1, 256], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)
         self.am_k: Dict[int, NemoChonkShardArgmax] = {
             M: NemoChonkShardArgmax(self.md, vocab_shard=65536, rows=M, grid_x=8, grid_y=2)
             for M in (1, *self.verify_widths)
@@ -107,7 +108,7 @@ class NemoChonkSpecRunner:
         self._minp_margin = 5.5
         self.minp_k: Dict[int, NemoChonkShardMinPFilter] = {
             M: NemoChonkShardMinPFilter(self.md, vocab_shard=65536, rows=M, margin=self._minp_margin, grid_x=8, grid_y=2)
-            for M in self.verify_widths
+            for M in (1, *self.verify_widths)
         }
 
         # Shared K1 + D3-MoE L1 buffers per row width (1, 2, 4)
@@ -374,7 +375,7 @@ class NemoChonkSpecRunner:
             )
             h_norm.deallocate(True)
         ttnn.copy(lg_sh, self.logits_m1)
-        self.am_k[1].run(lg_sh, self.am_out_m1)
+        self.minp_k[1].run(lg_sh, self.minp_out_m1)
         lg_sh.deallocate(False)
 
     def _run_verify_M_graph(self, M: int, kv_len_limit: Optional[int] = None):
@@ -821,7 +822,7 @@ class NemoChonkSpecRunner:
             self._pos_f_cache[pos] = t
         return t
 
-    def step_m1(self, token_id: int, pos: int, return_logits: bool = False) -> Tuple[int, Optional[torch.Tensor]]:
+    def step_m1(self, token_id: int, pos: int, return_logits: bool = False, return_minp: bool = False):
         th = ttnn.from_torch(torch.tensor([[token_id]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         ttnn.copy_host_to_device_tensor(th, self.tok_m1)
         ttnn.copy_host_to_device_tensor(self._get_pos_h(pos), self.pos_m1)
@@ -835,14 +836,36 @@ class NemoChonkSpecRunner:
             logits = torch.cat(shards, dim=-1)
             return int(logits.argmax().item()), logits
 
-        raw4 = ttnn.to_torch(self.am_out_m1, mesh_composer=self._am_comp).reshape(4, -1).to(torch.int64).tolist()
+        raw4 = ttnn.to_torch(self.minp_out_m1, mesh_composer=self._am_comp).reshape(4, 256).to(torch.int64).tolist()
         best_tok, best_val = 0, float("-inf")
+        chip_max = [0.0] * 4
         for c in range(4):
             idx_c = int(raw4[c][0])
             val_c = struct.unpack("<f", struct.pack("<I", int(raw4[c][1]) & 0xFFFFFFFF))[0]
+            chip_max[c] = val_c
             if val_c > best_val:
                 best_val = val_c
                 best_tok = c * 65536 + idx_c
+        if return_minp:
+            cand_ids: List[int] = []
+            cand_vals: List[float] = []
+            any_ovf = False
+            global_thresh = best_val - self._minp_margin
+            for c in range(4):
+                if chip_max[c] < global_thresh:
+                    continue
+                row_c = raw4[c]
+                if int(row_c[3]) != 0:
+                    any_ovf = True
+                cnt = int(row_c[2])
+                base_tok = c * 65536
+                for j in range(cnt):
+                    cand_ids.append(base_tok + int(row_c[4 + 2 * j]))
+                    cand_vals.append(struct.unpack("<f", struct.pack("<I", int(row_c[5 + 2 * j]) & 0xFFFFFFFF))[0])
+            if any_ovf:
+                shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(self.logits_m1)]
+                return best_tok, ("dense", torch.cat(shards, dim=-1))
+            return best_tok, ("sparse", (cand_ids, cand_vals))
         return best_tok, None
 
     def step_verify_M(
@@ -1082,7 +1105,7 @@ class NemoChonkSpecRunner:
 
     def close(self):
         self.sess.release_all_traces()
-        for t in (self.tok_m1, self.pos_m1, self.pos_f_m1, self._arange_m1, self.mask_m1, self.h_norm_m1, self.logits_m1, self.am_idx_m1, self.am_val_m1, self.am_out_m1):
+        for t in (self.tok_m1, self.pos_m1, self.pos_f_m1, self._arange_m1, self.mask_m1, self.h_norm_m1, self.logits_m1, self.am_idx_m1, self.am_val_m1, self.am_out_m1, self.minp_out_m1):
             t.deallocate(True)
         if self._arange_m1_short is not None:
             self._arange_m1_short.deallocate(True)

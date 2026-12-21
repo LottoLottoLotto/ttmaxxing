@@ -42,7 +42,7 @@ STANDIN_SPECS: Dict[str, Tuple[float, float, float]] = {
     "t4_eq": (15.0, 3.55, 0.00452),
     "t3_eq": (6.0, 2.88, 0.01910),
     "t2p5_eq": (4.0, 2.55, 0.03520),
-    "t2_eq": (2.0, 2.15, 0.06800),
+    "t2_eq": (3.0, 2.65, 0.06800),
 }
 
 
@@ -195,14 +195,15 @@ def main() -> int:
     realized_mse = {k: round(sum(v) / len(v), 5) for k, v in mse_cal.items()}
     print(f"Realized rel-MSE on NemoChonk experts (96 matrices): {realized_mse}", flush=True)
 
-    # Evaluate each stand-in arm on eval_set_v1 (14 prompts, 1,568 tokens)
+    # Evaluate each stand-in arm on eval_set_v1 (14 prompts, 1,568 tokens); run t3_eq first (kill gate!)
+    # and write incremental JSON after each arm so partial progress is never lost.
     arms_out: Dict[str, dict] = {}
-    base_model = NemoChonkRef(MODEL_DIR)
-    base_store = base_model.store
-    for arm_name in ("t4_eq", "t3_eq", "t2p5_eq", "t2_eq"):
+    params = json.loads((MODEL_DIR / "params.json").read_text())
+    base_model = NemoChonkRef(params, store)
+    for arm_name in ("t3_eq", "t2p5_eq", "t2_eq", "t4_eq"):
         qm, cs, target_mse = STANDIN_SPECS[arm_name]
         t0 = time.perf_counter()
-        base_model.store = StandinExpertStore(base_store, qmax=qm, clip_sigma=cs)
+        base_model.store = StandinExpertStore(store, qmax=qm, clip_sigma=cs)
         res = run_eval_pass(base_model, prompts, bf16_iface=False)
         elapsed = round(time.perf_counter() - t0, 1)
         m_fp32 = compute_metrics(res, ref_fp32)
@@ -219,17 +220,18 @@ def main() -> int:
         }
         print(
             f"[{arm_name:7s}] mse={realized_mse[arm_name]:.5f} (tgt {target_mse:.5f}) | "
-            f"vs_fp32: route={m_fp32['routing_pct']:.2f}% top1={m_fp32['top1_pct']:.2f}% kl={m_fp32['mean_kl']:.4f} | "
+            f"vs_fp32: route={m_fp32['routing_agree_pct']:.2f}% top1={m_fp32['tf_top1_pct']:.2f}% kl={m_fp32['mean_kl']:.4f} | "
             f"dKL_vs_yardstick={paired['macro_kl_delta']:+.4f} CI95={paired['macro_kl_ci95']} hc_flips={paired['high_conf_flips']}/{paired['high_conf_positions']} ({elapsed}s)",
             flush=True,
         )
+        OUT_JSON.write_text(json.dumps({"realized_rel_mse": realized_mse, "arms": arms_out}, indent=2))
 
     # Pass / Kill criteria from engine_fitq.md §5
-    t3_route = arms_out["t3_eq"]["vs_ref_fp32"]["routing_pct"]
-    t2p5_route = arms_out["t2p5_eq"]["vs_ref_fp32"]["routing_pct"]
-    t2p5_top1 = arms_out["t2p5_eq"]["vs_ref_fp32"]["top1_pct"]
-    t2_route = arms_out["t2_eq"]["vs_ref_fp32"]["routing_pct"]
-    t2_top1 = arms_out["t2_eq"]["vs_ref_fp32"]["top1_pct"]
+    t3_route = arms_out["t3_eq"]["vs_ref_fp32"]["routing_agree_pct"]
+    t2p5_route = arms_out["t2p5_eq"]["vs_ref_fp32"]["routing_agree_pct"]
+    t2p5_top1 = arms_out["t2p5_eq"]["vs_ref_fp32"]["tf_top1_pct"]
+    t2_route = arms_out["t2_eq"]["vs_ref_fp32"]["routing_agree_pct"]
+    t2_top1 = arms_out["t2_eq"]["vs_ref_fp32"]["tf_top1_pct"]
     pass_lowbit = (t2p5_route >= 95.4 and t2p5_top1 >= 88.4) or (t2_route >= 95.4 and t2_top1 >= 88.4)
     kill_lowbit = (t3_route <= 91.4)  # does not clearly beat BFP4's 90.4% routing
 

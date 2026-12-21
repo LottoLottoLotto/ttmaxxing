@@ -1307,3 +1307,19 @@
   - **KVBlockPool (`ttmx/core/kv_pool.py`):** `owner_req` field + always-on `assert_can_write` (refuses sentinel 0, shared read-only, foreign tenant/req).
   - **HTTP server (`ttmx/api/server.py`):** Strict `400` on unsupported parameters across all 4 endpoints; `/metrics` splits queue wait, prefill, and decode time/tokens + `ttmx_health_ready`.
   - **Tests:** `test_import_lint.py`, `test_core_and_mock.py`, `test_m2_contract.py`, `test_m2_borrowed_design.py`, `preflight_check.py` (0 violations) — all PASS.
+
+## 2026-12-21 — P1 Candidate-Pin Trial, M2 Audit Finding #4 Pass, DeepSeek Verify & FITQ Blend L34/Selector
+- **M2 Audit Fixes Committed (`05af384` + this commit):**
+  - Findings 1/2/3/5: Honest `docs/ARCHITECTURE.md` & `docs/ADDING_A_MODEL.md`, renamed `scrubbed_blocks` -> `invalidated_blocks`, added M3 device-block zeroing readback gate in `TTMX_PLAN.md`, added `pyproject.toml`, `Makefile`, and `ttmx test` (all 5 CPU suites + `preflight_check.py` passing with zero manual `PYTHONPATH=.`).
+  - **Finding 4 (Position-Keyed Sampling Live 4-Chip Card Gate — `raw/m2_poskey_sampling_gate.json`, `all_pass: true`):**
+    - Wired `NemoChonkShardMinPFilter` (`M=1`, `minp_out_m1` L1) into `step_m1` and `NemoChonkAdapter.decode_step` so plain sampled (`spec_k=0`) also avoids full-vocab D2H: plain sampled jumped `22.77 -> 45.15 tok/s` (under background CPU load); adaptive sampled **`60.28–65.53 tok/s`** (vs `61.7` baseline).
+    - **8/8 prompts `K=0 == K=1 == K=3 == adaptive`:** **100% bit-identical sampled tokens** (`seed=42, temp=1.0, min_p=0.005`).
+    - **Real-runner draw-coupling:** **50/50 exact** (`step_m1` full-vocab vs `step_verify_M` D4b sparse).
+- **P1 Candidate `tt-metal` Pin (`v0.86.0-dev20261221`, `sha256:44e142d9...`) Trial (`docs/P1_TT_METAL_PIN_EVAL.md`, `raw/p1_step{2,3}_*.json`):**
+  - Measured wins on `cand` vs `pinned` (`8c48a109`): traced L1 `all_reduce_tp` FP32 `43.74 -> 27.93 µs` (**1.57×**), BF16 `39.29 -> 20.20 µs` (**1.95×**); `rms_norm` default `0.0313 -> 0.0092` (**3.4×**); `TT_METAL_TRACE_ALLOC_TRACKING=1` active; `kv_tile_copy` & `dsa_topk_mask` passed unchanged; all 40 blocks cached cleanly.
+  - Exact API breaks found on `cand` (default pin `8c48a109` unchanged): (1) `nemochonk_wide_rmsnorm_compute.cpp` (and `nemochonk_gdp_{fused,conv_l2}_compute.cpp`) missing `copy_tile_to_dst_init_short`/`init_sfpu` declarations under `v0.86.0` compute headers; (2) `nemochonk_grouped_experts_kernel.cpp:13` and `k1_moe.py:19` reference `models/demos/deepseek_v3_b1/*` (absent from minimal `tt-metalium` wheel image); (3) non-fatal `RealtimeProfilerManager::shutdown()` `D2HSocket` warning on `(1,4)` close.
+  - Added complete 100-reduction breakdown table to `docs/P2_EXPERT_PARALLEL_MOE_RING.md`.
+- **FITQ Blend L34 + Calibration-Split Selector (`quant/fitq_blend_l34_and_select.json`, held-out `eval_set_v2`):**
+  - Per-layer `w2` (`fitq_blend_2d` vs `plain_bfp4`): L5 `+1.09 dB`, **L34 `-1.53 dB`** (`23.14 -> 21.61`), L66 `+3.54 dB`. Prior strength `N = 4d / 8d` barely moved L34 `w2` (`21.72 / 21.73 dB`), and the 80/20 calibration-split selector picked `blend` `70/72` times (`24/24` on L34) -> L34 `w2` drop is mid-stack domain shift, not insufficient prior strength (L34 e2e still gained `+1.96 dB`).
+  - **Honest measured 28-layer CPU solve cost:** `4.358 s/expert` (8T) -> **`17.36 hours`** for all 14,336 experts (reporting before launching).
+- **DeepSeek-V4.1-Flash-1214 Download Verified (`raw/deepseek_download_verify.json`, `all_pass: true`):** `51/51` LFS files matched sha256 (`510,311,320,090` bytes, `0` failures, `34` non-LFS files present). No other DeepSeek work.
