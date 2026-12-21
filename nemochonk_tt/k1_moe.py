@@ -658,6 +658,16 @@ class NemoChonkBatchedExperts:
         h_compact: ttnn.Tensor,
         out: ttnn.Tensor,
     ) -> ttnn.Tensor:
+        if int(selection.shape[-1]) != self.metadata_width:
+            raise ValueError(
+                f"NemoChonkBatchedExperts(rows={self.rows}): selection.shape[-1]={int(selection.shape[-1])} "
+                f"!= metadata_width={self.metadata_width} (out-of-bounds count read would hang device)"
+            )
+        if int(routing.shape[-2]) != self.rows or int(routing.shape[-1]) != self.metadata_width:
+            raise ValueError(
+                f"NemoChonkBatchedExperts(rows={self.rows}): routing.shape={tuple(routing.shape)} "
+                f"does not match expected [..., {self.rows}, {self.metadata_width}]"
+            )
         t1 = [x, selection, routing, h_compact, self.w1_bank]
         self._caches[0].run(t1, lambda: self._build(x, selection, routing, h_compact, self.w1_bank, True))
         t2 = [h_compact, selection, routing, out, self.w2_bank]

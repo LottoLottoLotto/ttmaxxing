@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections import Counter
@@ -26,8 +27,8 @@ from nemochonk_tt.spec_sample import verify_draft_sampled, verify_draft_sampled_
 from nemochonk_tt.tekken_fast import FastTekkenV15
 
 MODEL_DIR = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
-STOCK_CACHE = "/home/ttuser/work/scratch/nemochonk_tt_cache"
-K1_CACHE = "/home/ttuser/work/scratch/nemochonk_k1_cache"
+STOCK_CACHE = os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache")
+K1_CACHE = os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache")
 STEP6A_PROMPTS_PATH = Path("/home/ttuser/work/scratch/step6a_prompts.json")
 OUT_PATH = Path("/home/ttuser/work/nemochonk/raw/final_d3_d4b_gates.json")
 EOS_ID = 2

@@ -1323,3 +1323,23 @@
   - Per-layer `w2` (`fitq_blend_2d` vs `plain_bfp4`): L5 `+1.09 dB`, **L34 `-1.53 dB`** (`23.14 -> 21.61`), L66 `+3.54 dB`. Prior strength `N = 4d / 8d` barely moved L34 `w2` (`21.72 / 21.73 dB`), and the 80/20 calibration-split selector picked `blend` `70/72` times (`24/24` on L34) -> L34 `w2` drop is mid-stack domain shift, not insufficient prior strength (L34 e2e still gained `+1.96 dB`).
   - **Honest measured 28-layer CPU solve cost:** `4.358 s/expert` (8T) -> **`17.36 hours`** for all 14,336 experts (reporting before launching).
 - **DeepSeek-V4.1-Flash-1214 Download Verified (`raw/deepseek_download_verify.json`, `all_pass: true`):** `51/51` LFS files matched sha256 (`510,311,320,090` bytes, `0` failures, `34` non-LFS files present). No other DeepSeek work.
+
+## 2026-12-21 (05:10Z) — P1 Standalone Port, Same-Session Benchmark, Cand Drift Gates & HANG #8 (Card Work Stopped Pending Recovery)
+- **P1 Standalone Kernel Port (`36714bf`, `d0587e3`, `52dcbf2`, `141cff7`, `d293d98`):**
+  - Vendored 6 Apache-2.0 LLK helper headers + `UnifiedKernelDescriptor` under `nemochonk_tt/kernels/vendor/llk_helpers/` (`PROVENANCE.md`, `NOTICE`), zero `models/demos/*` / `tt_transformers` / `deepseek_v3_b1` refs (enforced mechanically in `preflight_check.py` + `ttmx/tests/test_kernel_standalone.py`).
+  - Single-source `nemochonk_tt/kernels/tt_compute_compat.h` implementing `v0.86.0` Compute API Split (`compute_kernel_hw_startup` once + `copy_init` / `matmul_init` / `transpose_init` + explicit `reconfig_data_format*`); `nemochonk_experts_kernel.cpp` uses public `api/compute/experimental/custom_mm.h` on `v0.86.0+`.
+  - **1-chip parity (`raw/p1_kernel_parity_{pinned,cand}.json`):** `17/21` custom kernel outputs `0.000e+00` bit-exact; `4` FP32 `silu_tile` outputs (`K2_GDPConv`, `K2_GDPConvL2`, `K2_GDPRecurrence`, `Prefill_GDPConvSplit`) within `<= 1.09e-7` (1 FP32 ULP). **Both stock bugs FIXED on `cand`**: `stock_fillpad_11_12` err `13.521 -> 3e-6`, `stock_paged_sdpa_splitk` 8×8 `pos=64` err `0.366 -> 0.00084`.
+- **Same-Session Idle-CPU 4-Chip Full-Model Benchmark (`raw/p1_step3_full_{pinned,cand}.json`, `0` `allocator.cpp:110` warnings, `TT_METAL_TRACE_ALLOC_TRACKING=1` active on `cand`):**
+  - Plain M=1: `20.00 ms` (`50.0 tok/s`) -> **`18.94 ms` (`52.8 tok/s`, +5.6%)**, 8/8 tokens identical; exact in-trace `all_reduce` count = `100` (`FLOAT32`) on both pins.
+  - Verify M=4: `29.64 ms` -> **`28.56 ms` (+3.8%)**, `verify == plain: True`.
+  - Prefill 8K warm (`C=4096`): `3.994 s` (`2,050.8 tok/s`) -> **`3.414 s` (`2,399.6 tok/s`, +17.0%)**; trace recapture `202 -> 176 ms`.
+- **Cand Switch Gates Progress (`raw/p1_cand_d3_d4b_gates.json`):**
+  - **PASS:** 8,192-tok GDP drift (`0` NaN/Inf, `S_norm_mean` `19.34 -> 24.06`), D4b sparse `min_p` (`50/50`), 2,048-tok free run (`max_repeated_8gram = 2`), `capital`/`math`/`code` `k3_exact_eq = True` (`74.4–75.5 tok/s`).
+  - **OPEN FINDING:** `model_card_4` `"haiku"` had `k3_exact_eq = False` on `cand` (was `True` on `pinned`) — must bisect `M=4 vs M=1` on `cand` after recovery.
+  - `p1_cand_length_sweep` hit 1200s cold-JIT timeout cleanly via `DeviceSession` SIGTERM (`0` leaked pids; cached 2,146 binaries for warm retry).
+- **HANG #8 (`nemochonk_p1_4chip_pinned_2247207`, PID `2247258`, `pinned` image, 2026-12-21T05:08Z) — CARD WORK STOPPED PENDING REVIEWER RECOVERY:**
+  - **What ran:** `ttmx/tests/run_p1_4chip_parity.py pinned` (4-chip mesh parity).
+  - **Watchdog:** 300s timeout sent SIGTERM; process remained blocked in `synchronize_device` (`TID 2247485` spinning at 85.7% CPU on dispatch completion; PID `2247258` still open on `/proc/driver/tenstorrent/{0,1,2,3}/pids`). **Not SIGKILLed; card work stopped immediately.**
+  - **Exact root cause (proven by code inspection):** `run_p1_4chip_parity.py` passed a `rows=1` selection tensor (`shape=[1,1,1,32]`) to `NemoChonkBatchedExperts(..., rows=4)` whose `metadata_width` is `64`. `nemochonk_experts_kernel.cpp:271` read `count` at `(64-1)/2 = 31` (out-of-bounds L1 garbage), causing an unbounded expert loop on device.
+  - **Structural fix committed on CPU:** added explicit `selection.shape[-1] == self.metadata_width` and `routing.shape[-2:] == (self.rows, self.metadata_width)` validation guards in `NemoChonkBatchedExperts.run()` (`nemochonk_tt/k1_moe.py`), and fixed `run_p1_4chip_parity.py` to allocate width-64 `sel4_tt`/`rw4_tt` for `rows=4`.
+  - **Continuing CPU-only work meanwhile:** Q5 M3 batched-decode design note (`docs/M3_BATCHED_DECODE_DESIGN.md`) + background CPU EXL3 3-layer held-out diagnostic (`quant/run_exl3_3layer_diag.py`) & low-bit stand-in (`task-11649`).

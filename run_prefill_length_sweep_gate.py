@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import sys
 import time
@@ -28,8 +29,8 @@ import torch
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
 
 MODEL_DIR = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
-STOCK_CACHE = "/home/ttuser/work/scratch/nemochonk_tt_cache"
-K1_CACHE = "/home/ttuser/work/scratch/nemochonk_k1_cache"
+STOCK_CACHE = os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache")
+K1_CACHE = os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache")
 STEP6A_PROMPTS_PATH = Path("/home/ttuser/work/scratch/step6a_prompts.json")
 CPU_REF_PATH = Path("/home/ttuser/work/scratch/length_sweep_cpu_ref_256.pt")
 

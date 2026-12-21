@@ -39,8 +39,8 @@ from nemochonk_tt.model import NemoChonkModelTT
 from nemochonk_tt.prefill import prefill_chunked
 
 MODEL_DIR = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
-STOCK_CACHE = "/home/ttuser/work/scratch/nemochonk_tt_cache"
-K1_CACHE = "/home/ttuser/work/scratch/nemochonk_k1_cache"
+STOCK_CACHE = os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache")
+K1_CACHE = os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache")
 EVAL_V2_PATH = Path("/home/ttuser/work/nemochonk/quant/eval_set_v2.json")
 
 

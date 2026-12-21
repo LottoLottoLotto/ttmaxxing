@@ -51,4 +51,63 @@
   1. `nemochonk_tt/k1_moe.py:19` imports `models.demos.deepseek_v3_b1.unified_kernel_descriptor` (`UnifiedKernelDescriptor`), which exists in `vllm-tt-metal-src-release` (full repo) but is absent from the minimal `tt-metalium` wheel image (`ModuleNotFoundError: No module named 'models'`).
   2. `RealtimeProfilerManager::shutdown()` logs a non-fatal `D2HSocket destructor: barrier failed` warning for `MeshCoordinate([1, 1])` on `(1, 4)` mesh close, then exits `0` with all 4 `/proc/driver/tenstorrent/*/pids` empty.
   3. **Custom compute-kernel C++ header break (`raw/p1_full_cand.log`):** All 40 blocks loaded and cached cleanly on `cand`, then JIT compilation of `nemochonk_tt/kernels/nemochonk_wide_rmsnorm_compute.cpp:114-145` failed with `'copy_tile_to_dst_init_short' was not declared in this scope` and `'init_sfpu' was not declared in this scope` (same calls appear in `nemochonk_gdp_fused_compute.cpp` and `nemochonk_gdp_conv_l2_compute.cpp`). Additionally, `nemochonk_grouped_experts_kernel.cpp:13` includes `models/demos/deepseek_v3_b1/kernel_includes/.../deepseek_compute_kernel_hw_startup.h`, which is absent from the minimal `tt-metalium` wheel image.
-- **P1 Summary Verdict (Actuals):** Pull `10m18s`, isolated cache build `~12m` total; **measured `cand` wins** (`1.57×` traced FP32 AR `43.7 -> 27.9 µs`, `1.95×` traced BF16 AR `39.3 -> 20.2 µs`, `3.4×` better `rms_norm` default, `TT_METAL_TRACE_ALLOC_TRACKING=1` active) are real and worth ~`1.1–1.7 ms/tok` on plain decode, **but switching requires porting our compute-kernel C++ headers (`copy_tile_to_dst_init_short`/`init_sfpu`) and removing the `models/demos/deepseek_v3_b1` dependency**, followed by the full revalidation gate set. Default pin remains `8c48a109` until approved.
+- **P1 Summary Verdict (Actuals):** Pull `10m18s`, isolated cache build `~12m` total; **measured `cand` wins** (`1.57×` traced FP32 AR `43.7 -> 27.9 µs`, `1.95×` traced BF16 AR `39.3 -> 20.2 µs`, `3.4×` better `rms_norm` default, `TT_METAL_TRACE_ALLOC_TRACKING=1` active) are real and worth ~`1.1–1.7 ms/tok` on plain decode.
+
+---
+
+## 5. Standalone Kernel Port & Same-Session Full-Model Evaluation (`2026-12-21`)
+
+### 5.1 Standalone Kernel Architecture & Lint
+- Vendored the 6 exact Apache-2.0 LLK helper headers + `UnifiedKernelDescriptor` from `tt-metal` `8c48a109` into `nemochonk_tt/kernels/vendor/llk_helpers/` and `nemochonk_tt/unified_kernel_descriptor.py`, documented in `nemochonk_tt/kernels/PROVENANCE.md` and `NOTICE`.
+- Added single-source `nemochonk_tt/kernels/tt_compute_compat.h` implementing the `v0.86.0` Compute API Split (`tt-metal#35739`: `compute_kernel_hw_startup` once at kernel top + `copy_init` / `matmul_init` / `transpose_init` + explicit `reconfig_data_format*` / `pack_reconfig_data_format`), and switched `nemochonk_experts_kernel.cpp` to `v0.86.0`'s public `api/compute/experimental/custom_mm.h` (`CustomMmDestLayout::DefaultSplitAcc`).
+- Enforced zero upstream model-tree dependencies (`models/demos/*`, `models/tt_transformers`, `deepseek_v3_b1`) mechanically in `preflight_check.py` and `ttmx/tests/test_kernel_standalone.py` (`0` violations across all 213 `.py` files, 35 `.cpp` kernels, and all headers).
+- Committed cleanly per kernel family: `36714bf` (vendored helpers + compat + lint), `d0587e3` (D2/D3/D4), `52dcbf2` (K1 MoE), `141cff7` (K2/D3/S6 GDP), `d293d98` (Prefill + parity harness).
+
+### 5.2 Per-Kernel 1-Chip Parity & Timing (`raw/p1_kernel_parity_{pinned,cand}.json`)
+All 16+ custom kernels from `KERNEL_HASH_AUDIT.md` (21 distinct outputs) + both stock bug repros, identical seeded inputs, `TT_METAL_TRACE_ALLOC_TRACKING=1`, DM-RISC local stack `<= 256 B` (`preflight_check.py` 0 violations), zero latched NOC/VC state:
+
+| Kernel / Op | Family | Pinned 1-chip (µs) | Cand 1-chip (µs) | `max_abs` vs Pinned | Bit-Exact? | Notes |
+|---|---|---:|---:|---:|---|---|
+| `stock_fillpad_11_12` | Stock repro | — | — | `1.352e+01` | N/A | **BUG FIXED on `cand`**: err vs torch `13.521 -> 3e-6` (`bug_present: True -> False`). Workaround that could be dropped on `cand`: `safe_sum_last_dim_fp32` (`nemochonk_tt/ops.py`) — **not dropped yet** (gated in Q2). |
+| `stock_paged_sdpa_splitk` | Stock repro | — | — | `3.662e-01` | N/A | **BUG FIXED on `cand`**: 8×8 `pos=64` err `0.366 -> 0.00084` (`bug_present: True -> False`, matches `1x1`). Workaround that could be dropped on `cand`: `sdpa_pc_1x1` 1×1 core-grid cap (`nemochonk_tt/dsa.py:94`) — **not dropped yet** (gated in Q2). |
+| `NemoChonkWideRMSNorm` (`out_fp32=True`) | D2/D3/D4 | 73.84 | 74.60 | `0.000e+00` | **YES** | Exact |
+| `NemoChonkClampedRelu2` | D2/D3/D4 | 46.03 | 45.72 | `0.000e+00` | **YES** | Exact |
+| `NemoChonkShardArgmax` | D2/D3/D4 | 35.44 | 39.21 | `0.000e+00` | **YES** | Exact |
+| `NemoChonkShardMinPFilter` | D2/D3/D4 | 90.01 | 87.26 | `0.000e+00` | **YES** | Exact |
+| `NemoChonkTopKRouting` (`sel` & `w`) | K1 MoE | 29.37 | 33.70 | `0.000e+00` | **YES** | Exact |
+| `NemoChonkFusedRouter` (`sel` & `lat`) | K1 MoE | 46.42 | 57.89 | `0.000e+00` | **YES** | Exact |
+| `NemoChonkBatchedExperts` (Stage 1+2, M=1) | K1 MoE | 83.20 | 99.54 | `0.000e+00` | **YES** | Public `api/compute/experimental/custom_mm.h` on `cand` |
+| `NemoChonkGDPConv` | K2/S6 GDP | 51.29 | 75.93 | `2.235e-08` | 1 ULP | FP32 `silu_tile` 1-ULP delta |
+| `NemoChonkGDPConvL2` | K2/S6 GDP | 111.93 | 62.63 | `5.588e-09` | 1 ULP | FP32 `silu_tile` 1-ULP delta |
+| `NemoChonkGDPRecurrence` | K2/S6 GDP | 40.98 | 58.22 | `1.094e-07` | 1 ULP | Downstream of `GDPConvL2` 1-ULP input |
+| `NemoChonkGDPSuper` (M=1, decode path) | K2/S6 GDP | 59.43 | 137.77 | `0.000e+00` | **YES** | Exact BF16 decode output |
+| `gdp_conv_silu_split` | Prefill | 493.24 | 545.85 | `2.980e-08` | 1 ULP | FP32 `silu_tile` 1-ULP delta |
+| `grouped_pack` (active rows) | Prefill | — | — | `0.000e+00` | **YES** | Exact |
+| `NemoChonkGroupedExperts` (Stage 1+2) | Prefill | 172.91 | 153.66 | `0.000e+00` | **YES** | Exact |
+| `grouped_combine` | Prefill | — | — | `0.000e+00` | **YES** | Exact |
+| `copy_tiles_to_paged_kv` | Prefill | 50.46 | 90.38 | `0.000e+00` | **YES** | Exact |
+| `run_dsa_topk_mask` | Prefill | 123.97 | 116.21 | `0.000e+00` | **YES** | Exact |
+| `run_wy_tinv_fused` | Prefill | 106.12 | 135.63 | `0.000e+00` | **YES** | Exact |
+| `run_wy_scan_fused` | Prefill | 129.16 | 134.59 | `0.000e+00` | **YES** | Exact |
+
+*(Note: 1-chip untraced `_sync_us` above includes host dispatch overhead under concurrent CPU load; authoritative timing is the idle-CPU 4-chip traced full-model comparison below.)*
+
+### 5.3 Same-Session 4-Chip Full-Model Comparison on Idle CPU (`raw/p1_step3_full_{pinned,cand}.json`)
+Background CPU simulation paused via `SIGSTOP` during both back-to-back runs and resumed via `SIGCONT` immediately after; release precision, `max_seq_len=10240`, `verify_widths=(2, 4)`, `TT_METAL_TRACE_ALLOC_TRACKING=1` active on `cand`:
+
+| Metric | `pinned` (`8c48a109`) | `cand` (`v0.86.0-dev20261221`) | Delta |
+|---|---:|---:|---:|
+| Load + trace capture | `82.48 s` | **`79.72 s`** | **`-3.3%`** |
+| Exact in-trace `all_reduce` count (M=1) | `100` (`FLOAT32`) | **`100` (`FLOAT32`)** | exact |
+| Plain M=1 decode | `20.00 ms/tok` (`50.00 tok/s`) | **`18.94 ms/tok` (`52.80 tok/s`)** | **`-1.06 ms/tok` (`+5.6%`)** |
+| Plain first 8 tokens | `[34, 1073, 2731, 14852, 1376, 3236, 1058, 114556]` | **identical 8/8** | **exact** |
+| Verify M=4 step | `29.640 ms` (`verify==plain: True`) | **`28.564 ms` (`verify==plain: True`)** | **`-1.076 ms` (`+3.8%`)** |
+| Prefill 8K warm (`C=4096`) | `3.994 s` (`2,050.8 tok/s`) | **`3.414 s` (`2,399.6 tok/s`)** | **`-580 ms` (`+17.0%`)** |
+| Trace recapture | `0.202 s` | **`0.176 s`** | **`-12.9%`** |
+| `allocator.cpp:110` warnings | `0` | **`0`** | clean |
+
+### 5.4 Switch Gate Suite on `cand` (In Progress)
+- [ ] `run_d3_8k_drift_and_gates.py` (8,192-tok drift + 50/50 D4b min_p + 4/4 model-card + 2,048-tok free run)
+- [ ] `run_prefill_length_sweep_gate.py` (276-length two-pass sweep on served config)
+- [ ] Statistical gate vs FP32 reference (`run_stat_gate.py`)
+- [ ] Live `emx` + `ttmx-cand.yaml` M1 & M2 gates + idle-CPU sampled speed rerun vs `61.7` baseline
