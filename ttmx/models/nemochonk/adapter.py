@@ -38,6 +38,14 @@ MODEL_ID = "NemoChonk-Nano-95B-A7B-Preview"
 PREFILL_CHUNKED_CROSSOVER = 65
 PREFILL_CHUNK_SIZE = 2048
 PREFILL_LARGE_CHUNK_SIZE = 4096
+DEFAULT_BFP8_CLASSES = frozenset({
+    "lm_head", "gdp_qkvgdb", "dense_ffn", "shared_ffn",
+    "dsa_proj", "latent_proj", "gdp_wo", "router_gate", "mtp_head",
+})
+DEFAULT_Q4_WEIGHTS_CANDIDATES = (
+    "/opt/q4_nonexpert_bfp8.pt",
+    "/home/ttuser/work/scratch/q4_nonexpert_bfp8.pt",
+)
 
 
 @dataclass
@@ -72,15 +80,28 @@ class NemoChonkAdapter(TTModelAdapter):
         q4_weights_path: Optional[str] = None,
         warmup: bool = True,
         max_slots: int = 1,
+        precision: Optional[str] = None,
     ) -> None:
+        eff_prec = (precision or os.environ.get("NEMOCHONK_PRECISION", "bfp8")).strip().lower()
+        if eff_prec not in ("bfp8", "release"):
+            raise ValueError(f"Unsupported NemoChonk precision {eff_prec!r}; expected 'bfp8' or 'release'")
+        self.precision = eff_prec
+
         if bfp8_classes is None:
             env_bfp8 = os.environ.get("NEMOCHONK_BFP8_CLASSES", "").strip()
             if env_bfp8:
                 bfp8_classes = {c.strip() for c in env_bfp8.split(",") if c.strip()}
+            elif eff_prec == "bfp8":
+                bfp8_classes = set(DEFAULT_BFP8_CLASSES)
         if q4_weights_path is None:
             env_q4 = os.environ.get("NEMOCHONK_Q4_WEIGHTS", "").strip()
             if env_q4:
                 q4_weights_path = env_q4
+            elif eff_prec == "bfp8":
+                for cand in DEFAULT_Q4_WEIGHTS_CANDIDATES:
+                    if Path(cand).is_file():
+                        q4_weights_path = cand
+                        break
         if max_slots == 1:
             env_slots = os.environ.get("NEMOCHONK_MAX_SLOTS", "").strip()
             if env_slots.isdigit() and int(env_slots) > 1:

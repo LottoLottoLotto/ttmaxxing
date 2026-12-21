@@ -36,6 +36,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp.add_argument("--stock-cache", default=os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache"))
     sp.add_argument("--k1-cache", default=os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache"))
     sp.add_argument("--no-warmup", action="store_true")
+    sp.add_argument("--precision", choices=("bfp8", "release"), default=os.environ.get("NEMOCHONK_PRECISION", "bfp8"))
     sp.add_argument("--tt-metal-pin", choices=("pinned", "cand"), default=os.environ.get("TTMX_TT_METAL_PIN", "cand"))
 
     cp = sub.add_parser("check-model", help="Run reusable conformance harness for a registered model")
@@ -128,6 +129,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 lock_mode=args.lock_mode,
                 warmup=not args.no_warmup,
                 max_slots=args.max_num_seqs,
+                precision=args.precision,
             )
             return serve_in_process(
                 args.host, args.port, adapter, tok, model_name=served_name, total_slots=args.max_num_seqs, api_key=api_key
@@ -138,6 +140,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         env["NEMOCHONK_MAX_SLOTS"] = str(args.max_num_seqs)
         env["NEMOCHONK_MODEL_DIR"] = str(model_dir)
         env["TTMX_LOCK_MODE"] = args.lock_mode
+        env["NEMOCHONK_PRECISION"] = args.precision
         env["TTMX_TT_METAL_PIN"] = args.tt_metal_pin
         script = Path(__file__).resolve().parent / "scripts" / "ttmx_engine.sh"
         return serve_subprocess(

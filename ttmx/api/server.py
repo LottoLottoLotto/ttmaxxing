@@ -102,7 +102,7 @@ class InProcessEngine:
         self.decode_tokens_total = 0
         self.lock = threading.Lock()
         self._eos = set(info.eos_token_ids)
-        self._compat_hash = make_compat_hash(info.model_id, quant_mode="release")
+        self._compat_hash = make_compat_hash(info.model_id, quant_mode=str(getattr(adapter, "precision", "bfp8")))
         blocks_per_slot = (info.max_ctx + info.kv_block_size - 1) // info.kv_block_size
         self._kv_pool = KVBlockPool(
             num_blocks=max(64, self.total_slots * blocks_per_slot + self.total_slots + 4),

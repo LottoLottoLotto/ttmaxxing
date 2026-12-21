@@ -3,17 +3,17 @@
 ## Headline Table (Updated 2026-12-21 10:08Z — `max_seq_len = 33,024`, Idle CPU, `ttmx serve` 8-Prompt Token-Weighted)
 | Build | `tt-metal` Pin | Plain `tok/s` | K=1 / Adaptive Greedy `tok/s` | Adaptive Sampled `tok/s` | TTFT `64` / `2K` / `8K` / `32K` | `stat14` vs FP32 Ref (`rt / top1 / KL`) | `100-prompt` vs Release `v0.86` (`top1 / KL / HC flips`) | Gates |
 |---|---|---:|---:|---:|---|---|---|---|
-| **Release + Q2b/Q2c (default)** | `v0.86.0` (`33a2dc1c`) | **`57.41`** | **`70.44` / `69.18`** | **`68.40`** | `512 ms` / `1.10 s` / `3.53 s` (`2,323/s`; runner `2,545/s`) / `15.28 s` (`2,145/s`; runner `2,201/s`) | `93.85% / 84.87% / 0.495` (`10/567` HC) | `100.0% / 0.0 med / 0/7,655` (vs interleaved FP32) | `8/8` exact, `0.0` verify/rollback/crossover, `276/276` sweep PASS (`0` order diff), 8K drift + `emx` M1+M2+needle PASS, `0` alloc warns |
-| **Q4(h) BFP8+GPTQ non-expert + Q2b/Q2c** | `v0.86.0` (`33a2dc1c`) | **`67.00`** | **`80.72` / `79.78`** | **`78.07`** | `462 ms` / `1.09 s` / `3.52 s` (`2,326/s`) / `15.27 s` (`2,146/s`) | `93.39% / 84.62% / 0.539` (`6/567` HC) | `95.82% [94.3,97.0] / 0.042 (med 0.0012) / 4/7,655 (0.052%)` | `8/8` exact, `0.0` verify/rollback, `50/50` min_p, `4/4` model-card (`95.9` code K=3), 8K drift (`65.1/s`), needle HTTP PASS, `0/276` order diff (`L=97/101` `0.997` vs CPU), `0` alloc warns |
+| **Q4(h) BFP8+GPTQ non-expert + Q2b/Q2c (default)** | `v0.86.0` (`33a2dc1c`) | **`67.00`** | **`80.72` / `79.78`** | **`78.07`** | `462 ms` / `1.09 s` / `3.52 s` (`2,326/s`) / `15.27 s` (`2,146/s`) | `93.39% / 84.62% / 0.539` (`6/567` HC) | `95.82% [94.3,97.0] / 0.042 (med 0.0012) / 4/7,655 (0.052%)` | `8/8` exact, `0.0` verify/rollback, `50/50` min_p, `4/4` model-card (`95.9` code K=3), 8K drift (`65.1/s`), `emx` M1+M2+needle PASS (`raw/d1_bfp8_default_emx_m2_gate.json`), `0/276` order diff, `0` alloc warns |
+| **Release + Q2b/Q2c (`--precision release`)** | `v0.86.0` (`33a2dc1c`) | **`57.41`** | **`70.44` / `69.18`** | **`68.40`** | `512 ms` / `1.10 s` / `3.53 s` (`2,323/s`; runner `2,545/s`) / `15.28 s` (`2,145/s`; runner `2,201/s`) | `93.85% / 84.87% / 0.495` (`10/567` HC) | `100.0% / 0.0 med / 0/7,655` (vs interleaved FP32) | `8/8` exact, `0.0` verify/rollback/crossover, `276/276` sweep PASS (`0` order diff), 8K drift + `emx` M1+M2+needle PASS, `0` alloc warns |
 | **Release (pre-Q2b interleaved FP32)** | `v0.86.0` (`33a2dc1c`) | `52.78` | `66.10` / `66.46` | `64.41` | `539 ms` / `1.08 s` / `3.49 s` (`2,350/s`) / `15.19 s` (`2,157/s`) | `93.87% / 84.87% / 0.494` | *(reference)* | `8/8` exact, `0` alloc warns |
 | **Release (legacy)** | `v0.17.0` (`8c48a109`) | `48.67` | `61.83` / `61.93` | `60.52` | `578 ms` / `1.27 s` / `4.05 s` (`2,022/s`) / `17.50 s` (`1,872/s`) | `92.76% / 84.10% / 0.523` | *(legacy pin)* | `8/8` exact, `0` alloc warns |
 
-### M3a Concurrency Scaling (`v0.86.0`, `TT_METAL_TRACE_ALLOC_TRACKING=1`, `0` Alloc Warns) — **COMPLETE**
+### M3a Concurrency Scaling (`v0.86.0`, `TT_METAL_TRACE_ALLOC_TRACKING=1`, `0` Alloc Warns) — **PARTIAL (Served 8-client decode accepted; 2 open items)**
 | Path / Build | `B` | `ms/step` | Per-Stream `tok/s` | Aggregate `tok/s` | Speedup vs `B=1` | Bit-Identity vs Solo `B=1` | Notes |
 |---|---:|---:|---:|---:|---:|---|---|
 | **Concurrency (runner) — Release** | `1 / 2 / 4 / 8` | `17.3 / 21.6 / 29.2 / 43.7` | `57.9 / 46.3 / 34.3 / 22.9` | **`57.9 / 92.5 / 137.2 / 183.0`** | `1.0 / 1.60 / 2.37 / 3.16×` | **`0.0` bit-exact** (256-tok, 2.3K/8.5K ctx, pad/join/drop, 5-sched sampled, B=8 8K drift) | Runner-level verified (`5967699`, `dfc8da1`) |
 | **Concurrency (runner) — Q4(h)** | `1 / 2 / 4 / 8` | `14.8 / 19.1 / 26.7 / 41.2` | `67.7 / 52.3 / 37.5 / 24.3` | **`67.7 / 104.6 / 149.9 / 194.0`** | `1.0 / 1.54 / 2.21 / 2.87×` | **`0.0` bit-exact** + drop/zero `0.0` | Runner-level verified (`5967699`) |
-| **Concurrency (served via `emx`) — Release (`33,024` ctx)** | `8` (`8×256` tok) | `49.4` p50 (`50.5` p99) ITL | `20.25` steady-state | **`162.00` steady-state / `130.93` wall** | `2.82×` / `2.28×` | **`8/8` exact** via `emx` gateway | Real `emx` (`f3febdc`), `max_model_len=33024`, `total_slots=8`, `kv_blocks=4140`, concurrent 8K `p99 ITL=594.1 ms` (`560.4 ms` aligned), `0` alloc warns, `1.82 s` stop (`raw/m3a_emx_8client_gate.json`) |
+| **served (`emx`) — Release (`33,024` ctx)** | `8` (`8×256` tok) | `49.4` p50 (`50.5` p99) ITL | `20.25` steady-state | **`162.0` steady-state / `130.9` wall** | `2.82×` / `2.28×` | **`8/8` exact** via `emx` gateway | Real `emx` (`f3febdc`), `max_model_len=33024`, `total_slots=8`, `kv_blocks=4140`, `0` alloc warns, `1.82 s` stop (`raw/m3a_emx_8client_gate.json`). **OPEN:** (1) concurrent 8K prefill loses `82%` decode + `6.4 s` cold tail compile -> M3b option (a) allocation-free prefill; (2) 8-slot lone-request parity (`5.6–10.9 s` idle 8K vs `3.5 s`, MTP disabled at `b_act==1`) |
 
 ---
 
@@ -1517,3 +1517,19 @@
      - **Concurrent 8K under 4 active decoders through `emx`**: `17.07 s` TTFT (`1.57×` idle `10.89 s`), **`p99 ITL = 594.1 ms <= 600 ms`**, `p50 = 47.8 ms`, `p95 = 522.0 ms`, `82.2%` decode lost (unaligned `8,187`-tok prompt had a 1-time `6.4 s` cold tail compile on the final non-512 tail chunk).
      - **Oversubscription & teardown**: `10/10` clients passed (`> 8` slots), `free_slots_after = 8`, `kv_blocks_free = 4139/4140` (`leak_free = true`), `0` `allocator.cpp:110` warnings, `emx stop` `1.82 s`, `pids_empty_after_stop = true`.
      - All 7 `ttmx test` CPU suites + `preflight_check.py` (111 py + 36 kernels, 0 violations) + `test_kernel_standalone.py` PASS.
+
+---
+
+## 2026-12-21 11:54Z — D1 (BFP8+GPTQ Default) & D2 (Measured Per-Chip Memory Budget)
+- **D1 (Default switched to BFP8+GPTQ non-expert `Q4(h)`):**
+  - `ttmx/cli.py` adds `--precision {bfp8,release}` (default `bfp8`, env `NEMOCHONK_PRECISION`), `ttmx/models/nemochonk/adapter.py` defaults to `DEFAULT_BFP8_CLASSES` + `q4_nonexpert_bfp8.pt`, `deploy/emx/ttmx.yaml` mounts `q4_nonexpert_bfp8.pt` and sets `NEMOCHONK_PRECISION=bfp8`, `InProcessEngine` hashes `precision` into `SnapshotStore` compatibility key.
+  - `ttmx test` (7 CPU suites + preflight) PASS; `emx engine validate deploy/emx/ttmx.yaml` PASS.
+  - Live `emx` M1+M2+needle gate on the new BFP8+GPTQ default (`raw/d1_bfp8_default_emx_m2_gate.json`): **`m2_all_pass = True`** (`6/6` dialects, `3/3` prefix exactness 3.55×/5.32×/9.15×, tenant isolation + evict, 20-abort leak=0, needle HTTP 2,855 tok PASS, `stop_s = 1.22 s`, `pids_empty = True`, `alloc_warns = 0`).
+- **D2 (Measured per-chip DRAM allocations via `GetMemoryView(DRAM)`, `raw/d2_mem_budget_release.json` & `raw/d2_mem_budget_bfp8_q4h.json`):**
+  - Allocatable DRAM/chip (after `128 MiB` trace region): `31.742 GiB` (8 banks/chip).
+  - Weights/chip: Release `26.438 GiB` main + `0.895 GiB` MTP = `27.333 GiB`; BFP8+GPTQ `24.753 GiB` main + `0.850 GiB` MTP = **`25.603 GiB`** (`-1.730 GiB/chip` freed).
+  - GDP+conv state/slot (32 layers FP32, TP-sharded): `60.03 MiB/chip`.
+  - DSA K / V (8 layers BF16, **replicated** across 4 chips, `n_kv_heads=1`): `4,096` / `4,100` (`8,197 B/tok` total). Indexer K: `0 B/tok` device (`2,048 B/tok` FP32 host RAM; if on-card: `2,048` FP32 / `1,024` BF16 replicated). MTP KV (1 layer BF16, **replicated**): `1,024 B/tok`.
+  - Prefill scratch peak: `230.5 MiB` (`C=2048`), `336.2 MiB` (`C=4096`).
+  - Max single-stream ctx (with MTP, `C=4096`, `512 MiB` margin): Release **`410,176`** tok; BFP8+GPTQ **`611,520`** tok.
+  - Shared-pool total tokens (no MTP, `C=4096`, `512 MiB` margin): Release `B=1/2/4/8 = 578,560 / 570,880 / 555,520 / 524,864`; BFP8+GPTQ **`799,232 / 791,552 / 776,192 / 745,472`** (`93.2K`/slot at `B=8`).

@@ -1,0 +1,50 @@
+{
+  "build": "bfp8_q4h",
+  "dram_banks_per_chip": 8,
+  "allocatable_dram_per_chip_bytes": 34082913280,
+  "allocatable_dram_per_chip_gib": 31.742,
+  "trace_region_bytes": 134217728,
+  "trace_region_mib": 128.0,
+  "weights_main_bytes": 26578747392,
+  "weights_main_gib": 24.753,
+  "weights_mtp_bytes": 912558373,
+  "weights_mtp_gib": 0.85,
+  "weights_total_with_mtp_gib": 25.603,
+  "gdp_conv_per_slot_bytes": 62947328,
+  "gdp_conv_per_slot_mib": 60.03,
+  "dsa_k_bytes_per_tok": 4096.0,
+  "dsa_v_bytes_per_tok": 4100.0,
+  "dsa_kv_bytes_per_tok": 8197.0,
+  "dsa_kv_sharding": "REPLICATED across all 4 chips (n_kv_heads=1)",
+  "indexer_k_host_bytes_per_tok": 2048,
+  "indexer_k_device_bytes_per_tok": 0,
+  "indexer_k_sharding": "Host RAM FP32 (2,048 B/tok across 8 layers); if moved on-card: 2,048 B/tok FP32 or 1,024 B/tok BF16 replicated",
+  "mtp_kv_bytes_per_tok": 1023.9,
+  "mtp_kv_sharding": "REPLICATED across all 4 chips (n_kv_heads=1)",
+  "prefill_scratch_bytes": {
+    "C2048": 241745920,
+    "C4096": 352583680
+  },
+  "prefill_scratch_mib": {
+    "C2048": 230.5,
+    "C4096": 336.2
+  },
+  "derived_capacity_tokens": {
+    "single_stream_with_mtp_C4096": 611520,
+    "single_stream_with_mtp_C2048": 623552,
+    "single_stream_no_mtp_C4096": 799232,
+    "shared_pool_total_no_mtp_C2048": {
+      "B1": 812800,
+      "B2": 805120,
+      "B4": 789760,
+      "B8": 759040
+    },
+    "shared_pool_total_no_mtp_C4096": {
+      "B1": 799232,
+      "B2": 791552,
+      "B4": 776192,
+      "B8": 745472
+    }
+  },
+  "elapsed_s": 26.7
+}
