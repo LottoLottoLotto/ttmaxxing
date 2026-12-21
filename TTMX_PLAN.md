@@ -70,8 +70,8 @@ Frozen before M1 so NemoChonk, DeepSeek-V4.1-Flash, Glimmer, and a future bare-m
 |---|---:|---|---|
 | **Dense + attn + shared + embed/head + DSpark** | `~16.8 GB` (`15.6 GiB` `[reported]`) | `~3.9 GB/card` (1 layer-block/card over PCIe) | **TP=4 across 4 chips (`~4.0 GiB/chip`)** — uses the closed dual-link Ethernet ring (`28.1 GB/s` `[measured]`) |
 | **KV cache + traces + scratch** | — | In card reserve | `~1.5 GiB/chip` (`6.0 GiB` total; fits `128K` context + traces) |
-| **Hot routed experts (on cards)** | `288.8 GB` total | `6,197` MXFP4 experts (`116.5 GB`) | **`~5,500` BFP4_B experts (`102 GiB` = `25.5 GiB/chip`, `18.54 MiB/expert` in BFP4_B)** (`5,300–5,600` depending on context reserve) |
-| **Cold routed experts (on CPU RAM)** | Remainder | `9,163` experts (`172.3 GB` in 251 GB RAM) | **`~9,860` exact MXFP4 experts (`185.4 GB` / `172.7 GiB` in `249 GiB` RAM)** — **`~76 GiB` RAM free**, zero SSD expert spilling |
+| **Hot routed experts (on cards)** | `288.8 GB` total | `6,197` MXFP4 experts (`116.5 GB`) | **Sized for `>= 1.0 GiB/chip` DRAM margin** (`31.0 - 4.0 dense - 1.5 KV/traces - 1.0 margin = 24.5 GiB/chip` = **`98.0 GiB` max** for experts; see §4.4 options (a)–(d): `2,750` BFP8_B / `5,400` BFP4_B / `5,550` native MXFP4 / `10,500` 2-bit codebook) |
+| **Cold routed experts (on CPU RAM)** | Remainder | `9,163` experts (`172.3 GB` in 251 GB RAM) | **Remainder in exact MXFP4 (`18.80 MB/expert`) in `249 GiB` RAM:** `~184–187 GB` (`171–174 GiB`) for options (a)/(c) (`~75 GiB` RAM free); `237.1 GB` (`220.8 GiB`) for (b) BFP8_B (tight: `~28 GiB` RAM free); `91.4 GB` (`85.1 GiB`) for (d) 2-bit (`~164 GiB` RAM free). |
 | **Engram n-gram tables** | `202.8 GB` `[reported]` | NVMe SSD (few rows read/tok) | **NVMe SSD (`2.3 TB` free `[measured]`)** via `ds4_engram_io.hpp` |
 | **Vision tower** | `0.97 GB` `[measured]` | Host RAM, lent card reserve on image turn | Host RAM (`~1 GiB`), loaded on demand |
 
@@ -86,17 +86,23 @@ Measured on this Ryzen 7 9700X host with a 512 MiB STREAM-style C/OpenMP benchma
 | `8` | `45.73` | `28.86` | `31.66` |
 | `16` (SMT) | `35.85` | `28.15` | `31.32` |
 
-Combining **`46.43 GB/s` `[measured]`** with exact hot-expert hit rates computed from `strata-dsv41/data/dsv41/profile-2.25.bin` (`[measured]` over `15,360` experts, `240` active experts/tok × `18.80 MB` = `4.512 GB`/tok):
+### 4.4 DeepSeek Hot-Expert Format Design Decision (Sized for `>= 1.0 GiB/chip` Margin)
 
-| Card-Resident Experts | Profile Hit Rate (`[measured]`) | CPU Experts / tok | CPU MXFP4 Bytes / tok | **Pure DDR5 Read Floor (`[inference]`)** | Notes |
-|---:|---:|---:|---:|---:|---|
-| `5,300` (`34.5%`) | `64.27%` | `85.8` | `1.612 GB` | **`34.7 ms/tok`** (`28.8 tok/s` ceiling) | Conservative `128K` ctx reserve |
-| **`5,600` (`36.5%`)** | **`66.18%`** | **`81.2`** | **`1.526 GB`** | **`32.9 ms/tok`** (`30.4 tok/s` ceiling) | Target `32K–64K` ctx (`~104 GiB` card experts) |
-| `5,600` + `--experts 5` | `66.18%` | `67.6` | `1.272 GB` | **`27.4 ms/tok`** (`36.5 tok/s` ceiling) | Strata "Faster" mode (`5/6` experts) |
-| `6,197` (`40.3%`) | `69.80%` | `72.5` | `1.363 GB` | **`29.4 ms/tok`** (`34.0 tok/s` ceiling) | Matches Strata 4× R9700 count |
-| *Contrast: PCIe x4 stream* | *66.18%* | *81.2* | *1.526 GB* | *`64.9 ms/tok` H2D alone* (`23.5 GB/s` `[measured]`) | **2× slower than CPU compute** — proves cold experts MUST compute on CPU (`TTMX_BRIEF.md` §4). |
+**Why `MXFP4 -> BFP4_B` is NOT near-exact:** On NemoChonk's identical `MXFP4 -> BFP4_B` format pair (`[measured]`, `quant/run_stage1_experts.py`), only **~82%** of MXFP4 values are representable on Blackhole's `BFP4_B` grid (shared exponent per 16 vs per 32), plain min-MSE `BFP4_B` dropped routing to **`90.4%`** / top-1 **`80.6%`** (vs **`96.9%`** / **`89.9%`** yardstick), and GPTQ did not close the gap. Hot-expert format is therefore an explicit design decision with **four costed options**, all sized to keep **`>= 1.0 GiB/chip` free DRAM margin** (`<= 24.5 GiB/chip` = `98.0 GiB` total for hot experts, plus `4.0 GiB/chip` dense + `1.5 GiB/chip` KV/traces <= `30.0 GiB/chip` out of `31.0 GiB/chip` allocatable):
 
-*(Note: CPU-expert floor is the bandwidth floor before DSpark speculation; with DSpark verifying 3–4 tokens/pass, CPU expert weights are read once per multi-token batch, amortizing DDR5 traffic! Also note that `profile-2.25.bin` is in-distribution; held-out domain shift can lower hit rate as `fnx` saw, mitigated by `fnx.usage` served-traffic re-ranking.)*
+| Option | Card Experts (`<= 98 GiB`, Margin/Chip) | `profile-2.25.bin` Hit Rate (`[measured]`) | CPU Experts / tok (MXFP4 GB) | **DDR5 Read Floor (`[inference]` @ `46.43 GB/s`)** | Quality, Feasibility & Staged-Protocol Cost |
+|---|---:|---:|---:|---:|---|
+| **(a) `BFP4_B` re-grid** (`18.54 MiB/exp`) | `5,400` (`24.45 GiB/chip`, **`1.05 GiB` margin**) | `64.91%` | `84.2` (`1.583 GB`) | **`34.1 ms/tok`** (`29.3 tok/s`) | **LOSSY** (NemoChonk `[measured]` cost above). Reuses stock/K1 BFP4 path; zero new kernel risk, but likely fails quality gate without calibration/hybrid layers. |
+| **(b) `BFP8_B` exact** (`35.86 MiB/exp`) | `2,750` (`24.08 GiB/chip`, **`1.42 GiB` margin**) | `44.66%` | `132.8` (`2.497 GB`) | **`53.8 ms/tok`** (`18.6 tok/s`) | **100% exact** (MXFP4 fits in BFP8_B 7-bit mantissa). Zero new kernel risk, **best bring-up default for M5 correctness**, but slowest CPU floor (`53.8 ms/tok`) and tight host RAM (`221 GiB` cold experts in `249 GiB`). |
+| **(c) Custom native MXFP4 kernel** (`17.93 MiB/exp`) | `5,550` (`24.30 GiB/chip`, **`1.20 GiB` margin**) | `65.87%` | `81.9` (`1.540 GB`) | **`33.2 ms/tok`** (`30.1 tok/s`) | **100% exact at MXFP4 size.** Reader/SFPU unpacks `e2m1` nibbles + `E8M0` per-32 scale into BF16/FP32 tiles on the fly. Feasible on Blackhole (~1–2 wks staged protocol: S1 tiny 30s -> S2 1-chip -> S3 4-chip, `<= 256 B` DM-RISC stack guard); risk: unpack throughput vs DRAM BW and reset-budget exposure. |
+| **(d) 2-bit codebook experts** (`~9.49 MiB/exp` @ `2.25 bpw`) | `10,500` (`24.33 GiB/chip`, **`1.17 GiB` margin**) | `89.61%` | `24.9` (`0.469 GB`) | **`10.1 ms/tok`** (`99.0 tok/s`) | **Highest speed unlock** (drops CPU floor `3.3×`!), **quality UNKNOWN on DeepSeek-V4.1-Flash** until simulated on CPU against the reference (cf. `docs/DEEPSEEK41.md` `2.25 bpw` IQ2_XS KL `0.107` / PPL `+7.3%` `[reported]`). Blackhole has no native codebook format -> requires custom LUT dequant kernel (~2 wks staged protocol, L1 LUT banking & unpack cost). |
+| *Contrast: PCIe x4 stream* | *5,550* | *65.87%* | *81.9* (`1.540 GB`) | *`65.5 ms/tok` H2D alone* (`23.5 GB/s` `[measured]`) | **2× slower than CPU compute** — proves cold experts MUST compute on CPU (`TTMX_BRIEF.md` §4). |
+
+**DSpark multi-token union effect on the CPU-expert floor (`[inference]`):**
+- Verifying `M = 4` tokens (`1 + 3` drafts) reads the **union** of cold experts routed by all 4 tokens, NOT a single token's set.
+- Using NemoChonk's `[measured]` temporal locality (`raw/placement_a4_usage.json`: lag-1 reuse `33.3%`, lag-4 reuse `50.4%`), a 4-token verify window touches **`~2.7×`** (`1 + 0.67 + 0.55 + 0.50`) as many unique experts as a 1-token step `[inference]` — and cold-tail experts (the ones on CPU) have equal or lower temporal reuse than hot experts.
+- Therefore, at `2.5` accepted tokens/window, CPU bytes per accepted token are `~2.7 / 2.5 ≈ 1.08×` (roughly neutral); even at `3.3` accepted tokens/window, CPU bytes drop only `~18%` (`2.7 / 3.3 = 0.82×`) `[inference]`. DSpark primarily amortizes **on-card dense/attention/shared-expert compute**, giving at most modest (`~0–20%`) relief on the CPU cold-expert floor.
+- **Recommended M5 progression:** Bring up DeepSeek on **(b) `BFP8_B` exact** first for bit-exact reference verification -> build **(c) native MXFP4 kernel** for exact `33.2 ms` floor -> simulate **(d) 2-bit codebook** on CPU against the reference before investing in a Blackhole LUT kernel.
 
 ---
 
@@ -138,5 +144,5 @@ Combining **`46.43 GB/s` `[measured]`** with exact hot-expert hit rates computed
 | **Strata `serve/` coupling to single-process/GGUF assumptions** | Tokenizer/chat-template hooks in `serve/server.py` assume GGUF packs or Qwen templates. | Keep `FastTekkenV15` (NemoChonk) and DeepSeek's `encoding.py` behind a thin tokenizer/template plugin in `ttmx`; run M1 exactness gate against `server/app.py` before switching default. |
 | **Batched kernel hangs during M3 (`B=2/4/8`)** | Could consume the 3-reset budget. | Strict staged protocol (`preflight_check.py` `<= 256 B` DM-RISC stack + paper CB table -> S1 tiny 30s -> S2 1-chip -> S3 4-chip -> full model + zero-alloc audit + dispatch ping). |
 | **DeepSeek hot-expert hit rate shift off calibration profile** | Lower hit rate raises CPU MXFP4 bytes/tok above `1.53 GB` (`> 35 ms/tok`). | Integrate `fnx.usage` served-traffic routing counter from day 1 of M5; support DSpark multi-token batching (amortizes CPU expert reads across 3–4 tokens) and optional `--experts 5` (`27.4 ms` floor). |
-| **DeepSeek BFP4_B conversion of MXFP4 hot experts** | Shared exponent per 16 vs per 32 (MXFP4) is near-exact but must be verified on DeepSeek's Sinkhorn HC + CSA layers. | Gate BFP4_B hot experts against `strata-dsv41` MXFP4 reference on 1-layer and full-stack KL/top-1 before enabling; fall back to BFP8_B for sensitive early layers if needed. |
+| **DeepSeek hot-expert format (`BFP4_B` vs native MXFP4 vs 2-bit LUT)** | `BFP4_B` re-grid is lossy (`~82%` exact values, NemoChonk `[measured]` routing `90.4%` vs `96.9%`); native MXFP4 and 2-bit LUT require custom Blackhole kernels. | Start M5 on exact `BFP8_B` (`2,750` residents, `1.42 GiB/chip` margin) for correctness; then gate custom native MXFP4 kernel (`5,550` residents) under staged protocol, and simulate 2-bit codebook on CPU before any LUT kernel. |
 | **NVMe engram tail latency under concurrent reads** | Uncached random 4 KB SSD reads could stall decode steps. | Use `O_DIRECT`/preadv prefetching (`ds4_engram_io.hpp` pattern) overlapping engram reads with layer 0 / layers 2–13 device compute, and pin hottest engram buckets in free host RAM (`~40–60 GiB` spare). |
