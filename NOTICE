@@ -1,0 +1,18 @@
+TTMaxxing (ttmx)
+Copyright 2026 Lottolabs
+Licensed under the Apache License, Version 2.0.
+
+Third-Party Attributions & Provenance:
+
+1. Tenstorrent tt-metal (Apache-2.0, Copyright 2025-2026 Tenstorrent USA, Inc.):
+   - nemochonk_tt/unified_kernel_descriptor.py
+   - nemochonk_tt/kernels/vendor/deepseek_v3_b1/{kernel_op_api.hpp, deepseek_compute_kernel_hw_startup.h, custom_mm.h, llk_api/llk_math_custom_mm_api.h, llk_api/llk_unpack_AB_custom_mm_api.h}
+   Vendored from models/demos/deepseek_v3_b1/ (commit 8c48a109) so ttmx kernels have zero runtime dependency on tt-metal demo directories.
+
+2. Strata (MIT, Copyright 2026 Niko1221 and the Strata contributors):
+   - ttmx/api/protocol.py and HTTP/1.1 protocol helpers in ttmx/api/server.py adapted from Strata serve/.
+
+3. Morrowmake/fitq (Apache-2.0, Copyright 2026 Morrowmake; includes Apache-2.0 contributions from mattbelli/ds41-flash-3x80gb):
+   - Multiple-choice knapsack DP, read-probability formula, and routing-census stop rule in ttmx/core/planner.py (adapted from fitq/budget/solver.py, perexpert.py, probe_math.py).
+   - Paired evaluation statistics in ttmx/core/eval_stats.py (adapted from fitq/eval_compare.py).
+   - Empirical-Bayes expert Hessian blend and rotated stand-in probe in quant/run_fitq_*.py (adapted from fitq/convert/capture.py, fitq/budget/probe_math.py).

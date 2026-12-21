@@ -135,6 +135,12 @@ def check_kernel_file(path: Path) -> Tuple[List[str], dict]:
         return True
 
     for lineno, line in enumerate(lines, 1):
+        fm = FORBIDDEN_MODEL_TREE_RE.search(line)
+        if fm:
+            errors.append(
+                f"{rp}:{lineno}: forbidden upstream model-tree include/reference '{fm.group(0)}' "
+                f"(kernels must be standalone)"
+            )
         s = line.strip()
         if s.startswith("#if"):
             has_brisc_ncrisc = ("COMPILE_FOR_BRISC" in s) or ("COMPILE_FOR_NCRISC" in s)
@@ -248,6 +254,9 @@ ALLOW_RAW_TRACE = {
 }
 
 RAW_TRACE_RE = re.compile(r"\bttnn\.(begin_trace_capture|end_trace_capture|release_trace|execute_trace)\b")
+FORBIDDEN_MODEL_TREE_RE = re.compile(
+    r"(models/demos/|models\.demos\.|models/tt_transformers|models\.tt_transformers|\bdeepseek_v3_b1\b)"
+)
 DEVICE_CALL_HINTS = (
     "ttnn.",
     "capture_trace",
@@ -291,6 +300,12 @@ def check_file(path: Path) -> List[str]:
             errors.append(
                 f"{rp}:{lineno}: forbidden raw '{m.group(0)}' outside nemochonk_tt/lifecycle.py "
                 f"(use DeviceSession/SingleDeviceSession)"
+            )
+        fm = FORBIDDEN_MODEL_TREE_RE.search(line)
+        if fm and "preflight_check.py" not in rp.name and "test_kernel_standalone.py" not in rp.name:
+            errors.append(
+                f"{rp}:{lineno}: forbidden upstream model-tree import/reference '{fm.group(0)}' "
+                f"(kernels and ops must be standalone; vendor helpers under nemochonk_tt/kernels/vendor/)"
             )
 
     try:
@@ -349,11 +364,24 @@ def main() -> int:
         all_errors.extend(check_file(f))
 
     kernel_files = sorted(KERNELS_DIR.glob("*.cpp")) if KERNELS_DIR.exists() else []
+    kernel_headers = (
+        sorted(list(KERNELS_DIR.rglob("*.h")) + list(KERNELS_DIR.rglob("*.hpp")))
+        if KERNELS_DIR.exists()
+        else []
+    )
     kernel_infos = []
     for kf in kernel_files:
         kerrs, kinfo = check_kernel_file(kf)
         all_errors.extend(kerrs)
         kernel_infos.append(kinfo)
+    for kh in kernel_headers:
+        clean_h = _strip_cpp_comments(kh.read_text(encoding="utf-8", errors="replace"))
+        for lineno, line in enumerate(clean_h.splitlines(), 1):
+            fm = FORBIDDEN_MODEL_TREE_RE.search(line)
+            if fm:
+                all_errors.append(
+                    f"{kh.resolve()}:{lineno}: forbidden upstream model-tree include/reference '{fm.group(0)}'"
+                )
 
     if report_kernels:
         print(f"{'Kernel':42s} {'Role':10s} {'MaxLocalB':>9s} {'TotalArrB':>9s}  Largest Local")

@@ -525,3 +525,10 @@ def compare_tensors(got: torch.Tensor, ref: torch.Tensor) -> dict:
         "mean_abs": round(float(diff.mean().item()), 6),
         "rms_ratio": round(g_rms / r_rms, 6) if r_rms > 0 else 1.0,
     }
+
+
+def ttmx_v86_defines() -> list[tuple[str, str]]:
+    """Return [("TTMX_TT_METAL_V86", "1")] on tt-metal v0.86.0+ pins, [] on pinned 8c48a109."""
+    if hasattr(ttnn, "tools") and hasattr(ttnn.tools, "trace_allocation_tracker"):
+        return [("TTMX_TT_METAL_V86", "1")]
+    return []
