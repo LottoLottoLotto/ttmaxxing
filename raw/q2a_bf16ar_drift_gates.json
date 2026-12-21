@@ -1,0 +1,85 @@
+{
+  "stage": "Stability & Correctness Gates",
+  "bfp8_classes": [],
+  "d4b_minp_exactness": {
+    "mode": "sparse",
+    "exact_draws_50": 50,
+    "pass": true
+  },
+  "model_card_4": {
+    "all_exact": true,
+    "all_eos": false,
+    "prompts": {
+      "capital": {
+        "len": 58,
+        "hit_eos": true,
+        "k3_exact_eq": true,
+        "k3_tok_s": 87.94,
+        "k3_tok_per_cyc": 3.167
+      },
+      "math": {
+        "len": 40,
+        "hit_eos": true,
+        "k3_exact_eq": true,
+        "k3_tok_s": 82.55,
+        "k3_tok_per_cyc": 3.0
+      },
+      "code": {
+        "len": 256,
+        "hit_eos": false,
+        "k3_exact_eq": true,
+        "k3_tok_s": 80.42,
+        "k3_tok_per_cyc": 2.931
+      },
+      "haiku": {
+        "len": 256,
+        "hit_eos": false,
+        "k3_exact_eq": true,
+        "k3_tok_s": 66.31,
+        "k3_tok_per_cyc": 2.429
+      }
+    }
+  },
+  "drift_8192_d3_gdp": {
+    "1024": {
+      "has_nan": false,
+      "has_inf": false,
+      "S_norm_min": 6.343,
+      "S_norm_max": 70.215,
+      "S_norm_mean": 19.336,
+      "elapsed_s": 19.2
+    },
+    "2048": {
+      "has_nan": false,
+      "has_inf": false,
+      "S_norm_min": 7.706,
+      "S_norm_max": 80.931,
+      "S_norm_mean": 22.122,
+      "elapsed_s": 38.4
+    },
+    "4096": {
+      "has_nan": false,
+      "has_inf": false,
+      "S_norm_min": 7.588,
+      "S_norm_max": 86.453,
+      "S_norm_mean": 23.237,
+      "elapsed_s": 76.6
+    },
+    "8192": {
+      "has_nan": false,
+      "has_inf": false,
+      "S_norm_min": 8.307,
+      "S_norm_max": 89.903,
+      "S_norm_mean": 24.072,
+      "elapsed_s": 152.9
+    }
+  },
+  "free_run_2k": {
+    "gen_len": 1900,
+    "hit_eos": false,
+    "tok_per_s": 48.24,
+    "tok_per_cycle": 1.809,
+    "max_repeated_8gram": 2,
+    "no_degenerate_loop": true
+  }
+}

@@ -83,7 +83,7 @@ Today chunked prefill runs untraced with decode traces released and recaptured (
   - Even better: we ONLY recapture the ONE active decode bucket trace (`trace_b{B_cap}`, `~60 ms` instead of recapturing all 5 traces `~180 ms`!) — bringing worst-case stall to **`~310 ms`** at `C_load = 512` (`~600 ms` at `C_load = 1024`).
 - **(c) Unbounded `C = 4096` chunks:** `~1.9 s` ITL spike — too high.
 
-**Selected design for M3a:** **Option (b) with single-bucket lazy recapture + `C_load = 512` when `len(decoding) > 0` (`C = 4096` when `len(decoding) == 0`)**, with a hard **p99 ITL <= 600 ms** gate under a concurrent `32K` prompt arrival!
+**Selected design for M3a:** **Option (b) with single-bucket lazy recapture + `C_load = 512` when `len(decoding) > 0` (`C = 4096` when `len(decoding) == 0`)**, with a hard **p99 ITL <= 600 ms** gate under a concurrent `32K` prompt arrival AND reporting **decode throughput lost (%) while a prefill is in flight**. **Option (a)** (allocation-free prefill under live traces) is retained as the documented M3b follow-up once M3a is stable.
 
 ---
 

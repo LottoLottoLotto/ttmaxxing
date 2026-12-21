@@ -1,5 +1,14 @@
 # NemoChonk-Nano-95B-A7B-Preview — Status Log
 
+## Headline Table (Updated 2026-12-21 08:15Z — `max_seq_len = 33,024`, Idle CPU, `ttmx serve` 8-Prompt Token-Weighted)
+| Build | `tt-metal` Pin | Plain `tok/s` | Adaptive Greedy `tok/s` | Adaptive Sampled `tok/s` | TTFT `64` | TTFT `2K` | TTFT `8K` | TTFT `32K` | Exactness / Gates |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **Release (default)** | `v0.86.0` (`33a2dc1c`) | **`52.78`** | **`66.46`** | **`64.41`** | **`539 ms`** | **`1.08 s`** (`1,902/s`) | **`3.49 s`** (`2,350/s`) | **`15.19 s`** (`2,157/s`) | `8/8` exact, `0.0` verify/rollback/crossover, `276/276` sweep, `emx` M1+M2+needle PASS, `0` alloc warns |
+| **Release (legacy)** | `v0.17.0` (`8c48a109`) | `48.67` | `61.93` | `60.52` | `578 ms` | `1.27 s` (`1,615/s`) | `4.05 s` (`2,022/s`) | `17.50 s` (`1,872/s`) | `8/8` exact, `0` alloc warns |
+| **Q4(h) BFP8 non-expert** | `v0.86.0` (`33a2dc1c`) | *(pending Q2d)* | *(pending Q2d)* | *(pending Q2d)* | *(pending)* | *(pending)* | *(pending)* | *(pending)* | *(was `56.0 / 76.0 / 71.7` on legacy pin at small ctx; measuring at `33,024` in Q2d)* |
+
+---
+
 ## 2026-12-19 — CPU Groundwork (a)–(e) & N1 Layout Decided; Blocked on Card Recovery for N2
 - **Parts 2a, 2b, 2c (COMPLETE, CPU-only):**
   - Header-only audit of all 4 shards (`60,861` tensors, `58.938 GiB`, `100.162B` logical params incl. MTP `3.32B` + vision `1.67B`): [WEIGHTS_AND_EXACTNESS.md](file:///home/ttuser/work/nemochonk/WEIGHTS_AND_EXACTNESS.md), [raw/header_audit.json](file:///home/ttuser/work/nemochonk/raw/header_audit.json).

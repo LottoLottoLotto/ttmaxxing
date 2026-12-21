@@ -1,0 +1,10 @@
+{
+  "bf16_ar": true,
+  "plain_m1_ms": 18.193,
+  "plain_m1_tok_s": 54.97,
+  "verify_m4": {
+    "ms": 28.73,
+    "logits_max_abs": 0.0,
+    "rollback_max_abs": 0.0
+  }
+}

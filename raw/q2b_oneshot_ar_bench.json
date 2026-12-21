@@ -1,0 +1,46 @@
+{
+  "stock_interleaved_fp32": {
+    "max_abs": 0.1245728,
+    "rel_max": 0.0007129,
+    "ms_per_100": 2.728,
+    "us_per_call": 27.28
+  },
+  "stock_interleaved_bf16": {
+    "max_abs": 0.4962616,
+    "rel_max": 0.0028399,
+    "ms_per_100": 1.909,
+    "us_per_call": 19.09
+  },
+  "oneshot_bf16_acc0_l2": {
+    "max_abs": 0.4962616,
+    "rel_max": 0.0028399,
+    "ms_per_100_sharded": 0.967,
+    "us_per_call_sharded": 9.67,
+    "ms_per_100_with_il_rt": 1.226,
+    "us_per_call_with_il_rt": 12.26
+  },
+  "oneshot_bf16_acc1_l2": {
+    "max_abs": 0.4962616,
+    "rel_max": 0.0028399,
+    "ms_per_100_sharded": 0.949,
+    "us_per_call_sharded": 9.49,
+    "ms_per_100_with_il_rt": 1.209,
+    "us_per_call_with_il_rt": 12.09
+  },
+  "oneshot_fp32_acc1_l2": {
+    "max_abs": 0.1245728,
+    "rel_max": 0.0007129,
+    "ms_per_100_sharded": 1.496,
+    "us_per_call_sharded": 14.96,
+    "ms_per_100_with_il_rt": 1.812,
+    "us_per_call_with_il_rt": 18.12
+  },
+  "oneshot_bf16_acc1_l1": {
+    "max_abs": 0.4962616,
+    "rel_max": 0.0028399,
+    "ms_per_100_sharded": 1.292,
+    "us_per_call_sharded": 12.92,
+    "ms_per_100_with_il_rt": 1.577,
+    "us_per_call_with_il_rt": 15.77
+  }
+}

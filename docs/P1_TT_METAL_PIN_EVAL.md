@@ -168,6 +168,7 @@ After Q4 (`fb3ccc6`: context-bucketed MTP ladder `[2048, 8192, max_seq_len]`, `m
 | `mtp_k3_greedy` (4 × 64 tok) | `59.09 tok/s` (`38.42 ms/cyc`) | **`61.86 tok/s`** (`36.05 ms/cyc`) | **`+4.7%`** |
 | `mtp_adaptive_greedy` (4 × 64 tok) | `63.45 tok/s` (`31.03 ms/cyc`) | **`67.93 tok/s`** (`29.21 ms/cyc`) | **`+7.1%`** |
 | `mtp_adaptive_sampled` (4 × 64 tok) | `59.80 tok/s` (`31.21 ms/cyc`) | **`64.18 tok/s`** (`28.87 ms/cyc`) | **`+7.3%`** |
+| `mtp_k3_sampled` (4 × 64 tok) | `56.20 tok/s` (`38.66 ms/cyc`) | `53.62 tok/s` (**`36.43 ms/cyc`**) | **`-5.7% ms/cyc`** (`-4.6% tok/s` trajectory variance over 252 sampled toks) |
 | Prefill warm `1K / 8K / 32K` | `1,087 / 2,067 / 1,895 tok/s` | **`1,218 / 2,396 / 2,175 tok/s`** | **`+12.0% / +15.9% / +14.8%`** |
 
 #### Idle-CPU 8-Prompt Token-Weighted `ttmx serve` Benchmark (`2,040` tok/mode, `max_seq_len=33024`, `raw/p1_ttmx_server_bench_{pinned,cand}.json`)

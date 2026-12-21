@@ -7,6 +7,7 @@ Rules:
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -123,6 +124,9 @@ def make_compute_configs(mesh_device):
     return {"hifi4_fp32": hifi4_fp32, "hifi2_fp32": hifi2_fp32}
 
 
+_BF16_AR = os.environ.get("NEMOCHONK_BF16_AR", "0") == "1"
+
+
 def all_reduce_tp(
     tensor,
     *,
@@ -136,6 +140,21 @@ def all_reduce_tp(
     `consume_input` is required and explicit: if True, `tensor` is deallocated after reduction;
     if False, `tensor` remains live and owned by the caller.
     """
+    if _BF16_AR and tensor.dtype == ttnn.float32:
+        t_bf = ttnn.typecast(tensor, ttnn.bfloat16, memory_config=memory_config)
+        if consume_input:
+            tensor.deallocate(False)
+        out_bf = ttnn.all_reduce(
+            t_bf,
+            cluster_axis=1,
+            num_links=num_links,
+            topology=topology,
+            memory_config=memory_config,
+        )
+        t_bf.deallocate(True)
+        out = ttnn.typecast(out_bf, ttnn.float32, memory_config=memory_config)
+        out_bf.deallocate(True)
+        return out
     out = ttnn.all_reduce(
         tensor,
         cluster_axis=1,
