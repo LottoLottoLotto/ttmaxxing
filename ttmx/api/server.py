@@ -23,6 +23,7 @@ from typing import Any, Dict, Iterator, List, Optional, Protocol, Tuple
 from ttmx import __version__
 from ttmx.core.interfaces import SamplingConfig, StateSnapshot, StepCmd, TTModelAdapter
 from ttmx.core.kv_pool import KVBlockPool
+from ttmx.core.snapshots import SnapshotStore
 
 
 class TokenizerLike(Protocol):
@@ -66,7 +67,7 @@ class InProcessEngine:
             block_size=info.kv_block_size,
             assert_ownership=True,
         )
-        self._live_snap: Optional[Tuple[str, StateSnapshot]] = None
+        self._snaps = SnapshotStore(align=2048, max_snapshots=1)
         self._req_n = 0
         self._closed = False
 
@@ -93,21 +94,29 @@ class InProcessEngine:
             )
             bs = self.info.kv_block_size
             need_blocks = (len(prompt_ids) + max_new + bs - 1) // bs
-            alloc_blocks = self._kv_pool.alloc_blocks(need_blocks, tenant_id, req_id)
-            block_table = self._kv_pool.pad_block_table(alloc_blocks, need_blocks)
+            hit = (
+                self._snaps.lookup(tenant_id, self.info.model_id, prompt_ids, self._kv_pool)
+                if prefix_reuse
+                else None
+            )
+            shared_blocks: Tuple[int, ...] = ()
+            reused = 0
+            snap_to_restore: Optional[StateSnapshot] = None
+            if hit is not None:
+                reused, shared_blocks, snap_to_restore = hit
+            else:
+                self._snaps.clear()
+
+            all_blocks: List[int] = list(shared_blocks)
             try:
-                self._kv_pool.assert_valid_step({req_id: (tenant_id, block_table, need_blocks)})
+                suffix_need = max(0, need_blocks - len(shared_blocks))
+                suffix_blocks = self._kv_pool.alloc_blocks(suffix_need, tenant_id, req_id)
+                all_blocks.extend(suffix_blocks)
+                block_table = self._kv_pool.pad_block_table(all_blocks, max(need_blocks, len(all_blocks)))
+                self._kv_pool.assert_valid_step({req_id: (tenant_id, block_table, len(all_blocks))})
                 t_pre0 = time.perf_counter()
-                reused = 0
-                if (
-                    prefix_reuse
-                    and self._live_snap is not None
-                    and self._live_snap[0] == tenant_id
-                    and len(prompt_ids) > self._live_snap[1].length
-                    and tuple(prompt_ids[: self._live_snap[1].length]) == self._live_snap[1].owner_tokens
-                ):
-                    self.adapter.restore_state(0, self._live_snap[1], prompt_ids, spec_k=spec_k)
-                    reused = self._live_snap[1].length
+                if snap_to_restore is not None:
+                    self.adapter.restore_state(0, snap_to_restore, prompt_ids, spec_k=spec_k)
                 else:
                     self.adapter.reset_slot(0)
                     reused = 0
@@ -125,7 +134,12 @@ class InProcessEngine:
                     snapshot_cb=lambda _b, snap: new_snaps.append(snap),
                 )
                 if new_snaps:
-                    self._live_snap = (tenant_id, new_snaps[-1])
+                    snap = new_snaps[-1]
+                    snap_n_blocks = max(1, (snap.length + bs - 1) // bs)
+                    snap_blocks = all_blocks[: min(snap_n_blocks, len(all_blocks))]
+                    self._snaps.put(
+                        tenant_id, self.info.model_id, prompt_ids, snap.length, snap_blocks, self._kv_pool, snap
+                    )
 
                 prompt_ms = (time.perf_counter() - t_pre0) * 1000.0
                 yield ("tok", first_tok)
@@ -141,7 +155,7 @@ class InProcessEngine:
 
                 t_dec0 = time.perf_counter()
                 while not finish:
-                    self._kv_pool.assert_valid_step({req_id: (tenant_id, block_table, need_blocks)})
+                    self._kv_pool.assert_valid_step({req_id: (tenant_id, block_table, len(all_blocks))})
                     mode = "plain" if spec_k == 0 else "mtp_verify"
                     res = self.adapter.decode_step(
                         StepCmd(
@@ -190,14 +204,11 @@ class InProcessEngine:
                     },
                 )
             finally:
-                self._kv_pool.release_blocks(alloc_blocks, req_id)
+                self._kv_pool.release_blocks(all_blocks, req_id)
 
     def evict_tenant(self, tenant_id: str) -> Tuple[int, int]:
         with self.lock:
-            n_s = 0
-            if self._live_snap is not None and self._live_snap[0] == tenant_id:
-                self._live_snap = None
-                n_s = 1
+            n_s = self._snaps.evict_tenant(tenant_id)
             n_b = self._kv_pool.evict_tenant(tenant_id)
             return n_s, n_b
 
@@ -374,7 +385,8 @@ class _Handler(BaseHTTPRequestHandler):
         if not srv.api_key:
             return True
         auth = self.headers.get("Authorization", "")
-        if auth == f"Bearer {srv.api_key}":
+        x_api = self.headers.get("x-api-key", "")
+        if auth == f"Bearer {srv.api_key}" or x_api == srv.api_key:
             return True
         self._send_json(401, {"error": {"message": "unauthorized"}})
         return False
@@ -432,11 +444,15 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/admin/status":
             busy = int(srv.engine.lock.locked())
+            kv_free = getattr(getattr(srv.engine, "_kv_pool", None), "num_free_blocks", -1)
+            kv_total = getattr(getattr(srv.engine, "_kv_pool", None), "num_blocks", -1)
             self._send_json(
                 200,
                 {
                     "free_slots": max(0, srv.engine.total_slots - busy),
                     "active_slots": busy,
+                    "kv_blocks_free": kv_free,
+                    "kv_blocks_total": kv_total,
                     "resident_models": [srv.model_name],
                     "max_model_len": srv.engine.max_ctx,
                 },
@@ -463,7 +479,7 @@ class _Handler(BaseHTTPRequestHandler):
             n_s, n_b = srv.engine.evict_tenant(tenant)
             self._send_json(200, {"tenant": tenant, "evicted_snapshots": n_s, "scrubbed_blocks": n_b})
             return
-        if path not in ("/v1/chat/completions", "/v1/completions"):
+        if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
             self._send_json(404, {"error": {"message": f"unknown path {path}"}})
             return
         if not self._check_auth(srv):
@@ -477,6 +493,13 @@ class _Handler(BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(length).decode("utf-8"))
         except Exception as exc:
             self._send_json(400, {"error": {"message": f"invalid JSON: {exc}"}})
+            return
+
+        if path == "/v1/messages":
+            self._handle_anthropic_messages(srv, req)
+            return
+        if path == "/v1/responses":
+            self._handle_openai_responses(srv, req)
             return
 
         t_req0 = time.perf_counter()
@@ -625,47 +648,245 @@ class _Handler(BaseHTTPRequestHandler):
         generated: List[int] = []
         done_meta: Dict[str, Any] = {}
         prev_text = ""
-        for kind, val in srv.engine.generate(
+        gen_iter = srv.engine.generate(
             prompt_ids, max_tokens,
             temperature=temperature, top_p=top_p, min_p=min_p,
+            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
+        )
+        try:
+            for kind, val in gen_iter:
+                if kind == "tok":
+                    generated.append(int(val))
+                    full_text = srv.tok.decode(generated, skip_special_tokens=True)
+                    delta = full_text[len(prev_text) :]
+                    prev_text = full_text
+                    if delta:
+                        _sse(
+                            {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": int(time.time()),
+                                "model": srv.model_name,
+                                "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
+                            }
+                        )
+                elif kind == "done":
+                    done_meta = val
+
+            reused = int(done_meta.get("reused", 0))
+            _sse(
+                {
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": srv.model_name,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": done_meta.get("finish_reason", "length")}],
+                    "usage": {
+                        "prompt_tokens": len(prompt_ids),
+                        "completion_tokens": len(generated),
+                        "total_tokens": len(prompt_ids) + len(generated),
+                        "prompt_tokens_details": {"cached_tokens": reused},
+                    },
+                }
+            )
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            gen_iter.close()
+
+    def _normalize_anthropic_messages(self, req: Dict[str, Any]) -> List[Dict[str, str]]:
+        msgs: List[Dict[str, str]] = []
+        sys_val = req.get("system")
+        if isinstance(sys_val, str) and sys_val:
+            msgs.append({"role": "system", "content": sys_val})
+        elif isinstance(sys_val, list):
+            txt = "\n".join(b.get("text", "") for b in sys_val if isinstance(b, dict) and b.get("type") == "text")
+            if txt:
+                msgs.append({"role": "system", "content": txt})
+        for m in req.get("messages") or []:
+            role = str(m.get("role", "user"))
+            content = m.get("content", "")
+            if isinstance(content, list):
+                content = "".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+            msgs.append({"role": role, "content": str(content)})
+        return msgs
+
+    def _handle_anthropic_messages(self, srv: TTMXHTTPServer, req: Dict[str, Any]) -> None:
+        msgs = self._normalize_anthropic_messages(req)
+        if not msgs:
+            self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "messages required"}})
+            return
+        prompt_ids = srv.tok.format_chat(msgs, reasoning_effort=req.get("reasoning_effort", "medium"))
+        max_tokens = int(req.get("max_tokens", 512))
+        if len(prompt_ids) < 2 or len(prompt_ids) + max_tokens > srv.engine.max_ctx:
+            self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "context limit exceeded"}})
+            return
+        temperature = float(req.get("temperature", 0.0))
+        top_p = float(req.get("top_p", 1.0))
+        min_p = float(req.get("min_p", 0.005))
+        seed = int(req.get("seed", 42))
+        spec_k = -1 if req.get("spec_k") is None else int(req["spec_k"])
+        prefix_reuse = bool(req.get("prefix_reuse", True))
+        stream = bool(req.get("stream", False))
+        tenant_id = self.headers.get("X-EMX-Tenant", "default").strip() or "default"
+        msg_id = f"msg_{uuid.uuid4().hex[:16]}"
+
+        if stream:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            def _ev(name: str, payload: Dict[str, Any]) -> None:
+                self.wfile.write(f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+            _ev("message_start", {
+                "type": "message_start",
+                "message": {
+                    "id": msg_id, "type": "message", "role": "assistant", "model": srv.model_name,
+                    "content": [], "stop_reason": None,
+                    "usage": {"input_tokens": len(prompt_ids), "output_tokens": 0},
+                },
+            })
+            _ev("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+            generated: List[int] = []
+            done_meta: Dict[str, Any] = {}
+            prev_text = ""
+            gen_iter = srv.engine.generate(
+                prompt_ids, max_tokens, temperature=temperature, top_p=top_p, min_p=min_p,
+                seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
+            )
+            try:
+                for kind, val in gen_iter:
+                    if kind == "tok":
+                        generated.append(int(val))
+                        full_text = srv.tok.decode(generated, skip_special_tokens=True)
+                        delta = full_text[len(prev_text):]
+                        prev_text = full_text
+                        if delta:
+                            _ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": delta}})
+                    elif kind == "done":
+                        done_meta = val
+                _ev("content_block_stop", {"type": "content_block_stop", "index": 0})
+                stop_reason = "end_turn" if done_meta.get("finish_reason") == "stop" else "max_tokens"
+                _ev("message_delta", {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                    "usage": {
+                        "input_tokens": len(prompt_ids),
+                        "output_tokens": len(generated),
+                        "cache_read_input_tokens": int(done_meta.get("reused", 0)),
+                    },
+                })
+                _ev("message_stop", {"type": "message_stop"})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                gen_iter.close()
+            return
+
+        generated = []
+        done_meta = {}
+        for kind, val in srv.engine.generate(
+            prompt_ids, max_tokens, temperature=temperature, top_p=top_p, min_p=min_p,
             seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
         ):
             if kind == "tok":
                 generated.append(int(val))
-                full_text = srv.tok.decode(generated, skip_special_tokens=True)
-                delta = full_text[len(prev_text) :]
-                prev_text = full_text
-                if delta:
-                    _sse(
-                        {
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": int(time.time()),
-                            "model": srv.model_name,
-                            "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
-                        }
-                    )
             elif kind == "done":
                 done_meta = val
+        think_ids, final_ids = srv.tok.split_thinking_and_final(generated)
+        content_blocks: List[Dict[str, Any]] = []
+        if think_ids:
+            content_blocks.append({"type": "thinking", "thinking": srv.tok.decode(think_ids, skip_special_tokens=True)})
+        final_text = srv.tok.decode(final_ids if final_ids else generated, skip_special_tokens=True)
+        content_blocks.append({"type": "text", "text": final_text})
+        stop_reason = "end_turn" if done_meta.get("finish_reason") == "stop" else "max_tokens"
+        self._send_json(200, {
+            "id": msg_id,
+            "type": "message",
+            "role": "assistant",
+            "model": srv.model_name,
+            "content": content_blocks,
+            "stop_reason": stop_reason,
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": len(prompt_ids),
+                "output_tokens": len(generated),
+                "cache_read_input_tokens": int(done_meta.get("reused", 0)),
+            },
+        })
 
+    def _handle_openai_responses(self, srv: TTMXHTTPServer, req: Dict[str, Any]) -> None:
+        msgs: List[Dict[str, str]] = []
+        if req.get("instructions"):
+            msgs.append({"role": "system", "content": str(req["instructions"])})
+        inp = req.get("input", "")
+        if isinstance(inp, str):
+            msgs.append({"role": "user", "content": inp})
+        elif isinstance(inp, list):
+            for item in inp:
+                if isinstance(item, dict):
+                    role = str(item.get("role", "user"))
+                    c = item.get("content", "")
+                    if isinstance(c, list):
+                        c = "".join(b.get("text", "") for b in c if isinstance(b, dict))
+                    msgs.append({"role": role, "content": str(c)})
+        if not msgs:
+            self._send_json(400, {"error": {"message": "input is required"}})
+            return
+        prompt_ids = srv.tok.format_chat(msgs, reasoning_effort=req.get("reasoning_effort", "medium"))
+        max_tokens = int(req.get("max_output_tokens", req.get("max_tokens", 512)))
+        if len(prompt_ids) < 2 or len(prompt_ids) + max_tokens > srv.engine.max_ctx:
+            self._send_json(400, {"error": {"message": "context limit exceeded"}})
+            return
+        temperature = float(req.get("temperature", 0.0))
+        top_p = float(req.get("top_p", 1.0))
+        min_p = float(req.get("min_p", 0.005))
+        seed = int(req.get("seed", 42))
+        spec_k = -1 if req.get("spec_k") is None else int(req["spec_k"])
+        prefix_reuse = bool(req.get("prefix_reuse", True))
+        tenant_id = self.headers.get("X-EMX-Tenant", "default").strip() or "default"
+        resp_id = f"resp_{uuid.uuid4().hex[:16]}"
+
+        generated: List[int] = []
+        done_meta: Dict[str, Any] = {}
+        for kind, val in srv.engine.generate(
+            prompt_ids, max_tokens, temperature=temperature, top_p=top_p, min_p=min_p,
+            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
+        ):
+            if kind == "tok":
+                generated.append(int(val))
+            elif kind == "done":
+                done_meta = val
+        think_ids, final_ids = srv.tok.split_thinking_and_final(generated)
+        out_text = srv.tok.decode(final_ids if final_ids else generated, skip_special_tokens=True)
         reused = int(done_meta.get("reused", 0))
-        _sse(
-            {
-                "id": req_id,
-                "object": "chat.completion.chunk",
-                "created": int(time.time()),
-                "model": srv.model_name,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": done_meta.get("finish_reason", "length")}],
-                "usage": {
-                    "prompt_tokens": len(prompt_ids),
-                    "completion_tokens": len(generated),
-                    "total_tokens": len(prompt_ids) + len(generated),
-                    "prompt_tokens_details": {"cached_tokens": reused},
-                },
-            }
-        )
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
+        self._send_json(200, {
+            "id": resp_id,
+            "object": "response",
+            "created_at": int(time.time()),
+            "status": "completed",
+            "model": srv.model_name,
+            "output": [{
+                "id": f"msg_{uuid.uuid4().hex[:12]}",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": out_text, "annotations": []}],
+            }],
+            "output_text": out_text,
+            "usage": {
+                "input_tokens": len(prompt_ids),
+                "output_tokens": len(generated),
+                "total_tokens": len(prompt_ids) + len(generated),
+                "input_tokens_details": {"cached_tokens": reused},
+            },
+        })
 
 
 def _run_http(httpd: TTMXHTTPServer, engine: EngineDriver, host: str, port: int, model_name: str) -> int:

@@ -117,7 +117,7 @@ flags:
 capabilities:
   formats: [any]
   quantizations: ["*"]
-  apis: [chat, completions]
+  apis: [chat, completions, responses, messages]
   features: [tenstorrent, docker, trace-capture, prefix-cache, speculative]
 
 routing:

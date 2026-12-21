@@ -102,3 +102,8 @@ class SnapshotStore:
         for k in dead:
             del self._entries[k]
         return len(dead)
+
+    def clear(self) -> int:
+        n = len(self._entries)
+        self._entries.clear()
+        return n
