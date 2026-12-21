@@ -1203,3 +1203,17 @@
   - Added real `emx` binary build (Go 1.26 under `~/.local/go`, no sudo) + `emx engine validate` + live `emx` gateway launch/chat/SIGTERM gate to M1 & M2.
   - Defined strict one-way modular package layout (`api -> core -> backend`, `blocks/`, `models/<name>/model.toml`, `kernels/`, `tiers/`, `backend/fake/`, `check_model.py`, `INTERFACE_VERSION=1`, AST import-lint test, `docs/{ARCHITECTURE,ADDING_A_MODEL}.md`, zero duplicate model code).
 - **Next:** Commit amended plan, report decision diff, and proceed with M1 modular refactor + real `emx` gate.
+
+---
+
+### 2026-12-21T01:40Z — Real `emx v0.3.6` End-to-End M1 Gate PASSED (`stop_s=2.02s`, `pids_empty=True`, `alloc_warns=0`)
+- **Go & `emx` local build (no sudo, upstream clone untouched):** Installed `go1.26.12` under `~/.local/go` and built `~/.local/bin/emx` (`emx v0.3.6 (emx.engine/v1)`) from `/home/ttuser/work/upstream/endpointmaxxing`.
+- **Modular architecture & CPU CI (`921d5d3`):**
+  - Enforced one-way dependencies (`ttmx/api -> ttmx/core`, `ttmx/backend/{ttnn,fake}`, `ttmx/blocks`, `ttmx/models/nemochonk/model.toml`, `ttmx/kernels`, `ttmx/tiers`, `ttmx/check_model.py`, `docs/{ARCHITECTURE,ADDING_A_MODEL}.md`): `test_import_lint.py` PASS, `test_core_and_mock.py` PASS, `preflight_check.py` PASS (0 violations).
+- **Real `emx` M1 Gate (`raw/ttmx_emx_m1_gate.json`, isolated `EMX_HOME=/home/ttuser/work/scratch/emx_m1_test`):**
+  1. `emx engine validate deploy/emx/ttmx.yaml` -> **`valid (ttmx, emx.engine/v1)`**.
+  2. `emx engine add --trust` + `emx model add nemochonk` (using read-only symlink view + minimal `config.json` shim, since real `emx v0.3.6` checks for `config.json` in `safetensors` dirs while NemoChonk ships `params.json` only — model dir untouched).
+  3. `emx serve` gateway + `emx ensure nemochonk` launched `ttmx` on all 4 chips (`TT_VISIBLE_DEVICES=0,1,2,3`, `TTMX_LOCK_MODE=emx`, `lock: emx`).
+  4. `POST /v1/chat/completions` through `emx` gateway -> `200 OK` (`1,012.9 ms`, `content='2 + 2 = 4.'`).
+  5. `emx stop nemochonk` (`SIGTERM`) -> clean shutdown in **`2.02 s`** (well inside `stop_timeout: 60s`), `pids_empty=True` on all 4 chips, `allocator_warnings=0`, `0` board resets.
+- **Card state:** Idle (`0/3` resets used), all 4 pids empty. Ready for reviewer review before M2.

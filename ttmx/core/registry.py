@@ -3,8 +3,40 @@
 """Model plugin registry and model.toml manifest loader with strict interface_version checks."""
 from __future__ import annotations
 
+import ast
 import importlib
-import tomllib
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 container
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
+
+
+def _loads_toml(text: str) -> Dict[str, Any]:
+    if tomllib is not None:
+        return tomllib.loads(text)
+    root: Dict[str, Any] = {}
+    cur = root
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sec = line[1:-1].strip()
+            cur = root.setdefault(sec, {})
+            continue
+        if "=" in line:
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if v == "true":
+                cur[k] = True
+            elif v == "false":
+                cur[k] = False
+            else:
+                cur[k] = ast.literal_eval(v)
+    return root
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Type
@@ -33,7 +65,7 @@ class ModelManifest:
 
     @classmethod
     def from_toml(cls, path: Path) -> "ModelManifest":
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        data = _loads_toml(path.read_text(encoding="utf-8"))
         m = data["model"]
         cap = data["capabilities"]
         mem = data.get("memory_plan", {})

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import struct
+import os
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -584,7 +585,8 @@ class NemoChonkSpecRunner:
             M0 = self.verify_widths[0]
             aud = TraceAllocationAuditor(self.sess, f"spec_verify_m{M0}", self._run_verify_M_graph)
             aud.check_op(f"verify_m{M0}", lambda: self._run_verify_M_graph(M0))
-            rep = aud.finalize(Path(f"/home/ttuser/work/nemochonk/raw/alloc_audit_verify_m{M0}.json"))
+            audit_dir = Path(os.environ.get("TTMX_AUDIT_DIR", "/tmp/ttmx_audit"))
+            rep = aud.finalize(audit_dir / f"alloc_audit_verify_m{M0}.json")
             print(f"[SpecRunner audit M={M0}] max_dram_delta={rep['max_dram_delta_per_bank']} "
                   f"max_l1_delta={rep['max_l1_delta_per_bank']} passed={rep['passed']}", flush=True)
             if not rep["passed"]:
