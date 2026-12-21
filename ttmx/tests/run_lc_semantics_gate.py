@@ -214,9 +214,11 @@ def main() -> int:
                 "pcc_ge_0995": (last_pcc >= 0.995),
             }
             row["decode_vs_cpu_ref_mean_pcc_16"] = None
+            row["decode_vs_cpu_ref_median_pcc_16"] = None
             row["decode_vs_cpu_ref_min_pcc_16"] = None
             row["decode_vs_cpu_ref_top1_16"] = "pending"
             row["prefill_vs_cpu_ref_mean_pcc_16"] = None
+            row["prefill_vs_cpu_ref_median_pcc_16"] = None
             row["prefill_vs_cpu_ref_min_pcc_16"] = None
             row["prefill_vs_cpu_ref_top1_16"] = "pending"
             row["worst_decode_pos"] = None
@@ -232,13 +234,19 @@ def main() -> int:
                     t1_pf_hits = sum(1 for j in range(16) if int(pf_lgs_16[j].argmax()) == int(ref_16[j].argmax()))
                     mean_dec = sum(pccs_dec) / 16.0
                     mean_pf = sum(pccs_pf) / 16.0
+                    s_dec = sorted(pccs_dec)
+                    s_pf = sorted(pccs_pf)
+                    med_dec = 0.5 * (s_dec[7] + s_dec[8])
+                    med_pf = 0.5 * (s_pf[7] + s_pf[8])
                     j_min = min(range(16), key=lambda j: pccs_dec[j])
                     top2_vals = torch.topk(ref_16[j_min], k=2).values
                     cpu_margin = float((top2_vals[0] - top2_vals[1]).item())
                     row["decode_vs_cpu_ref_mean_pcc_16"] = round(mean_dec, 6)
+                    row["decode_vs_cpu_ref_median_pcc_16"] = round(med_dec, 6)
                     row["decode_vs_cpu_ref_min_pcc_16"] = round(pccs_dec[j_min], 6)
                     row["decode_vs_cpu_ref_top1_16"] = f"{t1_dec_hits}/16"
                     row["prefill_vs_cpu_ref_mean_pcc_16"] = round(mean_pf, 6)
+                    row["prefill_vs_cpu_ref_median_pcc_16"] = round(med_pf, 6)
                     row["prefill_vs_cpu_ref_min_pcc_16"] = round(min(pccs_pf), 6)
                     row["prefill_vs_cpu_ref_top1_16"] = f"{t1_pf_hits}/16"
                     row["worst_decode_pos"] = {
@@ -252,7 +260,11 @@ def main() -> int:
                         "dec_top1": int(dec_lgs[j_min].argmax().item()),
                         "pf_top1": int(pf_lgs_16[j_min].argmax().item()),
                     }
-                    row["cpu_ref_pass"] = bool(mean_dec >= 0.990)
+                    row["cpu_ref_pass"] = bool(
+                        (med_dec >= 0.995)
+                        and (t1_dec_hits >= 15)
+                        and ((med_pf - med_dec) <= 0.02)
+                    )
             length_rows.append(row)
             print(f"[LC GATE L={L}]", json.dumps(row), flush=True)
 

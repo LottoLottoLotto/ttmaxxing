@@ -1,0 +1,49 @@
+{
+  "stage": "S1_Plain_Decode_Short_Profile",
+  "precision": "bfp8",
+  "pin": "v0.86.0 (33a2dc1c)",
+  "full_traced_m1_short_ms": 14.9736,
+  "full_traced_tok_s": 66.78,
+  "step_m1_with_host_ms": 15.1691,
+  "step_m1_with_host_tok_s": 65.92,
+  "host_io_overhead_ms": 0.1955,
+  "sum_of_parts_ms": 16.1026,
+  "unexplained_gap_ms": -1.129,
+  "totals_ms": {
+    "embed_ms": 0.0536,
+    "mask_short_ms": 0.021,
+    "d2_wide_73x_ms": 2.6061,
+    "gdp_32x_ms": 4.6228,
+    "dsa_8x_ms": 2.661,
+    "dense_4x_ms": 0.4921,
+    "moe_28x_ms": 4.8139,
+    "lm_head_minp_ms": 0.8321
+  },
+  "per_layer_ms": {
+    "d2_w1": 0.0307,
+    "d2_w2": 0.0438,
+    "all_reduce_oneshot_fp32": 0.0305,
+    "all_reduce_100x_total": 3.0523,
+    "gdp_full": 0.1445,
+    "gdp_wqkvgdb": 0.0575,
+    "gdp_wo": 0.0192,
+    "gdp_other_k2_ar": 0.0677,
+    "dsa_full_short": 0.3326,
+    "dense_full": 0.123,
+    "moe_full": 0.1719,
+    "moe_gate_down": 0.0308,
+    "moe_fused_router": 0.0213,
+    "moe_k1_experts": 0.0526,
+    "moe_shared_w1": 0.0298,
+    "moe_up_sw2": 0.034,
+    "moe_other_ar_cr2_norm": 0.0034,
+    "lm_head_linear_only": 0.6506,
+    "lm_head_copy_minp": 0.1814
+  },
+  "dram_bw_per_chip_gbs": {
+    "k1_experts": 158.8,
+    "gdp_wqkvgdb": 268.8,
+    "lm_head_linear": 328.8,
+    "moe_up_sw2": 172.0
+  }
+}
