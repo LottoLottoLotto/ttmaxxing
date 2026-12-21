@@ -452,8 +452,8 @@ class ShortcutMoETT:
             gd.deallocate(False)
 
             experts_m.run(k1_bufs["lat"], k1_bufs["sel"], k1_bufs["rw"], k1_bufs["h"], k1_bufs["out"])
-            routed_lat = ttnn.all_reduce(
-                k1_bufs["out"], cluster_axis=1, num_links=1, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
+            routed_lat = all_reduce_tp(
+                k1_bufs["out"], num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=False
             )
             k1_bufs["rnorm_k"].run([routed_lat, routed_lat, routed_lat], self.routed_norm_w, k1_bufs["su_in"], (1.0, 0.0, 0.0), out0_tile_offset=128 if self.rep_shared_bfp8 else 32)
             routed_lat.deallocate(False)
@@ -480,8 +480,8 @@ class ShortcutMoETT:
         experts_m.run(lat, k1_bufs["sel"], k1_bufs["rw"], k1_bufs["h"], k1_bufs["out"])
         lat.deallocate(True)
 
-        routed_lat = ttnn.all_reduce(
-            k1_bufs["out"], cluster_axis=1, num_links=1, topology=ttnn.Topology.Ring, memory_config=ttnn.L1_MEMORY_CONFIG
+        routed_lat = all_reduce_tp(
+            k1_bufs["out"], num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=False
         )
         routed_lat_n = exact_rmsnorm(routed_lat, self.routed_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16)
         routed_lat.deallocate(True)

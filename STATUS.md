@@ -1,11 +1,12 @@
 # NemoChonk-Nano-95B-A7B-Preview — Status Log
 
-## Headline Table (Updated 2026-12-21 08:15Z — `max_seq_len = 33,024`, Idle CPU, `ttmx serve` 8-Prompt Token-Weighted)
-| Build | `tt-metal` Pin | Plain `tok/s` | Adaptive Greedy `tok/s` | Adaptive Sampled `tok/s` | TTFT `64` | TTFT `2K` | TTFT `8K` | TTFT `32K` | Exactness / Gates |
+## Headline Table (Updated 2026-12-21 08:52Z — `max_seq_len = 33,024`, Idle CPU, `ttmx serve` 8-Prompt Token-Weighted)
+| Build | `tt-metal` Pin | Plain `tok/s` | K=1 / Adaptive Greedy `tok/s` | Adaptive Sampled `tok/s` | TTFT `64` | TTFT `2K` | TTFT `8K` | TTFT `32K` | Exactness / Gates |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|
-| **Release (default)** | `v0.86.0` (`33a2dc1c`) | **`52.78`** | **`66.46`** | **`64.41`** | **`539 ms`** | **`1.08 s`** (`1,902/s`) | **`3.49 s`** (`2,350/s`) | **`15.19 s`** (`2,157/s`) | `8/8` exact, `0.0` verify/rollback/crossover, `276/276` sweep, `emx` M1+M2+needle PASS, `0` alloc warns |
-| **Release (legacy)** | `v0.17.0` (`8c48a109`) | `48.67` | `61.93` | `60.52` | `578 ms` | `1.27 s` (`1,615/s`) | `4.05 s` (`2,022/s`) | `17.50 s` (`1,872/s`) | `8/8` exact, `0` alloc warns |
-| **Q4(h) BFP8 non-expert** | `v0.86.0` (`33a2dc1c`) | *(pending Q2d)* | *(pending Q2d)* | *(pending Q2d)* | *(pending)* | *(pending)* | *(pending)* | *(pending)* | *(was `56.0 / 76.0 / 71.7` on legacy pin at small ctx; measuring at `33,024` in Q2d)* |
+| **Release + Q2b one-shot FP32 AR (default)** | `v0.86.0` (`33a2dc1c`) | **`57.41`** | **`70.44` / `69.18`** | **`68.40`** | **`512 ms`** | **`1.10 s`** (`1,855/s`) | **`3.53 s`** (`2,323/s`) | **`15.28 s`** (`2,145/s`) | `0.0` op bit-exact vs stock FP32 AR, `100.0%` 100-prompt top-1, `8/8` exact, `0.0` verify/rollback/crossover, 8K drift + `emx` M1+M2+needle PASS, `0` alloc warns |
+| **Release (pre-Q2b interleaved FP32)** | `v0.86.0` (`33a2dc1c`) | `52.78` | `66.10` / `66.46` | `64.41` | `539 ms` | `1.08 s` (`1,902/s`) | `3.49 s` (`2,350/s`) | `15.19 s` (`2,157/s`) | `8/8` exact, `0` alloc warns |
+| **Release (legacy)** | `v0.17.0` (`8c48a109`) | `48.67` | `61.83` / `61.93` | `60.52` | `578 ms` | `1.27 s` (`1,615/s`) | `4.05 s` (`2,022/s`) | `17.50 s` (`1,872/s`) | `8/8` exact, `0` alloc warns |
+| **Q4(h) BFP8 non-expert** | `v0.86.0` (`33a2dc1c`) | *(pending Q2d)* | *(pending Q2d)* | *(pending Q2d)* | *(pending)* | *(pending)* | *(pending)* | *(pending)* | *(measuring at `33,024` in Q2d)* |
 
 ---
 
@@ -1380,3 +1381,14 @@
 - **Default Pin Switched (`v0.86.0-dev20261221` / `33a2dc1c`):** Updated `ttmx/backend/ttnn/pin.py`, `run_container.sh`, `ttmx/cli.py`, `ttmx/scripts/ttmx_engine.sh`, `deploy/emx/ttmx.yaml`, and `README.md` (`--tt-metal-pin pinned` retained). `ttmx test` passed all 6 CPU suites + lint + standalone kernel lint + preflight.
 - **Live `emx` M1+M2+Needle HTTP Gate on New Default `deploy/emx/ttmx.yaml` (`raw/ttmx_m2_gate_default_v86.json`):** `m2_all_pass = true`, `ensure_s = 61.23 s`, ctx `33024`, `6/6` dialects, `3/3` prefix `64/64` exact, tenant isolation + evict, `20` aborts `0` leaks, needle `739184` HTTP 200 (`6.33 s`), SIGTERM `1.64 s`, `pids_empty = true`, `allocator_warnings = 0`.
 - **Next:** Proceed to Q2 (candidate-only speed levers: BF16-wire `all_reduce`, dropping `FillPad`/sum workaround, upstream `all_reduce_async` one-shot) then Q3 (physical migration). M3a kernels remain parked until reviewer finishes reviewing `docs/M3_BATCHED_DECODE_DESIGN.md`.
+
+## 2026-12-21 (08:52Z) — Q2b `one_shot=True, fp32_dest_acc=True` FP32 `all_reduce_async` Landed as Default (`+8.8%` Plain Decode, `0.0` Bit-Exact!)
+- **Implementation (`nemochonk_tt/ops.py`, `nemochonk_tt/moe.py`, `nemochonk_tt/model.py`):** Pre-allocated persistent L1 WIDTH_SHARDED `OneShotARPool` (`32` cores rows `6..9` for width `3072`, `12` cores rows `4..5` for width `768`, zero buffers on core `(0,0)`), routing all 100 in-trace decode reductions (incl. 28 MoE `routed_lat`) through `ttnn.experimental.all_reduce_async(..., one_shot=True, fp32_dest_acc=True, num_links=2)` on `v0.86.0` (auto-bypassed on legacy `pinned`). `NEMOCHONK_BF16_AR=0` stays off by default.
+- **Gates (all PASS, `0` alloc warnings):**
+  - Op-level exactness (`raw/q2b_op_exact.json`): `op_max_abs_oneshot_vs_interleaved_fp32 = 0.0` (**bit-exact**).
+  - 33K runner speed + verify (`raw/q2b_oneshot_fp32_speed.json`): plain M=1 `18.96 → 17.46 ms` (`52.75 → 57.28 tok/s`, `+8.6%`), verify M=4 `29.44 → 27.87 ms` (`logits_max_abs = 0.0`, `rollback_max_abs = 0.0`).
+  - 14-prompt stat gate vs FP32 ref (`raw/q2b_oneshot_fp32_stat14.json`): routing `93.853%`, top-1 `84.872%`, mean KL `0.495`, `hc_flips = 10` (matches interleaved FP32).
+  - 100-prompt (20,446-tok) card-vs-card vs interleaved FP32 (`raw/q2b_v2_oneshot_vs_interleaved.json`): **`100.000%` top-1**, **`0.0` median/p95 KL**, **`0/7,655` high-conf flips**, `99.9974%` routing.
+  - 8K drift + 50/50 D4b min_p + 4/4 model-card (`raw/q2b_oneshot_fp32_drift_gates.json`): 8,192 plain tokens in `141.7 s` (`57.81 tok/s`), `4/4` exact (`88.4 / 87.9 / 86.1 / 73.4 tok/s`), `50/50` min_p.
+  - Idle-CPU 8-prompt token-weighted `ttmx serve` (`max_seq_len=33,024`, `raw/q2b_ttmx_server_bench.json`): plain **`57.41 tok/s`** (`+8.8%`), K=1 **`70.44`**, adaptive greedy **`69.18`**, adaptive sampled **`68.40`**, `8/8` exact, TTFT `64/2K/8K/32K`: `512 ms / 1.10 s / 3.53 s / 15.28 s`, SIGTERM `1.37 s`, `pids_empty=True`, `0` alloc warns.
+- **Next:** Q2c (evaluate dropping `safe_sum_last_dim_fp32` fill-pad workaround + 276-length sweep), Q2d (Q4(h) BFP8 non-expert build at `33,024` on `v0.86.0`), Q3 (physical migration), M3a.

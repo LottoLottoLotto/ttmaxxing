@@ -1,0 +1,58 @@
+{
+  "pin": "cand",
+  "max_seq_len": 33024,
+  "decode": {
+    "plain_m1_greedy": {
+      "tokens": 2040,
+      "decode_s": 35.534,
+      "tok_s": 57.41,
+      "client_tok_s": 53.71
+    },
+    "k1_greedy": {
+      "tokens": 2040,
+      "decode_s": 28.962,
+      "tok_s": 70.44,
+      "client_tok_s": 64.74
+    },
+    "adaptive_greedy": {
+      "tokens": 2040,
+      "decode_s": 29.489,
+      "tok_s": 69.18,
+      "client_tok_s": 63.68
+    },
+    "adaptive_sampled": {
+      "tokens": 2040,
+      "decode_s": 29.823,
+      "tok_s": 68.4,
+      "client_tok_s": 62.82
+    }
+  },
+  "ttft": {
+    "64": {
+      "ttft_ms": 511.5,
+      "wall_ms": 512.3,
+      "tok_s": 125.1
+    },
+    "2048": {
+      "ttft_ms": 1104.3,
+      "wall_ms": 1105.2,
+      "tok_s": 1854.5
+    },
+    "8192": {
+      "ttft_ms": 3526.8,
+      "wall_ms": 3527.9,
+      "tok_s": 2322.8
+    },
+    "32768": {
+      "ttft_ms": 15280.2,
+      "wall_ms": 15281.9,
+      "tok_s": 2144.5
+    }
+  },
+  "startup_s": 33.03,
+  "exact_k1_8_of_8": true,
+  "exact_adaptive_8_of_8": true,
+  "stop_s": 1.37,
+  "pids_empty": true,
+  "alloc_warns": 0
+}

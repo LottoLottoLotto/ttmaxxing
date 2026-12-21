@@ -67,6 +67,7 @@ CID=$(docker run -d --name "$CNAME" \
   -e TT_MESH_GRAPH_DESC_PATH="$MGD" \
   -e PYTHONPATH="${EXTRA_PYPATH}" \
   -e NEMOCHONK_BF16_AR="${NEMOCHONK_BF16_AR:-0}" \
+  -e NEMOCHONK_ONESHOT_AR="${NEMOCHONK_ONESHOT_AR:-1}" \
   "${EXTRA_ENV[@]}" \
   --entrypoint "$PY" \
   "$IMAGE" \

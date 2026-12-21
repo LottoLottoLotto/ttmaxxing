@@ -125,6 +125,54 @@ def make_compute_configs(mesh_device):
 
 
 _BF16_AR = os.environ.get("NEMOCHONK_BF16_AR", "0") == "1"
+_ONESHOT_AR_ENV = os.environ.get("NEMOCHONK_ONESHOT_AR", "1") == "1"
+_ONESHOT_POOLS: dict = {}
+
+
+def _supports_oneshot_ar() -> bool:
+    doc = getattr(getattr(ttnn, "experimental", None), "all_reduce_async", None)
+    return bool(doc is not None and "one_shot" in (getattr(doc, "__doc__", "") or ""))
+
+
+def init_oneshot_ar_pool(md) -> None:
+    """Pre-allocate persistent L1 WIDTH_SHARDED buffers + global semaphore for v0.86.0 one_shot all_reduce_async."""
+    if not (_ONESHOT_AR_ENV and _supports_oneshot_ar()):
+        return
+    key = id(md)
+    if key in _ONESHOT_POOLS:
+        return
+    rep = ttnn.ReplicateTensorToMesh(md)
+    grid = md.compute_with_storage_grid_size()
+    all_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+    sem = ttnn.create_global_semaphore(md, all_cores, 0)
+    entries = {}
+    # Place 3072-width pool on 32 cores (8x4, 3 tiles/core = 48 KB/core) and 768-width pool on
+    # 12 cores (6x2, 2 tiles/core = 32 KB/core) — halves per-core L1 so 33K softmax has +48 KB headroom!
+    active_dt = ttnn.bfloat16 if _BF16_AR else ttnn.float32
+    for width, x1, y0, y1, n_cores in ((3072, 7, 6, 9, 32), (768, 5, 4, 5, 12)):
+        sg = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, y0), ttnn.CoreCoord(x1, y1))})
+        in_mem = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1,
+            ttnn.ShardSpec(sg, (32, width // n_cores), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        buf_mem = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1,
+            ttnn.ShardSpec(sg, (32 * 4, width // n_cores), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        buf = ttnn.from_torch(
+            torch.zeros(1, 1, 128, width, dtype=torch.float32),
+            dtype=active_dt, layout=ttnn.TILE_LAYOUT, device=md,
+            memory_config=buf_mem, mesh_mapper=rep,
+        )
+        entries[(width, active_dt)] = (in_mem, buf)
+    _ONESHOT_POOLS[key] = {"md": md, "sem": sem, "entries": entries}
+
+
+def deallocate_oneshot_ar_pool(md) -> None:
+    pool = _ONESHOT_POOLS.pop(id(md), None)
+    if pool is not None:
+        for _, buf in pool["entries"].values():
+            buf.deallocate(True)
 
 
 def all_reduce_tp(
@@ -139,8 +187,55 @@ def all_reduce_tp(
 
     `consume_input` is required and explicit: if True, `tensor` is deallocated after reduction;
     if False, `tensor` remains live and owned by the caller.
+    On v0.86.0+, L1 decode tensors ([1, 1, <=32, 3072|768]) automatically use persistent-buffer
+    `all_reduce_async(..., one_shot=True, fp32_dest_acc=True, num_links=2)` (~1.81 ms/100 FP32 vs 2.73 ms stock).
     """
-    if _BF16_AR and tensor.dtype == ttnn.float32:
+    use_bf16 = _BF16_AR and tensor.dtype == ttnn.float32
+    md = tensor.device()
+    pool = _ONESHOT_POOLS.get(id(md)) if md is not None else None
+    if (
+        pool is not None
+        and memory_config == ttnn.L1_MEMORY_CONFIG
+        and topology == ttnn.Topology.Ring
+        and tensor.layout == ttnn.TILE_LAYOUT
+        and len(tensor.shape) == 4
+        and tensor.shape[0] == 1
+        and tensor.shape[1] == 1
+        and tensor.shape[2] <= 32
+    ):
+        width = int(tensor.shape[3])
+        wire_dt = ttnn.bfloat16 if use_bf16 else tensor.dtype
+        entry = pool["entries"].get((width, wire_dt))
+        if entry is not None:
+            in_mem, buf_sh = entry
+            if use_bf16:
+                t_in = ttnn.typecast(tensor, ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG)
+                if consume_input:
+                    tensor.deallocate(False)
+                x_sh = ttnn.to_memory_config(t_in, in_mem)
+                t_in.deallocate(True)
+            else:
+                x_sh = ttnn.to_memory_config(tensor, in_mem)
+                if consume_input:
+                    tensor.deallocate(False)
+            y_sh = ttnn.experimental.all_reduce_async(
+                x_sh, buf_sh,
+                cluster_axis=1, mesh_device=md,
+                multi_device_global_semaphore=pool["sem"],
+                num_links=2, memory_config=in_mem,
+                topology=ttnn.Topology.Ring,
+                fp32_dest_acc=True, one_shot=True,
+            )
+            x_sh.deallocate(True)
+            y_il = ttnn.to_memory_config(y_sh, ttnn.L1_MEMORY_CONFIG)
+            y_sh.deallocate(True)
+            if use_bf16:
+                out = ttnn.typecast(y_il, ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
+                y_il.deallocate(True)
+                return out
+            return y_il
+
+    if use_bf16:
         t_bf = ttnn.typecast(tensor, ttnn.bfloat16, memory_config=memory_config)
         if consume_input:
             tensor.deallocate(False)

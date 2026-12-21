@@ -1,0 +1,5 @@
+{
+  "op_max_abs_oneshot_vs_interleaved_fp32": 0.0,
+  "op_mean_abs": 0.0,
+  "bit_exact": true
+}

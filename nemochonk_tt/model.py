@@ -23,7 +23,9 @@ from nemochonk_tt.moe import DenseFFNTT, ShortcutMoETT
 from nemochonk_tt.ops import (
     all_gather_tp,
     col_mapper,
+    deallocate_oneshot_ar_pool,
     exact_rmsnorm,
+    init_oneshot_ar_pool,
     make_1d_mcast_cfg,
     make_compute_configs,
     make_sharded_rmsnorm_cfg,
@@ -73,6 +75,7 @@ class NemoChonkModelTT:
         q4_weights_path: Optional[str] = None,
     ):
         self.md = mesh_device
+        init_oneshot_ar_pool(mesh_device)
         self.model_dir = Path(model_dir)
         self.cache_dir = cache_dir
         self.use_k1 = use_k1
@@ -308,3 +311,4 @@ class NemoChonkModelTT:
         for d in (self.attn_norm_w, self.sc_norm_w, self.ffn_norm_w):
             for t in d.values():
                 t.deallocate(True)
+        deallocate_oneshot_ar_pool(self.md)
