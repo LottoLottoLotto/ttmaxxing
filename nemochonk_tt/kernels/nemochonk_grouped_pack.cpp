@@ -28,11 +28,14 @@ void kernel_main() {
     const auto experts = TensorAccessor(experts_args, get_arg_val<uint32_t>(2), expert_width * 4);
 #endif
 #if defined(COMPILE_FOR_NCRISC)
+    constexpr uint32_t max_groups = get_named_compile_time_arg_val("max_groups");
+    constexpr uint32_t num_tokens = get_named_compile_time_arg_val("num_tokens");
     const auto x = TensorAccessor(x_args, get_arg_val<uint32_t>(0), row_bytes);
     cb_reserve_back(cb_count, 1);
     noc_async_read(get_noc_addr(0, experts), get_write_ptr(cb_count), 64);
     noc_async_read_barrier();
-    const uint32_t count = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_count));
+    const uint32_t raw_count = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_count));
+    const uint32_t count = raw_count <= max_groups ? raw_count : max_groups;
     cb_push_back(cb_count, 1);
     const uint32_t map_base = get_write_ptr(cb_map);
     auto* tokens = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(map_base);
@@ -44,7 +47,7 @@ void kernel_main() {
         for (uint32_t r = 0; r < 32; ++r) {
             const uint32_t token = tokens[r];
             const uint32_t dst = rows + r * row_bytes;
-            if (token == 0xffffffffu) {
+            if (token == 0xffffffffu || token >= num_tokens) {
                 for (uint32_t off = 0; off < row_bytes; off += MEM_ZEROS_SIZE) {
                     noc_async_read(get_noc_addr(MEM_ZEROS_BASE), dst + off, MEM_ZEROS_SIZE);
                 }
@@ -62,7 +65,9 @@ void kernel_main() {
     const uint32_t weight_tile = weight_map + 128;
     noc_async_read(get_noc_addr(0, experts), weight_map, 64);
     noc_async_read_barrier();
-    const uint32_t count = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weight_map);
+    constexpr uint32_t max_groups = get_named_compile_time_arg_val("max_groups");
+    const uint32_t raw_count = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weight_map);
+    const uint32_t count = raw_count <= max_groups ? raw_count : max_groups;
     auto* values = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weight_map);
     auto* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weight_tile);
     for (uint32_t g = worker; g < count; g += workers) {
@@ -90,7 +95,9 @@ void kernel_main() {
 #elif defined(COMPILE_FOR_TRISC)
     compute_kernel_hw_startup(cb_rows, cb_tiles);
     cb_wait_front(cb_count, 1);
-    const uint32_t count = read_tile_value(cb_count, 0, 0);
+    constexpr uint32_t max_groups = get_named_compile_time_arg_val("max_groups");
+    const uint32_t raw_count = read_tile_value(cb_count, 0, 0);
+    const uint32_t count = raw_count <= max_groups ? raw_count : max_groups;
     const uint32_t mine = worker < count ? (count - worker + workers - 1) / workers : 0;
     if (mine) {
         compute_kernel_lib::tilize<width_tiles, cb_rows, cb_tiles>(mine);

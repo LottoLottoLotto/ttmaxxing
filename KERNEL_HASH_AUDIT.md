@@ -87,3 +87,32 @@
    - `exact_rmsnorm` (in `mtp.py` at `M=1`) and `exact_layernorm` (in `dsa.py` at `M=1,2,4`) now route all `M % 32 != 0` calls through `safe_sum_last_dim_fp32` (`ttnn.matmul`), never calling `FillPadDeviceOperation`.
    - Retroactively, `ttsl::hash` had **zero** collisions among `M in {1, 2, 3, 4}` across `N in {1, 6}`, `D in {64, 128, 768, 3072}` even before this fix.
    - Traced decode never calls `GDPLayerTT.forward_k2_k3_inplace` (uses `NemoChonkGDPSuper`), and `ttnn.reshape` in `dsa.py` / `mtp.py` / `spec_runner.py` operates on pinned fixed-shape trace buffers whose `mapping_tensor` is created once during warmup before trace capture and never freed while the trace is active.
+
+---
+
+## 4. Kernel Memory-Read Loop-Bound & Index Clamping Audit (All 16+ Custom Kernels)
+
+Every custom kernel was audited for any loop bound, count, index, or DMA offset read from buffer/L1 memory (the HANG #8 failure class). Enforced mechanically in `preflight_check.py` (rejects unclamped `const uint32_t count = <mem read>`).
+
+| Kernel / Op | Value Read from Memory (Buffer / L1) | Bound Enforced in C++ Kernel | Python Shape / Arg Guard |
+|---|---|---|---|
+| **K1 `NemoChonkBatchedExperts`** (`nemochonk_experts_kernel.cpp`) | `raw_count = ids[width-1]` (NCRISC/BRISC/TRISC); `raw_e = ids[s]` (NCRISC) | All 3 RISCs clamp `count = min(raw_count, selected)`; NCRISC clamps `eid = raw_e < num_experts ? raw_e : 0` | `k1_moe.py`: `selection.shape[-1] == metadata_width`, `routing.shape[-2:] == (rows, metadata_width)` |
+| **Prefill `NemoChonkGroupedExperts`** (`nemochonk_grouped_experts_kernel.cpp`) | `raw_count = cb_count[0]` (NCRISC/BRISC/TRISC); `raw_e = cb_index[...]` (NCRISC) | All 3 RISCs clamp `count = min(raw_count, max_groups)`; NCRISC clamps `expert = raw_e < num_experts ? raw_e : 0` | `grouped_experts.py`: `max_groups = min(x_tiles, out_tiles, experts_w-1)` |
+| **Prefill `grouped_pack`** (`nemochonk_grouped_pack.cpp`) | `raw_count = cb_count[0]` (NCRISC/BRISC/TRISC); `token = tokens[r]` (NCRISC) | All 3 RISCs clamp `count = min(raw_count, max_groups)`; NCRISC guards `token == 0xffffffffu \|\| token >= num_tokens` -> zero fill | `grouped_experts.py`: validates `group_map.shape`, `experts_meta.shape[-1] >= G+1` |
+| **Prefill `grouped_combine`** (`nemochonk_grouped_combine.cpp`) | `index = indices[r*32+s]` (NCRISC) | NCRISC guards `index == 0xffffffffu \|\| index >= max_packed_rows` -> zero fill | `grouped_experts.py`: validates `inverse_u32.shape[-1] == 32`, passes `max_packed_rows` |
+| **K1 `NemoChonkTopKRouting`** (`nemochonk_routing.cpp`) | None (loop bounds are CT `num_experts, rows, top_k`) | CT-bounded (`num_experts`, `rows`, `top_k`) | `k1_moe.py`: validates `selection/weights` width == `self.width` |
+| **K1/S6 `NemoChonkFusedRouter`** (`nemochonk_routing_fused_*.cpp`) | None (loop bounds are CT `gt, lt, num_experts, rows`) | CT-bounded | `k1_moe.py`: validates `selection/weights` width == `self.width` |
+| **K2 `NemoChonkGDPRecurrence`** (`nemochonk_gdp_*.cpp`) | None (loop bounds are CT `dkt, dvt, nh, T`) | CT-bounded | `k2_gdp.py`: `d_k % 32 == 0, d_v % 32 == 0, steps >= 1` |
+| **K2 `NemoChonkGDPConv`** (`nemochonk_gdp_conv_*.cpp`) | None (loop bounds are CT `dkt, dvt, nh, T`) | CT-bounded | `k2_gdp.py`: CT shape asserts |
+| **K2/D3 `NemoChonkGDPConvL2`** (`nemochonk_gdp_conv_l2_*.cpp`) | None (loop bounds are CT `dkt, dvt, nh, T`) | CT-bounded | `k2_gdp.py`: CT shape asserts |
+| **K2/D3 `NemoChonkGDPFusedRecurrence`** (`nemochonk_gdp_fused_*.cpp`) | None (loop bounds are CT `dkt, dvt, nh, T`) | CT-bounded | `k2_gdp.py`: CT shape asserts |
+| **K2/S6 `NemoChonkGDPSuper`** (`nemochonk_gdp_super_*.cpp`) | None (loop bounds are CT `dkt, dvt, nh, T`) | CT-bounded | `k2_gdp.py`: CT shape asserts (`d_v == 64`) |
+| **D2 `NemoChonkWideRMSNorm`** (`nemochonk_wide_rmsnorm_*.cpp`) | None (loop bounds are CT `nt, M, no`) | CT-bounded | `d2_wide.py`: 3-stream tuple + CT asserts |
+| **D3 `NemoChonkClampedRelu2`** (`nemochonk_clamped_relu2_*.cpp`) | None (loop bound is CT `nt`) | CT-bounded | `d3_ops.py`: CT asserts |
+| **D4 `NemoChonkShardArgmax`** (`nemochonk_shard_argmax.cpp`) | None (loop bounds are CT `tiles_per_core, rows`) | CT-bounded | `d3_ops.py`: `vocab_shard % 32 == 0, 1 <= rows <= 4` |
+| **D4b `NemoChonkShardMinPFilter`** (`nemochonk_shard_minp.cpp`) | None (loop bounds are CT `tiles_per_core, rows`; candidate write capped at `126`) | CT-bounded + explicit `cnt < 126` overflow cap | `d3_ops.py`: `vocab_shard % 32 == 0, 1 <= rows <= 4` |
+| **Prefill `gdp_conv_silu_split`** (`nemochonk_gdp_conv_silu_split.cpp`) | None (loop bounds are RT `b0..b1`) | RT-bounded (`M % 32 == 0`) | `gdp_conv_split.py`: `M % 32 == 0 and M >= 32` |
+| **Prefill `copy_tiles_to_paged_kv`** (`nemochonk_kv_tile_copy.cpp`) | None (loop bounds are RT `tile_begin..tile_end`) | RT-bounded | `kv_tile_copy.py`: `pos0/C/head_dim % 32 == 0` |
+| **Prefill `run_dsa_topk_mask`** (`nemochonk_dsa_topk_mask.cpp`) | None (loop bounds are RT `tile_row_begin..end`, `Wt`, `256` hist bins) | RT/CT-bounded | `dsa_topk_mask.py`: `C % 32 == 0, pos1 % 32 == 0` |
+| **Prefill `run_wy_scan_fused`** (`nemochonk_wy_scan.cpp`) | None (loop bounds are RT `nb, Bt, Lt`) | RT/CT-bounded | `wy_scan.py`: `B % 32 == 0, L % 32 == 0` |
+| **Prefill `run_wy_tinv_fused`** (`nemochonk_wy_tinv.cpp`) | None (loop bounds are RT `mat_begin..mat_end, Lt`) | RT/CT-bounded | `wy_tinv.py`: `L % 32 == 0, L >= 64` |

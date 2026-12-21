@@ -1,0 +1,143 @@
+{
+  "tag": "pinned",
+  "elapsed_s": 17.04,
+  "kernels": {
+    "4chip_D2_WideRMSNorm": {
+      "shape": [
+        1,
+        1,
+        1,
+        3072
+      ],
+      "dtype": "torch.float32"
+    },
+    "4chip_D3_ClampedRelu2": {
+      "shape": [
+        1,
+        1,
+        1,
+        512
+      ],
+      "dtype": "torch.bfloat16"
+    },
+    "4chip_D4_ShardArgmax": {
+      "shape": [
+        1,
+        1,
+        1,
+        16
+      ],
+      "dtype": "torch.uint32"
+    },
+    "4chip_D4b_ShardMinPFilter": {
+      "shape": [
+        1,
+        1,
+        1,
+        256
+      ],
+      "dtype": "torch.uint32"
+    },
+    "4chip_K1_FusedRouter_sel": {
+      "shape": [
+        1,
+        1,
+        1,
+        32
+      ],
+      "dtype": "torch.int32"
+    },
+    "4chip_K1_FusedRouter_lat": {
+      "shape": [
+        1,
+        1,
+        1,
+        768
+      ],
+      "dtype": "torch.bfloat16"
+    },
+    "4chip_K1_BatchedExperts_E512_M1": {
+      "shape": [
+        1,
+        1,
+        1,
+        768
+      ],
+      "dtype": "torch.bfloat16"
+    },
+    "4chip_K1_BatchedExperts_E512_M4": {
+      "shape": [
+        1,
+        1,
+        4,
+        768
+      ],
+      "dtype": "torch.bfloat16",
+      "m4_vs_m1_row0": 0.0
+    },
+    "4chip_Prefill_GroupedE512_Combine": {
+      "shape": [
+        1,
+        1,
+        64,
+        768
+      ],
+      "dtype": "torch.bfloat16"
+    },
+    "4chip_K2_GDPSuper_M1": {
+      "shape": [
+        1,
+        1,
+        1,
+        384
+      ],
+      "dtype": "torch.bfloat16"
+    },
+    "4chip_K2_GDPSuper_M4": {
+      "shape": [
+        1,
+        1,
+        4,
+        384
+      ],
+      "dtype": "torch.bfloat16",
+      "m4_vs_4xm1": 0.62109375
+    },
+    "4chip_Prefill_WYTinv": {
+      "shape": [
+        6,
+        2,
+        96,
+        96
+      ],
+      "dtype": "torch.float32"
+    },
+    "4chip_Prefill_WYScan": {
+      "shape": [
+        6,
+        2,
+        32,
+        64
+      ],
+      "dtype": "torch.float32"
+    },
+    "4chip_all_reduce_FP32": {
+      "shape": [
+        1,
+        1,
+        1,
+        3072
+      ],
+      "dtype": "torch.float32"
+    },
+    "4chip_all_reduce_BF16": {
+      "shape": [
+        1,
+        1,
+        1,
+        3072
+      ],
+      "dtype": "torch.bfloat16"
+    }
+  }
+}

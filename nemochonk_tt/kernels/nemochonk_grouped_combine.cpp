@@ -38,6 +38,7 @@ void kernel_main() {
     constexpr auto out_args = TensorAccessorArgs<inverse_args.next_compile_time_args_offset()>();
 #endif
 #if defined(COMPILE_FOR_NCRISC)
+    constexpr uint32_t max_packed_rows = get_named_compile_time_arg_val("max_packed_rows");
     constexpr uint32_t segment = chunk * 32 * 4;  // one token's FP32 columns in the block
     const auto packed = TensorAccessor(packed_args, get_arg_val<uint32_t>(0), width_tiles * 32 * 4);
     const auto inverse = TensorAccessor(inverse_args, get_arg_val<uint32_t>(1), 128);
@@ -63,7 +64,7 @@ void kernel_main() {
             for (uint32_t r = 0; r < 32; ++r) {
                 const uint32_t index = r < valid ? indices[r * 32 + s] : 0xffffffffu;
                 const uint32_t dst = block + r * segment;
-                if (index == 0xffffffffu) {
+                if (index == 0xffffffffu || index >= max_packed_rows) {
                     // Rows past the tokens, and masked-prefill padding rows, sum to zero.
                     for (uint32_t off = 0; off < segment; off += MEM_ZEROS_SIZE) {
                         noc_async_read(zeros, dst + off, MEM_ZEROS_SIZE);

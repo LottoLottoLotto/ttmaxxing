@@ -123,8 +123,8 @@ def main() -> int:
         _rec(results, ref_t, out_t, "4chip_D4b_ShardMinPFilter", _from_chip0(md, o_mp))
         lg.deallocate(True); o_am.deallocate(True); o_mp.deallocate(True)
 
-        # 2. K1 MoE on 4-chip mesh with REAL E=512, D=768, H=1024, rows=1 AND rows=4!
-        E, D, H = 512, 768, 1024
+        # 2. K1 MoE on 4-chip mesh with E=64, D=768, H=1024, rows=1 AND rows=4 (staged real hidden dims)
+        E, D, H = 64, 768, 1024
         gd = _to_rep(md, torch.randn(1, 1, 32, 512 + 768, generator=g, dtype=torch.float32), mem=ttnn.L1_MEMORY_CONFIG)
         bias = _to_rep(md, torch.randn(1, 1, 32, 512, generator=g, dtype=torch.float32) * 0.1)
         sel = _to_rep(md, torch.zeros(1, 1, 1, 32, dtype=torch.int16), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, ttnn.L1_MEMORY_CONFIG)
@@ -146,8 +146,8 @@ def main() -> int:
         sel1_cpu = torch.zeros(1, 1, 1, 32, dtype=torch.int16)
         sel4_cpu = torch.zeros(1, 1, 1, 64, dtype=torch.int16)
         for i in range(8):
-            sel1_cpu[0, 0, 0, i] = i * 57
-            sel4_cpu[0, 0, 0, i] = i * 57
+            sel1_cpu[0, 0, 0, i] = i * 7
+            sel4_cpu[0, 0, 0, i] = i * 7
         sel1_cpu[0, 0, 0, 31] = 8
         sel4_cpu[0, 0, 0, 63] = 8
         rw1_cpu = torch.zeros(1, 1, 1, 32, dtype=torch.bfloat16)

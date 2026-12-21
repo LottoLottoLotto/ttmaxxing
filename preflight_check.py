@@ -240,6 +240,18 @@ def check_kernel_file(path: Path) -> Tuple[List[str], dict]:
         if brace_depth < 0:
             brace_depth = 0
 
+    # Static check: any kernel reading a loop-bound `count` from L1/CB memory must clamp it
+    # (prevents HANG #8 class: out-of-bounds/corrupt L1 count causing unbounded device loop).
+    raw_mem_count_re = re.compile(
+        r"const\s+uint32_t\s+count\s*=\s*(?:\*?\s*reinterpret_cast|read_tile_value|ids\s*\[)"
+    )
+    for lineno, line in enumerate(lines, 1):
+        if raw_mem_count_re.search(line):
+            errors.append(
+                f"{rp}:{lineno}: unclamped memory-read loop bound 'const uint32_t count = ...' "
+                f"(read into raw_count and clamp against a compile-time/runtime max before looping)"
+            )
+
     info = {
         "file": rp.name,
         "role": "TRISC-only" if is_compute_only_file else "DM/Unified",

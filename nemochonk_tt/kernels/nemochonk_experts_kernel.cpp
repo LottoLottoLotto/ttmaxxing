@@ -144,9 +144,11 @@ void kernel_main() {
     const uint32_t part = get_arg_val<uint32_t>(2);
     const uint64_t base = get_noc_addr_from_bank_id<true>(bank, weight_addr);
 
+    constexpr uint32_t num_experts = get_named_compile_time_arg_val("num_experts");
     cb_wait_front(cb_index, 1);
     auto* ids = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_read_ptr(cb_index));
-    const uint32_t count = ids[width - 1];
+    const uint32_t raw_count = ids[width - 1];
+    const uint32_t count = raw_count <= selected ? raw_count : selected;
 
     TridRing<cb_w, w_buffers, w_ahead, kt * cols, block_bytes> ring;
     ring.start();
@@ -156,7 +158,9 @@ void kernel_main() {
     const uint32_t stride = fused ? splits : 1;
     const uint32_t column_offset = fused ? 0 : part * block_bytes;
     for (uint32_t s = first; s < count; s += stride) {
-        uint32_t src = static_cast<uint32_t>(ids[s]) * expert_bytes + column_offset;
+        const uint32_t raw_e = static_cast<uint32_t>(ids[s]);
+        const uint32_t eid = raw_e < num_experts ? raw_e : 0u;
+        uint32_t src = eid * expert_bytes + column_offset;
         uint32_t dst = ring.write;
         noc_async_read_set_trid(ring.trid);
         for (uint32_t p = 0; p < pages; ++p) {
@@ -184,7 +188,8 @@ void kernel_main() {
     cb_reserve_back(cb_index, 1);
     noc_async_read(get_noc_addr(0, ids), get_write_ptr(cb_index), width * 2);
     noc_async_read_barrier();
-    const uint32_t count = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_index))[width - 1];
+    const uint32_t raw_count = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_index))[width - 1];
+    const uint32_t count = raw_count <= selected ? raw_count : selected;
     cb_push_back(cb_index, 1);
 
     const uint32_t scratch = get_write_ptr(cb_scratch);
@@ -276,7 +281,8 @@ void kernel_main() {
 #endif
 
     cb_wait_front(cb_index, 1);
-    const uint32_t count = read_tile_value(cb_index, 0, (width - 1) / 2) >> 16;
+    const uint32_t raw_count = read_tile_value(cb_index, 0, (width - 1) / 2) >> 16;
+    const uint32_t count = raw_count <= selected ? raw_count : selected;
 
     if constexpr (fused) {
         PACK(llk_math_eltwise_unary_sfpu_init<SfpuType::silu>(sfpu::silu_init<false>));

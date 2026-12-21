@@ -62,12 +62,16 @@ void kernel_main() {
     const uint32_t part = get_arg_val<uint32_t>(2);
     const uint64_t bank_base = get_noc_addr_from_bank_id<true>(
         get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(3));
+    constexpr uint32_t max_groups = get_named_compile_time_arg_val("max_groups");
+    constexpr uint32_t num_experts = get_named_compile_time_arg_val("num_experts");
     cb_wait_front(cb_count, 1);
-    const uint32_t count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_count))[0];
+    const uint32_t raw_count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_count))[0];
+    const uint32_t count = raw_count <= max_groups ? raw_count : max_groups;
     for (uint32_t group = part; group < count; group += splits) {
         cb_wait_front(cb_index, 1);
-        const uint32_t expert =
+        const uint32_t raw_e =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_index))[(group + 1) % 16];
+        const uint32_t expert = raw_e < num_experts ? raw_e : 0u;
         cb_pop_front(cb_index, 1);
         for (uint32_t column = 0; column < columns; ++column) {
             uint32_t read_offset = expert * expert_bytes + column * k_blocks * block_bytes;
@@ -97,7 +101,9 @@ void kernel_main() {
     cb_reserve_back(cb_count, 1);
     noc_async_read(metadata, get_write_ptr(cb_count), 64);
     noc_async_read_barrier();
-    const uint32_t count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_count))[0];
+    constexpr uint32_t max_groups = get_named_compile_time_arg_val("max_groups");
+    const uint32_t raw_count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_count))[0];
+    const uint32_t count = raw_count <= max_groups ? raw_count : max_groups;
     cb_push_back(cb_count, 1);
     for (uint32_t group = part; group < count; group += splits) {
         cb_reserve_back(cb_index, 1);
@@ -141,7 +147,9 @@ void kernel_main() {
     }
     const uint32_t part = get_arg_val<uint32_t>(0);
     cb_wait_front(cb_count, 1);
-    const uint32_t count = read_tile_value(cb_count, 0, 0);
+    constexpr uint32_t max_groups = get_named_compile_time_arg_val("max_groups");
+    const uint32_t raw_count = read_tile_value(cb_count, 0, 0);
+    const uint32_t count = raw_count <= max_groups ? raw_count : max_groups;
     for (uint32_t group = part; group < count; group += splits) {
         cb_wait_front(cb_x, kt);
         if constexpr (fused) {

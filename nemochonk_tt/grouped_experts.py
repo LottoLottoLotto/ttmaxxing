@@ -171,7 +171,17 @@ def grouped_pack(
         args.extend(_accessor_args(t))
     addresses = [t.buffer_address() for t in tensors]
     runtime = [(c, addresses + [i, len(cores)]) for i, c in enumerate(cores)]
-    named = [("width_tiles", width_tiles), ("expert_width", expert_width)]
+    num_tokens = int(x_tile_bf16.shape[-2])
+    if int(group_map_u32.shape[-2]) < G or int(group_map_u32.shape[-1]) != 64:
+        raise ValueError(f"grouped_pack: group_map shape {tuple(group_map_u32.shape)} incompatible with G={G}")
+    if int(experts_meta_u32.shape[-1]) < G + 1:
+        raise ValueError(f"grouped_pack: experts_meta width {int(experts_meta_u32.shape[-1])} < G+1 ({G + 1})")
+    named = [
+        ("width_tiles", width_tiles),
+        ("expert_width", expert_width),
+        ("max_groups", G),
+        ("num_tokens", num_tokens),
+    ]
     kernel = UnifiedKernelDescriptor(
         kernel_source=str(_PACK_KERNEL),
         core_ranges=cs,
@@ -221,7 +231,16 @@ def grouped_combine(
         args.extend(_accessor_args(t))
     addresses = [t.buffer_address() for t in tensors]
     runtime = [(c, addresses + [i, len(cores)]) for i, c in enumerate(cores)]
-    named = [("tokens", tokens), ("width_tiles", width_tiles), ("selected", selected), ("chunk", chunk)]
+    max_packed_rows = int(packed_out_fp32.shape[-2])
+    if int(inverse_u32.shape[-1]) != 32:
+        raise ValueError(f"grouped_combine: inverse_u32 last dim {int(inverse_u32.shape[-1])} != 32")
+    named = [
+        ("tokens", tokens),
+        ("width_tiles", width_tiles),
+        ("selected", selected),
+        ("chunk", chunk),
+        ("max_packed_rows", max_packed_rows),
+    ]
 
     compute = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
@@ -318,6 +337,7 @@ class NemoChonkGroupedExperts:
         if fused:
             cbs.append(_cb(cs, 5, ttnn.bfloat16, 2048, 1, tile))
 
+        max_groups = min(int(x.shape[-2]) // 32, int(out.shape[-2]) // 32, max(int(experts.shape[-1]) - 1, 0))
         common = [
             ("num_tiles_k", kt),
             ("out_tiles", nt),
@@ -325,6 +345,8 @@ class NemoChonkGroupedExperts:
             ("subblock_k", subblock_k),
             ("fused_act", int(fused)),
             ("splits", self.splits),
+            ("max_groups", max_groups),
+            ("num_experts", self.num_experts),
         ]
         inputs = (x, experts, out, route_weights)
         runtime = [t.buffer_address() for t in inputs]

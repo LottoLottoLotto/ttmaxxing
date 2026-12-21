@@ -3,7 +3,7 @@
   "family": "all",
   "ttnn_version": "unknown",
   "alloc_tracking": "1",
-  "elapsed_s": 2.8,
+  "elapsed_s": 9.78,
   "kernels": {
     "stock_fillpad_11_12": {
       "median_us": 0.0,
@@ -36,7 +36,7 @@
       "bit_exact": false
     },
     "D2_WideRMSNorm": {
-      "median_us": 79.6,
+      "median_us": 88.04,
       "shape": [
         1,
         1,
@@ -48,7 +48,7 @@
       "bit_exact": true
     },
     "D3_ClampedRelu2": {
-      "median_us": 34.57,
+      "median_us": 43.08,
       "shape": [
         1,
         1,
@@ -60,7 +60,7 @@
       "bit_exact": true
     },
     "D4_ShardArgmax": {
-      "median_us": 35.26,
+      "median_us": 34.83,
       "shape": [
         1,
         1,
@@ -72,7 +72,7 @@
       "bit_exact": true
     },
     "D4b_ShardMinPFilter": {
-      "median_us": 93.2,
+      "median_us": 88.01,
       "shape": [
         1,
         1,
@@ -84,7 +84,7 @@
       "bit_exact": true
     },
     "K1_TopKRouting_sel": {
-      "median_us": 48.92,
+      "median_us": 69.78,
       "shape": [
         1,
         1,
@@ -96,7 +96,7 @@
       "bit_exact": true
     },
     "K1_TopKRouting_w": {
-      "median_us": 48.92,
+      "median_us": 69.78,
       "shape": [
         1,
         1,
@@ -108,7 +108,7 @@
       "bit_exact": true
     },
     "K1_FusedRouter_sel": {
-      "median_us": 51.88,
+      "median_us": 46.73,
       "shape": [
         1,
         1,
@@ -120,7 +120,7 @@
       "bit_exact": true
     },
     "K1_FusedRouter_lat": {
-      "median_us": 51.88,
+      "median_us": 46.73,
       "shape": [
         1,
         1,
@@ -132,7 +132,7 @@
       "bit_exact": true
     },
     "K1_BatchedExperts_M1": {
-      "median_us": 108.61,
+      "median_us": 146.69,
       "shape": [
         1,
         1,
@@ -144,7 +144,7 @@
       "bit_exact": true
     },
     "K2_GDPConv": {
-      "median_us": 46.85,
+      "median_us": 67.51,
       "shape": [
         1,
         6,
@@ -156,7 +156,7 @@
       "bit_exact": false
     },
     "K2_GDPConvL2": {
-      "median_us": 64.03,
+      "median_us": 125.2,
       "shape": [
         1,
         6,
@@ -168,7 +168,7 @@
       "bit_exact": false
     },
     "K2_GDPRecurrence": {
-      "median_us": 84.58,
+      "median_us": 95.71,
       "shape": [
         1,
         6,
@@ -180,7 +180,7 @@
       "bit_exact": false
     },
     "K2_GDPSuper_M1": {
-      "median_us": 95.34,
+      "median_us": 66.18,
       "shape": [
         1,
         1,
@@ -192,7 +192,7 @@
       "bit_exact": true
     },
     "Prefill_GDPConvSplit": {
-      "median_us": 508.28,
+      "median_us": 604.03,
       "shape": [
         1,
         6,
@@ -216,7 +216,7 @@
       "bit_exact": true
     },
     "Prefill_GroupedExperts": {
-      "median_us": 295.93,
+      "median_us": 284.0,
       "shape": [
         1,
         1,
@@ -240,7 +240,7 @@
       "bit_exact": true
     },
     "Prefill_KVTileCopy": {
-      "median_us": 63.5,
+      "median_us": 134.46,
       "shape": [
         1,
         64,
@@ -251,7 +251,7 @@
       "bit_exact": true
     },
     "Prefill_DSATopKMask": {
-      "median_us": 131.02,
+      "median_us": 117.72,
       "shape": [
         1,
         1,
@@ -263,7 +263,7 @@
       "bit_exact": true
     },
     "Prefill_WYTinv": {
-      "median_us": 105.32,
+      "median_us": 105.61,
       "shape": [
         6,
         2,
@@ -275,7 +275,7 @@
       "bit_exact": true
     },
     "Prefill_WYScan": {
-      "median_us": 113.48,
+      "median_us": 154.19,
       "shape": [
         6,
         2,

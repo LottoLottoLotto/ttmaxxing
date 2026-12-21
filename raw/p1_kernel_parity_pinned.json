@@ -3,7 +3,7 @@
   "family": "all",
   "ttnn_version": "unknown",
   "alloc_tracking": "",
-  "elapsed_s": 7.77,
+  "elapsed_s": 9.54,
   "kernels": {
     "stock_fillpad_11_12": {
       "median_us": 0.0,
@@ -32,7 +32,7 @@
       "bug_present": true
     },
     "D2_WideRMSNorm": {
-      "median_us": 53.38,
+      "median_us": 59.31,
       "shape": [
         1,
         1,
@@ -42,7 +42,7 @@
       "dtype": "torch.float32"
     },
     "D3_ClampedRelu2": {
-      "median_us": 36.92,
+      "median_us": 25.88,
       "shape": [
         1,
         1,
@@ -52,7 +52,7 @@
       "dtype": "torch.bfloat16"
     },
     "D4_ShardArgmax": {
-      "median_us": 35.6,
+      "median_us": 38.65,
       "shape": [
         1,
         1,
@@ -62,7 +62,7 @@
       "dtype": "torch.uint32"
     },
     "D4b_ShardMinPFilter": {
-      "median_us": 110.13,
+      "median_us": 88.57,
       "shape": [
         1,
         1,
@@ -72,7 +72,7 @@
       "dtype": "torch.uint32"
     },
     "K1_TopKRouting_sel": {
-      "median_us": 77.81,
+      "median_us": 27.71,
       "shape": [
         1,
         1,
@@ -82,7 +82,7 @@
       "dtype": "torch.int32"
     },
     "K1_TopKRouting_w": {
-      "median_us": 77.81,
+      "median_us": 27.71,
       "shape": [
         1,
         1,
@@ -92,7 +92,7 @@
       "dtype": "torch.bfloat16"
     },
     "K1_FusedRouter_sel": {
-      "median_us": 33.34,
+      "median_us": 59.6,
       "shape": [
         1,
         1,
@@ -102,7 +102,7 @@
       "dtype": "torch.int32"
     },
     "K1_FusedRouter_lat": {
-      "median_us": 33.34,
+      "median_us": 59.6,
       "shape": [
         1,
         1,
@@ -112,7 +112,7 @@
       "dtype": "torch.bfloat16"
     },
     "K1_BatchedExperts_M1": {
-      "median_us": 73.53,
+      "median_us": 75.7,
       "shape": [
         1,
         1,
@@ -122,7 +122,7 @@
       "dtype": "torch.bfloat16"
     },
     "K2_GDPConv": {
-      "median_us": 31.26,
+      "median_us": 46.76,
       "shape": [
         1,
         6,
@@ -132,7 +132,7 @@
       "dtype": "torch.float32"
     },
     "K2_GDPConvL2": {
-      "median_us": 52.88,
+      "median_us": 58.79,
       "shape": [
         1,
         6,
@@ -142,7 +142,7 @@
       "dtype": "torch.float32"
     },
     "K2_GDPRecurrence": {
-      "median_us": 41.27,
+      "median_us": 87.55,
       "shape": [
         1,
         6,
@@ -152,7 +152,7 @@
       "dtype": "torch.float32"
     },
     "K2_GDPSuper_M1": {
-      "median_us": 59.44,
+      "median_us": 81.97,
       "shape": [
         1,
         1,
@@ -162,7 +162,7 @@
       "dtype": "torch.bfloat16"
     },
     "Prefill_GDPConvSplit": {
-      "median_us": 255.67,
+      "median_us": 589.97,
       "shape": [
         1,
         6,
@@ -182,7 +182,7 @@
       "dtype": "torch.bfloat16"
     },
     "Prefill_GroupedExperts": {
-      "median_us": 200.68,
+      "median_us": 204.51,
       "shape": [
         1,
         1,
@@ -202,7 +202,7 @@
       "dtype": "torch.bfloat16"
     },
     "Prefill_KVTileCopy": {
-      "median_us": 105.04,
+      "median_us": 52.52,
       "shape": [
         1,
         64,
@@ -211,7 +211,7 @@
       "dtype": "torch.bfloat16"
     },
     "Prefill_DSATopKMask": {
-      "median_us": 129.48,
+      "median_us": 144.65,
       "shape": [
         1,
         1,
@@ -221,7 +221,7 @@
       "dtype": "torch.bfloat16"
     },
     "Prefill_WYTinv": {
-      "median_us": 115.12,
+      "median_us": 150.39,
       "shape": [
         6,
         2,
@@ -231,7 +231,7 @@
       "dtype": "torch.float32"
     },
     "Prefill_WYScan": {
-      "median_us": 183.23,
+      "median_us": 107.87,
       "shape": [
         6,
         2,

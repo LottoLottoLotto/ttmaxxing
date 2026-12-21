@@ -312,6 +312,11 @@ class NemoChonkTopKRouting:
         selection: ttnn.Tensor,
         weights: ttnn.Tensor,
     ) -> Tuple[ttnn.Tensor, ttnn.Tensor]:
+        if int(selection.shape[-1]) != self.width or int(weights.shape[-1]) != self.width:
+            raise ValueError(
+                f"NemoChonkTopKRouting(rows={self.rows}): selection/weights width mismatch "
+                f"({int(selection.shape[-1])}, {int(weights.shape[-1])}) != {self.width}"
+            )
         tensors = [keys, scores, selection, weights]
         self._cache.run(tensors, lambda: self._build(*tensors))
         return selection, weights
@@ -458,6 +463,11 @@ class NemoChonkFusedRouter:
         )
 
     def run(self, gd, bias32, selection, weights, lat_bf16):
+        if int(selection.shape[-1]) != self.width or int(weights.shape[-1]) != self.width:
+            raise ValueError(
+                f"NemoChonkFusedRouter(rows={self.rows}): selection/weights width mismatch "
+                f"({int(selection.shape[-1])}, {int(weights.shape[-1])}) != {self.width}"
+            )
         tensors = [gd, bias32, selection, weights, lat_bf16]
         self._cache.run(tensors, lambda: self._build(*tensors))
         return selection, weights, lat_bf16
@@ -615,6 +625,7 @@ class NemoChonkBatchedExperts:
             ("fused_act", int(fused)),
             ("out_fp32", int(use_out_fp32)),
             ("inter_tiles", self.intermediate // 32),
+            ("num_experts", self.num_experts),
             ("use_static_vc", int(os.environ.get("NEMOCHONK_EXPERTS_STATIC_VC", "0"))),
         ]
         addrs = [t.buffer_address() for t in (x, selection, routing, out)]
