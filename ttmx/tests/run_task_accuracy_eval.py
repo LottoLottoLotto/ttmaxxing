@@ -449,14 +449,30 @@ def run_build(args) -> int:
         if proc is not None:
             proc.send_signal(signal.SIGTERM)
             try:
-                proc.wait(timeout=45)
+                proc.wait(timeout=90)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                # Never SIGKILL a card process (hung-device risk); report and let operator recover.
+                print(f"[WARN] ttmx serve pid={proc.pid} did not exit within 90s of SIGTERM; NOT sending SIGKILL", flush=True)
             if log_f is not None:
                 log_f.close()
             time.sleep(2.0)
 
     gen_s = time.perf_counter() - t0
+
+    # Persist raw generations BEFORE scoring so a scoring crash never loses card time
+    raw_path = out_path.with_suffix(".raw.json")
+    raw_path.write_text(json.dumps({
+        "build": args.build,
+        "pilot": bool(args.pilot),
+        "concurrency": args.concurrency,
+        "max_tokens": {"gsm8k": args.max_tokens_gsm8k, "humaneval": args.max_tokens_humaneval, "ifeval": args.max_tokens_ifeval},
+        "seed": SEED,
+        "dataset_sha256": {"gsm8k": gsm_sha, "humaneval": he_sha, "ifeval": if_sha},
+        "gen_wall_s": round(gen_s, 2),
+        "gsm8k_raw": [{"id": it["id"], **o} for it, o in zip(gsm_items, gsm_outs)],
+        "humaneval_raw": [{"id": it["id"], **o} for it, o in zip(he_items, he_outs)],
+        "ifeval_raw": [{"id": it["id"], **o} for it, o in zip(if_items, if_outs)],
+    }, indent=2) + "\n", encoding="utf-8")
 
     # Score GSM8K (truncated answer is strictly a fail)
     gsm_rows = []

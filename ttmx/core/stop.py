@@ -62,22 +62,33 @@ class StopMatcher:
         return best_pos, best_stop
 
     def _holdback_len(self, text: str) -> int:
-        if not self.stops or not text:
+        if not text:
             return 0
-        max_check = min(len(text), self.max_len - 1)
-        for k in range(max_check, 0, -1):
-            tail = text[-k:]
-            for s in self.stops:
-                if len(s) > k and s.startswith(tail):
-                    return k
-        return 0
+        # A7: Always hold back trailing U+FFFD (incomplete multi-byte UTF-8 sequence split across tokens)
+        ufffd_hb = 0
+        while ufffd_hb < len(text) and text[-(ufffd_hb + 1)] == "\ufffd":
+            ufffd_hb += 1
+        stop_hb = 0
+        if self.stops:
+            max_check = min(len(text), self.max_len - 1)
+            for k in range(max_check, 0, -1):
+                tail = text[-k:]
+                for s in self.stops:
+                    if len(s) > k and s.startswith(tail):
+                        stop_hb = k
+                        break
+                if stop_hb:
+                    break
+        return max(ufffd_hb, stop_hb)
 
     def feed(self, full_text: str) -> Tuple[str, bool]:
         if self.stopped:
             return "", True
         if not self.stops:
-            delta = full_text[self.emitted_len :]
-            self.emitted_len = len(full_text)
+            hb = self._holdback_len(full_text)
+            safe_end = max(self.emitted_len, len(full_text) - hb)
+            delta = full_text[self.emitted_len : safe_end]
+            self.emitted_len = safe_end
             self.trimmed_text = full_text
             return delta, False
 
