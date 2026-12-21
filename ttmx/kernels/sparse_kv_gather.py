@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""Python wrapper for LC1 unified sparse KV gather + mask kernel (`nemochonk_sparse_kv_gather.cpp`)."""
+"""Python wrapper for LC1 unified Dual-RISC sparse KV gather + mask kernel (`nemochonk_sparse_kv_gather.cpp`)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -27,7 +27,7 @@ def run_sparse_kv_gather(
     K: int = 2048,
     direct_pos: bool = False,
 ) -> None:
-    """Gather up to K selected KV rows per lane b in 0..B-1 + build [1, B, 1, K] FP32 mask."""
+    """Gather up to K selected KV rows per lane b in 0..B-1 (BRISC=K+mask, NCRISC=V in parallel)."""
     assert K % 32 == 0 and 1 <= B <= 32
     K_tiles = K // 32
     max_blocks = int(k_pool.shape[0])
@@ -37,7 +37,7 @@ def run_sparse_kv_gather(
     dev = k_pool.device()
     g = dev.compute_with_storage_grid_size()
     all_cores = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
-    n_cores = min(len(all_cores), 64, total_units)
+    n_cores = min(len(all_cores), total_units)
     cores = all_cores[:n_cores]
     cs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
 
@@ -82,6 +82,7 @@ def run_sparse_kv_gather(
 
     pt_bytes = max(64, ((pt_stride * 4 + 63) // 64) * 64)
     cbs = [
+        # BRISC CBs: 0 (K buf), 2 (mask), 3 (idx), 4 (pt), 5 (len), 6 (2KB staging)
         ttnn.CBDescriptor(total_size=8 * 2048, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.bfloat16, 2048)]),
         ttnn.CBDescriptor(total_size=8 * 2048, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.bfloat16, 2048)]),
         ttnn.CBDescriptor(total_size=4096, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(2, ttnn.float32, 4096)]),
@@ -89,6 +90,11 @@ def run_sparse_kv_gather(
         ttnn.CBDescriptor(total_size=pt_bytes, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(4, ttnn.uint32, pt_bytes)]),
         ttnn.CBDescriptor(total_size=64, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(5, ttnn.uint32, 64)]),
         ttnn.CBDescriptor(total_size=2048, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(6, ttnn.uint32, 2048)]),
+        # NCRISC disjoint CBs: 1 (V buf), 7 (idx), 8 (pt), 9 (len), 10 (2KB staging)
+        ttnn.CBDescriptor(total_size=int(K) * 4, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(7, ttnn.uint32, int(K) * 4)]),
+        ttnn.CBDescriptor(total_size=pt_bytes, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(8, ttnn.uint32, pt_bytes)]),
+        ttnn.CBDescriptor(total_size=64, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(9, ttnn.uint32, 64)]),
+        ttnn.CBDescriptor(total_size=2048, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(10, ttnn.uint32, 2048)]),
     ]
     k_brisc = ttnn.KernelDescriptor(
         kernel_source=_KERNEL_PATH,
@@ -98,5 +104,13 @@ def run_sparse_kv_gather(
         runtime_args=rt_args,
         config=ttnn.WriterConfigDescriptor(),
     )
-    prog = ttnn.ProgramDescriptor(kernels=[k_brisc], cbs=cbs)
+    k_ncrisc = ttnn.KernelDescriptor(
+        kernel_source=_KERNEL_PATH,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=cs,
+        compile_time_args=ct_args,
+        runtime_args=rt_args,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    prog = ttnn.ProgramDescriptor(kernels=[k_brisc, k_ncrisc], cbs=cbs)
     ttnn.generic_op([k_pool, v_pool, top_idx, top_len, page_table, k_out, v_out, mask_out], prog)

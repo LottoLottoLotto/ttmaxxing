@@ -1,18 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// LC1 Multi-Core Pure-Integer Top-K Worker Kernel (BRISC-only, ZERO soft-float, ZERO semaphores).
+// LC1 Dual-RISC Multi-Core Pure-Integer Top-K Worker Kernel (BRISC + NCRISC, ZERO soft-float, ZERO semaphores).
 //
-// Uses 12-bit coarse histogram (4096 bins = 16 KB L1, ord32 >> 20 = sign + all 8 exp bits + 3 mantissa bits)
-// so coarse[target_hi] is tiny (~100-500 even at S=262,144!) and never overflows per-worker buffers.
-//
-// STAGE == 1: Reads ONLY row `lane_b` (128 B/tile) from tot_sc [1, 1, 32, S_pool] FP32 TILE_LAYOUT
-//             via page_table[lane_b], computes 4096-bin coarse histogram of ord32>>20, writes coarse_hist.
-// STAGE == 3: Reads meta_in[lane_b] (target_hi), rescans the same 1/N_w slice of tot_sc, and emits
-//             all (pos, ord32) pairs with (ord32 >> 20) >= target_hi into cand_buf + counts_out.
-//
-// Invariants:
-//   - Zero local arrays > 256 B on BRISC; zero floating-point ops; zero semaphores.
-//   - Fast early exit (~2 us) when cur_pos[b] < 0 or cur_pos[b] + 1 <= K.
-//   - Result is mathematically bit-identical for ANY N_w (64 at B=1, 48 at B=2, 24 at B=4, 12 at B=8)!
+// Uses 10-bit coarse histogram (1024 bins = 4 KB L1, ord32 >> 22) so Stage 4 only merges ~2,500
+// candidates even at S = 262,144. Both BRISC (worker_w = 2*core) and NCRISC (worker_w = 2*core + 1)
+// run in parallel on disjoint CBs -> 2x faster Stage 1 and Stage 3!
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -35,12 +26,13 @@ static inline uint32_t fp32_row_f1_byte_off(uint32_t r) {
 }  // namespace
 
 void kernel_main() {
+#if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
     constexpr uint32_t kStage      = get_compile_time_arg_val(0);  // 1 or 3
     constexpr uint32_t kMaxK       = get_compile_time_arg_val(1);  // 2048
     constexpr uint32_t kMaxBlocks  = get_compile_time_arg_val(2);  // physical blocks
     constexpr uint32_t kPtStride   = get_compile_time_arg_val(3);  // blocks per lane
     constexpr uint32_t kMaxS       = get_compile_time_arg_val(4);  // max_seq_len
-    constexpr uint32_t kNumWorkers = get_compile_time_arg_val(5);  // workers per lane (e.g. 64, 48, 24, 12)
+    constexpr uint32_t kNumWorkers = get_compile_time_arg_val(5);  // total workers per lane (2 * n_cores_per_lane)
     constexpr bool sc_is_dram      = get_compile_time_arg_val(6) == 1;
     constexpr bool pos_is_dram     = get_compile_time_arg_val(7) == 1;
     constexpr bool pt_is_dram      = get_compile_time_arg_val(8) == 1;
@@ -55,20 +47,30 @@ void kernel_main() {
     const uint32_t out2_addr   = get_arg_val<uint32_t>(4);
     const uint32_t out3_addr   = get_arg_val<uint32_t>(5);
     const uint32_t lane_b      = get_arg_val<uint32_t>(6);
-    const uint32_t worker_w    = get_arg_val<uint32_t>(7);
+    const uint32_t core_idx    = get_arg_val<uint32_t>(7);
     const uint32_t B_total     = get_arg_val<uint32_t>(8);
     const uint32_t raw_pool_wt = get_arg_val<uint32_t>(9);
+
+#if defined(COMPILE_FOR_BRISC)
+    const uint32_t worker_w = core_idx * 2u;
+    const uint32_t in_base   = get_write_ptr(tt::CBIndex::c_0);
+    const uint32_t work_base = get_write_ptr(tt::CBIndex::c_1);
+    const uint32_t pt_base   = get_write_ptr(tt::CBIndex::c_2);
+    const uint32_t meta_base = get_write_ptr(tt::CBIndex::c_3);
+#else
+    const uint32_t worker_w = core_idx * 2u + 1u;
+    const uint32_t in_base   = get_write_ptr(tt::CBIndex::c_4);
+    const uint32_t work_base = get_write_ptr(tt::CBIndex::c_5);
+    const uint32_t pt_base   = get_write_ptr(tt::CBIndex::c_6);
+    const uint32_t meta_base = get_write_ptr(tt::CBIndex::c_7);
+#endif
+    if (worker_w >= kNumWorkers) return;
 
     const uint32_t pool_wt = (raw_pool_wt <= kMaxBlocks * 2u) ? raw_pool_wt : (kMaxBlocks * 2u);
 
     const auto sc_acc   = TensorAccessor(tensor_accessor::make_interleaved_dspec<sc_is_dram>(),   sc_addr,   kFp32TileBytes);
     const auto pos_acc  = TensorAccessor(tensor_accessor::make_interleaved_dspec<pos_is_dram>(),  pos_addr,  B_total * 4u);
     const auto pt_acc   = TensorAccessor(tensor_accessor::make_interleaved_dspec<pt_is_dram>(),   pt_addr,   kPtStride * 4u);
-
-    const uint32_t in_base   = get_write_ptr(tt::CBIndex::c_0);  // 16 x 128 B = 2 KB
-    const uint32_t work_base = get_write_ptr(tt::CBIndex::c_1);  // s1: 16KB hist; s3: 16KB cand pairs
-    const uint32_t pt_base   = get_write_ptr(tt::CBIndex::c_2);  // kPtStride x 4 B
-    const uint32_t meta_base = get_write_ptr(tt::CBIndex::c_3);  // 256 B
 
     noc_async_read(get_noc_addr(0, pos_acc), meta_base, B_total * 4u);
     noc_async_read_barrier();
@@ -125,7 +127,6 @@ void kernel_main() {
         noc_async_write(work_base, get_noc_addr(lane_b * kNumWorkers + worker_w, hist_acc), kCoarseBins * 4u);
         noc_async_write_barrier();
     } else {
-        // STAGE == 3: read target_hi (12-bit) from meta_in[lane_b], collect all (pos, ord32) with (ord >> 20) >= target_hi
         const auto meta_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<out1_is_dram>(), out1_addr, 64u);
         const auto cand_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<out2_is_dram>(), out2_addr, kMaxWorkerCand * 8u);
         const auto cnt_acc  = TensorAccessor(tensor_accessor::make_interleaved_dspec<out3_is_dram>(), out3_addr, 64u);
@@ -177,4 +178,5 @@ void kernel_main() {
         noc_async_write(meta_base + 192u, get_noc_addr(row_id, cnt_acc), 64u);
         noc_async_write_barrier();
     }
+#endif
 }

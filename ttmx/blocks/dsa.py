@@ -34,10 +34,30 @@ from ttmx.kernels.dsa_topk_indices import (
 from ttmx.kernels.sparse_kv_gather import run_sparse_kv_gather
 
 
+def _make_idx_1d_pc(S: int, in0_block_w: int, relu: bool = False):
+    """110-core 1D-mcast program config for indexer matmuls (saturates ~286 GB/s DRAM at 262K)."""
+    Nt = S // 32
+    per_core_N = max(1, (Nt + 109) // 110)
+    osw = next(w for w in (4, 3, 2, 1) if per_core_N % w == 0)
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(11, 10),
+        in0_block_w=in0_block_w,
+        out_subblock_h=1,
+        out_subblock_w=osw,
+        out_block_h=1,
+        out_block_w=per_core_N,
+        per_core_M=1,
+        per_core_N=per_core_N,
+        fuse_batch=True,
+        fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU) if relu else None,
+        mcast_in0=True,
+    )
+
+
 def alloc_lc1_scratch_bufs(mesh_device, B: int, K: int = 2048) -> dict:
     """Pre-allocate trace-safe LC1 sparse-decode scratch buffers (shared across all 8 DSA layers)."""
     rep = rep_mapper(mesh_device)
-    n_w = workers_per_lane_for_B(B)
+    n_w = workers_per_lane_for_B(B, max_s=262144)
     return {
         "w_iw": ttnn.from_torch(torch.zeros((1, 1, B, B * 4), dtype=torch.float32), device=mesh_device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
         "coarse_hist": ttnn.from_torch(torch.zeros((B * n_w, 1024), dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep),
@@ -110,6 +130,7 @@ class DSALayerTT:
         self.pc_wq = make_1d_mcast_cfg(3072, 1024, in0_block_w=12)
         self.pc_wkv = make_1d_mcast_cfg(3072, 256, in0_block_w=12)
         self.pc_idx_wk = make_1d_mcast_cfg(3072, 64, in0_block_w=12)
+        self.pc_idx_wproj = make_1d_mcast_cfg(3072, 32, in0_block_w=12)
         self.pc_wo = make_1d_mcast_cfg(1024, 3072)
         self.kv_sh_mem = ttnn.create_sharded_memory_config(
             shape=(32, self.head_dim),
@@ -702,8 +723,14 @@ class DSALayerTT:
         skip_sparse = (kv_len_limit is not None and kv_len_limit <= self.topk)
 
         if not skip_sparse:
-            qn = exact_layernorm(x_bf16, self.idx_q_norm_w, self.idx_q_norm_b, self.idx_norm_eps, out_dtype=ttnn.bfloat16)
-            iq_flat = ttnn.linear(qn, self.idx_wq_b, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+            qn = ttnn.layer_norm(
+                x_bf16, weight=self.idx_q_norm_w, bias=self.idx_q_norm_b, epsilon=self.idx_norm_eps,
+                memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+            )
+            iq_flat = ttnn.linear(
+                qn, self.idx_wq_b, dtype=ttnn.bfloat16,
+                program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+            )
             qn.deallocate(True)
             if B == 1:
                 iq = ttnn.reshape(iq_flat, (1, 1, self.idx_n_heads, self.idx_head_dim))
@@ -716,7 +743,10 @@ class DSALayerTT:
                 iq = ttnn.to_layout(iq_rm_r, ttnn.TILE_LAYOUT)
                 iq_rm_r.deallocate(True)
 
-            iw_pad = ttnn.linear(x_bf16, self.idx_w_proj, dtype=ttnn.float32, compute_kernel_config=cfg)
+            iw_pad = ttnn.linear(
+                x_bf16, self.idx_w_proj, dtype=ttnn.float32,
+                program_config=self.pc_idx_wproj, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+            )
             run_dsa_iw_pack(iw_pad, lc1_bufs["w_iw"], B=B)
             iw_pad.deallocate(True)
 
@@ -732,9 +762,16 @@ class DSALayerTT:
                 ik_use.deallocate(True)
             ik_2d.deallocate(False)
 
-            rel_sc = ttnn.matmul(iq, ik_t, dtype=ttnn.float32, activation="relu", compute_kernel_config=cfg)
+            S_eff = int(ik_t.shape[3])
+            pc_mm1 = _make_idx_1d_pc(S_eff, in0_block_w=2, relu=True) if S_eff >= 8192 else None
+            pc_mm2 = _make_idx_1d_pc(S_eff, in0_block_w=1, relu=False) if S_eff >= 8192 else None
+            rel_sc = ttnn.matmul(
+                iq, ik_t, dtype=ttnn.float32,
+                activation=None if pc_mm1 is not None else "relu",
+                program_config=pc_mm1, compute_kernel_config=cfg,
+            )
             iq.deallocate(True); ik_t.deallocate(True)
-            tot_sc = ttnn.matmul(lc1_bufs["w_iw"], rel_sc, dtype=ttnn.float32, compute_kernel_config=cfg)
+            tot_sc = ttnn.matmul(lc1_bufs["w_iw"], rel_sc, dtype=ttnn.float32, program_config=pc_mm2, compute_kernel_config=cfg)
             rel_sc.deallocate(True)
 
             run_dsa_topk_pipeline(
@@ -852,9 +889,16 @@ class DSALayerTT:
                     ik_use.deallocate(True)
                 ik_2d.deallocate(False)
 
-                rel_sc = ttnn.matmul(iq_b, ik_t, dtype=ttnn.float32, activation="relu", compute_kernel_config=cfg)
+                S_eff = int(ik_t.shape[3])
+                pc_mm1 = _make_idx_1d_pc(S_eff, in0_block_w=2, relu=True) if S_eff >= 8192 else None
+                pc_mm2 = _make_idx_1d_pc(S_eff, in0_block_w=1, relu=False) if S_eff >= 8192 else None
+                rel_sc = ttnn.matmul(
+                    iq_b, ik_t, dtype=ttnn.float32,
+                    activation=None if pc_mm1 is not None else "relu",
+                    program_config=pc_mm1, compute_kernel_config=cfg,
+                )
                 iq_b.deallocate(True); ik_t.deallocate(True)
-                tot_sc = ttnn.matmul(lc1_b1_bufs["w_iw"], rel_sc, dtype=ttnn.float32, compute_kernel_config=cfg)
+                tot_sc = ttnn.matmul(lc1_b1_bufs["w_iw"], rel_sc, dtype=ttnn.float32, program_config=pc_mm2, compute_kernel_config=cfg)
                 rel_sc.deallocate(True)
                 run_dsa_topk_pipeline(
                     tot_sc, pos_bufs[b], st.page_table,

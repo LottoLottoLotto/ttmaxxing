@@ -1,4 +1,6 @@
-"""Python wrapper for exact on-device BF16 Top-K causal mask kernel (`nemochonk_dsa_topk_mask.cpp`, Dual-RISC)."""
+# SPDX-FileCopyrightText: © 2026 Lottolabs
+# SPDX-License-Identifier: Apache-2.0
+"""Python wrapper for 110-core Dual-RISC BF16 Top-K causal mask kernel (`nemochonk_dsa_topk_mask.cpp`)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -18,23 +20,21 @@ def run_dsa_topk_mask(
     pos0: int,
     K: int = 2048,
 ) -> ttnn.Tensor:
-    """Compute exact top-K causal BF16 attention mask on device (zero D2H / CPU / H2D).
+    """Compute exact top-K causal BF16 attention mask on device across up to 110 cores (zero D2H / CPU / H2D).
 
-    Args:
-        tot_sc:   [1, 1, C, pos1] BF16 TILE_LAYOUT (C % 32 == 0, pos1 % 32 == 0)
-        mask_out: [1, 1, C, pos1] BF16 TILE_LAYOUT (pre-allocated output)
-        pos0:     starting token position of this chunk
-        K:        top-K count (default 2048)
+    Each tile-row (32 rows) is split into 8 disjoint 64B-aligned row-pair units (2 rows BRISC + 2 rows NCRISC),
+    saturating all 110 Tensix cores even for q_sub = 512 (Ht = 16 -> 128 units).
     """
     C = int(tot_sc.shape[2])
     pos1 = int(tot_sc.shape[3])
     assert C % 32 == 0 and pos1 % 32 == 0, f"Shapes must be tile-aligned: C={C}, pos1={pos1}"
     Ht = C // 32
     Wt = pos1 // 32
+    total_units = Ht * 8
 
     device = tot_sc.device()
     all_cores = _build_grid_cores(device)
-    n_cores = min(len(all_cores), Ht)
+    n_cores = min(len(all_cores), total_units)
     active_cores = all_cores[:n_cores]
     core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in active_cores])
 
@@ -42,8 +42,8 @@ def run_dsa_topk_mask(
     dst_addr = mask_out.buffer_address()
 
     rt_args = []
-    base = Ht // n_cores
-    rem = Ht % n_cores
+    base = total_units // n_cores
+    rem = total_units % n_cores
     cur = 0
     for idx, c in enumerate(active_cores):
         cnt = base + (1 if idx < rem else 0)
@@ -55,24 +55,24 @@ def run_dsa_topk_mask(
         + ttnn.TensorAccessorArgs(mask_out).get_compile_time_args()
     )
 
-    # Disjoint CBs: 0..3 for BRISC (rows 0..15), 4..7 for NCRISC (rows 16..31)
+    # Disjoint CBs: 0..3 for BRISC (rows 2*g, 2*g+1), 4..7 for NCRISC (rows 16+2*g, 16+2*g+1)
     cbs = []
     for base_cb in (0, 4):
         cbs.append(ttnn.CBDescriptor(
-            total_size=4 * 1024, core_ranges=core_set,
-            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=base_cb + 0, data_format=ttnn.bfloat16, page_size=1024)],
+            total_size=16 * 128, core_ranges=core_set,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=base_cb + 0, data_format=ttnn.bfloat16, page_size=128)],
+        ))
+        cbs.append(ttnn.CBDescriptor(
+            total_size=16 * 128, core_ranges=core_set,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=base_cb + 1, data_format=ttnn.bfloat16, page_size=128)],
         ))
         cbs.append(ttnn.CBDescriptor(
             total_size=4 * 1024, core_ranges=core_set,
-            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=base_cb + 1, data_format=ttnn.bfloat16, page_size=1024)],
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=base_cb + 2, data_format=ttnn.uint32, page_size=1024)],
         ))
         cbs.append(ttnn.CBDescriptor(
-            total_size=32 * 1024, core_ranges=core_set,
-            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=base_cb + 2, data_format=ttnn.bfloat16, page_size=1024)],
-        ))
-        cbs.append(ttnn.CBDescriptor(
-            total_size=1024, core_ranges=core_set,
-            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=base_cb + 3, data_format=ttnn.bfloat16, page_size=1024)],
+            total_size=64, core_ranges=core_set,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=base_cb + 3, data_format=ttnn.bfloat16, page_size=64)],
         ))
 
     k_brisc = ttnn.KernelDescriptor(

@@ -1,15 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// LC1 1-Core-Per-Lane Top-K Coordinator Kernel (BRISC-only, ZERO soft-float, ZERO semaphores).
+// LC1 1-Core-Per-Lane Pipelined Top-K Coordinator Kernel (BRISC-only, ZERO soft-float, ZERO semaphores).
 //
-// STAGE == 2: Sums N_w worker 4096-bin (12-bit) coarse histograms -> finds target_hi & rem_k.
-// STAGE == 4: Reads the N_w compact worker candidate lists into 64B-aligned staging, resolves
-//             exact 28-bit FP32 threshold (12-bit + 8-bit + 8-bit) in L1, and writes strictly
-//             ascending top-K indices to out_idx[lane_b] & out_len[lane_b].
-//
-// Invariants:
-//   - Zero local arrays > 256 B on BRISC; zero floating-point ops; zero semaphores.
-//   - All DRAM reads target 64B-aligned L1 staging buffers (fixes Blackhole NOC alignment).
-//   - Fast path when cur_len <= K: STAGE 2 returns in ~2 us; STAGE 4 emits [0..cur_len-1] directly.
+// STAGE == 2: Pipelined 4x read of N_w worker 1024-bin (10-bit) coarse histograms -> target_hi & rem_k.
+// STAGE == 4: Pipelined 4x read of N_w worker candidate lists into 64B-aligned staging, resolves
+//             exact 26-bit FP32 threshold (10-bit + 8-bit + 8-bit) in L1, writes strictly ascending top-K.
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -17,14 +11,14 @@
 namespace {
 constexpr uint32_t kCoarseBins    = 1024;  // 10-bit coarse radix (ord32 >> 22)
 constexpr uint32_t kMaxWorkerCand = 2048;
-constexpr uint32_t kMaxTotalCand  = 32768; // 256 KB in L1 (plenty for 12-bit bin)
+constexpr uint32_t kMaxTotalCand  = 32768;
 }  // namespace
 
 void kernel_main() {
     constexpr uint32_t kStage      = get_compile_time_arg_val(0);  // 2 or 4
     constexpr uint32_t kMaxK       = get_compile_time_arg_val(1);  // 2048
     constexpr uint32_t kMaxS       = get_compile_time_arg_val(2);  // max_seq_len
-    constexpr uint32_t kNumWorkers = get_compile_time_arg_val(3);  // workers per lane (64, 48, 24, 12)
+    constexpr uint32_t kNumWorkers = get_compile_time_arg_val(3);
     constexpr bool pos_is_dram     = get_compile_time_arg_val(4) == 1;
     constexpr bool in1_is_dram     = get_compile_time_arg_val(5) == 1;
     constexpr bool in2_is_dram     = get_compile_time_arg_val(6) == 1;
@@ -59,17 +53,23 @@ void kernel_main() {
         const auto hist_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<in1_is_dram>(), in1_addr, kCoarseBins * 4u);
         const auto mout_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<in2_is_dram>(), in2_addr, 64u);
 
-        // c_1: 2 x 16 KB = 32 KB (coarse_sum[4096] + tmp_worker[4096])
+        // c_1: 5 x 4 KB = 20 KB (coarse_sum[1024] + 4 pipelined worker hists[4 x 1024])
         const uint32_t sum_base = get_write_ptr(tt::CBIndex::c_1);
         const uint32_t tmp_base = sum_base + kCoarseBins * 4u;
         uint32_t* coarse = reinterpret_cast<uint32_t*>(sum_base);
-        const uint32_t* tmp = reinterpret_cast<const uint32_t*>(tmp_base);
         for (uint32_t i = 0; i < kCoarseBins; ++i) coarse[i] = 0u;
 
-        for (uint32_t w = 0; w < kNumWorkers; ++w) {
-            noc_async_read(get_noc_addr(lane_b * kNumWorkers + w, hist_acc), tmp_base, kCoarseBins * 4u);
+        for (uint32_t w0 = 0; w0 < kNumWorkers; w0 += 4u) {
+            const uint32_t batch = (w0 + 4u <= kNumWorkers) ? 4u : (kNumWorkers - w0);
+            for (uint32_t b = 0; b < batch; ++b) {
+                noc_async_read(get_noc_addr(lane_b * kNumWorkers + w0 + b, hist_acc),
+                               tmp_base + b * kCoarseBins * 4u, kCoarseBins * 4u);
+            }
             noc_async_read_barrier();
-            for (uint32_t i = 0; i < kCoarseBins; ++i) coarse[i] += tmp[i];
+            for (uint32_t b = 0; b < batch; ++b) {
+                const uint32_t* tmp = reinterpret_cast<const uint32_t*>(tmp_base + b * kCoarseBins * 4u);
+                for (uint32_t i = 0; i < kCoarseBins; ++i) coarse[i] += tmp[i];
+            }
         }
 
         uint32_t target_hi = 0u;
@@ -91,11 +91,10 @@ void kernel_main() {
         noc_async_write(meta_base + 128u, get_noc_addr(lane_b, mout_acc), 64u);
         noc_async_write_barrier();
     } else {
-        // STAGE == 4: merge N_w worker candidate lists in L1 and emit strictly ascending top-K!
         const auto idx_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<idx_is_dram>(), idx_addr, kMaxK * 4u);
         const auto len_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<len_is_dram>(), len_addr, 64u);
 
-        const uint32_t out_base = get_write_ptr(tt::CBIndex::c_1);  // kMaxK x 4 B = 8 KB
+        const uint32_t out_base = get_write_ptr(tt::CBIndex::c_1);
         uint32_t* out_idx = reinterpret_cast<uint32_t*>(out_base);
         uint32_t k_eff = 0u;
 
@@ -112,7 +111,7 @@ void kernel_main() {
                 const auto cnt_acc  = TensorAccessor(tensor_accessor::make_interleaved_dspec<in3_is_dram>(), in3_addr, 64u);
 
                 const uint32_t pairs_base = get_write_ptr(tt::CBIndex::c_2);  // kMaxTotalCand x 8 B = 256 KB
-                const uint32_t stg_base   = get_write_ptr(tt::CBIndex::c_3);  // kMaxWorkerCand x 8 B = 16 KB (64B-aligned!)
+                const uint32_t stg_base   = get_write_ptr(tt::CBIndex::c_3);  // 4 x kMaxWorkerCand x 8 B = 64 KB
                 const uint32_t hist_base  = get_write_ptr(tt::CBIndex::c_4);  // 512 x 4 B = 2 KB
 
                 noc_async_read(get_noc_addr(lane_b, meta_acc), meta_base + 128u, 64u);
@@ -124,17 +123,29 @@ void kernel_main() {
                 const uint32_t target_hi = reinterpret_cast<volatile uint32_t*>(meta_base + 128u)[0];
                 const uint32_t rem_k     = reinterpret_cast<volatile uint32_t*>(meta_base + 128u)[1];
 
-                // Read each worker's list into 64B-aligned stg_base, then compact into pairs_base!
+                // Pipelined 4-worker reads into 64B-aligned staging, then compact into pairs_base!
                 uint32_t* pairs = reinterpret_cast<uint32_t*>(pairs_base);
-                const uint32_t* stg = reinterpret_cast<const uint32_t*>(stg_base);
                 uint32_t total_pairs = 0u;
-                for (uint32_t w = 0; w < kNumWorkers && total_pairs < kMaxTotalCand; ++w) {
-                    uint32_t nw = reinterpret_cast<volatile uint32_t*>(meta_base + 192u + w * 64u)[0];
-                    if (nw > kMaxWorkerCand) nw = kMaxWorkerCand;
-                    if (nw > 0u) {
-                        const uint32_t rd_bytes = ((nw * 8u) + 63u) & ~63u;
-                        noc_async_read(get_noc_addr(lane_b * kNumWorkers + w, cand_acc), stg_base, rd_bytes);
-                        noc_async_read_barrier();
+                for (uint32_t w0 = 0; w0 < kNumWorkers && total_pairs < kMaxTotalCand; w0 += 4u) {
+                    const uint32_t batch = (w0 + 4u <= kNumWorkers) ? 4u : (kNumWorkers - w0);
+                    uint32_t nws[4];
+                    uint32_t any_rd = 0u;
+                    for (uint32_t b = 0; b < batch; ++b) {
+                        uint32_t nw = reinterpret_cast<volatile uint32_t*>(meta_base + 192u + (w0 + b) * 64u)[0];
+                        if (nw > kMaxWorkerCand) nw = kMaxWorkerCand;
+                        nws[b] = nw;
+                        if (nw > 0u) {
+                            const uint32_t rd_bytes = ((nw * 8u) + 63u) & ~63u;
+                            noc_async_read(get_noc_addr(lane_b * kNumWorkers + w0 + b, cand_acc),
+                                           stg_base + b * kMaxWorkerCand * 8u, rd_bytes);
+                            any_rd = 1u;
+                        }
+                    }
+                    if (any_rd) noc_async_read_barrier();
+                    for (uint32_t b = 0; b < batch && total_pairs < kMaxTotalCand; ++b) {
+                        const uint32_t nw = nws[b];
+                        if (nw == 0u) continue;
+                        const uint32_t* stg = reinterpret_cast<const uint32_t*>(stg_base + b * kMaxWorkerCand * 8u);
                         const uint32_t copy_n = (total_pairs + nw <= kMaxTotalCand) ? nw : (kMaxTotalCand - total_pairs);
                         for (uint32_t i = 0; i < copy_n * 2u; ++i) {
                             pairs[total_pairs * 2u + i] = stg[i];

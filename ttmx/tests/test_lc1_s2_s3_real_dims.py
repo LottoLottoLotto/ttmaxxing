@@ -72,14 +72,14 @@ def main() -> int:
             v_pool_pt = torch.randn(num_blocks, 1, block_size, 256, dtype=torch.bfloat16) * 0.1
             q_pt = torch.randn(1, B, 4, 256, dtype=torch.float32) * 0.1
 
-            iq_tt = ttnn.from_torch(iq_pt, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)
+            iq_tt = ttnn.from_torch(iq_pt[:, :, : B * 4, :].contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)
             kt_tt = ttnn.from_torch(k_idx_fp32.T.contiguous().reshape(1, 1, 64, S), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)
             iw_tt = ttnn.from_torch(iw_pt, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)
-            w_iw_tt = ttnn.from_torch(torch.zeros((1, 1, 32, 32), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)
+            w_iw_tt = ttnn.from_torch(torch.zeros((1, 1, B, B * 4), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)
             pos_tt = ttnn.from_torch(torch.tensor(pos_list, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)
             pt_tt = ttnn.from_torch(pt_pt, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)
 
-            n_w = workers_per_lane_for_B(B)
+            n_w = workers_per_lane_for_B(B, max_s=S)
             coarse_hist = ttnn.from_torch(torch.zeros((B * n_w, 1024), dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)
             meta_buf = ttnn.from_torch(torch.zeros((B, 16), dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)
             cand_buf = ttnn.from_torch(torch.zeros((B * n_w, 2048 * 2), dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)

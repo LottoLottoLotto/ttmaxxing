@@ -772,7 +772,7 @@ class NemoChonkSpecRunner:
             if st.conv_packed is not None:
                 ttnn.copy(self._snap_cp[mi], st.conv_packed)
 
-    def recapture_traces(self, preserve_state: bool = True, need_short: bool = True) -> float:
+    def recapture_traces(self, preserve_state: bool = True, need_short: bool = True, cur_end: Optional[int] = None) -> float:
         """Recapture all decode/verify/MTP/rollback traces after an untraced prefill_chunked call.
 
         When `preserve_state=True`:
@@ -804,12 +804,17 @@ class NemoChonkSpecRunner:
             pb_h = ttnn.from_torch(torch.tensor([dummy_pos + r for r in range(M)], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
             ttnn.copy_host_to_device_tensor(pb_h, vb["pos_B"])
 
+        # Only recapture the sparse buckets actually reachable from cur_end (saves ~0.5s TTFT per prefill!)
+        active_sparse = [
+            b for b in self._sparse_buckets
+            if cur_end is None or cur_end < b - 64
+        ]
         with self.sess.capture_trace("decode_m1", cq_id=0):
             self._run_m1_graph()
         if self._short_kv_len is not None and need_short:
             with self.sess.capture_trace("decode_m1_short", cq_id=0):
                 self._run_m1_graph(kv_len_limit=self._short_kv_len)
-        for b in self._sparse_buckets:
+        for b in active_sparse:
             with self.sess.capture_trace(f"decode_m1_b{b}", cq_id=0):
                 self._run_m1_graph(kv_len_limit=b)
         for M in self.verify_widths:
@@ -818,13 +823,15 @@ class NemoChonkSpecRunner:
             if self._short_kv_len is not None and need_short:
                 with self.sess.capture_trace(f"verify_m{M}_short", cq_id=0):
                     self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
-            for b in self._sparse_buckets:
+            for b in active_sparse:
                 with self.sess.capture_trace(f"verify_m{M}_b{b}", cq_id=0):
                     self._run_verify_M_graph(M, kv_len_limit=b)
         with self.sess.capture_trace("mtp_step", cq_id=0):
             self._run_mtp_graph()
         self._mtp_captured_buckets = []
         for b in self._mtp_buckets:
+            if cur_end is not None and cur_end >= b - 64:
+                continue
             with self.sess.capture_trace(f"mtp_step_b{b}", cq_id=0):
                 self._run_mtp_graph(kv_len_limit=b)
             self._mtp_captured_buckets.append(b)
@@ -890,7 +897,7 @@ class NemoChonkSpecRunner:
         finally:
             cur_end = self.states[self.dsa_ids[0]].cur_len
             need_short = (self._short_kv_len is not None) and (cur_end < self._short_kv_len - 128)
-            recap_s = self.recapture_traces(preserve_state=True, need_short=need_short)
+            recap_s = self.recapture_traces(preserve_state=True, need_short=need_short, cur_end=cur_end)
         if compute_logits:
             return last_logits, last_h_norm_pt, recap_s
         return last_h_norm_pt, recap_s

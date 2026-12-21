@@ -1,0 +1,11 @@
+{
+  "C": 512,
+  "pos1": 253952,
+  "ms_qsub512": 59.97,
+  "ms_c4096_1layer": 479.75,
+  "ms_c4096_8layers": 3838.02,
+  "old_c4096_1layer_ms": 2047.4,
+  "speedup_x": 4.27,
+  "all_rows_exact_2048": true,
+  "pass": true
+}

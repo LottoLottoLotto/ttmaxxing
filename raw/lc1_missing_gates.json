@@ -1,0 +1,171 @@
+{
+  "precision": "bfp8",
+  "max_seq_len": 33024,
+  "model_card_4_of_4": {
+    "all_exact": true,
+    "rows": [
+      {
+        "name": "capital",
+        "exact": true,
+        "k3_tok_per_cyc": 2.37,
+        "text_head": "[THINK]I need to respond to user simple capital France one short sentence. I'll respond \"The capital of France is Paris"
+      },
+      {
+        "name": "math",
+        "exact": true,
+        "k3_tok_per_cyc": 2.462,
+        "text_head": "[THINK]I need to respond with the computation step by step. 37*43 = 1591. I'll show"
+      },
+      {
+        "name": "code",
+        "exact": true,
+        "k3_tok_per_cyc": 2.286,
+        "text_head": "[THINK]I'll respond to the user: write Python function fib(n) returns nth Fibonacci iteratively. Should decide convention."
+      },
+      {
+        "name": "haiku",
+        "exact": true,
+        "k3_tok_per_cyc": 2.207,
+        "text_head": "[THINK]I need to respond with a haiku about a quiet mountain stream in winter. I'll produce 5-7"
+      }
+    ]
+  },
+  "needle_8k": {
+    "prompt_tokens": 6781,
+    "prefill_s": 13.267,
+    "found": true,
+    "answer": "[THINK]I should respond with the exact code only. User provided secret fact code SAPPHIRE-8192-OMEGA. I'll comply. No is"
+  },
+  "mtp_crossover_by_depth": {
+    "2K": {
+      "pos": 1500,
+      "plain_m1_ms": 15.28,
+      "plain_tok_s": 65.46,
+      "k1_cyc_ms": 20.7,
+      "k1_proj_tok_s_at_1p67": 80.68,
+      "k3_cyc_ms": 30.22,
+      "k3_proj_tok_s_at_2p30": 76.11,
+      "k1_faster_than_plain": true,
+      "k3_faster_than_plain": true
+    },
+    "8K": {
+      "pos": 7000,
+      "plain_m1_ms": 21.39,
+      "plain_tok_s": 46.75,
+      "k1_cyc_ms": 29.67,
+      "k1_proj_tok_s_at_1p67": 56.29,
+      "k3_cyc_ms": 42.63,
+      "k3_proj_tok_s_at_2p30": 53.95,
+      "k1_faster_than_plain": true,
+      "k3_faster_than_plain": true
+    },
+    "32K": {
+      "pos": 30000,
+      "plain_m1_ms": 23.51,
+      "plain_tok_s": 42.54,
+      "k1_cyc_ms": 34.48,
+      "k1_proj_tok_s_at_1p67": 48.44,
+      "k3_cyc_ms": 53.46,
+      "k3_proj_tok_s_at_2p30": 43.02,
+      "k1_faster_than_plain": true,
+      "k3_faster_than_plain": true
+    }
+  },
+  "drift_8192_sparse": {
+    "prompt_tokens": 42,
+    "generated_tokens": 8150,
+    "tok_s_le_2048": 51.14,
+    "tok_s_2048_to_8192": 45.91,
+    "tok_s_overall": 47.1,
+    "any_nan_inf": false,
+    "s_norm_trajectory": {
+      "prompt_end": {
+        "min": 1.438,
+        "mean": 6.643,
+        "max": 32.563,
+        "any_nan_inf": false
+      },
+      "512": {
+        "min": 1.439,
+        "mean": 8.747,
+        "max": 42.697,
+        "any_nan_inf": false
+      },
+      "1024": {
+        "min": 1.218,
+        "mean": 9.204,
+        "max": 45.8,
+        "any_nan_inf": false
+      },
+      "2048": {
+        "min": 1.648,
+        "mean": 10.292,
+        "max": 50.34,
+        "any_nan_inf": false
+      },
+      "3072": {
+        "min": 1.183,
+        "mean": 10.373,
+        "max": 52.379,
+        "any_nan_inf": false
+      },
+      "4096": {
+        "min": 1.66,
+        "mean": 11.203,
+        "max": 55.967,
+        "any_nan_inf": false
+      },
+      "6144": {
+        "min": 1.491,
+        "mean": 11.34,
+        "max": 59.527,
+        "any_nan_inf": false
+      },
+      "8192": {
+        "min": 1.166,
+        "mean": 11.557,
+        "max": 61.558,
+        "any_nan_inf": false
+      }
+    },
+    "pass": true
+  },
+  "batched_runner_sparse": {
+    "short_512": {
+      "B2": {
+        "ms_step": 20.1,
+        "per_stream_tok_s": 49.74,
+        "agg_tok_s": 99.48
+      },
+      "B4": {
+        "ms_step": 28.53,
+        "per_stream_tok_s": 35.05,
+        "agg_tok_s": 140.22
+      },
+      "B8": {
+        "ms_step": 44.97,
+        "per_stream_tok_s": 22.24,
+        "agg_tok_s": 177.9
+      }
+    },
+    "sparse_6000": {
+      "B2": {
+        "ms_step": 34.86,
+        "per_stream_tok_s": 28.69,
+        "agg_tok_s": 57.38
+      },
+      "B4": {
+        "ms_step": 56.02,
+        "per_stream_tok_s": 17.85,
+        "agg_tok_s": 71.41
+      },
+      "B8": {
+        "ms_step": 97.65,
+        "per_stream_tok_s": 10.24,
+        "agg_tok_s": 81.93
+      }
+    }
+  },
+  "elapsed_s": 292.8,
+  "all_pass": true
+}

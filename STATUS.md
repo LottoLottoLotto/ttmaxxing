@@ -1,9 +1,9 @@
 # NemoChonk-Nano-95B-A7B-Preview — Status Log
 
-## Headline Table (Updated 2026-12-21 14:38Z — `max_seq_len = 33,024`, Idle CPU, `ttmx serve` 8-Prompt Token-Weighted, LC1 Unified Sparse Top-2048 Decode)
+## Headline Table (Updated 2026-12-21 16:40Z — `max_seq_len = 33,024`, Idle CPU, `ttmx serve` 8-Prompt Token-Weighted, LC1 Unified Sparse Top-2048 Decode + 110-Core Prefill)
 | Build | `tt-metal` Pin | Plain `tok/s` | K=1 / Adaptive Greedy `tok/s` | Adaptive Sampled `tok/s` | TTFT `64` / `2K` / `8K` / `32K` | `stat14` vs FP32 Ref (`rt / top1 / KL`) | `100-prompt` vs Release `v0.86` (`top1 / KL / HC flips`) | Gates |
 |---|---|---:|---:|---:|---|---|---|---|
-| **Q4(h) BFP8+GPTQ + LC1 Sparse Top-2048 (default)** | `v0.86.0` (`33a2dc1c`) | **`66.24`** (`-1.1%`) | **`78.91` / `77.94`** | **`76.23`** | `475 ms` / `1.74 s` / `4.18 s` (`1,960/s`) / `15.97 s` (`2,052/s`) | `93.39% / 84.62% / 0.539` (`6/567` HC) | `95.82% [94.3,97.0] / 0.042 / 4/7,655` | **`item2_lc_semantics_gate` PASS (`3K/8K/16K/32K` `0.9973-0.9992`, `4/4` top1, `2045/2041` overlap, `extra=0`)**, `8/8` exact, `0.0` verify/rollback, `0.0` M3a hardened (incl. `2.3K+8.5K` sparse), `emx` M2 PASS (`1.42 s` stop), `0` alloc warns |
+| **Q4(h) BFP8+GPTQ + LC1 Sparse + 110c Prefill (default)** | `v0.86.0` (`33a2dc1c`) | **`66.18`** (`-1.2%`) | **`78.96` / `78.12`** | **`76.37`** | `475 ms` / `1.75 s` / **`3.88 s` (`2,113/s`)** / **`14.84 s` (`2,208/s`)** | `93.39% / 84.62% / 0.539` (`6/567` HC) | `95.82% [94.3,97.0] / 0.042 (med 0.0012) / 4/7,655 (0.052%)` | **`item2_lc_semantics_gate` PASS (`3K/8K/16K/32K` `0.9973-0.9992`, `4/4` top1, `2045/2041` overlap, `extra=0`)**, `276/276` sweep PASS (`0` order diff), `8,192` sparse drift PASS, `4/4` model-card exact, `8K` sparse needle PASS, `8/8` exact, `0.0` verify/rollback, `0.0` M3a hardened, `emx` M2 + 8-client (`168.0` steady / `132.9` wall) PASS, `0` alloc warns |
 | **Q4(h) BFP8+GPTQ (pre-LC1, dense >2K)** | `v0.86.0` (`33a2dc1c`) | `67.00` | `80.72` / `79.78` | `78.07` | `462 ms` / `1.09 s` / `3.52 s` (`2,326/s`) / `15.27 s` (`2,146/s`) | `93.39% / 84.62% / 0.539` (`6/567` HC) | `95.82% [94.3,97.0] / 0.042 (med 0.0012) / 4/7,655 (0.052%)` | *(superseded >2K by LC1)* |
 | **Release + Q2b/Q2c (`--precision release`)** | `v0.86.0` (`33a2dc1c`) | **`57.41`** | **`70.44` / `69.18`** | **`68.40`** | `512 ms` / `1.10 s` / `3.53 s` (`2,323/s`; runner `2,545/s`) / `15.28 s` (`2,145/s`; runner `2,201/s`) | `93.85% / 84.87% / 0.495` (`10/567` HC) | `100.0% / 0.0 med / 0/7,655` (vs interleaved FP32) | `8/8` exact, `0.0` verify/rollback/crossover, `276/276` sweep PASS (`0` order diff), 8K drift + `emx` M1+M2+needle PASS, `0` alloc warns |
 | **Release (pre-Q2b interleaved FP32)** | `v0.86.0` (`33a2dc1c`) | `52.78` | `66.10` / `66.46` | `64.41` | `539 ms` / `1.08 s` / `3.49 s` (`2,350/s`) / `15.19 s` (`2,157/s`) | `93.87% / 84.87% / 0.494` | *(reference)* | `8/8` exact, `0` alloc warns |
@@ -1612,3 +1612,28 @@
   - **Live `emx` M2 card gate (`raw/ttmx_m2_gate_default_v86.json`):** `m2_all_pass = True` (`6/6` dialects, `3/3` prefix exact, tenant isolation, 20-abort leak=0, HTTP needle PASS, `1.42 s` stop, `pids_empty = True`, `0` alloc warns).
   - **CPU suites + lints + preflight (`ttmx.cli test`):** ALL PASS.
 - **Next:** (1) Parallelize `nemochonk_dsa_topk_mask.cpp` across `110` cores (target `>= 1,500 tok/s` at 250K prefill, separate commit); (2) Run 262K gate (`59K/122K/250K` needles + decode speed at depth, tighten 262K indexer if needed to stay within 15% of short-context), then raise default `max_seq_len` to `262,144`.
+
+---
+
+## 2026-12-21 16:40Z — 110-Core Prefill `topk_mask` (`4.27×` at 250K) + LC1 Itemisation & Speedups + Reviewer Items 1–4 Gates
+- **110-Core Dual-RISC `nemochonk_dsa_topk_mask.cpp` (`ttmx/kernels/dsa_topk_mask.py`):**
+  - Splits each 32-row tile-row into 8 disjoint 64B-aligned row-pair units (`2` rows BRISC + `2` rows NCRISC), saturating all `110` cores at `q_sub=512` (`Ht*8=128`) with 16-tile pipelined NOC reads.
+  - S1 (`131K` with 80K zeros, `raw/d3_topk_u32_s1.json`): PASS (`all_rows_exact_2048`).
+  - S2 (`250K`, `q_sub=512, pos1=253,952`, `raw/topk_110c_s2_250k.json`): **`479.75 ms/layer` vs `2,047.4 ms` (`4.27×` faster; `16.38 s -> 3.84 s` across 8 DSA layers per 4K chunk!)**, `all_rows_exact_2048 = true`.
+  - **276-Length Sweep Gate (`raw/topk_110c_length_sweep.json`):** `all_pass = true`, `0/146` prefix + `0/130` suffix order mismatches, `0` bad.
+- **LC1 Per-Op Itemisation & Speedups (`raw/lc1_itemise_4chip.json`, `raw/lc1_s2_s3_real_dims.json`):**
+  - Per-op traced 4-chip breakdown (`B=1`, 1 layer):
+    - `S = 2,048`: `gather 0.018` + `mqa 0.197` = **`0.216 ms`** (`1.72 ms/8L`).
+    - `S = 8,192`: `mm1 0.024` + `mm2 0.024` + `topk_4stage 0.295` + `gather 0.101` + `mqa 0.197` = **`0.641 ms`** (`5.13 ms/8L`, down from `6.25 ms`).
+    - `S = 32,768`: `mm1 0.049` + `mm2 0.048` + `topk_4stage 0.444` + `gather 0.105` + `mqa 0.197` = **`0.843 ms`** (`6.75 ms/8L`).
+    - `S = 262,144`: `mm1 0.268` + `mm2 0.270` + `topk_4stage 1.069` + `gather 0.131` + `mqa 0.198` = **`1.936 ms`** (`15.49 ms/8L`, down from `19.72 ms`).
+  - `B=8 S=32,768` mixed fragmented page tables: **`11.23 ms/8L`** (down from `14.31 ms` and `2.3×` faster than old `25.4 ms` serial loop), `overlap = 2,042/2,048`, `all_4_chips_equal = true`.
+  - Active-bucket `recapture_traces` fix in `spec_runner.py` + 110-core `topk_mask` recovered TTFT (`raw/lc1_server_bench_bfp8.json`): `TTFT 8K = 3.88 s (2,113 tok/s)`, `TTFT 32K = 14.84 s (2,208 tok/s)` (faster than pre-LC1 `15.27 s`), `plain 66.18 / K=1 78.96 / adaptive 78.12 / sampled 76.37 tok/s`, `8/8` exact, `0` alloc warns.
+- **Reviewer Items 1, 3, 4 Gates (`0` alloc warns across all runs):**
+  - **100-prompt paired comparison (`raw/lc1_100p_bfp8_vs_rel.json`):** `95.8231% [94.28, 96.99]` top-1, `mean KL 0.0418`, `median KL 0.0012`, `4/7,655 (0.0523%)` HC flips, `96.71%` routing — bit-identical to pre-LC1 on short contexts.
+  - **Model-card, 8K sparse needle, 8,192-token sparse drift, MTP crossover by depth, B=2/4/8 sparse runner (`raw/lc1_missing_gates.json`, `all_pass = true`):**
+    - `4/4` model-card exact (`2.21–2.46 tok/cyc` K=3); `8K` sparse needle PASS (`SAPPHIRE-8192-OMEGA`); `8,192` sparse drift PASS (`any_nan_inf = false`, bounded `S_norm` mean `6.64 -> 10.29 -> 11.56`, max `32.56 -> 50.34 -> 61.56`).
+    - Measured MTP cycle cost by depth: `2K` (`plain 65.5` vs `K=1 80.7` / `K=3 76.1`), `8K` (`plain 46.8` vs `K=1 56.3` / `K=3 54.0`), `32K` (`plain 42.5` vs `K=1 48.4` / `K=3 43.0`) -> `adapter.py` caps adaptive at `K=1` for `16K..32K` and plain above `32K`.
+    - Batched runner sparse: short (`pos=512`) `B=2/4/8 = 99.5 / 140.2 / 177.9 agg tok/s`; sparse (`pos=6,000`) `B=2/4/8 = 57.4 / 71.4 / 81.9 agg tok/s`.
+  - **Served `emx` 8-client sparse (`raw/m3a_emx_8client_gate.json`, `all_pass = true`):** `8/8` exact, **`167.97` steady-state / `132.89` wall-clock agg tok/s**, `p50 ITL = 47.6 ms`, `p99 = 48.9 ms`, `1.82 s` stop, `pids_empty = true`, `0` alloc warns.
+- **In Progress:** FP32 CPU reference (`3K/8K/16K/32K`) building in background (`build_lc_semantics_cpu_ref.py`); launching `59K/122K/250K` sparse long-context needle + decode/prefill gate next!
