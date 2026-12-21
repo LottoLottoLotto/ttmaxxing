@@ -9,16 +9,16 @@
 | **Release (legacy)** | `v0.17.0` (`8c48a109`) | `48.67` | `61.83` / `61.93` | `60.52` | `578 ms` / `1.27 s` / `4.05 s` (`2,022/s`) / `17.50 s` (`1,872/s`) | `92.76% / 84.10% / 0.523` | *(legacy pin)* | `8/8` exact, `0` alloc warns |
 
 ### M3a Batched Decode Scaling (`v0.86.0`, Runner Traced `B ∈ {1, 2, 4, 8}`, `TT_METAL_TRACE_ALLOC_TRACKING=1`, `0` Alloc Warns)
-| Build | `B` | `ms/step` | Per-Stream `tok/s` | Aggregate `tok/s` | Speedup vs `B=1` | Bit-Identity vs Solo `B=1` | `p99 ITL` Under Concurrent Prefill |
+| Build | `B` | `ms/step` | Per-Stream `tok/s` | Aggregate `tok/s` | Speedup vs `B=1` | Bit-Identity vs Solo `B=1` | Live 8-Client / Concurrent-Prefill `p99 ITL` |
 |---|---:|---:|---:|---:|---:|---|---|
-| **Release** | `1` | `17.29` | `57.83` | `57.83` | `1.00×` | *(solo reference)* | *(M3a Step 5 server integration next)* |
-| **Release** | `2` | `21.61` | `46.27` | **`92.54`** | `1.60×` | **`0.0` bit-exact** (262K logits) | *(pending Step 5)* |
-| **Release** | `4` | `29.17` | `34.29` | **`137.15`** | `2.37×` | **`0.0` bit-exact** + drop/zero `0.0` | *(pending Step 5)* |
-| **Release** | `8` | `43.72` | `22.87` | **`182.99`** | `3.16×` | **`0.0` bit-exact** (262K logits) | *(pending Step 5)* |
-| **Q4(h) BFP8+GPTQ** | `1` | `14.78` | `67.67` | `67.67` | `1.00×` | *(solo reference)* | *(pending Step 5)* |
-| **Q4(h) BFP8+GPTQ** | `2` | `19.13` | `52.27` | **`104.55`** | `1.54×` | **`0.0` bit-exact** (262K logits) | *(pending Step 5)* |
-| **Q4(h) BFP8+GPTQ** | `4` | `26.69` | `37.46` | **`149.85`** | `2.21×` | **`0.0` bit-exact** + drop/zero `0.0` | *(pending Step 5)* |
-| **Q4(h) BFP8+GPTQ** | `8` | `41.24` | `24.25` | **`194.00`** | `2.87×` | **`0.0` bit-exact** (262K logits) | *(pending Step 5)* |
+| **Release** | `1` | `17.29` | `57.85` | `57.85` | `1.00×` | *(solo ref; verify/rollback `0.0`)* | *(solo baseline)* |
+| **Release** | `2` | `21.61` | `46.27` | **`92.54`** | `1.60×` | **`0.0` bit-exact** (incl. mixed `2,341`/`8,461`-tok ctx) | 8K drift `B=2` PASS (`0` NaN) |
+| **Release** | `4` | `29.17` | `34.29` | **`137.15`** | `2.37×` | **`0.0` bit-exact** (`256`-tok, pad/join/drop/zero `0.0`) | **`p99 ITL = 489.1 ms <= 600 ms`** (`52.1%` dec loss under 128-tok interleaved prefill) |
+| **Release** | `8` | `43.72` | `22.87` | **`182.99`** | `3.16×` | **`0.0` bit-exact** (`b_act=5` lane 7, 5-sched sampled `5/5`) | **`8/8` live HTTP exact** (`p99 ITL 334.2 ms`), `B=8` 8K drift PASS (`65,536` tok, exact vs `B=2`) |
+| **Q4(h) BFP8+GPTQ** | `1` | `14.78` | `67.67` | `67.67` | `1.00×` | *(solo reference)* | *(runner)* |
+| **Q4(h) BFP8+GPTQ** | `2` | `19.13` | `52.27` | **`104.55`** | `1.54×` | **`0.0` bit-exact** (262K logits) | *(runner)* |
+| **Q4(h) BFP8+GPTQ** | `4` | `26.69` | `37.46` | **`149.85`** | `2.21×` | **`0.0` bit-exact** + drop/zero `0.0` | *(runner)* |
+| **Q4(h) BFP8+GPTQ** | `8` | `41.24` | `24.25` | **`194.00`** | `2.87×` | **`0.0` bit-exact** (262K logits) | *(runner)* |
 
 ---
 
@@ -1481,3 +1481,25 @@
   - **Release (`raw/m3a_full_batched_gate.json`):** `B=1` `57.83`, `B=2` **`92.54`** (`1.60×`), `B=4` **`137.15`** (`2.37×`), `B=8` **`182.99 agg tok/s`** (`3.16×`); `max_abs = 0.0` on all lanes for `B=2/4/8`; mid-stream neighbour drop + `zero_slot()` DRAM readback `0.0 / 0.0 / 0.0 / 0.0`.
   - **Q4(h) BFP8+GPTQ (`raw/m3a_full_batched_gate_q4h.json`):** `B=1` `67.67`, `B=2` **`104.55`** (`1.54×`), `B=4` **`149.85`** (`2.21×`), `B=8` **`194.00 agg tok/s`** (`2.87×`); `max_abs = 0.0` on all lanes for `B=2/4/8`; mid-stream drop + DRAM zeroing readback `0.0 / 0.0 / 0.0 / 0.0`.
 - **Next:** M3a Step 5 — Wire `NemoChonkBatchedRunner` (`max_slots = 8`) into `NemoChonkAdapter` + `ttmx serve` (`--max-num-seqs 8`), run 8-client live HTTP/`emx` concurrency gate + concurrent-prefill `p99 ITL <= 600 ms` & decode throughput loss measurement + 8,192-token drift gate on batched GDP.
+
+## 2026-12-21 (11:16Z) — M3a COMPLETE: Hardened Bit-Identity Gate, `B=8` Step Breakdown, `B=8` 8K Drift, and Live 8-Client Server Integration (`all_pass = true`)
+- **`B=8` Step Breakdown (`raw/m3a_b8_step_breakdown.json`):**
+  - Traced `B=2 → B=4 → B=8`: `21.08 → 28.10 → 42.20 ms` (`+21.13 ms`). Sync breakdown: **DSA (10 layers)** `8.04 → 13.68 → 25.40 ms` (**`+17.37 ms` = 71% of growth**, serial `for b in range(B)` loop of 13 stock ops/lane = `1,040` serial launches at `B=8`), **WideNorm** `10.81 → 11.97 → 13.93 ms` (`+3.12 ms`), **GDP** `7.56 → 8.37 → 10.14 ms` (`+2.58 ms`), **MoE** `16.48 → 16.86 → 17.49 ms` (`+1.01 ms`), **Dense+LMHead+Mask/Emb** `2.32 → 2.67 ms` (`+0.35 ms`). Host full-vocab D2H was `10.2–11.9 ms/step`.
+  - **Immediate win landed:** Widened `NemoChonkShardArgmax` (`nemochonk_shard_argmax.cpp`, `d3_ops.py`) to `rows <= 8` (`raw/m3a_argmax8_check.json`: 100% exact for `B=1,2,4,8`) and wired it into `NemoChonkBatchedRunner.step_batched(..., return_logits=False)` (`256 B` D2H instead of `8 MB`).
+  - **Top 3 M3b scaling levers (measured estimates):** (1) Batched 1-launch paged-DSA attention kernel across `B × 4 = 32` cores (`-18 to -20 ms` at `B=8` -> `~340+ agg tok/s`); (2) allocation-free prefill under live traces (option (a) from `docs/M3_BATCHED_DECODE_DESIGN.md`, eliminating trace release/recapture & reducing concurrent-prefill decode loss); (3) row-parallel `WideRMSNorm` + Q4(h) BFP8 non-expert (`~-5 ms`).
+- **Hardened Full-Model M3a Bit-Identity Gate vs Existing Solo `B=1` Traced Decode (`raw/m3a_hardened_gate.json`, `all_pass = true`, `0` alloc warns):**
+  - `b1_regression`: `57.85 tok/s` (`17.285 ms`), verify M=2 & M=4 `logits = 0.0`, `rollback = 0.0`.
+  - `gen_256_B4_vs_solo`: 4 lanes × `256` tokens (`1,024` tokens) -> `ckpt_logits_max_abs = 0.0`, `4/4` exact.
+  - `mixed_long_context_2500_and_9000_B2`: lane 0 (`2,341` tok) + lane 1 (`8,461` tok) in the same `B=2` batch -> `lane0 = 0.0`, `lane1 = 0.0`, `16/16` exact.
+  - `lane_pad_and_midstream_join`: `B=8` (`b_act=5`, lane 7) `0.0`; `B=4` (`b_act=3`) mid-stream finish + new request join `p0 = 0.0`, `p3 = 0.0`.
+  - `fragmented_blocks_and_zeroing`: non-contiguous tenant-interleaved `KVBlockPool` blocks `true`, cross-tenant write blocked `true`, freed-slot DRAM readback `0.0`.
+  - `sampled_5_schedules_on_cards` (`T=0.7, min_p=0.05, seed=2026`): `5/5` identical sampled token sequences on the cards (`S1_solo_B1`, `S2_B2_lane0`, `S3_B4_lane3`, `S4_B8_lane7_drop`, `S5_B4_lane2_padded`).
+- **8,192-Token Batched GDP Drift Gates (ALL PASS):**
+  - `B=2` (`raw/m3a_batched_8k_drift.json`, `16,384` tok): `all_pass = true`, `0` NaN/Inf, flat `S_norm_mean` `5.92 → 9.77` & `5.93 → 9.59`.
+  - `B=8` (`raw/m3a_batched_8k_drift_b8.json`, `65,536` tok): `all_pass = true`, `0` NaN/Inf, `s_norm_max_overall = 50.78`; after `8,192` autoregressive steps, slots `0` and `1` match `B=2` identically (`tok = 32909, 1452`, `S_norm_mean = 9.772, 9.592`).
+- **M3a Step 5 Live 8-Client Server Integration (`ttmx/api/server.py`, `ttmx/models/nemochonk/adapter.py`, `ttmx/cli.py`, `raw/m3a_step5_live_8client_gate.json`, `all_pass = true`):**
+  - `8` concurrent streaming HTTP clients: **`exact_8_of_8 = true`**, `itl_p50 = 55.3 ms`, `itl_p95 = 56.5 ms`, `itl_p99 = 334.2 ms`.
+  - Concurrent prefill (1,536-tok prompt in 128-tok interleaved chunks) while 4 clients decode: **`itl_p99 = 489.05 ms <= 600 ms`** (`p99_itl_le_600ms = true`), `itl_max = 1,127.9 ms`, `decode_throughput_lost_pct = 52.06%`.
+  - Oversubscription (`10` clients > `8` slots): `10/10` succeeded cleanly via DRR; `zero_kv_leak = true` (`67/67`), SIGTERM `1.62 s`, `pids_empty = true`, `alloc_warns = 0`.
+  - `ttmx test`: all 8 CPU suites + `import_lint` + `kernel_standalone` + `preflight_check` pass (`0` violations).
+- **Status:** Standing queue (Q1, Q2a–Q2d, Q3, M3a) **100% COMPLETE** with `1/3` resets used (`2` remaining). Ready for Lotto/reviewer review and M3b / M4 direction.

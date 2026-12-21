@@ -11,6 +11,7 @@ Supports both:
 from __future__ import annotations
 
 import json
+import queue
 import signal
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from typing import Any, Dict, Iterator, List, Optional, Protocol, Tuple
 from ttmx import __version__
 from ttmx.core.interfaces import SamplingConfig, StateSnapshot, StepCmd, TTModelAdapter
 from ttmx.core.kv_pool import KVBlockPool
+from ttmx.core.scheduler import HybridScheduler, ScheduledRequest
 from ttmx.core.snapshots import SnapshotStore, make_compat_hash
 
 
@@ -108,6 +110,230 @@ class InProcessEngine:
         self._snaps = SnapshotStore(align=2048, max_snapshots=1)
         self._req_n = 0
         self._closed = False
+        self._sched: Optional[HybridScheduler] = None
+        self._sched_cond = threading.Condition()
+        self._req_meta: Dict[str, dict] = {}
+        self._worker: Optional[threading.Thread] = None
+        if self.total_slots > 1:
+            self._sched = HybridScheduler(
+                max_slots=self.total_slots,
+                chunk_align=2048,
+                solo_large_chunk=4096,
+                chunk_align_concurrent=128,
+                decode_steps_per_prefill_chunk=32,
+            )
+            self._worker = threading.Thread(target=self._batched_worker_loop, name="ttmx-batched-sched", daemon=True)
+            self._worker.start()
+
+    def _finish_batched_req(self, req: ScheduledRequest, reason: str) -> None:
+        meta = self._req_meta.pop(req.req_id, None)
+        slot = req.slot
+        if slot >= 0:
+            self.adapter.reset_slot(slot)
+            assert self._sched is not None
+            self._sched.release(slot)
+        if req.block_ids:
+            self._kv_pool.release_blocks(req.block_ids, req.req_id)
+            req.block_ids = []
+        req.finished = True
+        req.finish_reason = reason
+        if meta is not None and not req.cancelled:
+            decode_s = max(0.0, time.perf_counter() - meta["t_dec0"]) if meta["t_dec0"] > 0 else 0.0
+            self.decode_s_total += decode_s
+            self.decode_tokens_total += len(req.generated_ids)
+            self.requests_served += 1
+            meta["out_q"].put((
+                "done",
+                {
+                    "generated": len(req.generated_ids),
+                    "prompt_len": len(req.prompt_ids),
+                    "prompt_ms": meta["prompt_ms"],
+                    "decode_ms": decode_s * 1000.0,
+                    "finish_reason": reason,
+                    "accepted": 0,
+                    "drafted": 0,
+                    "reused": 0,
+                    "device_decode_ms": meta["dev_dec_ms"],
+                    "cycles": meta["cycles"],
+                },
+            ))
+            meta["out_q"].put(None)
+        elif meta is not None:
+            meta["out_q"].put(None)
+
+    def _batched_worker_loop(self) -> None:
+        assert self._sched is not None
+        bs = self.info.kv_block_size
+        while True:
+            with self._sched_cond:
+                while not self._closed and not self._sched.active and not self._sched._tenant_order:
+                    self._sched_cond.wait(timeout=0.05)
+                if self._closed:
+                    break
+                for s in list(self._sched.active.keys()):
+                    r = self._sched.active[s]
+                    if r.cancelled:
+                        self._finish_batched_req(r, "cancelled")
+                kind, batch = self._sched.next_turn(max_seq_len=self.max_ctx)
+                for r in list(self._sched.active.values()):
+                    if not r.block_ids and not r.cancelled:
+                        need = max(1, (len(r.prompt_ids) + r.max_new_tokens + bs - 1) // bs)
+                        try:
+                            r.block_ids = self._kv_pool.alloc_blocks(need, r.tenant_id, r.req_id)
+                        except RuntimeError as exc:
+                            m_err = self._req_meta.get(r.req_id)
+                            if m_err is not None:
+                                m_err["out_q"].put(("error", exc))
+                            r.cancelled = True
+                            self._finish_batched_req(r, "oom")
+            if kind == "idle" or not batch:
+                continue
+
+            if kind == "prefill":
+                req = batch[0]
+                if req.cancelled:
+                    with self._sched_cond:
+                        self._finish_batched_req(req, "cancelled")
+                    continue
+                meta = self._req_meta.get(req.req_id)
+                if meta is not None and meta["t_pre0"] == 0.0:
+                    meta["t_pre0"] = time.perf_counter()
+                    self.queue_wait_s_total += meta["t_pre0"] - meta["t_sub"]
+                c_sz = self._sched.chunk_size_for(req, self.max_ctx)
+                has_dec = any(not r.is_prefilling and not r.finished for r in self._sched.active.values())
+                if has_dec and len(req.prompt_ids) <= 48:
+                    c_sz = min(c_sz, 8)
+                chunk = req.prompt_ids[req.prefill_pos : req.prefill_pos + c_sz]
+                is_final = (req.prefill_pos + len(chunk) >= len(req.prompt_ids))
+                try:
+                    first_tok, _ = self.adapter.prefill_chunk(
+                        req.slot,
+                        chunk,
+                        req.prefill_pos,
+                        req.block_ids,
+                        req.sampling,
+                        is_final=is_final,
+                        full_prompt_ids=req.prompt_ids,
+                    )
+                except Exception as exc:
+                    if meta is not None:
+                        meta["out_q"].put(("error", exc))
+                    with self._sched_cond:
+                        req.cancelled = True
+                        self._finish_batched_req(req, "error")
+                    continue
+                req.prefill_pos += len(chunk)
+                self.prefill_tokens_total += len(chunk)
+                if is_final:
+                    t_now = time.perf_counter()
+                    if meta is not None:
+                        p_s = t_now - meta["t_pre0"]
+                        meta["prompt_ms"] = p_s * 1000.0
+                        self.prefill_s_total += p_s
+                        meta["t_dec0"] = t_now
+                        meta["out_q"].put(("reused", 0))
+                        meta["out_q"].put(("tok", first_tok))
+                    req.generated_ids.append(first_tok)
+                    req.decode_pos = len(req.prompt_ids)
+                    done_reason = "stop" if first_tok in self._eos else ("length" if len(req.generated_ids) >= req.max_new_tokens else "")
+                    if done_reason:
+                        with self._sched_cond:
+                            self._finish_batched_req(req, done_reason)
+            elif kind == "decode":
+                live = [r for r in batch if not r.cancelled and not r.finished]
+                if not live:
+                    continue
+                cmd = StepCmd(
+                    mode="plain",
+                    slot_ids=tuple(r.slot for r in live),
+                    token_ids=tuple(r.generated_ids[-1] for r in live),
+                    logical_pos=tuple(r.decode_pos for r in live),
+                    block_tables=tuple(tuple(r.block_ids) for r in live),
+                    sampling=tuple(r.sampling for r in live),
+                    max_new_remaining=tuple(r.max_new_tokens - len(r.generated_ids) for r in live),
+                )
+                try:
+                    res = self.adapter.decode_step(cmd)
+                except Exception as exc:
+                    with self._sched_cond:
+                        for r in live:
+                            m_err = self._req_meta.get(r.req_id)
+                            if m_err is not None:
+                                m_err["out_q"].put(("error", exc))
+                            r.cancelled = True
+                            self._finish_batched_req(r, "error")
+                    continue
+                for idx_r, r in enumerate(live):
+                    meta = self._req_meta.get(r.req_id)
+                    if meta is not None:
+                        meta["dev_dec_ms"] += res.device_ms
+                        meta["cycles"] += 1
+                    done_reason = ""
+                    for tok_i in res.emitted_tokens[idx_r]:
+                        r.generated_ids.append(tok_i)
+                        if meta is not None and not r.cancelled:
+                            meta["out_q"].put(("tok", tok_i))
+                        if tok_i in self._eos:
+                            done_reason = "stop"
+                            break
+                        if len(r.generated_ids) >= r.max_new_tokens:
+                            done_reason = "length"
+                            break
+                    r.decode_pos += len(res.emitted_tokens[idx_r])
+                    if done_reason or r.cancelled:
+                        with self._sched_cond:
+                            self._finish_batched_req(r, done_reason or "cancelled")
+
+    def _generate_batched(
+        self,
+        prompt_ids: List[int],
+        max_new: int,
+        *,
+        temperature: float,
+        top_p: float,
+        min_p: float,
+        seed: int,
+        spec_k: int,
+        tenant_id: str,
+    ) -> Iterator[Tuple[str, Any]]:
+        assert self._sched is not None
+        out_q: "queue.Queue[Optional[Tuple[str, Any]]]" = queue.Queue()
+        with self._sched_cond:
+            if self._closed:
+                raise RuntimeError("engine is closed")
+            self._req_n += 1
+            req_id = f"req-{self._req_n}"
+            req = ScheduledRequest(
+                req_id=req_id,
+                tenant_id=tenant_id,
+                prompt_ids=list(prompt_ids),
+                max_new_tokens=max_new,
+                sampling=SamplingConfig(temperature=temperature, top_p=top_p, min_p=min_p, seed=seed, spec_k=spec_k),
+            )
+            self._req_meta[req_id] = {
+                "out_q": out_q,
+                "t_sub": time.perf_counter(),
+                "t_pre0": 0.0,
+                "t_dec0": 0.0,
+                "prompt_ms": 0.0,
+                "dev_dec_ms": 0.0,
+                "cycles": 0,
+            }
+            self._sched.submit(req)
+            self._sched_cond.notify_all()
+        try:
+            while True:
+                item = out_q.get()
+                if item is None:
+                    break
+                if item[0] == "error":
+                    raise item[1]
+                yield item
+        finally:
+            if not req.finished:
+                with self._sched_cond:
+                    req.cancelled = True
+                    self._sched_cond.notify_all()
 
     def generate(
         self,
@@ -122,6 +348,13 @@ class InProcessEngine:
         prefix_reuse: bool = True,
         tenant_id: str = "default",
     ) -> Iterator[Tuple[str, Any]]:
+        if self.total_slots > 1:
+            yield from self._generate_batched(
+                prompt_ids, max_new,
+                temperature=temperature, top_p=top_p, min_p=min_p,
+                seed=seed, spec_k=spec_k, tenant_id=tenant_id,
+            )
+            return
         t_q0 = time.perf_counter()
         with self.lock:
             self.queue_wait_s_total += time.perf_counter() - t_q0
@@ -276,6 +509,10 @@ class InProcessEngine:
         self._closed = True
         self.ready = False
         self.health_state = "closing"
+        with self._sched_cond:
+            self._sched_cond.notify_all()
+        if self._worker is not None:
+            self._worker.join(timeout=10.0)
         with self.lock:
             self.adapter.close()
 

@@ -14,8 +14,11 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 import ttnn
 
+from ttmx.core.scheduler import select_batch_bucket
+from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.mtp import MTPHeadTT
+from ttmx.models.nemochonk.prefill import prefill_chunked
 from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
 from ttmx.backend.ttnn import ChipLockManager, DeviceSession
 from ttmx.blocks import sampling as _sampling
@@ -68,6 +71,7 @@ class NemoChonkAdapter(TTModelAdapter):
         rep_shared_bfp8: bool = False,
         q4_weights_path: Optional[str] = None,
         warmup: bool = True,
+        max_slots: int = 1,
     ) -> None:
         if bfp8_classes is None:
             env_bfp8 = os.environ.get("NEMOCHONK_BFP8_CLASSES", "").strip()
@@ -77,11 +81,16 @@ class NemoChonkAdapter(TTModelAdapter):
             env_q4 = os.environ.get("NEMOCHONK_Q4_WEIGHTS", "").strip()
             if env_q4:
                 q4_weights_path = env_q4
+        if max_slots == 1:
+            env_slots = os.environ.get("NEMOCHONK_MAX_SLOTS", "").strip()
+            if env_slots.isdigit() and int(env_slots) > 1:
+                max_slots = int(env_slots)
 
         self.model_dir = Path(model_dir)
         self.stock_cache = stock_cache
         self.k1_cache = k1_cache
         self.max_seq_len = int(max_seq_len)
+        self.max_slots = max(1, int(max_slots))
         self.device_group = device_group or DeviceGroup.p300x2()
         self._lock_mgr = ChipLockManager(self.device_group.chip_ids, lock_mode=lock_mode)  # type: ignore[arg-type]
         self._lock_mgr.acquire()
@@ -105,29 +114,46 @@ class NemoChonkAdapter(TTModelAdapter):
             rep_shared_bfp8=rep_shared_bfp8,
             q4_weights_path=q4_weights_path,
         )
-        self.mtp = MTPHeadTT(
-            md,
-            self.model.store,
-            self.model.params,
-            self.model.cfgs,
-            self.model.emb_w,
-            self.model.lm_head_w,
-            self.model.pc_lm_head,
-            max_seq_len=self.max_seq_len,
-            k1_cache_dir=self.k1_cache,
-            use_bfp8=bool(bfp8_classes and "mtp_head" in bfp8_classes),
-        )
-        self.runner = NemoChonkSpecRunner(
-            self.model,
-            self.mtp,
-            self.sess,
-            max_seq_len=self.max_seq_len,
-            verify_widths=(2, 4),
-        )
-        self._slot_state: Dict[int, _SlotDecodeState] = {0: _SlotDecodeState()}
+        self._batched: Optional[NemoChonkBatchedRunner] = None
+        self._slot_prefill_states: Dict[int, dict] = {}
+        if self.max_slots > 1:
+            self.runner = None
+            self.mtp = None
+            slot_ctx = min(self.max_seq_len, 4096)
+            if warmup:
+                # Warm prefill_chunked(128) BEFORE batched trace capture so concurrent prefill has zero JIT spike!
+                st_w = self.model.init_states(max_seq_len=slot_ctx)
+                prefill_chunked(self.model, [1] * 128, st_w, chunk_size=128, session=self.sess, sync_final_device_state=True, compute_logits=True, aligned_wy_split=True)
+                self.model.free_states(st_w)
+            buckets = tuple(b for b in (2, 4, 8) if b <= max(2, self.max_slots))
+            self._batched = NemoChonkBatchedRunner(
+                self.model, self.sess, max_slots=self.max_slots, slot_ctx_len=slot_ctx, batch_buckets=buckets,
+            )
+            self._slot_state: Dict[int, _SlotDecodeState] = {s: _SlotDecodeState() for s in range(self.max_slots)}
+        else:
+            self.mtp = MTPHeadTT(
+                md,
+                self.model.store,
+                self.model.params,
+                self.model.cfgs,
+                self.model.emb_w,
+                self.model.lm_head_w,
+                self.model.pc_lm_head,
+                max_seq_len=self.max_seq_len,
+                k1_cache_dir=self.k1_cache,
+                use_bfp8=bool(bfp8_classes and "mtp_head" in bfp8_classes),
+            )
+            self.runner = NemoChonkSpecRunner(
+                self.model,
+                self.mtp,
+                self.sess,
+                max_seq_len=self.max_seq_len,
+                verify_widths=(2, 4),
+            )
+            self._slot_state = {0: _SlotDecodeState()}
         self._closed = False
 
-        if warmup:
+        if warmup and self._batched is None:
             for warm_L in (4096, 2048, 1024, 512, 64):
                 if warm_L <= self.max_seq_len - 4:
                     self.runner.reset_states()
@@ -185,8 +211,15 @@ class NemoChonkAdapter(TTModelAdapter):
         )
 
     def reset_slot(self, slot: int) -> None:
+        if self._batched is not None:
+            st = self._slot_prefill_states.pop(slot, None)
+            if st is not None:
+                self.model.free_states(st)
+            self._batched.zero_slot(slot)
+            self._slot_state[slot] = _SlotDecodeState()
+            return
         if slot != 0:
-            raise NotImplementedError("M1 NemoChonkAdapter supports slot 0 only; M3 adds B=2/4/8")
+            raise NotImplementedError("Single-slot NemoChonkAdapter supports slot 0 only; pass max_slots>1 for batched")
         self.runner.reset_states()
         self._slot_state[slot] = _SlotDecodeState()
 
@@ -248,8 +281,76 @@ class NemoChonkAdapter(TTModelAdapter):
         full_prompt_ids: Optional[Sequence[int]] = None,
         snapshot_cb: Optional[Callable[[int, StateSnapshot], None]] = None,
     ) -> Tuple[int, Dict[str, Any]]:
+        if self._batched is not None:
+            t_pre0 = time.perf_counter()
+            toks_chunk = list(token_ids)
+            sampled = sampling.temperature > 0.0
+            recap_ms = 0.0
+            chunked_prefill_ms = 0.0
+            full_len = len(full_prompt_ids) if full_prompt_ids is not None else (start_pos + len(toks_chunk))
+            if full_len <= 48:
+                B_pre = select_batch_bucket(max(2, slot + 1), self._batched.batch_buckets)
+                recap_ms = self._batched.ensure_trace(B_pre) * 1000.0
+                if start_pos == 0:
+                    self._batched.zero_slot(slot)
+                cur_tok = -1
+                last_lg = None
+                for i, tid in enumerate(toks_chunk):
+                    pos_i = start_pos + i
+                    is_last = is_final and (i == len(toks_chunk) - 1)
+                    sids = [-1] * B_pre; sids[slot] = slot
+                    t_in = [0] * B_pre; t_in[slot] = tid
+                    p_in = [0] * B_pre; p_in[slot] = pos_i
+                    out_t, lg_b = self._batched.step_batched(B_pre, sids, t_in, p_in, return_logits=(is_last and sampled))
+                    cur_tok = out_t[slot]
+                    if is_last and sampled:
+                        last_lg = lg_b[slot]
+                if is_final and sampled and last_lg is not None:
+                    p0 = _sampling.filter_logits_to_probs(last_lg, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p)
+                    cur_tok = _sampling.sample_position_keyed(p0, seed=sampling.seed, abs_pos=full_len - 1)
+                return cur_tok, {
+                    "prefill_path": "batched_traced",
+                    "prefill_ms": (time.perf_counter() - t_pre0) * 1000.0,
+                    "chunked_prefill_ms": 0.0,
+                    "trace_recapture_ms": recap_ms,
+                }
+
+            self._batched.release_all_traces()
+            t_cp0 = time.perf_counter()
+            if start_pos == 0 or slot not in self._slot_prefill_states:
+                old = self._slot_prefill_states.pop(slot, None)
+                if old is not None:
+                    self.model.free_states(old)
+                self._slot_prefill_states[slot] = self.model.init_states(max_seq_len=self._batched.slot_ctx_len)
+            st_pf = self._slot_prefill_states[slot]
+            lg = prefill_chunked(
+                self.model, toks_chunk, st_pf,
+                chunk_size=min(len(toks_chunk), 2048),
+                session=self.sess,
+                sync_final_device_state=is_final,
+                compute_logits=is_final,
+                aligned_wy_split=True,
+            )
+            chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0
+            cur_tok = -1
+            if is_final:
+                self._batched.load_slot_from_states(slot, st_pf)
+                self.model.free_states(st_pf)
+                self._slot_prefill_states.pop(slot, None)
+                if sampled:
+                    p0 = _sampling.filter_logits_to_probs(lg.float(), temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p)
+                    cur_tok = _sampling.sample_position_keyed(p0, seed=sampling.seed, abs_pos=start_pos + len(toks_chunk) - 1)
+                else:
+                    cur_tok = int(lg.argmax().item())
+            return cur_tok, {
+                "prefill_path": "batched_chunked",
+                "prefill_ms": (time.perf_counter() - t_pre0) * 1000.0,
+                "chunked_prefill_ms": chunked_prefill_ms,
+                "trace_recapture_ms": recap_ms,
+            }
+
         if slot != 0:
-            raise NotImplementedError("M1 NemoChonkAdapter supports slot 0 only")
+            raise NotImplementedError("Single-slot NemoChonkAdapter supports slot 0 only")
 
         prompt_ids = list(full_prompt_ids) if full_prompt_ids is not None else list(token_ids)
         reused = int(start_pos)
@@ -343,8 +444,40 @@ class NemoChonkAdapter(TTModelAdapter):
         }
 
     def decode_step(self, cmd: StepCmd) -> StepResult:
+        if self._batched is not None:
+            t0 = time.perf_counter()
+            max_slot_needed = max(cmd.slot_ids) + 1
+            B = select_batch_bucket(max(2, max_slot_needed), self._batched.batch_buckets)
+            self._batched.ensure_trace(B)
+            sids = [-1] * B
+            tids = [0] * B
+            poss = [0] * B
+            any_sampled = any(s.temperature > 0.0 for s in cmd.sampling)
+            for i, s in enumerate(cmd.slot_ids):
+                sids[s] = s
+                tids[s] = int(cmd.token_ids[i])
+                poss[s] = int(cmd.logical_pos[i])
+            out_toks, lgs = self._batched.step_batched(B, sids, tids, poss, return_logits=any_sampled)
+            emitted: List[Tuple[int, ...]] = []
+            for i, s in enumerate(cmd.slot_ids):
+                sc = cmd.sampling[i] if i < len(cmd.sampling) else SamplingConfig()
+                if sc.temperature > 0.0 and lgs is not None:
+                    p0 = _sampling.filter_logits_to_probs(lgs[s], temperature=sc.temperature, top_p=sc.top_p, min_p=sc.min_p)
+                    tok = _sampling.sample_position_keyed(p0, seed=sc.seed, abs_pos=int(cmd.logical_pos[i]))
+                else:
+                    tok = int(out_toks[s])
+                emitted.append((tok,))
+            return StepResult(
+                slot_ids=tuple(cmd.slot_ids),
+                emitted_tokens=tuple(emitted),
+                drafted_counts=(0,) * len(cmd.slot_ids),
+                accepted_counts=(0,) * len(cmd.slot_ids),
+                next_draft_k=(0,) * len(cmd.slot_ids),
+                device_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
         if len(cmd.slot_ids) != 1 or cmd.slot_ids[0] != 0:
-            raise NotImplementedError("M1 NemoChonkAdapter supports single-slot decode only")
+            raise NotImplementedError("Single-slot NemoChonkAdapter supports slot 0 only")
 
         slot = cmd.slot_ids[0]
         cur_tok = int(cmd.token_ids[0])
@@ -463,6 +596,8 @@ class NemoChonkAdapter(TTModelAdapter):
         )
 
     def release_traces(self) -> None:
+        if getattr(self, "_batched", None) is not None and not self._closed:
+            self._batched.release_all_traces()
         if getattr(self, "runner", None) is not None and not self._closed:
             self.runner.close()
 
@@ -471,6 +606,8 @@ class NemoChonkAdapter(TTModelAdapter):
             return
         self._closed = True
         try:
+            if getattr(self, "_batched", None) is not None:
+                self._batched.close()
             if getattr(self, "runner", None) is not None:
                 self.runner.close()
             if getattr(self, "mtp", None) is not None:

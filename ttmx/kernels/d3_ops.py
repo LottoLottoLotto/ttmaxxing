@@ -116,10 +116,10 @@ class NemoChonkClampedRelu2:
 
 
 class NemoChonkShardArgmax:
-    """D4: 16-core exact FP32 shard argmax for [1, 1, M<=4, vocab_shard] -> [1, 1, 1, 16] uint32 L1."""
+    """D4: 16-core exact FP32 shard argmax for [1, 1, M<=8, vocab_shard] -> [1, 1, 1, 16] uint32 L1."""
 
     def __init__(self, device, *, vocab_shard: int = 65536, rows: int = 1, grid_x: int = 8, grid_y: int = 2):
-        assert vocab_shard % 32 == 0 and 1 <= rows <= 4
+        assert vocab_shard % 32 == 0 and 1 <= rows <= 8
         total_tiles = vocab_shard // 32
         num_cores = grid_x * grid_y
         assert total_tiles % num_cores == 0

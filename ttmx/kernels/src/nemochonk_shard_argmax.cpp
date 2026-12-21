@@ -51,9 +51,9 @@ void kernel_main() {
     const uint32_t gather_l1 = get_write_ptr(1);
     const uint32_t send_l1 = get_write_ptr(2);
 
-    int32_t best_key[4];
-    uint32_t best_bits[4];
-    uint32_t best_idx[4];
+    int32_t best_key[8];
+    uint32_t best_bits[8];
+    uint32_t best_idx[8];
     for (uint32_t r = 0; r < kM; ++r) {
         best_key[r] = static_cast<int32_t>(0x80000000u);  // -inf
         best_bits[r] = 0xFF800000u;
@@ -102,13 +102,13 @@ void kernel_main() {
         }
     }
 
-    // Pack [idx0, bits0, idx1, bits1, ...] (32 bytes = 8 uint32) into send_l1 and NOC-write to core 0
+    // Pack [idx0, bits0, ..., idx7, bits7] (64 bytes = 16 uint32) into send_l1 and NOC-write to core 0
     auto* sp = reinterpret_cast<volatile uint32_t*>(send_l1);
     for (uint32_t r = 0; r < kM; ++r) {
         sp[2u * r + 0u] = best_idx[r];
         sp[2u * r + 1u] = best_bits[r];
     }
-    noc_async_write(send_l1, get_noc_addr(red_x, red_y, gather_l1 + cid * 64u), 32);
+    noc_async_write(send_l1, get_noc_addr(red_x, red_y, gather_l1 + cid * 64u), 64);
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(red_x, red_y, sem_addr), 1);
     noc_async_atomic_barrier();

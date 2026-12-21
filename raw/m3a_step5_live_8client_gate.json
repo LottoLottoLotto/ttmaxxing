@@ -1,0 +1,62 @@
+{
+  "max_slots": 8,
+  "startup_s": 27.04,
+  "init_status": {
+    "free_slots": 8,
+    "active_slots": 0,
+    "kv_blocks_free": 67,
+    "kv_blocks_total": 68,
+    "resident_models": [
+      "nemochonk"
+    ],
+    "max_model_len": 4096
+  },
+  "solo_tok_s_mean": 39.85,
+  "concurrent_8": {
+    "exact_8_of_8": true,
+    "per_client_exact": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "total_tokens": 504,
+    "wall_s": 31.525,
+    "aggregate_tok_s": 15.99,
+    "per_stream_tok_s_mean": 22.51,
+    "itl_p50_ms": 55.29,
+    "itl_p95_ms": 56.49,
+    "itl_p99_ms": 334.21
+  },
+  "concurrent_prefill_under_4_decode": {
+    "baseline_4dec_agg_tok_s": 17.48,
+    "under_prefill_4dec_agg_tok_s": 8.38,
+    "decode_throughput_lost_pct": 52.06,
+    "prefill_client_ttft_ms": 37762.94,
+    "itl_p50_ms": 55.32,
+    "itl_p95_ms": 55.68,
+    "itl_p99_ms": 489.05,
+    "itl_max_ms": 1127.89,
+    "p99_itl_le_600ms": true
+  },
+  "oversub_10_clients_all_ok": true,
+  "end_status": {
+    "free_slots": 8,
+    "active_slots": 0,
+    "kv_blocks_free": 67,
+    "kv_blocks_total": 68,
+    "resident_models": [
+      "nemochonk"
+    ],
+    "max_model_len": 4096
+  },
+  "zero_kv_leak": true,
+  "stop_s": 1.62,
+  "pids_empty": true,
+  "alloc_warns": 0,
+  "all_pass": true
+}

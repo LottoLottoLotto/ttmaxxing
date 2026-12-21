@@ -1,0 +1,63 @@
+{
+  "cases": {
+    "b1_regression": {
+      "plain_m1_ms": 17.285,
+      "plain_m1_tok_s": 57.85,
+      "verify": {
+        "M2": {
+          "logits_max_abs": 0.0,
+          "rollback_max_abs": 0.0,
+          "exact": true
+        },
+        "M4": {
+          "logits_max_abs": 0.0,
+          "rollback_max_abs": 0.0,
+          "exact": true
+        }
+      },
+      "pass": true
+    },
+    "gen_256_B4_vs_solo": {
+      "n_tokens_per_lane": 256,
+      "ckpt_logits_max_abs": 0.0,
+      "all_4_lanes_256_tokens_exact": true,
+      "pass": true
+    },
+    "lane_pad_and_midstream_join": {
+      "B8_bact5_lane7_logits_max_abs": 0.0,
+      "B8_bact5_lane7_exact": true,
+      "B4_bact3_midstream_finish_and_join_p0_max_abs": 0.0,
+      "B4_bact3_midstream_finish_and_join_p3_max_abs": 0.0,
+      "B4_midstream_join_exact": true,
+      "pass": true
+    },
+    "fragmented_blocks_and_zeroing": {
+      "non_contiguous_blocks": true,
+      "cross_tenant_write_blocked": true,
+      "freed_slot_dram_max_abs": 0.0,
+      "pass": true
+    },
+    "sampled_5_schedules_on_cards": {
+      "n_tokens": 32,
+      "matches_solo": {
+        "S1_solo_B1": true,
+        "S2_B2_lane0": true,
+        "S3_B4_lane3": true,
+        "S4_B8_lane7_drop": true,
+        "S5_B4_lane2_padded": true
+      },
+      "pass": true
+    },
+    "mixed_long_context_2500_and_9000_B2": {
+      "lane0_ctx": 2341,
+      "lane1_ctx": 8461,
+      "n_steps": 16,
+      "lane0_logits_max_abs": 0.0,
+      "lane1_logits_max_abs": 0.0,
+      "lane0_tokens_exact": true,
+      "lane1_tokens_exact": true,
+      "pass": true
+    }
+  },
+  "all_pass": true
+}

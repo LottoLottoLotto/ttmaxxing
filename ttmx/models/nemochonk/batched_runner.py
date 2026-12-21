@@ -13,6 +13,7 @@ Strict bit-identity contract:
 """
 from __future__ import annotations
 
+import struct
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -23,7 +24,7 @@ from ttmx.backend.ttnn.lifecycle import DeviceSession
 from ttmx.blocks.moe import ShortcutMoETT
 from ttmx.blocks.ops import all_gather_tp, rep_mapper
 from ttmx.kernels.d2_wide import NemoChonkWideRMSNorm
-from ttmx.kernels.d3_ops import NemoChonkClampedRelu2
+from ttmx.kernels.d3_ops import NemoChonkClampedRelu2, NemoChonkShardArgmax
 from ttmx.kernels.k1_moe import NemoChonkFusedRouter
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.models.nemochonk.prefill import prefill_chunked
@@ -199,6 +200,12 @@ class NemoChonkBatchedRunner:
                     dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
                     mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 ),
+                "argmax_k": NemoChonkShardArgmax(self.md, vocab_shard=65536, rows=B, grid_x=8, grid_y=2),
+                "argmax_out": ttnn.from_torch(
+                    torch.zeros(1, 1, 1, 16, dtype=torch.int32),
+                    dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md,
+                    mesh_mapper=self.rep, memory_config=ttnn.L1_MEMORY_CONFIG,
+                ),
             }
 
         # Pre-warm DSA KV zeroing op before trace capture so program cache is populated
@@ -293,6 +300,7 @@ class NemoChonkBatchedRunner:
             vb["h_norm"], m.lm_head_w, dtype=ttnn.float32,
             program_config=m.pc_lm_head, compute_kernel_config=m.cfgs["hifi4_fp32"],
         )
+        vb["argmax_k"].run(lg_sh, vb["argmax_out"])
         ttnn.copy(lg_sh, vb["logits"])
         lg_sh.deallocate(True)
 
@@ -310,6 +318,23 @@ class NemoChonkBatchedRunner:
             self._trace_names[B] = tname
         ttnn.synchronize_device(self.md)
         print(f"[BatchedRunner] compiled traces {list(self.batch_buckets)} in {time.perf_counter() - t0:.2f}s", flush=True)
+
+    def release_all_traces(self) -> None:
+        for tname in list(self._trace_names.values()):
+            self.session.release_trace(tname)
+        self._trace_names.clear()
+
+    def ensure_trace(self, B: int) -> float:
+        """Capture trace for bucket B if released (program cache already warm -> ~180 ms)."""
+        if B in self._trace_names:
+            return 0.0
+        t0 = time.perf_counter()
+        tname = f"m3a_batched_B{B}"
+        with self.session.capture_trace(tname):
+            self._run_batched_graph(B)
+        ttnn.synchronize_device(self.md)
+        self._trace_names[B] = tname
+        return time.perf_counter() - t0
 
     def _set_gdp_pool_slot(self, mi: int, slot: int, S_per_chip: Optional[List[torch.Tensor]], C_per_chip: Optional[List[torch.Tensor]]) -> None:
         """Update [slot*6 : (slot+1)*6] independently on each of the 4 TP chips (preserves per-chip heads!)."""
@@ -396,11 +421,27 @@ class NemoChonkBatchedRunner:
 
         self.session.execute_trace(self._trace_names[B], blocking=False)
 
-        # Read back full-vocab logits across 4 shards ([B, 65536] x 4 -> [B, 262144])
-        shards = [ttnn.to_torch(t)[0, 0, :B, :].float() for t in ttnn.get_device_tensors(vb["logits"])]
-        full_lg = torch.cat(shards, dim=-1)  # [B, 262144]
-        toks_out = [int(full_lg[b].argmax().item()) for b in range(B)]
-        return toks_out, (full_lg if return_logits else None)
+        if return_logits:
+            shards = [ttnn.to_torch(t)[0, 0, :B, :].float() for t in ttnn.get_device_tensors(vb["logits"])]
+            full_lg = torch.cat(shards, dim=-1)  # [B, 262144]
+            toks_out = [int(full_lg[b].argmax().item()) for b in range(B)]
+            return toks_out, full_lg
+
+        # Fast path: on-device NemoChonkShardArgmax (64 B x 4 chips = 256 B D2H instead of 8 MB!)
+        shard_u32 = [ttnn.to_torch(t).reshape(-1).tolist() for t in ttnn.get_device_tensors(vb["argmax_out"])]
+        toks_out = []
+        for b in range(B):
+            best_v = float("-inf")
+            best_t = 0
+            for cid, arr in enumerate(shard_u32):
+                loc_idx = int(arr[2 * b]) & 0xFFFFFFFF
+                bits = int(arr[2 * b + 1]) & 0xFFFFFFFF
+                val = struct.unpack("<f", struct.pack("<I", bits))[0]
+                if val > best_v:
+                    best_v = val
+                    best_t = cid * 65536 + loc_idx
+            toks_out.append(best_t)
+        return toks_out, None
 
     def close(self) -> None:
         for tname in list(self._trace_names.values()):

@@ -127,6 +127,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 max_seq_len=args.max_seq_len,
                 lock_mode=args.lock_mode,
                 warmup=not args.no_warmup,
+                max_slots=args.max_num_seqs,
             )
             return serve_in_process(
                 args.host, args.port, adapter, tok, model_name=served_name, total_slots=args.max_num_seqs, api_key=api_key
@@ -134,6 +135,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         env = os.environ.copy()
         env["NEMOCHONK_MAX_SEQ_LEN"] = str(args.max_seq_len)
+        env["NEMOCHONK_MAX_SLOTS"] = str(args.max_num_seqs)
         env["NEMOCHONK_MODEL_DIR"] = str(model_dir)
         env["TTMX_LOCK_MODE"] = args.lock_mode
         env["TTMX_TT_METAL_PIN"] = args.tt_metal_pin

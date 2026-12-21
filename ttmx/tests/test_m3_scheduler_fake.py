@@ -163,8 +163,49 @@ def test_five_schedule_no_timing_dependence() -> None:
         assert toks == ref_tokens, f"Schedule {name} diverged from solo: {toks} != {ref_tokens}"
 
 
+def test_inprocess_engine_8_concurrent_clients() -> None:
+    import threading
+    from ttmx.api.server import InProcessEngine
+
+    prompts = [[100 + i * 31 + k for k in range(10 + i * 2)] for i in range(8)]
+    n_gen = 20
+
+    # Solo reference tokens for each of the 8 prompts
+    eng1 = InProcessEngine(FakeModelAdapter(max_seq_len=4096), total_slots=1)
+    solo_refs = []
+    for p in prompts:
+        toks = [v for k, v in eng1.generate(p, n_gen, temperature=0.0, seed=7) if k == "tok"]
+        solo_refs.append(toks)
+    eng1.close()
+
+    # 8 concurrent threads on total_slots=8
+    eng8 = InProcessEngine(FakeModelAdapter(max_seq_len=4096), total_slots=8)
+    init_free = len(eng8._kv_pool._free)
+    got = [None] * 8
+    errs = []
+
+    def worker(idx: int):
+        try:
+            toks = [v for k, v in eng8.generate(prompts[idx], n_gen, temperature=0.0, seed=7, tenant_id=f"t{idx%3}") if k == "tok"]
+            got[idx] = toks
+        except Exception as exc:
+            errs.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+    assert not errs, f"Concurrent worker errors: {errs}"
+    for i in range(8):
+        assert got[i] == solo_refs[i], f"Client {i} diverged: {got[i]} != {solo_refs[i]}"
+    assert len(eng8._kv_pool._free) == init_free, f"KV block leak after 8 concurrent clients: {len(eng8._kv_pool._free)} != {init_free}"
+    eng8.close()
+
+
 if __name__ == "__main__":
     test_batch_buckets_and_concurrent_prefill_cap()
     test_drr_tenant_fairness()
     test_five_schedule_no_timing_dependence()
-    print("ALL M3A STEP 1 SCHEDULER + DRR + 5-SCHEDULE NO-TIMING-DEPENDENCE TESTS PASSED")
+    test_inprocess_engine_8_concurrent_clients()
+    print("ALL M3A STEP 1 SCHEDULER + DRR + 5-SCHEDULE + 8-CLIENT ENGINE TESTS PASSED")
