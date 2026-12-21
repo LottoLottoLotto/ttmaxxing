@@ -69,6 +69,15 @@ class NemoChonkAdapter(TTModelAdapter):
         q4_weights_path: Optional[str] = None,
         warmup: bool = True,
     ) -> None:
+        if bfp8_classes is None:
+            env_bfp8 = os.environ.get("NEMOCHONK_BFP8_CLASSES", "").strip()
+            if env_bfp8:
+                bfp8_classes = {c.strip() for c in env_bfp8.split(",") if c.strip()}
+        if q4_weights_path is None:
+            env_q4 = os.environ.get("NEMOCHONK_Q4_WEIGHTS", "").strip()
+            if env_q4:
+                q4_weights_path = env_q4
+
         self.model_dir = Path(model_dir)
         self.stock_cache = stock_cache
         self.k1_cache = k1_cache

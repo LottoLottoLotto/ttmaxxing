@@ -1,12 +1,12 @@
 # NemoChonk-Nano-95B-A7B-Preview — Status Log
 
-## Headline Table (Updated 2026-12-21 08:52Z — `max_seq_len = 33,024`, Idle CPU, `ttmx serve` 8-Prompt Token-Weighted)
+## Headline Table (Updated 2026-12-21 09:32Z — `max_seq_len = 33,024`, Idle CPU, `ttmx serve` 8-Prompt Token-Weighted)
 | Build | `tt-metal` Pin | Plain `tok/s` | K=1 / Adaptive Greedy `tok/s` | Adaptive Sampled `tok/s` | TTFT `64` | TTFT `2K` | TTFT `8K` | TTFT `32K` | Exactness / Gates |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|
-| **Release + Q2b one-shot FP32 AR (default)** | `v0.86.0` (`33a2dc1c`) | **`57.41`** | **`70.44` / `69.18`** | **`68.40`** | **`512 ms`** | **`1.10 s`** (`1,855/s`) | **`3.53 s`** (`2,323/s`) | **`15.28 s`** (`2,145/s`) | `0.0` op bit-exact vs stock FP32 AR, `100.0%` 100-prompt top-1, `8/8` exact, `0.0` verify/rollback/crossover, 8K drift + `emx` M1+M2+needle PASS, `0` alloc warns |
+| **Release + Q2b/Q2c (default)** | `v0.86.0` (`33a2dc1c`) | **`57.41`** | **`70.44` / `69.18`** | **`68.40`** | **`512 ms`** | **`1.10 s`** (`1,855/s`) | **`3.53 s`** (`2,323/s`; runner `2,545/s`) | **`15.28 s`** (`2,145/s`; runner `2,201/s`) | `0.0` same-build det, `100.0%` 100-prompt top-1, `8/8` exact, `0.0` verify/rollback/crossover, `276/276` sweep PASS, 8K drift + `emx` M1+M2+needle PASS, `0` alloc warns |
+| **Q4(h) BFP8 non-expert + Q2b/Q2c** | `v0.86.0` (`33a2dc1c`) | **`67.00`** | **`80.72` / `79.78`** | **`78.07`** | **`462 ms`** | **`1.09 s`** (`1,883/s`) | **`3.52 s`** (`2,326/s`) | **`15.27 s`** (`2,146/s`) | `8/8` exact, `0.0` verify M=2/M=4 + rollback, `50/50` min_p, `4/4` model-card (`95.9` code K=3), 8K drift (`65.1 tok/s`) PASS, `0` alloc warns |
 | **Release (pre-Q2b interleaved FP32)** | `v0.86.0` (`33a2dc1c`) | `52.78` | `66.10` / `66.46` | `64.41` | `539 ms` | `1.08 s` (`1,902/s`) | `3.49 s` (`2,350/s`) | `15.19 s` (`2,157/s`) | `8/8` exact, `0` alloc warns |
 | **Release (legacy)** | `v0.17.0` (`8c48a109`) | `48.67` | `61.83` / `61.93` | `60.52` | `578 ms` | `1.27 s` (`1,615/s`) | `4.05 s` (`2,022/s`) | `17.50 s` (`1,872/s`) | `8/8` exact, `0` alloc warns |
-| **Q4(h) BFP8 non-expert** | `v0.86.0` (`33a2dc1c`) | *(pending Q2d)* | *(pending Q2d)* | *(pending Q2d)* | *(pending)* | *(pending)* | *(pending)* | *(pending)* | *(measuring at `33,024` in Q2d)* |
 
 ---
 
@@ -1405,3 +1405,16 @@
     - Release prefill runner speed (`raw/q2c_prefill_speed.json`, `max_seq_len=33,024`): **`1K` `1,664.8 tok/s`** (`0.615 s`), **`8K` `2,544.7 tok/s`** (`3.219 s`, `+9.5%`), **`32K` `2,200.8 tok/s`** (`14.889 s`).
 - **Background CPU:** 6-layer EXL3/FITQ blend solve (`quant/run_exl3_6layer_solve.py`, layers `[5, 16, 27, 34, 50, 66]`) finished cleanly (`11,391.6 s`, all 6 checkpoints saved under `/home/ttuser/work/scratch/q4_exl3_6layer/`). Holding CPU eval until after idle-CPU Q2d server bench.
 - **Next:** Q2d (Q4(h) BFP8 non-expert idle-CPU `ttmx serve` bench + verify/rollback + gates on `v0.86.0`), then Q3 (physical migration), then M3a.
+
+## 2026-12-21 (09:32Z) — Q2d Q4(h) BFP8 Non-Expert on `v0.86.0` + Q2b/Q2c (`67.00` Plain / `80.72` K=1 / `78.07` Sampled `tok/s` at `33,024`)
+- **Wiring (`ttmx/models/nemochonk/adapter.py`, `ttmx/tests/run_p1_ttmx_server_bench.py`):** Default `bfp8_classes` / `q4_weights_path` from `NEMOCHONK_BFP8_CLASSES` / `NEMOCHONK_Q4_WEIGHTS` env vars in `NemoChonkAdapter.__init__` so `ttmx serve` loads Q4(h) seamlessly.
+- **Idle-CPU 8-prompt token-weighted `ttmx serve` (`max_seq_len = 33,024`, `raw/q2d_q4h_v86_server_bench.json`):**
+  - **Plain M=1 greedy:** **`67.00 tok/s`** (`client 62.45 tok/s`, `+16.7%` vs release `v0.86.0`, `+37.7%` vs legacy `pinned`)
+  - **K=1 greedy:** **`80.72 tok/s`** (`client 73.95 tok/s`) | **Adaptive greedy:** **`79.78 tok/s`** (`client 73.15 tok/s`) | **Adaptive sampled:** **`78.07 tok/s`** (`client 71.47 tok/s`)
+  - **TTFT `64 / 2K / 8K / 32K`:** **`462 ms`** / **`1.09 s`** (`1,883/s`) / **`3.52 s`** (`2,326/s`) / **`15.27 s`** (`2,146/s`)
+  - `startup_s = 54.04 s`, `exact_k1_8_of_8 = true`, `exact_adaptive_8_of_8 = true`, `stop_s = 1.32 s`, `pids_empty = true`, `alloc_warns = 0`.
+- **Gates (all PASS):**
+  - `verify M=2/M=4 == plain` + rollback (`raw/q2d_q4h_v86_verify_gate.json`): `logits_max_abs = 0.0`, `rollback_max_abs = 0.0`, `tokens_exact = true` for both M=2 and M=4.
+  - 8K drift + 50/50 D4b `min_p` + 4/4 model-card (`raw/q2d_q4h_v86_drift_gates.json`): 8,192 plain tokens in `125.9 s` (`65.07 tok/s`, flat GDP state `19.34 → 24.07`), `50/50` min_p, `4/4` model-card exact (`capital 92.8`, `math 95.2`, `code 95.9`, `haiku 75.7 tok/s`).
+- **Background CPU:** Launched niced `quant/run_exl3_6layer_eval_v1.py` comparing 6-layer `fitq_blend_ce1_gr1` vs 6-layer plain min-MSE BFP4 on `eval_set_v1`.
+- **Next:** Q3 (physical migration `nemochonk_tt/` → `ttmx/{blocks,kernels,backend/ttnn,models/nemochonk}` + delete `server/app.py` and old aliases, gated by `ttmx test` + M1/M2 live `emx` + length sweep + `verify==plain`), then M3a (batched decode `B ∈ {2,4,8}`).

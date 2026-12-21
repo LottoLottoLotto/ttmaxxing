@@ -61,16 +61,23 @@ def check_pids_empty() -> bool:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pin", choices=("pinned", "cand"), required=True)
+    ap.add_argument("--pin", choices=("pinned", "cand"), default="cand")
+    ap.add_argument("--bfp8-classes", type=str, default="")
+    ap.add_argument("--q4-weights", type=str, default="")
+    ap.add_argument("--out", type=str, default="")
     args = ap.parse_args()
     assert check_pids_empty(), "ABORT: device pids non-empty!"
 
     port = 8012
     base_url = f"http://127.0.0.1:{port}"
-    log_path = ROOT / "raw" / f"p1_ttmx_server_bench_{args.pin}.log"
-    out_path = ROOT / "raw" / f"p1_ttmx_server_bench_{args.pin}.json"
+    out_path = Path(args.out) if args.out else (ROOT / "raw" / f"p1_ttmx_server_bench_{args.pin}.json")
+    log_path = out_path.with_suffix(".log")
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT)
+    if args.bfp8_classes:
+        env["NEMOCHONK_BFP8_CLASSES"] = args.bfp8_classes
+    if args.q4_weights:
+        env["NEMOCHONK_Q4_WEIGHTS"] = args.q4_weights
     log_f = open(log_path, "w", encoding="utf-8")
     t_start = time.perf_counter()
     proc = subprocess.Popen(
