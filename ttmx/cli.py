@@ -63,6 +63,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("m3_scheduler_fake", [sys.executable, str(root / "ttmx/tests/test_m3_scheduler_fake.py")]),
             ("kernel_standalone", [sys.executable, str(root / "ttmx/tests/test_kernel_standalone.py")]),
             ("planner_and_eval", [sys.executable, str(root / "ttmx/tests/test_planner_and_eval.py")]),
+            ("idx_k_tail_sync", [sys.executable, str(root / "ttmx/tests/test_idx_k_tail_sync_regression.py")]),
             ("preflight_check", [sys.executable, str(root / "preflight_check.py")]),
         ]
         for name, cmd in suites:

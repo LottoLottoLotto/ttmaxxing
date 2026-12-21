@@ -301,7 +301,7 @@ def score_ifeval(content: str, item: dict) -> Tuple[bool, int, int]:
 # 3. HTTP client & paired statistics
 # ---------------------------------------------------------------------------
 
-def query_one(base_url: str, prompt: str, max_tokens: int = 1024, timeout: float = 300.0) -> dict:
+def query_one(base_url: str, prompt: str, max_tokens: int = 1024, timeout: float = 420.0) -> dict:
     payload = json.dumps({
         "model": "nemochonk",
         "messages": [{"role": "user", "content": prompt}],
@@ -313,11 +313,17 @@ def query_one(base_url: str, prompt: str, max_tokens: int = 1024, timeout: float
     t0 = time.perf_counter()
     with urllib.request.urlopen(req, timeout=timeout) as r:
         body = json.loads(r.read().decode("utf-8"))
-    msg = body["choices"][0]["message"]
+    choice = body["choices"][0]
+    msg = choice["message"]
+    comp_toks = int(body.get("usage", {}).get("completion_tokens", 0))
+    fin_reason = choice.get("finish_reason") or ""
+    truncated = (fin_reason == "length") or (comp_toks >= max_tokens)
     return {
         "content": msg.get("content") or "",
         "reasoning": msg.get("reasoning_content") or "",
-        "completion_tokens": int(body.get("usage", {}).get("completion_tokens", 0)),
+        "completion_tokens": comp_toks,
+        "finish_reason": fin_reason,
+        "truncated": bool(truncated),
         "wall_s": round(time.perf_counter() - t0, 3),
     }
 
@@ -351,12 +357,17 @@ def paired_stats(rel_flags: List[bool], bfp8_flags: List[bool], n_boot: int = 10
     boots.sort()
     ci_lo = boots[int(0.025 * n_boot)]
     ci_hi = boots[int(0.975 * n_boot)]
+    # Minimum detectable difference at 80% power, two-sided alpha=0.05 (paired McNemar approx):
+    # MDE = (1.96 + 0.84) * sqrt(p_disc / n) where p_disc = (rel_only + bfp8_only) / n
+    p_disc = (rel_only + bfp8_only) / max(n, 1)
+    mde_80 = 2.80 * math.sqrt(max(p_disc, 1.0 / max(n, 1)) / max(n, 1))
     return {
         "n": n,
         "release_acc": round(rel_acc, 4),
         "bfp8_acc": round(bfp8_acc, 4),
         "delta_bfp8_minus_rel": round(delta, 4),
         "ci95_delta": [round(ci_lo, 4), round(ci_hi, 4)],
+        "mde_80pct_power_pp": round(mde_80 * 100.0, 2),
         "contingency": {"both_pass": both_pass, "rel_only": rel_only, "bfp8_only": bfp8_only, "both_fail": both_fail},
         "agreement_pct": round(100.0 * (both_pass + both_fail) / max(n, 1), 2),
         "mcnemar_exact_p": round(mcnemar_exact_p(rel_only, bfp8_only), 4),
@@ -417,11 +428,11 @@ def run_build(args) -> int:
 
     t0 = time.perf_counter()
     try:
-        def _eval_batch(items: List[dict], label: str) -> List[dict]:
+        def _eval_batch(items: List[dict], label: str, max_toks: int) -> List[dict]:
             tb0 = time.perf_counter()
             outs: List[Optional[dict]] = [None] * len(items)
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as ex:
-                futs = {ex.submit(query_one, base_url, it["prompt"], args.max_tokens): i for i, it in enumerate(items)}
+                futs = {ex.submit(query_one, base_url, it["prompt"], max_toks): i for i, it in enumerate(items)}
                 done = 0
                 for f in concurrent.futures.as_completed(futs):
                     i = futs[f]
@@ -431,9 +442,9 @@ def run_build(args) -> int:
                         print(f"[{args.build} {label}] {done}/{len(items)} ({time.perf_counter() - tb0:.1f}s)", flush=True)
             return outs  # type: ignore[return-value]
 
-        gsm_outs = _eval_batch(gsm_items, "gsm8k")
-        he_outs = _eval_batch(he_items, "humaneval")
-        if_outs = _eval_batch(if_items, "ifeval")
+        gsm_outs = _eval_batch(gsm_items, "gsm8k", args.max_tokens_gsm8k)
+        he_outs = _eval_batch(he_items, "humaneval", args.max_tokens_humaneval)
+        if_outs = _eval_batch(if_items, "ifeval", args.max_tokens_ifeval)
     finally:
         if proc is not None:
             proc.send_signal(signal.SIGTERM)
@@ -447,41 +458,58 @@ def run_build(args) -> int:
 
     gen_s = time.perf_counter() - t0
 
-    # Score GSM8K
+    # Score GSM8K (truncated answer is strictly a fail)
     gsm_rows = []
     for it, o in zip(gsm_items, gsm_outs):
         ok, pred = score_gsm8k(o["content"], it["gold"])
-        gsm_rows.append({"id": it["id"], "pass": ok, "gold": it["gold"], "pred": pred, "tokens": o["completion_tokens"], "content": o["content"]})
+        if o["truncated"]:
+            ok = False
+        gsm_rows.append({
+            "id": it["id"], "pass": ok, "truncated": o["truncated"], "finish_reason": o["finish_reason"],
+            "gold": it["gold"], "pred": pred, "tokens": o["completion_tokens"],
+            "content": o["content"], "reasoning": o["reasoning"],
+        })
 
-    # Score HumanEval strictly inside --network none Docker container
+    # Score HumanEval strictly inside --network none Docker container (truncated answer is strictly a fail)
     he_flags = score_humaneval_sandbox(list(zip(he_items, [o["content"] for o in he_outs])))
     he_rows = []
     for it, o, ok in zip(he_items, he_outs, he_flags):
-        he_rows.append({"id": it["id"], "pass": bool(ok), "tokens": o["completion_tokens"], "content": o["content"]})
+        passed = bool(ok) and (not o["truncated"])
+        he_rows.append({
+            "id": it["id"], "pass": passed, "truncated": o["truncated"], "finish_reason": o["finish_reason"],
+            "tokens": o["completion_tokens"], "content": o["content"], "reasoning": o["reasoning"],
+        })
 
-    # Score IFEval
+    # Score IFEval (truncated answer is strictly a fail)
     if_rows = []
     if_inst_hits = 0
     if_inst_tot = 0
     for it, o in zip(if_items, if_outs):
         ok, hits, tot = score_ifeval(o["content"], it)
+        if o["truncated"]:
+            ok = False
+            hits = 0
         if_inst_hits += hits
         if_inst_tot += tot
-        if_rows.append({"id": it["id"], "pass": ok, "inst_hits": hits, "inst_total": tot, "tokens": o["completion_tokens"], "content": o["content"]})
+        if_rows.append({
+            "id": it["id"], "pass": ok, "truncated": o["truncated"], "finish_reason": o["finish_reason"],
+            "inst_hits": hits, "inst_total": tot, "tokens": o["completion_tokens"],
+            "content": o["content"], "reasoning": o["reasoning"],
+        })
 
     res = {
         "build": args.build,
         "pilot": bool(args.pilot),
         "concurrency": args.concurrency,
-        "max_tokens": args.max_tokens,
+        "max_tokens": {"gsm8k": args.max_tokens_gsm8k, "humaneval": args.max_tokens_humaneval, "ifeval": args.max_tokens_ifeval},
         "seed": SEED,
         "dataset_sha256": {"gsm8k": gsm_sha, "humaneval": he_sha, "ifeval": if_sha},
         "gen_wall_s": round(gen_s, 2),
         "total_completion_tokens": sum(r["tokens"] for r in gsm_rows + he_rows + if_rows),
         "summary": {
-            "gsm8k": {"n": len(gsm_rows), "pass": sum(r["pass"] for r in gsm_rows), "acc": round(sum(r["pass"] for r in gsm_rows) / max(len(gsm_rows), 1), 4)},
-            "humaneval": {"n": len(he_rows), "pass": sum(r["pass"] for r in he_rows), "acc": round(sum(r["pass"] for r in he_rows) / max(len(he_rows), 1), 4)},
-            "ifeval_prompt": {"n": len(if_rows), "pass": sum(r["pass"] for r in if_rows), "acc": round(sum(r["pass"] for r in if_rows) / max(len(if_rows), 1), 4)},
+            "gsm8k": {"n": len(gsm_rows), "pass": sum(r["pass"] for r in gsm_rows), "truncated": sum(r["truncated"] for r in gsm_rows), "acc": round(sum(r["pass"] for r in gsm_rows) / max(len(gsm_rows), 1), 4)},
+            "humaneval": {"n": len(he_rows), "pass": sum(r["pass"] for r in he_rows), "truncated": sum(r["truncated"] for r in he_rows), "acc": round(sum(r["pass"] for r in he_rows) / max(len(he_rows), 1), 4)},
+            "ifeval_prompt": {"n": len(if_rows), "pass": sum(r["pass"] for r in if_rows), "truncated": sum(r["truncated"] for r in if_rows), "acc": round(sum(r["pass"] for r in if_rows) / max(len(if_rows), 1), 4)},
             "ifeval_inst": {"hits": if_inst_hits, "total": if_inst_tot, "acc": round(if_inst_hits / max(if_inst_tot, 1), 4)},
         },
         "gsm8k": gsm_rows,
@@ -496,18 +524,36 @@ def run_build(args) -> int:
 def compare_builds(rel_path: Path, bfp8_path: Path, out_path: Path) -> int:
     rel = json.loads(rel_path.read_text(encoding="utf-8"))
     bfp = json.loads(bfp8_path.read_text(encoding="utf-8"))
-    out: Dict[str, Any] = {"release_file": str(rel_path), "bfp8_file": str(bfp8_path), "benchmarks": {}}
+    out: Dict[str, Any] = {
+        "release_file": str(rel_path),
+        "bfp8_file": str(bfp8_path),
+        "benchmarks_all": {},
+        "benchmarks_excl_truncated": {},
+    }
     all_r, all_b = [], []
+    nt_r, nt_b = [], []
     for k in ("gsm8k", "humaneval", "ifeval"):
+        assert [x["id"] for x in rel[k]] == [y["id"] for y in bfp[k]], f"ID mismatch on {k}"
         rf = [bool(x["pass"]) for x in rel[k]]
         bf = [bool(x["pass"]) for x in bfp[k]]
+        rt_cnt = sum(1 for x in rel[k] if x.get("truncated"))
+        bt_cnt = sum(1 for x in bfp[k] if x.get("truncated"))
         exact_txt = sum(1 for x, y in zip(rel[k], bfp[k]) if x["content"] == y["content"])
         st = paired_stats(rf, bf)
+        st["release_truncated"] = rt_cnt
+        st["bfp8_truncated"] = bt_cnt
         st["exact_text_match_pct"] = round(100.0 * exact_txt / max(len(rf), 1), 2)
-        out["benchmarks"][k] = st
+        out["benchmarks_all"][k] = st
         all_r.extend(rf)
         all_b.extend(bf)
-    out["aggregate"] = paired_stats(all_r, all_b)
+
+        rf_nt = [bool(x["pass"]) for x, y in zip(rel[k], bfp[k]) if not x.get("truncated") and not y.get("truncated")]
+        bf_nt = [bool(y["pass"]) for x, y in zip(rel[k], bfp[k]) if not x.get("truncated") and not y.get("truncated")]
+        out["benchmarks_excl_truncated"][k] = paired_stats(rf_nt, bf_nt)
+        nt_r.extend(rf_nt)
+        nt_b.extend(bf_nt)
+    out["aggregate_all"] = paired_stats(all_r, all_b)
+    out["aggregate_excl_truncated"] = paired_stats(nt_r, nt_b)
     out_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(out, indent=2), flush=True)
     return 0
@@ -521,7 +567,9 @@ def main() -> int:
     ap.add_argument("--n-humaneval", type=int, default=164)
     ap.add_argument("--n-ifeval", type=int, default=200)
     ap.add_argument("--concurrency", type=int, default=8)
-    ap.add_argument("--max-tokens", type=int, default=1024)
+    ap.add_argument("--max-tokens-gsm8k", type=int, default=1024)
+    ap.add_argument("--max-tokens-humaneval", type=int, default=1536)
+    ap.add_argument("--max-tokens-ifeval", type=int, default=2048)
     ap.add_argument("--port", type=int, default=8015)
     ap.add_argument("--base-url", type=str, default="")
     ap.add_argument("--out", type=str, default="")

@@ -45,5 +45,6 @@
     "gdp_wqkvgdb": 268.8,
     "lm_head_linear": 328.8,
     "moe_up_sw2": 172.0
-  }
+  },
+  "harness_artifact_note": "Single-op micro-traces in this file include ~9.47 us/call execute_trace launch overhead (explaining the 1.13 ms sum-of-parts gap), and standalone all_reduce omitted memory_config=L1 (measuring DRAM interleaved 30.5 us instead of L1 one-shot 17.41 us). See raw/s1_1_tuning_sweep.json for true 10x-20x back-to-back in-trace numbers (all_reduce 17.41 us, k1_experts 0.0410 ms / 203.9 GB/s, gdp_wqkvgdb 334.7 GB/s, moe_w_su 270.4 GB/s)."
 }
