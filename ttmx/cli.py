@@ -59,6 +59,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("core_and_mock", [sys.executable, str(root / "ttmx/tests/test_core_and_mock.py")]),
             ("m2_contract", [sys.executable, str(root / "ttmx/tests/test_m2_contract.py")]),
             ("m2_borrowed_design", [sys.executable, str(root / "ttmx/tests/test_m2_borrowed_design.py")]),
+            ("m3_scheduler_fake", [sys.executable, str(root / "ttmx/tests/test_m3_scheduler_fake.py")]),
             ("kernel_standalone", [sys.executable, str(root / "ttmx/tests/test_kernel_standalone.py")]),
             ("planner_and_eval", [sys.executable, str(root / "ttmx/tests/test_planner_and_eval.py")]),
             ("preflight_check", [sys.executable, str(root / "preflight_check.py")]),

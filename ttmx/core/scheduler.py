@@ -17,8 +17,19 @@ class StepPlan:
     kind: Literal["idle", "prefill", "decode"]
     slot_ids: Tuple[int, ...] = ()
     chunk_sizes: Tuple[int, ...] = ()
+    batch_bucket: int = 0
     next_decode_turns_since_prefill: int = 0
     next_prefill_rr_cursor: int = 0
+
+
+def select_batch_bucket(n_active: int, buckets: Tuple[int, ...] = (1, 2, 4, 8)) -> int:
+    """Return smallest supported batch trace bucket >= n_active."""
+    if n_active <= 0:
+        return 0
+    for b in buckets:
+        if b >= n_active:
+            return b
+    return buckets[-1]
 
 
 def plan_step(
@@ -30,12 +41,16 @@ def plan_step(
     solo_large_chunk: int,
     max_seq_len: int,
     prefill_rr_cursor: int = 0,
+    chunk_align_concurrent: Optional[int] = None,
+    batch_buckets: Tuple[int, ...] = (1, 2, 4, 8),
 ) -> StepPlan:
     """Pure function returning the next StepPlan without mutating any request or scheduler state.
 
-    Policy (survey A3):
+    Policy (M3a / survey A3):
       - One permanent slot per request, no preemption.
-      - Decode first; prefill round-robins one aligned chunk per session, pausing only at chunk boundaries.
+      - Decode first with trace bucket selection B in {1, 2, 4, 8}; prefill round-robins one
+        aligned chunk per session, capped to chunk_align_concurrent (512 in HybridScheduler) while
+        decode is active so p99 ITL stays <= 600 ms.
     """
     prefilling = sorted(
         [r for r in active_requests if r.is_prefilling and not r.cancelled],
@@ -46,13 +61,16 @@ def plan_step(
         key=lambda r: r.slot,
     )
     if not prefilling and not decoding:
-        return StepPlan(kind="idle", next_decode_turns_since_prefill=0, next_prefill_rr_cursor=prefill_rr_cursor)
+        return StepPlan(kind="idle", batch_bucket=0, next_decode_turns_since_prefill=0, next_prefill_rr_cursor=prefill_rr_cursor)
 
     if prefilling and (not decoding or decode_turns_since_prefill >= decode_steps_per_prefill_chunk):
         idx = prefill_rr_cursor % len(prefilling)
         chosen = prefilling[idx]
         rem = len(chosen.prompt_ids) - chosen.prefill_pos
-        if (not decoding) and rem >= solo_large_chunk and max_seq_len >= solo_large_chunk:
+        if decoding:
+            c_cap = chunk_align_concurrent if chunk_align_concurrent is not None else chunk_align
+            c_sz = min(rem, c_cap)
+        elif rem >= solo_large_chunk and max_seq_len >= solo_large_chunk:
             c_sz = solo_large_chunk
         else:
             c_sz = min(rem, chunk_align)
@@ -60,6 +78,7 @@ def plan_step(
             kind="prefill",
             slot_ids=(chosen.slot,),
             chunk_sizes=(c_sz,),
+            batch_bucket=1,
             next_decode_turns_since_prefill=0,
             next_prefill_rr_cursor=(idx + 1) % max(len(prefilling), 1),
         )
@@ -68,6 +87,7 @@ def plan_step(
         kind="decode",
         slot_ids=tuple(r.slot for r in decoding),
         chunk_sizes=(1,) * len(decoding),
+        batch_bucket=select_batch_bucket(len(decoding), batch_buckets),
         next_decode_turns_since_prefill=decode_turns_since_prefill + 1,
         next_prefill_rr_cursor=prefill_rr_cursor,
     )
@@ -112,16 +132,22 @@ class HybridScheduler:
         solo_large_chunk: int = 4096,
         short_prompt_threshold: int = 256,
         decode_steps_per_prefill_chunk: int = 128,
+        chunk_align_concurrent: int = 512,
+        batch_buckets: Tuple[int, ...] = (1, 2, 4, 8),
     ) -> None:
         self.max_slots = int(max_slots)
         self.chunk_align = int(chunk_align)
         self.solo_large_chunk = int(solo_large_chunk)
         self.short_prompt_threshold = int(short_prompt_threshold)
         self.decode_steps_per_prefill_chunk = max(1, int(decode_steps_per_prefill_chunk))
+        self.chunk_align_concurrent = int(chunk_align_concurrent)
+        self.batch_buckets = tuple(int(b) for b in batch_buckets)
 
         self._free_slots: List[int] = list(range(self.max_slots - 1, -1, -1))
-        self._waiting_short: Deque[ScheduledRequest] = deque()
-        self._waiting_long: Deque[ScheduledRequest] = deque()
+        # Per-tenant waiting queues for Deficit Round-Robin (DRR) fairness
+        self._tenant_short: Dict[str, Deque[ScheduledRequest]] = {}
+        self._tenant_long: Dict[str, Deque[ScheduledRequest]] = {}
+        self._tenant_order: Deque[str] = deque()
         self.active: Dict[int, ScheduledRequest] = {}  # slot -> request
         self._decode_turns_since_prefill: int = 0
         self._prefill_rr_cursor: int = 0
@@ -131,16 +157,43 @@ class HybridScheduler:
         return len(self._free_slots)
 
     def submit(self, req: ScheduledRequest) -> None:
+        tid = req.tenant_id or "default"
+        if tid not in self._tenant_short:
+            self._tenant_short[tid] = deque()
+            self._tenant_long[tid] = deque()
+        if tid not in self._tenant_order:
+            self._tenant_order.append(tid)
         if len(req.prompt_ids) <= self.short_prompt_threshold:
-            self._waiting_short.append(req)
+            self._tenant_short[tid].append(req)
         else:
-            self._waiting_long.append(req)
+            self._tenant_long[tid].append(req)
+
+    def _pop_next_waiting(self) -> Optional[ScheduledRequest]:
+        """DRR across tenants: each tenant gets one admission turn before cycling, short before long."""
+        while self._tenant_order:
+            tid = self._tenant_order.popleft()
+            sq = self._tenant_short[tid]
+            lq = self._tenant_long[tid]
+            req = None
+            while sq and req is None:
+                cand = sq.popleft()
+                if not cand.cancelled:
+                    req = cand
+            while lq and req is None:
+                cand = lq.popleft()
+                if not cand.cancelled:
+                    req = cand
+            if sq or lq:
+                self._tenant_order.append(tid)
+            if req is not None:
+                return req
+        return None
 
     def _admit_waiting(self) -> None:
-        while self._free_slots and (self._waiting_short or self._waiting_long):
-            req = self._waiting_short.popleft() if self._waiting_short else self._waiting_long.popleft()
-            if req.cancelled:
-                continue
+        while self._free_slots and self._tenant_order:
+            req = self._pop_next_waiting()
+            if req is None:
+                break
             slot = self._free_slots.pop()
             req.slot = slot
             self.active[slot] = req
@@ -155,6 +208,8 @@ class HybridScheduler:
             solo_large_chunk=self.solo_large_chunk,
             max_seq_len=max_seq_len,
             prefill_rr_cursor=self._prefill_rr_cursor,
+            chunk_align_concurrent=self.chunk_align_concurrent,
+            batch_buckets=self.batch_buckets,
         )
 
     def next_turn(self, max_seq_len: int = 33024) -> Tuple[Literal["idle", "prefill", "decode"], List[ScheduledRequest]]:
@@ -167,7 +222,9 @@ class HybridScheduler:
     def chunk_size_for(self, req: ScheduledRequest, max_seq_len: int) -> int:
         remaining = len(req.prompt_ids) - req.prefill_pos
         has_active_decode = any(not r.is_prefilling and not r.finished for r in self.active.values())
-        if (not has_active_decode) and remaining >= self.solo_large_chunk and max_seq_len >= self.solo_large_chunk:
+        if has_active_decode:
+            return min(remaining, self.chunk_align_concurrent)
+        if remaining >= self.solo_large_chunk and max_seq_len >= self.solo_large_chunk:
             return self.solo_large_chunk
         return min(remaining, self.chunk_align)
 

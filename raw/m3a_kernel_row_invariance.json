@@ -1,0 +1,89 @@
+{
+  "kernels": {
+    "NemoChonkClampedRelu2": {
+      "max_abs": {
+        "B2_lane0": 0.0,
+        "B2_lane1": 0.0,
+        "B4_lane0": 0.0,
+        "B4_lane3": 0.0,
+        "B8_lane0": 0.0,
+        "B8_lane7": 0.0
+      },
+      "bit_exact": true
+    },
+    "NemoChonkWideRMSNorm": {
+      "max_abs": {
+        "B2_lane0": 0.0,
+        "B2_lane1": 0.0,
+        "B4_lane0": 0.0,
+        "B4_lane3": 0.0,
+        "B8_lane0": 0.0,
+        "B8_lane7": 0.0
+      },
+      "bit_exact": true
+    },
+    "NemoChonkFusedRouter": {
+      "diffs": {
+        "B2_lane0": {
+          "idx_exact": true,
+          "wt_max_abs": 0.0
+        },
+        "B2_lane1": {
+          "idx_exact": true,
+          "wt_max_abs": 0.0
+        },
+        "B4_lane0": {
+          "idx_exact": true,
+          "wt_max_abs": 0.0
+        },
+        "B4_lane3": {
+          "idx_exact": true,
+          "wt_max_abs": 0.0
+        },
+        "B8_lane0": {
+          "idx_exact": true,
+          "wt_max_abs": 0.0
+        },
+        "B8_lane7": {
+          "idx_exact": true,
+          "wt_max_abs": 0.0
+        }
+      },
+      "bit_exact": true
+    },
+    "NemoChonkBatchedExperts": {
+      "max_abs": {
+        "B2_lane0": 0.0,
+        "B2_lane1": 0.0,
+        "B4_lane0": 0.0,
+        "B4_lane3": 0.0,
+        "B8_lane0": 0.0,
+        "B8_lane7": 0.0
+      },
+      "bit_exact": true
+    },
+    "stock_matmul_1d_mcast": {
+      "max_abs": {
+        "B2_lane0": 0.0,
+        "B2_lane1": 0.0,
+        "B4_lane0": 0.0,
+        "B4_lane3": 0.0,
+        "B8_lane0": 0.0,
+        "B8_lane7": 0.0
+      },
+      "bit_exact": true
+    },
+    "stock_softmax_fp32": {
+      "max_abs": {
+        "B2_lane0": 0.0,
+        "B2_lane1": 0.0,
+        "B4_lane0": 0.0,
+        "B4_lane3": 0.0,
+        "B8_lane0": 0.0,
+        "B8_lane7": 7.450580596923828e-09
+      },
+      "bit_exact": false
+    }
+  },
+  "custom_and_matmul_all_bit_exact": true
+}
