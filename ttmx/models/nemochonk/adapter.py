@@ -380,6 +380,11 @@ class NemoChonkAdapter(TTModelAdapter):
         self._batched.load_slot_from_states(0, self.runner.states, copy_dsa=False)
         self._solo_active = False
 
+    def prepare_blocks(self, block_ids: Sequence[int]) -> None:
+        """Allocation-free on-device zeroing of newly allocated physical KV blocks (safe under live traces)."""
+        if self._batched is not None and block_ids:
+            self._batched.prepare_blocks(block_ids)
+
     def reset_slot(self, slot: int) -> None:
         if self._batched is not None:
             self._slot_prefill_states.pop(slot, None)
@@ -476,16 +481,22 @@ class NemoChonkAdapter(TTModelAdapter):
                 B_pre = select_batch_bucket(max(2, slot + 1), self._batched.batch_buckets)
                 recap_ms = self._batched.ensure_trace(B_pre) * 1000.0
                 if start_pos == 0:
-                    self._batched.zero_slot(slot)
+                    self._batched.zero_slot(slot, zero_dsa_kv=not bool(block_table))
                 cur_tok = -1
                 last_lg = None
+                bt_rows: Optional[List[Tuple[int, ...]]] = None
+                if block_table:
+                    bt_rows = [() for _ in range(B_pre)]
+                    bt_rows[slot] = tuple(int(x) for x in block_table)
                 for i, tid in enumerate(toks_chunk):
                     pos_i = start_pos + i
                     is_last = is_final and (i == len(toks_chunk) - 1)
                     sids = [-1] * B_pre; sids[slot] = slot
                     t_in = [0] * B_pre; t_in[slot] = tid
                     p_in = [0] * B_pre; p_in[slot] = pos_i
-                    out_t, lg_b = self._batched.step_batched(B_pre, sids, t_in, p_in, return_logits=(is_last and sampled))
+                    out_t, lg_b = self._batched.step_batched(
+                        B_pre, sids, t_in, p_in, block_tables=bt_rows, return_logits=(is_last and sampled),
+                    )
                     cur_tok = out_t[slot]
                     if is_last and sampled:
                         last_lg = lg_b[slot]
@@ -503,7 +514,7 @@ class NemoChonkAdapter(TTModelAdapter):
             t_cp0 = time.perf_counter()
             if start_pos == 0 or slot not in self._slot_prefill_states:
                 self._slot_prefill_states.pop(slot, None)
-                self._batched.zero_slot(slot)
+                self._batched.zero_slot(slot, zero_dsa_kv=not bool(block_table))
                 # Reuse pre-allocated GDP pool + slot's persistent DSA KV cache directly in-place!
                 reuse_pool = (len(self._slot_prefill_states) == 0 and bool(self._pf_gdp_pool))
                 if reuse_pool:
@@ -514,9 +525,15 @@ class NemoChonkAdapter(TTModelAdapter):
                     if blk.mixer_type == "M":
                         st_new[mi] = self._pf_gdp_pool[mi] if reuse_pool else self.model.mixers[mi].init_state()
                     else:
-                        st_new[mi] = self._batched.dsa_states[slot][mi]
+                        dsa_st = self._batched.dsa_states[slot][mi]
+                        dsa_st.block_table = tuple(int(x) for x in block_table) if block_table else None
+                        st_new[mi] = dsa_st
                 self._slot_prefill_states[slot] = st_new
             st_pf = self._slot_prefill_states[slot]
+            if block_table:
+                bt_tup = tuple(int(x) for x in block_table)
+                for mi in self._batched.dsa_ids:
+                    st_pf[mi].block_table = bt_tup
             sync_dev = bool(is_final or finalize_to_decode)
             lg = prefill_chunked(
                 self.model, toks_chunk, st_pf,
@@ -651,13 +668,17 @@ class NemoChonkAdapter(TTModelAdapter):
             sids = [-1] * B
             tids = [0] * B
             poss = [0] * B
+            has_bts = bool(cmd.block_tables) and all(bool(bt) for bt in cmd.block_tables)
+            bt_rows: Optional[List[Tuple[int, ...]]] = [() for _ in range(B)] if has_bts else None
             any_sampled = any(s.temperature > 0.0 for s in cmd.sampling)
             for i, s in enumerate(cmd.slot_ids):
                 sids[s] = s
                 tids[s] = int(cmd.token_ids[i])
                 poss[s] = int(cmd.logical_pos[i])
+                if bt_rows is not None:
+                    bt_rows[s] = tuple(int(x) for x in cmd.block_tables[i])
             out_toks, lgs = self._batched.step_batched(
-                B, sids, tids, poss, return_logits=any_sampled, skip_trace=(cmd.mode == "plain_untraced"),
+                B, sids, tids, poss, block_tables=bt_rows, return_logits=any_sampled, skip_trace=(cmd.mode == "plain_untraced"),
             )
             emitted: List[Tuple[int, ...]] = []
             for i, s in enumerate(cmd.slot_ids):

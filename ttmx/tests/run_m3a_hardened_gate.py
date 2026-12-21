@@ -272,13 +272,14 @@ def main() -> int:
         all_pass = all_pass and ok_pad5 and ok_join
         print(f"[Check 2 pad/join] pad5={ok_pad5} join={ok_join}", flush=True)
 
-        # --- Check 3: Fragmented tenant-interleaved KVBlockPool + cross-tenant assert + freed-block readback ---
-        pool = KVBlockPool(num_blocks=64, block_size=64, assert_ownership=True)
+        # --- Check 3a: Fragmented tenant-interleaved KVBlockPool (host pool only, relabeled per Step B) ---
+        pool = KVBlockPool(num_blocks=16, block_size=64, assert_ownership=True)
         b_a1 = pool.alloc_blocks(4, "tenant_a", "req_a1")
         b_b1 = pool.alloc_blocks(4, "tenant_b", "req_b1")
         b_a2 = pool.alloc_blocks(4, "tenant_a", "req_a2")
         pool.release_blocks(b_b1, "req_b1")
-        b_a3 = pool.alloc_blocks(6, "tenant_a", "req_a3")  # non-contiguous fragmented across old b_b1 + tail!
+        # Free blocks are [5,6,7,8] and [13,14,15] -> requesting 6 MUST be fragmented!
+        b_a3 = pool.alloc_blocks(6, "tenant_a", "req_a3")
         non_contig = any(b_a3[i + 1] != b_a3[i] + 1 for i in range(len(b_a3) - 1))
         cross_tenant_blocked = False
         try:
@@ -295,14 +296,66 @@ def main() -> int:
             bps = br._blocks_per_slot
             k_t = k_t[b0 : b0 + bps]
         freed_k_max = float(k_t.abs().max().item())
-        ok_blk = (non_contig and cross_tenant_blocked and freed_k_max == 0.0 and len(pool._free) == 63)
-        res["cases"]["fragmented_blocks_and_zeroing"] = {
+        ok_blk = (non_contig and cross_tenant_blocked and freed_k_max == 0.0 and len(pool._free) == 15)
+        res["cases"]["fragmented_blocks_host_pool_only"] = {
             "non_contiguous_blocks": non_contig,
             "cross_tenant_write_blocked": cross_tenant_blocked,
             "freed_slot_dram_max_abs": freed_k_max,
             "pass": ok_blk,
         }
         all_pass = all_pass and ok_blk
+
+        # --- Check 3b (Step B-1): Real DEVICE page-table fragmented blocks + allocation-free prepare_blocks ---
+        # Interleave non-contiguous physical blocks for lane 0 & lane 1 across the pool,
+        # prefill + decode 16 steps through real device pt_B, and require 0.0 bit-exact vs solo contiguous!
+        frag_bt0 = [10, 2, 14, 6, 18, 4, 22, 8]
+        frag_bt1 = [11, 3, 15, 7, 19, 5, 23, 9]
+        br.prepare_blocks(frag_bt0 + frag_bt1)
+        # Verify prepare_blocks zeroed physical blocks on device
+        k_pool_chk = ttnn.to_torch(ttnn.get_device_tensors(br.dsa_k_pool[first_dsa])[0]).float()
+        prep_zero_max = max(float(k_pool_chk[bid].abs().max().item()) for bid in frag_bt0 + frag_bt1)
+        br.zero_slot(0, zero_dsa_kv=False)
+        br.zero_slot(1, zero_dsa_kv=False)
+        # Prefill two >128-token prompts (spanning multiple fragmented blocks) via real page tables
+        f_seq0 = pids[0]
+        f_seq1 = pids[1]
+        cur_f = [0, 0]
+        for lane_i, (seq_i, bt_i) in enumerate(((f_seq0, frag_bt0), (f_seq1, frag_bt1))):
+            for mi in br.dsa_ids:
+                br.dsa_states[lane_i][mi].block_table = tuple(bt_i)
+                br.dsa_states[lane_i][mi].cur_len = 0
+            for i_t, tid in enumerate(seq_i):
+                sids_f = [-1, -1]; sids_f[lane_i] = lane_i
+                tids_f = [0, 0]; tids_f[lane_i] = tid
+                pos_f = [0, 0]; pos_f[lane_i] = i_t
+                bts_f = [(), ()]; bts_f[lane_i] = tuple(bt_i)
+                out_f, _ = br.step_batched(2, sids_f, tids_f, pos_f, block_tables=bts_f)
+                cur_f[lane_i] = out_f[lane_i]
+        frag_max_diff = 0.0
+        for step_f in range(16):
+            _, lg_f = br.step_batched(
+                2, [0, 1], cur_f, [len(f_seq0) + step_f, len(f_seq1) + step_f],
+                block_tables=[tuple(frag_bt0), tuple(frag_bt1)], return_logits=True,
+            )
+            frag_max_diff = max(
+                frag_max_diff,
+                float((lg_f[0] - solo_ref[0]["logits"][step_f]).abs().max().item()),
+                float((lg_f[1] - solo_ref[1]["logits"][step_f]).abs().max().item()),
+            )
+            cur_f = [int(lg_f[0].argmax().item()), int(lg_f[1].argmax().item())]
+        for lane_i in (0, 1):
+            for mi in br.dsa_ids:
+                br.dsa_states[lane_i][mi].block_table = None
+        ok_dev_frag = (prep_zero_max == 0.0 and frag_max_diff == 0.0)
+        res["cases"]["fragmented_blocks_device_page_table"] = {
+            "frag_bt0": frag_bt0,
+            "frag_bt1": frag_bt1,
+            "prepare_blocks_zero_max_abs": prep_zero_max,
+            "decode_16step_vs_solo_max_abs": frag_max_diff,
+            "pass": ok_dev_frag,
+        }
+        all_pass = all_pass and ok_dev_frag
+        print(f"[Check 3b device fragmented pt] zero={prep_zero_max} diff={frag_max_diff} pass={ok_dev_frag}", flush=True)
 
         # --- Check 4: Sampled B-invariance + 5-arrival-schedule replay ON CARDS (T=0.7, min_p=0.05, seed=2026) ---
         def run_card_sampled_schedule(B: int, target_lane: int, active_lanes: list[int], drop_at: int = -1) -> list[int]:

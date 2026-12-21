@@ -313,6 +313,9 @@ class InProcessEngine:
                         need = max(1, (total_pos + bs - 1) // bs)
                         try:
                             r.block_ids = self._kv_pool.alloc_blocks(need, r.tenant_id, r.req_id)
+                            prep = getattr(self.adapter, "prepare_blocks", None)
+                            if prep is not None:
+                                prep(r.block_ids)
                         except RuntimeError as exc:
                             m_err = self._req_meta.get(r.req_id)
                             if m_err is not None:
@@ -718,6 +721,9 @@ class InProcessEngine:
             try:
                 suffix_need = max(0, need_blocks - len(shared_blocks))
                 suffix_blocks = self._kv_pool.alloc_blocks(suffix_need, tenant_id, req_id)
+                prep = getattr(self.adapter, "prepare_blocks", None)
+                if prep is not None and suffix_blocks:
+                    prep(suffix_blocks)
                 all_blocks.extend(suffix_blocks)
                 block_table = self._kv_pool.pad_block_table(all_blocks, max(need_blocks, len(all_blocks)))
                 self._kv_pool.assert_valid_step({req_id: (tenant_id, block_table, len(all_blocks))})

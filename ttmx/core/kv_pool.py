@@ -12,6 +12,23 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 
+def coalesce_block_runs(block_ids: Sequence[int]) -> List[Tuple[int, int]]:
+    """Coalesce a sequence of physical block IDs into maximal contiguous runs (start_block, count).
+
+    Preserves logical order so callers can map logical slices to physical runs without reordering.
+    """
+    runs: List[Tuple[int, int]] = []
+    for raw in block_ids:
+        bid = int(raw)
+        if bid <= 0:
+            continue
+        if runs and runs[-1][0] + runs[-1][1] == bid:
+            runs[-1] = (runs[-1][0], runs[-1][1] + 1)
+        else:
+            runs.append((bid, 1))
+    return runs
+
+
 @dataclass
 class _BlockMeta:
     owner_tenant: Optional[str] = None
@@ -41,13 +58,35 @@ class KVBlockPool:
         return self._meta[block_id].epoch
 
     def alloc_blocks(self, count: int, tenant_id: str, req_id: str) -> List[int]:
+        """Allocate `count` blocks, preferring a contiguous physical run when available.
+
+        Contiguous runs keep prefill KV writes/reads zero-copy (1 launch); falls back cleanly
+        to ascending non-contiguous blocks when the free list is fragmented.
+        """
         if count <= 0:
             return []
         if len(self._free) < count:
             raise RuntimeError(f"KVBlockPool OOM: requested {count}, free {len(self._free)}")
+        # Sort ascending to find the lowest contiguous run of length `count` (first-fit)
+        self._free.sort()
+        chosen: Optional[List[int]] = None
+        if count == 1:
+            chosen = [self._free.pop(0)]
+        else:
+            run_start = 0
+            for i in range(1, len(self._free)):
+                if self._free[i] != self._free[i - 1] + 1:
+                    run_start = i
+                if i - run_start + 1 >= count:
+                    chosen = self._free[run_start : run_start + count]
+                    del self._free[run_start : run_start + count]
+                    break
+            if chosen is None:
+                # Fragmented fallback: take lowest `count` blocks in ascending order
+                chosen = self._free[:count]
+                del self._free[:count]
         out: List[int] = []
-        for _ in range(count):
-            bid = self._free.pop()
+        for bid in chosen:
             m = self._meta[bid]
             m.owner_tenant = tenant_id
             m.owner_req = req_id
