@@ -27,3 +27,18 @@
    - **(a) `w2` Hessian overfitting on sparse Clamped-ReLU² activations** (without Strata's 8,192-row pooled prior and solving cold/medium experts down to `64` tokens).
    - **(b) MXFP4 -> BFP4_B double-quantization floor:** Even with perfect `w1`, keeping `w2` exact `BFP8_B` (candidate A from our diagnosis) or reading native MXFP4 directly on device (DeepSeek M5 option (c)) avoids the `w2` BFP4 cliff entirely.
 3. **Rule for DeepSeek-V4.1 (M5):** If we ever use `BFP4_B` residents on DeepSeek, (1) only GPTQ-solve the **hot card-resident experts** (cold experts stay native MXFP4 on CPU), (2) use Strata's **pooled prior (`8,192`-row equivalent) + `damp=0.01..0.05`**, and (3) require held-out layer-level gain on BOTH `w1` and `w2` before running model-level eval. Even better, native MXFP4 unpacking in the reader/SFPU (M5 option (c)) gives **0.0-ULP exactness** at `BFP4` size with zero calibration needed.
+
+---
+
+## 3. Verified Fix: FITQ Empirical-Bayes Hessian Blend (`quant/fitq_blend_diag.json`)
+
+Tested FITQ's exact empirical-Bayes Hessian blend (`fitq/convert/capture.py:1095-1125`: `H_e = alpha * R_e + (1 - alpha) * A` with `alpha = n_e / (n_e + 2 * d_in)`, `A = Hall` for `w1` and `A = Ad_e` = all 32,768 strided layer tokens pushed through expert `e` for `w2`) on **72 stratified experts across layers 5, 34, 66** evaluated on held-out `eval_set_v2` (zero extra card capture required — computed directly from cached `q4_cal_acts/layer_*.pt` in `414.9 s` on CPU):
+
+| Arm | Overall `w1` dB | Overall `w2` dB | Overall `e2e` dB | `64–500` `w2` dB | `500–2000` `w2` dB | `>2000` `w2` dB |
+|---|---:|---:|---:|---:|---:|---:|
+| **`plain_bfp4`** | `21.60` | `25.43` | `19.87` | `23.22` | `24.62` | `25.64` |
+| **`routed_gptq`** (`alpha=1`) | `27.47` | `25.04` (`-0.39`) | `22.78` | `16.68` (`-6.55`) | `19.22` (`-5.40`) | `28.82` |
+| **`fitq_blend`** (`alpha=n/(n+2d)`) | **`28.20` (`+6.60`)** | **`28.82` (`+3.39`)** | **`24.95` (`+5.07`)** | **`24.11` (`+0.88`)** | **`24.66` (`+0.04`)** | **`30.34` (`+4.70`)** |
+| **`fitq_all`** (`alpha=0`, EXL3) | `28.06` | `28.52` | `24.62` | `23.96` | `24.34` | `30.04` |
+
+**Finding:** Pushing all layer tokens through expert `e` to form the full-rank `Ad_e` prior + `alpha = n_e / (n_e + 2*d_in)` **completely cured the `w2` overfit** across every count bucket (`64–500` `w2` jumped `+7.43 dB` from `16.68` to `24.11 dB`, overall `e2e` jumped `+5.07 dB` over plain min-MSE BFP4 and `+2.16 dB` over routed GPTQ, strictly beating pure `fitq_all` in every bucket and layer). Only Layer 34's `w2` remained slightly below plain (`21.69` vs `23.14 dB`, while Layer 34 e2e still gained `+1.94 dB`).

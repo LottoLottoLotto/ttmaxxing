@@ -8,6 +8,7 @@ import sys
 from typing import Dict, List
 
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
+from ttmx.core.eval_stats import DocEvalRow, compare_paired_reports, compute_doc_set_hash
 from ttmx.core.interfaces import DeviceGroup, SamplingConfig, StepCmd
 from ttmx.core.registry import default_registry
 
