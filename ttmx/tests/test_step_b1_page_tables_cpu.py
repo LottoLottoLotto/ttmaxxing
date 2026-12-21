@@ -291,9 +291,65 @@ def test_block_indexed_8client_staggered_tails_demotion_and_cancel() -> None:
         eng_c.close()
 
 
+def test_tenant_wipe_on_reallocation_and_unwritten_tail() -> None:
+    """Tenant A fills blocks and finishes; Tenant B gets the same block IDs.
+    Assert:
+      1. Before Tenant B's first write, every row (0..63) of B's allocated blocks is 0.
+      2. After Tenant B finishes, unwritten tail rows of B's last block are still 0 (no Tenant A leakage).
+    Tested on BOTH single-slot (total_slots=1) and batched (total_slots=4) paths.
+    """
+    class _WipeCheckAdapter(FakeModelAdapter):
+        def __init__(self) -> None:
+            super().__init__(max_seq_len=512)
+            self.check_zero_before_write = False
+            self.saw_non_zero_before_write = False
+            self.last_bt: Tuple[int, ...] = ()
+
+        def prefill_chunk(self, slot, token_ids, start_pos, block_table, sampling, **kwargs):
+            self.last_bt = tuple(int(b) for b in block_table if int(b) > 0)
+            if self.check_zero_before_write and start_pos == 0:
+                for bid in self.last_bt:
+                    for off in range(64):
+                        if self._kv_mem.get((bid, off), 0) != 0:
+                            self.saw_non_zero_before_write = True
+                            raise AssertionError(
+                                f"Tenant leak! Block {bid} row {off} had stale value {self._kv_mem[(bid, off)]} before Tenant B wrote"
+                            )
+            return super().prefill_chunk(slot, token_ids, start_pos, block_table, sampling, **kwargs)
+
+    for slots in (1, 4):
+        ad = _WipeCheckAdapter()
+        eng = InProcessEngine(ad, total_slots=slots)
+        try:
+            # Tenant A fills 2 full blocks (128 tokens) with non-zero token IDs [100..227]
+            prompt_a = [100 + i for i in range(128)]
+            _ = list(eng.generate(prompt_a, 2, temperature=0.0, tenant_id="tenant_a", prefix_reuse=False))
+            bt_a = ad.last_bt
+            assert len(bt_a) >= 2 and bt_a[0] == 1
+            # Confirm Tenant A's non-zero data is still in block 1 after reset_slot (reset_slot does NOT wipe KV!)
+            assert ad._kv_mem.get((bt_a[0], 0), 0) == 100 and ad._kv_mem.get((bt_a[0], 63), 0) == 163
+
+            # Tenant B runs a short 64-token? Use 10-token prompt + 2 gen -> only rows 0..11 of block 1 written!
+            # Wait: on total_slots=4, prompts < 64 go through decode_step (not prefill_chunk), so also check decode_step!
+            ad.check_zero_before_write = True
+            # Use 66-token prompt (writes block 1 completely + rows 0..1 of block 2; rows 4..63 of block 2 unwritten!)
+            prompt_b = [300 + i for i in range(66)]
+            _ = list(eng.generate(prompt_b, 2, temperature=0.0, tenant_id="tenant_b", prefix_reuse=False))
+            bt_b = ad.last_bt
+            assert bt_b[0] == bt_a[0] and bt_b[1] == bt_a[1], f"Expected Tenant B to reuse blocks {bt_a[:2]}, got {bt_b}"
+            assert not ad.saw_non_zero_before_write
+            # Unwritten tail rows (10..63) of Tenant B's last block MUST be 0 (no Tenant A tokens!)
+            for off in range(10, 64):
+                val = ad._kv_mem.get((bt_b[1], off), 0)
+                assert val == 0, f"Tenant leak in unwritten tail (slots={slots}): block {bt_b[1]} row {off} = {val} != 0"
+        finally:
+            eng.close()
+
+
 if __name__ == "__main__":
     test_lint_no_slot_derived_physical_blocks()
     test_coalesce_block_runs_strict()
     test_contiguous_run_preference_and_fragmented_fallback()
+    test_tenant_wipe_on_reallocation_and_unwritten_tail()
     test_block_indexed_8client_staggered_tails_demotion_and_cancel()
     print("ALL STEP B-1 PAGE-TABLE + BLOCK-INDEXED KV + LINT TESTS PASSED")
