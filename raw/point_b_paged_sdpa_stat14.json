@@ -1,0 +1,20 @@
+{
+  "stage": "Point_B_stat14_paged_sdpa_vs_fp32_mqa_bfp8_default",
+  "paged_sdpa_4x1_vs_ref_fp32": {
+    "tokens": 1560,
+    "top1_pct": 86.346,
+    "mean_kl": 0.37274,
+    "hc_total": 567,
+    "hc_flips": 4
+  },
+  "fp32_mqa_vs_ref_fp32": {
+    "tokens": 1560,
+    "top1_pct": 86.923,
+    "mean_kl": 0.40217,
+    "hc_total": 567,
+    "hc_flips": 5
+  },
+  "paged_vs_fp32_mqa_top1_pct": 88.462,
+  "paged_eval_s": 34.83,
+  "fp32_eval_s": 36.97
+}

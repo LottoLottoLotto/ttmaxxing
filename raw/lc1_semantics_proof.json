@@ -1,0 +1,32 @@
+{
+  "stage": "LC1_semantics_dense_decode_vs_sparse_prefill",
+  "rows": [
+    {
+      "L": 4096,
+      "dense_decode_vs_sparse_prefill_pcc": 0.999802,
+      "max_abs": 0.3432,
+      "top1_sparse_prefill": 54023,
+      "top1_dense_decode": 54023,
+      "top1_match": true,
+      "top5_overlap": 5
+    },
+    {
+      "L": 16384,
+      "dense_decode_vs_sparse_prefill_pcc": 0.962601,
+      "max_abs": 3.9758,
+      "top1_sparse_prefill": 1272,
+      "top1_dense_decode": 1272,
+      "top1_match": true,
+      "top5_overlap": 5
+    },
+    {
+      "L": 32768,
+      "dense_decode_vs_sparse_prefill_pcc": 0.99877,
+      "max_abs": 0.7068,
+      "top1_sparse_prefill": 1261,
+      "top1_dense_decode": 1261,
+      "top1_match": true,
+      "top5_overlap": 5
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "B2": {
+    "ms_1layer": 0.0252,
+    "ms_8layers": 0.202,
+    "max_abs_vs_solo": 0.0,
+    "per_lane_max_abs": [
+      0.0,
+      0.0
+    ],
+    "bit_exact_0": true,
+    "padded_lanes_bit_exact_0": null
+  },
+  "B4": {
+    "ms_1layer": 0.0439,
+    "ms_8layers": 0.351,
+    "max_abs_vs_solo": 0.0,
+    "per_lane_max_abs": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "bit_exact_0": true,
+    "padded_lanes_bit_exact_0": null
+  },
+  "B8": {
+    "ms_1layer": 0.0577,
+    "ms_8layers": 0.462,
+    "max_abs_vs_solo": 0.0,
+    "per_lane_max_abs": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "bit_exact_0": true,
+    "padded_lanes_bit_exact_0": true
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "by_v2_category": {
+    "code": {
+      "n_prompts": 20,
+      "tokens": 2240,
+      "tok_per_cycle": 1.266,
+      "mean_draft_hit_rate": 0.251,
+      "mean_us_per_cycle": 0.82
+    },
+    "math_reasoning": {
+      "n_prompts": 26,
+      "tokens": 2808,
+      "tok_per_cycle": 1.216,
+      "mean_draft_hit_rate": 0.196,
+      "mean_us_per_cycle": 0.77
+    },
+    "qa_explain": {
+      "n_prompts": 20,
+      "tokens": 2155,
+      "tok_per_cycle": 1.184,
+      "mean_draft_hit_rate": 0.129,
+      "mean_us_per_cycle": 0.72
+    },
+    "technical": {
+      "n_prompts": 20,
+      "tokens": 2240,
+      "tok_per_cycle": 1.142,
+      "mean_draft_hit_rate": 0.141,
+      "mean_us_per_cycle": 0.73
+    },
+    "v1_core": {
+      "n_prompts": 8,
+      "tokens": 664,
+      "tok_per_cycle": 1.479,
+      "mean_draft_hit_rate": 0.306,
+      "mean_us_per_cycle": 0.97
+    }
+  },
+  "code_editing_real": {
+    "tokens": 2329,
+    "cycles": 673,
+    "tok_per_cycle": 3.461,
+    "draft_hit_rate": 0.996,
+    "mean_acc_when_hit": 2.472,
+    "us_per_cycle": 2.0
+  },
+  "rag_style_real": {
+    "tokens": 194,
+    "cycles": 128,
+    "tok_per_cycle": 1.516,
+    "draft_hit_rate": 0.367,
+    "mean_acc_when_hit": 1.404,
+    "us_per_cycle": 1.09
+  }
+}

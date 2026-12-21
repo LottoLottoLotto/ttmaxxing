@@ -8,6 +8,13 @@
 | **Release (pre-Q2b interleaved FP32)** | `v0.86.0` (`33a2dc1c`) | `52.78` | `66.10` / `66.46` | `64.41` | `539 ms` / `1.08 s` / `3.49 s` (`2,350/s`) / `15.19 s` (`2,157/s`) | `93.87% / 84.87% / 0.494` | *(reference)* | `8/8` exact, `0` alloc warns |
 | **Release (legacy)** | `v0.17.0` (`8c48a109`) | `48.67` | `61.83` / `61.93` | `60.52` | `578 ms` / `1.27 s` / `4.05 s` (`2,022/s`) / `17.50 s` (`1,872/s`) | `92.76% / 84.10% / 0.523` | *(legacy pin)* | `8/8` exact, `0` alloc warns |
 
+### Long-Context Scaling (`BFP8+GPTQ` Default, `max_seq_len = 262,144`, `use_paged_sdpa = True`, `0` Alloc Warns)
+| Context Depth | Warm Prefill TTFT (`tok/s`) | Plain Decode AT Depth (`tok/s`) | Adaptive MTP AT Depth (`tok/s`, exact vs plain) | Needles (Early / Middle / Late) | Raw Artifact |
+|---:|---:|---:|---:|---|---|
+| **`59K`** (`58,721` tok) | **`38.1 s`** (`1,541/s`) | **`63.1`** | **`65.7`** (`true`) | **3/3 PASS** (`+ 65K` prefix reuse `35.18×` exact) | `raw/d3_ctx_65k_131k.json` |
+| **`122K`** (`122,417` tok) | **`156.9 s`** (`780/s`) | **`54.4`** | **`52.1`** (`true`) | **3/3 PASS** | `raw/d3_ctx_65k_131k.json` |
+| **`250K`** (`249,761` tok) | **`605.3 s`** (`413/s`) | **`43.3`** | **`38.1`** (`true`) | **3/3 PASS** (`verify_m4 == plain 0.0`, `rollback == 0.0`) | `raw/d3_ctx_262k.json` |
+
 ### M3a Concurrency Scaling (`v0.86.0`, `TT_METAL_TRACE_ALLOC_TRACKING=1`, `0` Alloc Warns) — **PARTIAL (Served 8-client decode accepted; 2 open items)**
 | Path / Build | `B` | `ms/step` | Per-Stream `tok/s` | Aggregate `tok/s` | Speedup vs `B=1` | Bit-Identity vs Solo `B=1` | Notes |
 |---|---:|---:|---:|---:|---:|---|---|
@@ -1552,3 +1559,19 @@
   - `docs/KV_TIERING.md`: costed options (a) BFP8 KV, (b) Host-RAM K/V tier + HiSparse + parked sessions, (c) weight-freeing, (d) capacity table, and **(e) position-sharded K/V across 4 chips** (`e1-ring-cp` online-softmax merge gives **4× on-card capacity = `~2.98M` tokens at `B=8`**, speeds up 262K decode by `~7 ms/tok`, exact BF16 K/V!).
   - `docs/QB2_UTILISATION.md`: whole-box chip + host audit across all 4 regimes + 10-item ranked idle-resource opportunity table.
   - `docs/M3B_DESIGN.md`: design notes for M3b-1 (allocation-free prefill under live traces), M3b-2 (batched 1-launch paged-DSA kernel), and M3b-3 (8-slot lone-request parity).
+
+---
+
+## 2026-12-21 13:49Z — LC1 Breakdown & Semantics Proof, Point B `stat14`, M3b-2 Step A `0.0` Probe, & H1a/H1b (`docs/HOST_TIER.md`)
+- **LC1 Prefill & Decode Breakdown (`raw/lc1_breakdown_and_microbench.json`):**
+  - **250K Prefill (`C=4096`) bottleneck found:** **`83.0%`** of DSA time is **`nemochonk_dsa_topk_mask.cpp`** (`2,047.4 ms/layer = 16.38 s` × 8 layers, running on only `16/110` cores at `q_sub=512`!), while `sdpa_masked` is `212.0 ms/layer` (`8.6%`) and `idx_matmul` is `201.7 ms/layer` (`8.2%`). At `59K / 122K / 250K`: 8-layer DSA is `2.58 s / 9.78 s / 19.75 s` (fixed non-DSA `~1.30 s`).
+  - **Decode depth scaling (`M=1 / M=4 / MTP`):** `2K`: `13.62 / 26.01 / 1.39 ms` (`73.4 tok/s`); `59K`: `15.64 / 34.01 / 1.65 ms` (`63.9 tok/s`); `122K`: `17.86 / 42.89 / 1.94 ms` (`56.0 tok/s`); `250K`: `22.38 / 60.74 / 2.48 ms` (`44.7 tok/s`). Decode today runs dense `paged_sdpa_decode` over all `0..cur_pos` (`0` host indexer scans); `M=4` runs 4 serial calls (`+34.7 ms` at 250K, explaining why MTP drops below plain above `~96K`).
+  - **LC1 Semantics Proof (`raw/lc1_semantics_proof.json`):** Dense `paged_sdpa` decode vs sparse top-2048 prefill on real text: `4K` `PCC=0.99980` (`5/5` top-5), `16K` `PCC=0.96260` (`5/5` top-5), `32K` `PCC=0.99877` (`5/5` top-5), `top1_match=True` at all 3 lengths (proving the small semantic delta from attending unselected keys outside top-2048).
+- **Point B (`stat14` on `use_paged_sdpa=True` BFP8+GPTQ default, `raw/point_b_paged_sdpa_stat14.json`):**
+  - `paged_sdpa(4×1)` vs FP32 CPU ref: **`86.35%` top-1, `0.3727` mean KL, `4/567` HC flips** (better KL & HC flips than `FP32 MQA`: `86.92% / 0.4022 KL / 5/567` HC, and faster `34.8 s` vs `37.0 s`).
+- **M3b-2 Step A Staged Probe (`raw/m3b2_step_a_batched_sdpa_probe.json`):**
+  - Locking `4` cores/lane (`CoreCoord(4, B)` for `B ∈ {1, 2, 4, 8}`) makes stock batched `paged_scaled_dot_product_attention_decode` **`0.0` bit-identical to solo across ALL 8 lanes** (fragmented non-contiguous page tables, mixed lengths `17..2000`, and padded `cur_pos=-1` lanes) in **`0.462 ms` for all 8 DSA layers** (vs `25.40 ms` serial — **`55×` faster**, zero custom C++!).
+- **Ring & Pinned DMA (`raw/lc1_breakdown_and_microbench.json`):** `2 MiB` ring `all_gather` = **`23.49 µs`** (2 links); `4 KiB` = `12.78 µs`. `PinnedMemory` is not exposed in Python `ttnn` on `v0.86.0`; 4-chip unpinned H2D hits **`26.65 GB/s`** (`6.66 GB/s/chip`).
+- **Host Tier H1a & H1b (`docs/HOST_TIER.md`, `raw/h1_host_drafter_eval.json`):**
+  - H1a suffix lookup (`1.0–2.4 µs/pos`): code-editing `99.9%` hit, `P(>=1/2/3/4/8) = 92.3/87.8/85.3/83.1/79.6%` (`3.63` at `K=3` / `6.65 tok/cyc` at `K=7`); JSON/tool `46.9/24.7/9.9%` (`1.65/1.80`); RAG `42.8/26.1/4.4%` (`1.58/1.73`).
+  - H1b CPU MTP head (8 cores, `42.4 GB/s` DDR5): body `177 MB` BF16 = `4.59 ms`; `lm_head` BF16 `262K/65K/32K` = `38.02 / 9.67 / 4.89 ms` → `14.26 ms/draft` BF16 (`65K`) or `~3.8 ms/draft` projected in AVX-512 `Q4_K_M` (`3` drafts = `11.4 ms <= 26 ms` verify).

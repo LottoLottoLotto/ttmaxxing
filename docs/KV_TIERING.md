@@ -70,7 +70,7 @@ Two sub-variants for executing attention over position-sharded K/V:
    - One tiny ring `all_gather` of `4 KB` (`~15–20 µs/layer × 8 = ~0.15 ms/tok`!) + 4-way exact FP32 online-softmax merge (`O = sum_c exp(lse_c - lse_max) * O_c / sum_c exp(lse_c - lse_max)`)!
    - **Capacity:** **`4×` (`2.98M` tokens at `B=8` on BFP8+GPTQ = `372K/slot × 8`!!)**.
    - **Speed:** **NET FASTER at long context!** (`-7.2 ms` from 4× shorter local SDPA at `262K`, `+0.15 ms` for `4 KB` ring gather = **`-7.0 ms/tok` faster** at 262K!).
-   - **Exactness:** Exact FP32 online softmax (within `~1e-5`, mathematically identical to FlashAttention split-K!). **Work:** `3–4 days`.
+   - **Exactness:** Exact BF16 K/V bytes, **NOT bit-identical to single-pass attention** because cross-chip online-softmax merge changes floating-point summation order. Acceptable **only if solo, verify, and batched all use the exact same merge** (preserving `verify == plain 0.0` and `lane == solo 0.0`) and it passes the full gate set (`stat14`, `100-prompt`, length sweep, drift, needles at depth). **Work:** `3–4 days`.
 
 ### (e2) Regrouping 16 Query Heads onto Fewer Chips
 - Today `16` query heads are TP-sharded `4` heads/chip across all 4 chips (`wq` col-sharded, `wo` row-sharded).
@@ -91,7 +91,7 @@ Two sub-variants for executing attention over position-sharded K/V:
 |---|---:|---:|---:|---:|---|---|---|
 | **0. Current Baseline (BF16 KV, 4× replicated)** | `8,197` (`+1,024` MTP) | **`611,520`** | **`745,472`** | `93,184` | Baseline (`67.0` / `79.8` tok/s) | Exact (`0.0`) | Shipped |
 | **(a) BFP8 KV (4× replicated)** | `~4,352` (`+544` MTP) | `~1,150,000` | `~1,400,000` | `175,000` | `+5–10%` at `>= 131K` | Lossy (needs gate) | `2–3 d` |
-| **(e1-ring-cp) Position-Sharded BF16 KV + Ring Online-Softmax** | **`2,049`** (`+256` MTP) | **`~2,440,000`** *(>1M model max!)* | **`~2,980,000`** | **`372,500`** | **`+15–25%` faster at `262K`!** (`-7 ms` SDPA, `+0.15 ms` AR) | **Exact FP32 merge** | **`3–4 d`** |
+| **(e1-ring-cp) Position-Sharded BF16 KV + Ring Online-Softmax** | **`2,049`** (`+256` MTP) | **`~2,440,000`** *(>1M model max!)* | **`~2,980,000`** | **`372,500`** | **`+15–25%` faster at `262K`!** (`-7 ms` SDPA, `+0.15 ms` AR) | **Exact K/V bytes; new sum order (must gate `stat14`/100p; `0.0` verify/lane)** | **`3–4 d`** |
 | **(e1-ring-cp) + (a) Position-Sharded BFP8 KV** | `~1,088` | `1,048,576` *(model max)* | **`~5,600,000`** | `700,000` | Fastest at `>= 262K` | Lossy (needs gate) | `5–6 d` |
 | **(b3) Baseline + Parked Sessions in `249 GiB` Host RAM / NVMe** | `8,197` active / `0` parked | `611,520` active | `745,472` active + **`~20M` parked in RAM** | `93K` active + `~700` parked 32K | `0` active (`~48 ms` 32K resume) | **Exact (`0.0`)** | `2–3 d` |
 | **(b2) Live Hot-Window (`16K`) + Cold Host-RAM Blocks** | `8,197` hot + `1,024` idx | **`1,048,576`** *(model max)* | **`~1.5M–4M+`** (host-backed) | `128K–512K` | `-5 to -15%` (pending locality measure) | **Exact (`0.0`)** | `5–7 d` |
