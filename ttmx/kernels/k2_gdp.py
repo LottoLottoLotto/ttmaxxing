@@ -585,8 +585,13 @@ class NemoChonkGDPSuper:
         save_snaps: bool = False,
         l2_eps: float = 1e-6,
         norm_eps: float = 1e-5,
+        batch_size: int = 1,
+        max_slots: int = 1,
     ):
         assert d_k % 32 == 0 and d_v % 32 == 0 and steps >= 1
+        assert batch_size >= 1 and batch_size <= 8
+        if batch_size > 1:
+            assert steps == 1 and not save_snaps and max_slots >= batch_size
         self.device = device
         self.num_heads = num_heads
         self.dk_tiles = d_k // 32
@@ -595,6 +600,8 @@ class NemoChonkGDPSuper:
         self.s_tiles = self.dk_tiles * self.dv_tiles
         self.nh = num_householder
         self.steps = steps
+        self.batch_size = int(batch_size)
+        self.max_slots = int(max_slots)
         self.qkvg_col_tiles = qkvg_col_tiles
         self.gate_col_tile0 = gate_col_tile0
         self.db_col_tile0 = db_col_tile0
@@ -603,18 +610,41 @@ class NemoChonkGDPSuper:
         self.l2_eps_bits = _f32_bits(l2_eps)
         self.inv_dv_bits = _f32_bits(1.0 / float(d_v))
         self.norm_eps_bits = _f32_bits(norm_eps)
-        # 6x2 grid: (h, 0) and (h, 1) for each head h in 0..num_heads-1
-        self.cores = [(ttnn.CoreCoord(h, c), h, c) for c in (0, 1) for h in range(num_heads)]
+        if self.batch_size == 1:
+            # 6x2 grid: (h, 0) and (h, 1) for each head h in 0..num_heads-1
+            self.cores = [(ttnn.CoreCoord(h, c), 0, h, c) for c in (0, 1) for h in range(num_heads)]
+            self.core_range_set = ttnn.CoreRangeSet(
+                [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_heads - 1, 1))]
+            )
+        else:
+            # Linear pack B * num_heads * 2 cores onto device grid (max 96 <= 110 on Blackhole)
+            grid = device.compute_with_storage_grid_size()
+            total_cores = self.batch_size * num_heads * 2
+            assert total_cores <= grid.x * grid.y, f"Need {total_cores} cores, grid has {grid.x}x{grid.y}"
+            self.cores = []
+            idx = 0
+            for b in range(self.batch_size):
+                for c in (0, 1):
+                    for h in range(num_heads):
+                        self.cores.append((ttnn.CoreCoord(idx % grid.x, idx // grid.x), b, h, c))
+                        idx += 1
+            # Build minimal CoreRangeSet from linear core prefix
+            full_rows = total_cores // grid.x
+            rem = total_cores % grid.x
+            ranges = []
+            if full_rows > 0:
+                ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, full_rows - 1)))
+            if rem > 0:
+                ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, full_rows), ttnn.CoreCoord(rem - 1, full_rows)))
+            self.core_range_set = ttnn.CoreRangeSet(ranges)
+        coord_map = {(b, h, c): core for core, b, h, c in self.cores}
         self._peer_noc = {
-            (h, c): device.worker_core_from_logical_core(ttnn.CoreCoord(h, 1 - c))
-            for h in range(num_heads) for c in (0, 1)
+            (b, h, c): device.worker_core_from_logical_core(coord_map[(b, h, 1 - c)])
+            for _, b, h, c in self.cores
         }
-        self.core_range_set = ttnn.CoreRangeSet(
-            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_heads - 1, 1))]
-        )
         self._cache = _CachedProgram()
 
-    def _build(self, qkvg, conv_w, conv_st, state_S, db_params, o_norm_w, out_bf16, snaps_S, snaps_C):
+    def _build(self, qkvg, conv_w, conv_st, state_S, db_params, o_norm_w, out_bf16, snaps_S, snaps_C, slot_ids):
         cs = self.core_range_set
         dkt, dvt, st, nh, T = self.dk_tiles, self.dv_tiles, self.s_tiles, self.nh, self.steps
         save = 1 if self.save_snaps else 0
@@ -645,21 +675,27 @@ class NemoChonkGDPSuper:
             _cb_f32(27, 1), _cb_f32(28, 3), _cb_f32(29, dvt), _cb_f32(30, 1), _cb_f32(31, 1),
         ]
 
+        bmode = 1 if self.batch_size > 1 else 0
         r_ct = [
             self.num_heads, dkt, dvt, nh, T,
             self.qkvg_col_tiles, self.gate_col_tile0, self.db_col_tile0,
             _is_dram(qkvg), _is_dram(conv_w), _is_dram(conv_st),
             _is_dram(state_S), _is_dram(db_params), _is_dram(o_norm_w),
+            bmode, self.max_slots, _is_dram(slot_ids),
         ]
         r_addrs = [
             qkvg.buffer_address(), conv_w.buffer_address(), conv_st.buffer_address(),
             state_S.buffer_address(), db_params.buffer_address(), o_norm_w.buffer_address(),
         ]
+        slot_addr = slot_ids.buffer_address()
         reader = ttnn.KernelDescriptor(
             kernel_source=str(_SUPER_READER_KERNEL),
             core_ranges=cs,
             compile_time_args=r_ct,
-            runtime_args=[(core, [h] + r_addrs + [c]) for core, h, c in self.cores],
+            runtime_args=[
+                (core, [h] + r_addrs + [c] + ([b, slot_addr] if bmode else []))
+                for core, b, h, c in self.cores
+            ],
             config=ttnn.ReaderConfigDescriptor(),
         )
 
@@ -688,6 +724,7 @@ class NemoChonkGDPSuper:
             dkt, dvt, nh, T, save,
             _is_dram(out_bf16), _is_dram(state_S), _is_dram(snaps_S),
             _is_dram(conv_st), _is_dram(snaps_C),
+            bmode, self.max_slots, _is_dram(slot_ids),
         ]
         w_addrs = [
             out_bf16.buffer_address(), state_S.buffer_address(), snaps_S.buffer_address(),
@@ -699,8 +736,13 @@ class NemoChonkGDPSuper:
             core_ranges=cs,
             compile_time_args=w_ct,
             runtime_args=[
-                (core, [h, self.num_heads] + w_addrs + [c, int(self._peer_noc[(h, c)].x), int(self._peer_noc[(h, c)].y)])
-                for core, h, c in self.cores
+                (
+                    core,
+                    [h, self.num_heads] + w_addrs
+                    + [c, int(self._peer_noc[(b, h, c)].x), int(self._peer_noc[(b, h, c)].y)]
+                    + ([b, slot_addr] if bmode else []),
+                )
+                for core, b, h, c in self.cores
             ],
             config=ttnn.WriterConfigDescriptor(),
         )
@@ -710,9 +752,12 @@ class NemoChonkGDPSuper:
         ]
         return ttnn.ProgramDescriptor(kernels=[reader, compute, writer], cbs=cbs, semaphores=sems)
 
-    def run(self, qkvg, conv_w, conv_st, state_S, db_params, o_norm_w, out_bf16, snaps_S=None, snaps_C=None):
+    def run(self, qkvg, conv_w, conv_st, state_S, db_params, o_norm_w, out_bf16, snaps_S=None, snaps_C=None, slot_ids=None):
         ss = snaps_S if snaps_S is not None else state_S
         sc = snaps_C if snaps_C is not None else conv_st
-        tensors = [qkvg, conv_w, conv_st, state_S, db_params, o_norm_w, out_bf16, ss, sc]
+        sids = slot_ids if slot_ids is not None else state_S
+        if self.batch_size > 1 and slot_ids is None:
+            raise ValueError("NemoChonkGDPSuper(batch_size>1) requires explicit slot_ids tensor")
+        tensors = [qkvg, conv_w, conv_st, state_S, db_params, o_norm_w, out_bf16, ss, sc, sids]
         self._cache.run(tensors, lambda: self._build(*tensors))
         return out_bf16

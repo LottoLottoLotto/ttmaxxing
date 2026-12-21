@@ -1,0 +1,36 @@
+{
+  "stage": "S1_tiny_B2",
+  "dims": {
+    "H": 2,
+    "Dk": 64,
+    "Dv": 64,
+    "Nh": 3,
+    "B": 2,
+    "max_slots": 4
+  },
+  "permuted_slots_2_0": {
+    "lane0_slot2": {
+      "out_max_abs": 0.0,
+      "S_max_abs": 0.0,
+      "conv_max_abs": 0.0
+    },
+    "lane1_slot0": {
+      "out_max_abs": 0.0,
+      "S_max_abs": 0.0,
+      "conv_max_abs": 0.0
+    },
+    "untouched_slot1": {
+      "S_diff": 0.0,
+      "conv_diff": 0.0
+    },
+    "untouched_slot3": {
+      "S_diff": 0.0,
+      "conv_diff": 0.0
+    }
+  },
+  "padded_lane_slot0_untouched": {
+    "S_diff": 0.0,
+    "conv_diff": 0.0
+  },
+  "all_pass": true
+}

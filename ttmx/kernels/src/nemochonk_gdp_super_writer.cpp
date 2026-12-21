@@ -122,6 +122,9 @@ void kernel_main() {
     constexpr bool s_snap_is_dram = get_compile_time_arg_val(7) == 1;
     constexpr bool cst_is_dram = get_compile_time_arg_val(8) == 1;
     constexpr bool c_snap_is_dram = get_compile_time_arg_val(9) == 1;
+    constexpr bool batch_mode = get_compile_time_arg_val(10) == 1;
+    constexpr uint32_t kMaxSlots = get_compile_time_arg_val(11);
+    constexpr bool slot_ids_is_dram = get_compile_time_arg_val(12) == 1;
 
     constexpr uint32_t S_tiles = Dk_tiles * Dv_tiles;  // 4 when Dv_tiles=1
     constexpr uint32_t kFullDvTiles = 2u;
@@ -141,7 +144,6 @@ void kernel_main() {
     const uint32_t peer_x = get_arg_val<uint32_t>(12);
     const uint32_t peer_y = get_arg_val<uint32_t>(13);
 
-    const uint32_t s_base_tile = head * (Dk_tiles * kFullDvTiles) + dv_half;
     const uint32_t out_col_tiles = num_heads * kFullDvTiles;
     const uint32_t sem0_addr = get_semaphore(0);
     const uint32_t sem1_addr = get_semaphore(1);
@@ -151,6 +153,22 @@ void kernel_main() {
     // Zero ostage (CB 26) AND local in-core cb_q (9), cb_k (10), cb_v (11) ONCE before t=0!
     cb_reserve_back(26, Dv_tiles);
     const uint32_t ostage_l1 = get_write_ptr(26);
+
+    uint32_t slot = 0u;
+    bool active = true;
+    uint32_t batch_lane = 0u;
+    if constexpr (batch_mode) {
+        batch_lane = get_arg_val<uint32_t>(14) & 31u;
+        const auto slot_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<slot_ids_is_dram>(), get_arg_val<uint32_t>(15), 128);
+        noc_async_read(get_noc_addr(0, slot_acc), ostage_l1, 128);
+        noc_async_read_barrier();
+        const uint32_t raw_slot = reinterpret_cast<volatile uint32_t*>(ostage_l1)[batch_lane];
+        active = (raw_slot < kMaxSlots);
+        slot = active ? raw_slot : 0u;
+    }
+    const uint32_t head_idx = slot * num_heads + head;
+    const uint32_t s_base_tile = head_idx * (Dk_tiles * kFullDvTiles) + dv_half;
+
     zero_l1(ostage_l1, Dv_tiles * kBf16TileBytes);
     zero_l1(get_write_ptr(9), Dk_tiles * kFp32TileBytes);
     zero_l1(get_write_ptr(10), Nh * Dk_tiles * kFp32TileBytes);
@@ -207,8 +225,8 @@ void kernel_main() {
                 cb_wait_front(28, 3); cb_pop_front(28, 3);
             }
         } else if (t + 1 == T) {
-            if (dv_half == 0u) {
-                write_cb_f32_strided(28, 3, head * 3u, 1u, cst_acc);
+            if (dv_half == 0u && active) {
+                write_cb_f32_strided(28, 3, head_idx * 3u, 1u, cst_acc);
             } else {
                 cb_wait_front(28, 3); cb_pop_front(28, 3);
             }
@@ -277,23 +295,37 @@ void kernel_main() {
 
         cb_wait_front(24, Dv_tiles);
         const uint32_t o_src = get_read_ptr(24);
-        copy_bf16_row0_to_row_l1(o_src, ostage_l1, r);
-        cb_pop_front(24, Dv_tiles);
-
-        if (r == 31u || t + 1 == T) {
-            const uint32_t dst_tile = tr * out_col_tiles + head * kFullDvTiles + dv_half;
-            noc_async_write(ostage_l1, get_noc_addr(dst_tile, out_acc), kBf16TileBytes);
+        if constexpr (batch_mode) {
+            const uint32_t dst_tile = head * kFullDvTiles + dv_half;
+            const uint64_t dst_noc = get_noc_addr(dst_tile, out_acc);
+            const uint32_t r_off = bf16_row_off(batch_lane);
+            noc_async_write(o_src, dst_noc + r_off, 32);
+            noc_async_write(o_src + 512u, dst_noc + r_off + 512u, 32);
             noc_async_write_barrier();
-            if (t + 1 < T) {
-                zero_l1(ostage_l1, kBf16TileBytes);
-                noc_async_read_barrier();
+            cb_pop_front(24, Dv_tiles);
+        } else {
+            copy_bf16_row0_to_row_l1(o_src, ostage_l1, r);
+            cb_pop_front(24, Dv_tiles);
+
+            if (r == 31u || t + 1 == T) {
+                const uint32_t dst_tile = tr * out_col_tiles + head * kFullDvTiles + dv_half;
+                noc_async_write(ostage_l1, get_noc_addr(dst_tile, out_acc), kBf16TileBytes);
+                noc_async_write_barrier();
+                if (t + 1 < T) {
+                    zero_l1(ostage_l1, kBf16TileBytes);
+                    noc_async_read_barrier();
+                }
             }
         }
 
         if (save_snaps && t + 1 < T) {
             write_cb_f32_strided(25, S_tiles, (t * num_heads + head) * (Dk_tiles * kFullDvTiles) + dv_half, kFullDvTiles, s_snap_acc);
         } else if (t + 1 == T) {
-            write_cb_f32_strided(25, S_tiles, s_base_tile, kFullDvTiles, s_acc);
+            if (active) {
+                write_cb_f32_strided(25, S_tiles, s_base_tile, kFullDvTiles, s_acc);
+            } else {
+                cb_wait_front(25, S_tiles); cb_pop_front(25, S_tiles);
+            }
         }
     }
 

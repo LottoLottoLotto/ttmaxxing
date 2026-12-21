@@ -1,0 +1,57 @@
+{
+  "dims": {
+    "H": 6,
+    "Dk": 128,
+    "Dv": 64,
+    "Nh": 3,
+    "max_slots": 8
+  },
+  "batches": {
+    "B2": {
+      "cores": 24,
+      "perm": [
+        7,
+        2
+      ],
+      "out_max_abs": 0.0,
+      "S_max_abs": 0.0,
+      "conv_max_abs": 0.0,
+      "us": 62.06,
+      "bit_exact": true
+    },
+    "B4": {
+      "cores": 48,
+      "perm": [
+        5,
+        1,
+        7,
+        0
+      ],
+      "out_max_abs": 0.0,
+      "S_max_abs": 0.0,
+      "conv_max_abs": 0.0,
+      "us": 75.31,
+      "bit_exact": true
+    },
+    "B8": {
+      "cores": 96,
+      "perm": [
+        3,
+        7,
+        0,
+        5,
+        2,
+        6,
+        1,
+        4
+      ],
+      "out_max_abs": 0.0,
+      "S_max_abs": 0.0,
+      "conv_max_abs": 0.0,
+      "us": 112.27,
+      "bit_exact": true
+    }
+  },
+  "B1_us": 57.32,
+  "all_pass": true
+}

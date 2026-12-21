@@ -67,6 +67,9 @@ void kernel_main() {
     constexpr bool s_is_dram = get_compile_time_arg_val(11) == 1;
     constexpr bool dbp_is_dram = get_compile_time_arg_val(12) == 1;
     constexpr bool wnorm_is_dram = get_compile_time_arg_val(13) == 1;
+    constexpr bool batch_mode = get_compile_time_arg_val(14) == 1;
+    constexpr uint32_t kMaxSlots = get_compile_time_arg_val(15);
+    constexpr bool slot_ids_is_dram = get_compile_time_arg_val(16) == 1;
 
     constexpr uint32_t S_tiles = Dk_tiles * Dv_tiles;  // 4 when Dv_tiles=1 (12-core split)
     constexpr uint32_t kFullDvTiles = 2u;
@@ -92,7 +95,19 @@ void kernel_main() {
     const uint32_t db_stg = get_write_ptr(6);
     const uint32_t wnorm_l1 = get_write_ptr(8);
 
-    const uint32_t s_base_tile = head * (Dk_tiles * kFullDvTiles);
+    uint32_t slot = 0u;
+    uint32_t batch_lane = 0u;
+    if constexpr (batch_mode) {
+        batch_lane = get_arg_val<uint32_t>(8) & 31u;
+        const auto slot_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<slot_ids_is_dram>(), get_arg_val<uint32_t>(9), 128);
+        noc_async_read(get_noc_addr(0, slot_acc), db_stg, 128);
+        noc_async_read_barrier();
+        const uint32_t raw_slot = reinterpret_cast<volatile uint32_t*>(db_stg)[batch_lane];
+        slot = (raw_slot < kMaxSlots) ? raw_slot : 0u;
+    }
+    const uint32_t head_idx = slot * H + head;
+
+    const uint32_t s_base_tile = head_idx * (Dk_tiles * kFullDvTiles);
     for (uint32_t dk = 0; dk < Dk_tiles; ++dk) {
         noc_async_read(get_noc_addr(s_base_tile + dk * kFullDvTiles + dv_half, s_acc), s_l1 + dk * kTileBytes, kTileBytes);
     }
@@ -100,7 +115,7 @@ void kernel_main() {
         noc_async_read(get_noc_addr(head * 4u + i, cw_acc), cw_l1 + i * kTileBytes, kTileBytes);
     }
     for (uint32_t i = 0; i < 3; ++i) {
-        noc_async_read(get_noc_addr(head * 3u + i, cst_acc), cst_l1 + i * kTileBytes, kTileBytes);
+        noc_async_read(get_noc_addr(head_idx * 3u + i, cst_acc), cst_l1 + i * kTileBytes, kTileBytes);
     }
     noc_async_read(get_noc_addr(0, dbp_acc), db_stg, 128);
     noc_async_read(get_noc_addr(head * kFullDvTiles + dv_half, wnorm_acc), wnorm_l1, kTileBytes);
@@ -122,8 +137,9 @@ void kernel_main() {
     const uint32_t v_col0 = H * (1u + Nh) * Dk_tiles + head * Nh * kFullDvTiles;
 
     for (uint32_t t = 0; t < T; ++t) {
-        const uint32_t tr = t >> 5;
-        const uint32_t r = t & 31u;
+        const uint32_t row_idx = batch_mode ? batch_lane : t;
+        const uint32_t tr = row_idx >> 5;
+        const uint32_t r = row_idx & 31u;
         const uint32_t row_base = tr * qkvg_col_tiles;
         const uint32_t r_off = fp32_row_off(r);
 

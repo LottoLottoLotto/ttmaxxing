@@ -1446,3 +1446,16 @@
     - **`stock_matmul_1d_mcast`:** `0.0` bit-exact (`6/6`)
     - **`stock_softmax_fp32`:** `0.0` for `B=2/4`, **`7.45e-9` at `B=8, lane=7`** (confirms `v0.86.0` row-position dependence -> batched DSA attention will run per-lane `[1, 16, 1, K]` over each slot's paged KV cache so `softmax` always sees row 0 and stays `0.0` bit-identical!).
 - **Next:** M3a Step 3 — batched `NemoChonkGDPSuper` (`B ∈ {2, 4, 8}`, indexed `S_pool`/`conv_pool`) under the staged protocol (S1 tiny 1-chip 30s deadline -> S2 real 1-chip -> S3 4-chip -> full model batched decode `B=2/4/8` with strict `0.0` bit-identity).
+
+## 2026-12-21 (10:23Z) — M3a Step 3: Batched `NemoChonkGDPSuper` (`B ∈ {2, 4, 8}`, Indexed State Pool, `0.0` Bit-Exact Across All Lanes)
+- **Implementation (`ttmx/kernels/k2_gdp.py`, `nemochonk_gdp_super_reader.cpp`, `nemochonk_gdp_super_writer.cpp`):**
+  - Zero changes to `nemochonk_gdp_super_compute.cpp`; `B=1` / verify `M=2,4` compiles identically (`batch_mode = 0`).
+  - For `B ∈ {2, 4, 8}` (`T=1`), packs `B × 12` cores (`24 / 48 / 96 <= 110` cores on Blackhole) with per-lane `slot_ids[b]` read from device tensor, kernel-side bounds clamp (`active = raw_slot < kMaxSlots; slot = active ? raw_slot : 0u`), inactive-lane write skip for `S_pool`/`conv_pool`, and non-overlapping 2×32-byte BF16 row writes to `out_bf16[b]`.
+- **Staged gates (all PASS, `0` preflight violations, post-S3 4-chip ping PASS):**
+  - **S1 tiny (`H=2, Dk=64, Dv=64, B=2, max_slots=4`, 30 s deadline, `raw/m3a_gdp_s1_tiny.json`):** `0.0` across `out`, `S_pool`, `conv_pool` on permuted slots `[2, 0]`, `0.0` untouched slots `[1, 3]`, and `0.0` slot-0 mutation under padded inactive lane `[1, 0xFFFFFFFF]`.
+  - **S2/S3 real dims (`H=6, Dk=128, Dv=64, Nh=3, max_slots=8`, 4 chips, 60 s deadline, `raw/m3a_gdp_s2_s3_real.json`):**
+    - `B=1` (`12` cores): `57.32 us`
+    - `B=2` (`24` cores, perm `[7, 2]`): **`62.06 us`** (`out=0.0, S=0.0, conv=0.0`)
+    - `B=4` (`48` cores, perm `[5, 1, 7, 0]`): **`75.31 us`** (`out=0.0, S=0.0, conv=0.0`)
+    - `B=8` (`96` cores, perm `[3, 7, 0, 5, 2, 6, 1, 4]`): **`112.27 us`** (`14.0 us/slot`, `out=0.0, S=0.0, conv=0.0`)
+- **Next:** M3a Step 4 — Full-model batched decode runner (`B ∈ {2, 4, 8}`, per-slot paged DSA KV + indexed GDP pool, trace ladder, strict `max_abs == 0.0` bit-identity vs solo `B=1`, `B`-invariance, concurrent prefill `p99 ITL <= 600 ms`, live `emx` 8-client gate).
