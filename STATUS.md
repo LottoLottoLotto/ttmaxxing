@@ -1229,3 +1229,9 @@
   - Verified `emx engine validate deploy/emx/ttmx.yaml` -> `valid (ttmx, emx.engine/v1)` and `emx model add nemochonk /home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview --engine ttmx ...` -> `added nemochonk (any - -) -> ttmx` directly on the raw Mistral `params.json` checkpoint directory (removed scratch symlink view).
   - Updated `TTMX_PLAN.md` §2.1 & `ttmx/tests/run_emx_m1_gate.py`; proposed extensions (`X-EMX-Tenant`, `/admin/status`, `/admin/tenants/{id}/evict`, `/v1/sessions`) remain listed in §2.2 as a separate later change (not built yet).
 - **Card state:** Idle (`0/3` resets used), all 4 pids empty.
+
+---
+
+### 2026-12-21T02:06Z — Recorded Per-Point `emx` vs `ttmx` Ownership Table in `TTMX_PLAN.md` §2.4 (CPU-only)
+- Added `TTMX_PLAN.md` §2.4 documenting the side changed and rationale for all 5 integration points (model format -> `emx` changed @ `4dfc98d`; chip locks -> clean split; health/SIGTERM -> `ttmx` fast teardown inside `emx`'s 60s contract; context/slots/vision -> `ttmx` standard fields; tenant/status/evict/sessions -> general `emx.engine/v1` manifest hooks to be added on local branch `ttmx-engine` in M2/M3).
+- Card state: Idle (`0/3` resets used), all 4 pids empty.

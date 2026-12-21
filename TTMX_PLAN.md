@@ -63,6 +63,18 @@ The following features from `NATIVE_ENGINE_DESIGN.md` do **not** exist in `endpo
   1. `emx engine validate deploy/emx/ttmx.yaml` -> exit `0`.
   2. `emx` launches `ttmx` (isolated `EMX_CONFIG_DIR`/`EMX_STATE_DIR`/`EMX_DATA_DIR` so host `emx` configs are untouched) -> chat completion through the `emx` gateway -> `emx stop` (`SIGTERM`) -> exit `0`, `/proc/driver/tenstorrent/{0..3}/pids` empty, zero board resets.
 
+### 2.4 Integration Ownership & Rationale (Change `emx` vs `ttmx` Per Point)
+
+Guiding rule (Lotto, 2026-12-21): **design `ttmx` the way it should be; where `emx` doesn't fit, change `emx` cleanly on local branch `ttmx-engine` (unpushed, general-purpose, `go test ./...` green) rather than bending `ttmx` to fit `emx`'s current limits.**
+
+| Integration Point | Side Changed | Choice & Reason |
+|---|---|---|
+| **1. Model format** | **`emx` changed** (`ttmx-engine` @ `4dfc98d`, done) | Added general `any` format (`InspectAny`, wildcard `HasFormat`, `PriorityFor` fallback) in `emx` instead of bending `ttmx` or fabricating `config.json` shims for Mistral `params.json` / custom packs. Any engine that validates its own model files benefits; `ttmx/models/<name>/model.toml` carries what `emx` does not infer. |
+| **2. Chip locks** | **Clean split** (`emx` already ideal) | `emx` already acquires symlink-safe `flock(2)` locks (`/var/tmp/tenstorrent/chip-{n}.lock`), checks `/proc/driver/tenstorrent/<n>/pids`, and passes inherited FDs (`ExtraFiles`) so locks die automatically on crash. `ttmx` simply respects `TTMX_LOCK_MODE=emx` (skip self-lock) and acquires the same locks in standalone mode (`self`). |
+| **3. Health & clean `SIGTERM` stop** | **`ttmx` owns fast teardown** (`emx` contract fits) | `emx`'s `GET /health` (`200` only when serving) + `stop_signal: SIGTERM` + `stop_timeout: 60s` + `cleanup` + `reset_on_kill: true` is the right general lifecycle contract. `ttmx` guarantees trace release + mesh close in `~2 s` (`2.02 s` `[measured]`), staying far inside `stop_timeout` so `emx` never sends `SIGKILL`. |
+| **4. Context, slots & vision discovery** | **`ttmx` serves standard fields** (`emx` already general) | `emx`'s manifest-driven JSON path lookup (`context: /v1/models data.0.max_model_len`, `slots: /props total_slots`, `vision: /props modalities.vision`) is already engine-agnostic. `ttmx` exposes those standard fields natively with zero coupling. |
+| **5. Tenant isolation, `/admin/status`, tenant eviction & sessions** | **`emx` to be changed** (later on `ttmx-engine`, M2/M3) | Rather than bending `ttmx` around missing gateway plumbing, add general manifest-declared hooks to `emx.engine/v1` (gated by manifest fields, zero engine-specific Go code): (a) forward caller team/tenant ID in `X-EMX-Tenant` when engine declares `features: [tenant-isolation]`, (b) optional `status` endpoint for capacity-aware queueing/placement, (c) optional `tenant_evict` hook on key/team revocation, (d) optional `/v1/sessions*` proxy route for `features: [sessions]`. All local on `ttmx-engine`, unpushed, `go test ./...` green. |
+
 ---
 
 ## 3. Modular Package Architecture & Adding Models
