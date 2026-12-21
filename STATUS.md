@@ -1192,3 +1192,14 @@
   5. **Streaming & Safety (Gate 5):** SSE streaming smoke **`PASS`**, `sigterm_rc=0`, `pids_empty=True`, **`allocator_warnings=0`** (`PASS`).
 - **Bug found & fixed during M1:** Removed post-`DONE` eager `ensure_short_traces()` (which stalled back-to-back long prompts) and moved it lazily to `NemoChonkAdapter.prefill_chunk` when `len(prompt_ids) < 2048` and `decode_m1_short` is missing.
 - **Card state:** Idle (`0/3` resets used), all 4 pids empty. Reporting M1 to reviewer before M2.
+
+---
+
+### 2026-12-21T01:32Z — `TTMX_PLAN.md` Amended Against Real `endpointmaxxing` (v0.3.6 `b6b1bfd`) & Modularity Spec (CPU-only)
+- **Inspected real `emx` v0.3.6 (`b6b1bfd`):** `docs/SPEC.md`, `docs/admin-api.md`, `docs/engines.md`, `internal/spec/engines/{tt-vllm,strata,tt-multihost}.yaml`, `internal/tenstorrent/tenstorrent.go`, `internal/runtime/instance.go`.
+- **Key plan amendments:**
+  - Real `emx.engine/v1` contract (`deploy/emx/ttmx.yaml`): `formats: [safetensors]` (`priority: 0`, opt-in via `--engine ttmx`, no `emx` spec change), `accelerator: {kind: tenstorrent, devices: 4, lock: emx, reset_on_kill: true}` (`ttmx` skips self-locking under `lock: emx`, self-locks standalone), `stop_signal: SIGTERM` + `stop_timeout: 60s`, `cleanup: [[docker, rm, -f, "emx-{instance}"]]`, `context`/`slots`/`vision` discovery (`/v1/models` `data.0.max_model_len`, `/props` `total_slots` & `modalities.vision`), `api_key_env: TTMX_API_KEY`.
+  - Clearly separated **proposed `emx` extensions** (`X-EMX-Tenant`, `/admin/status`, `/admin/tenants/{id}/evict`, `/v1/sessions`) as optional in `ttmx` with required `emx`-side changes listed.
+  - Added real `emx` binary build (Go 1.26 under `~/.local/go`, no sudo) + `emx engine validate` + live `emx` gateway launch/chat/SIGTERM gate to M1 & M2.
+  - Defined strict one-way modular package layout (`api -> core -> backend`, `blocks/`, `models/<name>/model.toml`, `kernels/`, `tiers/`, `backend/fake/`, `check_model.py`, `INTERFACE_VERSION=1`, AST import-lint test, `docs/{ARCHITECTURE,ADDING_A_MODEL}.md`, zero duplicate model code).
+- **Next:** Commit amended plan, report decision diff, and proceed with M1 modular refactor + real `emx` gate.
