@@ -1,0 +1,386 @@
+{
+  "eval_set": "/home/ttuser/work/nemochonk/quant/eval_set_v1.json",
+  "n_prompts": 14,
+  "yardstick_bf16_iface": {
+    "routing_agree_pct": 96.915,
+    "tf_top1_pct": 89.872,
+    "mean_kl": 0.242885,
+    "p95_kl": 1.231187,
+    "last_pcc_min": 0.737673,
+    "last_pcc_med": 0.996729,
+    "last_pcc_mean": 0.974444
+  },
+  "bfp4_minmse_reference_rel_mse": 0.00772,
+  "bfp4_minmse_stage1_reference": {
+    "routing_pct": 90.44,
+    "top1_pct": 80.6,
+    "mean_kl": 0.65
+  },
+  "realized_rel_mse": {
+    "bfp4_minmse": 0.00772,
+    "t4_eq": 0.00471,
+    "t3_eq": 0.01974,
+    "t2p5_eq": 0.03551,
+    "t2_eq": 0.06595
+  },
+  "arms": {
+    "t3_eq": {
+      "target_rel_mse": 0.0191,
+      "realized_rel_mse": 0.01974,
+      "elapsed_s": 1172.1,
+      "vs_ref_fp32": {
+        "routing_agree_pct": 88.192,
+        "tf_top1_pct": 78.077,
+        "mean_kl": 0.735137,
+        "p95_kl": 4.847948,
+        "last_pcc_min": 0.660402,
+        "last_pcc_med": 0.958858,
+        "last_pcc_mean": 0.930205
+      },
+      "vs_ref_bf16_iface": {
+        "routing_agree_pct": 88.136,
+        "tf_top1_pct": 78.397,
+        "mean_kl": 0.736334,
+        "p95_kl": 4.955082,
+        "last_pcc_min": 0.723918,
+        "last_pcc_med": 0.96117,
+        "last_pcc_mean": 0.930799
+      },
+      "paired_vs_bf16_yardstick": {
+        "doc_set_hash": "6687930b74bc9d26",
+        "n_docs": 14,
+        "n_tokens": 1560,
+        "pooled_base_kl": 0.242885,
+        "pooled_cand_kl": 0.735137,
+        "pooled_kl_delta": 0.492251,
+        "macro_kl_delta": 0.262819,
+        "macro_kl_ci95": [
+          0.071592,
+          0.535916
+        ],
+        "pooled_cand_top1": 0.782051,
+        "macro_top1_delta": -0.088698,
+        "macro_top1_ci95": [
+          -0.12418,
+          -0.0573
+        ],
+        "wilcoxon_kl": {
+          "n_nonzero": 14,
+          "w_plus": 105.0,
+          "w_minus": 0.0,
+          "z": -3.2958,
+          "p_two_sided": 0.000982
+        },
+        "win_loss_tie": {
+          "wins": 0,
+          "losses": 14,
+          "ties": 0
+        },
+        "high_conf_positions": 567,
+        "high_conf_flips": 9,
+        "high_conf_flip_rate": 0.015873,
+        "worst_3_docs": [
+          {
+            "doc_id": "p256",
+            "domain": "general",
+            "kl_delta": 1.428054
+          },
+          {
+            "doc_id": "p256_inst",
+            "domain": "general",
+            "kl_delta": 1.287405
+          },
+          {
+            "doc_id": "ho_reason_logic",
+            "domain": "general",
+            "kl_delta": 0.156757
+          }
+        ],
+        "per_domain": {
+          "general": {
+            "n_docs": 14,
+            "n_tokens": 1560,
+            "macro_kl_delta": 0.262819,
+            "macro_kl_ci95": [
+              0.070838,
+              0.525331
+            ],
+            "pooled_top1": 0.782051,
+            "high_conf_flips": 9,
+            "high_conf_flip_rate": 0.015873
+          }
+        }
+      }
+    },
+    "t2p5_eq": {
+      "target_rel_mse": 0.0352,
+      "realized_rel_mse": 0.03551,
+      "elapsed_s": 1480.3,
+      "vs_ref_fp32": {
+        "routing_agree_pct": 85.578,
+        "tf_top1_pct": 73.846,
+        "mean_kl": 0.902781,
+        "p95_kl": 5.812545,
+        "last_pcc_min": 0.756585,
+        "last_pcc_med": 0.939191,
+        "last_pcc_mean": 0.909612
+      },
+      "vs_ref_bf16_iface": {
+        "routing_agree_pct": 85.5,
+        "tf_top1_pct": 73.782,
+        "mean_kl": 0.91203,
+        "p95_kl": 5.994422,
+        "last_pcc_min": 0.748803,
+        "last_pcc_med": 0.938604,
+        "last_pcc_mean": 0.908213
+      },
+      "paired_vs_bf16_yardstick": {
+        "doc_set_hash": "6687930b74bc9d26",
+        "n_docs": 14,
+        "n_tokens": 1560,
+        "pooled_base_kl": 0.242885,
+        "pooled_cand_kl": 0.902781,
+        "pooled_kl_delta": 0.659896,
+        "macro_kl_delta": 0.377254,
+        "macro_kl_ci95": [
+          0.129588,
+          0.710475
+        ],
+        "pooled_cand_top1": 0.737179,
+        "macro_top1_delta": -0.136956,
+        "macro_top1_ci95": [
+          -0.171147,
+          -0.105217
+        ],
+        "wilcoxon_kl": {
+          "n_nonzero": 14,
+          "w_plus": 105.0,
+          "w_minus": 0.0,
+          "z": -3.2958,
+          "p_two_sided": 0.000982
+        },
+        "win_loss_tie": {
+          "wins": 0,
+          "losses": 14,
+          "ties": 0
+        },
+        "high_conf_positions": 567,
+        "high_conf_flips": 13,
+        "high_conf_flip_rate": 0.022928,
+        "worst_3_docs": [
+          {
+            "doc_id": "p256",
+            "domain": "general",
+            "kl_delta": 1.774713
+          },
+          {
+            "doc_id": "p256_inst",
+            "domain": "general",
+            "kl_delta": 1.71687
+          },
+          {
+            "doc_id": "ho_reason_logic",
+            "domain": "general",
+            "kl_delta": 0.418159
+          }
+        ],
+        "per_domain": {
+          "general": {
+            "n_docs": 14,
+            "n_tokens": 1560,
+            "macro_kl_delta": 0.377254,
+            "macro_kl_ci95": [
+              0.12955,
+              0.703647
+            ],
+            "pooled_top1": 0.737179,
+            "high_conf_flips": 13,
+            "high_conf_flip_rate": 0.022928
+          }
+        }
+      }
+    },
+    "t2_eq": {
+      "target_rel_mse": 0.068,
+      "realized_rel_mse": 0.06595,
+      "elapsed_s": 1351.3,
+      "vs_ref_fp32": {
+        "routing_agree_pct": 81.048,
+        "tf_top1_pct": 68.91,
+        "mean_kl": 1.095953,
+        "p95_kl": 5.889343,
+        "last_pcc_min": 0.63818,
+        "last_pcc_med": 0.883016,
+        "last_pcc_mean": 0.861311
+      },
+      "vs_ref_bf16_iface": {
+        "routing_agree_pct": 80.938,
+        "tf_top1_pct": 69.359,
+        "mean_kl": 1.11645,
+        "p95_kl": 6.112007,
+        "last_pcc_min": 0.629877,
+        "last_pcc_med": 0.90124,
+        "last_pcc_mean": 0.867998
+      },
+      "paired_vs_bf16_yardstick": {
+        "doc_set_hash": "6687930b74bc9d26",
+        "n_docs": 14,
+        "n_tokens": 1560,
+        "pooled_base_kl": 0.242885,
+        "pooled_cand_kl": 1.095953,
+        "pooled_kl_delta": 0.853067,
+        "macro_kl_delta": 0.534446,
+        "macro_kl_ci95": [
+          0.252621,
+          0.924821
+        ],
+        "pooled_cand_top1": 0.688462,
+        "macro_top1_delta": -0.176334,
+        "macro_top1_ci95": [
+          -0.214392,
+          -0.141444
+        ],
+        "wilcoxon_kl": {
+          "n_nonzero": 14,
+          "w_plus": 105.0,
+          "w_minus": 0.0,
+          "z": -3.2958,
+          "p_two_sided": 0.000982
+        },
+        "win_loss_tie": {
+          "wins": 0,
+          "losses": 14,
+          "ties": 0
+        },
+        "high_conf_positions": 567,
+        "high_conf_flips": 18,
+        "high_conf_flip_rate": 0.031746,
+        "worst_3_docs": [
+          {
+            "doc_id": "p256",
+            "domain": "general",
+            "kl_delta": 2.152669
+          },
+          {
+            "doc_id": "p256_inst",
+            "domain": "general",
+            "kl_delta": 2.050991
+          },
+          {
+            "doc_id": "ho_math_prob",
+            "domain": "general",
+            "kl_delta": 0.488983
+          }
+        ],
+        "per_domain": {
+          "general": {
+            "n_docs": 14,
+            "n_tokens": 1560,
+            "macro_kl_delta": 0.534446,
+            "macro_kl_ci95": [
+              0.25265,
+              0.913069
+            ],
+            "pooled_top1": 0.688462,
+            "high_conf_flips": 18,
+            "high_conf_flip_rate": 0.031746
+          }
+        }
+      }
+    },
+    "t4_eq": {
+      "target_rel_mse": 0.00452,
+      "realized_rel_mse": 0.00471,
+      "elapsed_s": 1162.1,
+      "vs_ref_fp32": {
+        "routing_agree_pct": 92.061,
+        "tf_top1_pct": 82.308,
+        "mean_kl": 0.637745,
+        "p95_kl": 4.567586,
+        "last_pcc_min": 0.760666,
+        "last_pcc_med": 0.976307,
+        "last_pcc_mean": 0.956457
+      },
+      "vs_ref_bf16_iface": {
+        "routing_agree_pct": 92.027,
+        "tf_top1_pct": 81.987,
+        "mean_kl": 0.639737,
+        "p95_kl": 4.480762,
+        "last_pcc_min": 0.826592,
+        "last_pcc_med": 0.983251,
+        "last_pcc_mean": 0.966025
+      },
+      "paired_vs_bf16_yardstick": {
+        "doc_set_hash": "6687930b74bc9d26",
+        "n_docs": 14,
+        "n_tokens": 1560,
+        "pooled_base_kl": 0.242885,
+        "pooled_cand_kl": 0.637745,
+        "pooled_kl_delta": 0.394859,
+        "macro_kl_delta": 0.186886,
+        "macro_kl_ci95": [
+          0.016644,
+          0.431336
+        ],
+        "pooled_cand_top1": 0.822436,
+        "macro_top1_delta": -0.041604,
+        "macro_top1_ci95": [
+          -0.076413,
+          -0.011823
+        ],
+        "wilcoxon_kl": {
+          "n_nonzero": 14,
+          "w_plus": 105.0,
+          "w_minus": 0.0,
+          "z": -3.2958,
+          "p_two_sided": 0.000982
+        },
+        "win_loss_tie": {
+          "wins": 0,
+          "losses": 14,
+          "ties": 0
+        },
+        "high_conf_positions": 567,
+        "high_conf_flips": 11,
+        "high_conf_flip_rate": 0.0194,
+        "worst_3_docs": [
+          {
+            "doc_id": "p256",
+            "domain": "general",
+            "kl_delta": 1.184977
+          },
+          {
+            "doc_id": "p256_inst",
+            "domain": "general",
+            "kl_delta": 1.148137
+          },
+          {
+            "doc_id": "ho_math_prob",
+            "domain": "general",
+            "kl_delta": 0.118285
+          }
+        ],
+        "per_domain": {
+          "general": {
+            "n_docs": 14,
+            "n_tokens": 1560,
+            "macro_kl_delta": 0.186886,
+            "macro_kl_ci95": [
+              0.016642,
+              0.429807
+            ],
+            "pooled_top1": 0.822436,
+            "high_conf_flips": 11,
+            "high_conf_flip_rate": 0.0194
+          }
+        }
+      }
+    }
+  },
+  "verdict": {
+    "pass_le_2p5_bpw": false,
+    "kill_t3_vs_bfp4": true,
+    "decision": "KILL_2_3_BIT"
+  },
+  "caveat": "Rotated stand-in matches per-code rel-MSE without LDLQ/Hessian error feedback (conservative estimate of full FITQ quality) and says nothing about Blackhole reader-core decode throughput."
+}

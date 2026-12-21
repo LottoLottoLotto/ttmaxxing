@@ -1,0 +1,43 @@
+{
+  "pin": "cand",
+  "prompt_len": 14,
+  "plain_len": 256,
+  "k3_len": 256,
+  "exact_eq": true,
+  "first_diff_idx": -1,
+  "plain_tok_at_diff": null,
+  "k3_tok_at_diff": null,
+  "logit_checks": {
+    "step0": {
+      "pos0": 14,
+      "m2_vs_m1_max_abs": [
+        0.0,
+        0.0
+      ],
+      "m4_vs_m1_max_abs": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "m1_top1": [
+        1073,
+        2731,
+        14852,
+        1376
+      ],
+      "m4_top1": [
+        1073,
+        2731,
+        14852,
+        1376
+      ],
+      "m1_top2_margin": [
+        5.463507,
+        3.10335,
+        1.914022,
+        2.453259
+      ]
+    }
+  }
+}

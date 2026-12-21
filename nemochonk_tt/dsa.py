@@ -314,7 +314,7 @@ class DSALayerTT:
         q_4h.deallocate(True); kt.deallocate(True)
         scs = ttnn.mul(sc, self.scale); sc.deallocate(True)
         scm = ttnn.add(scs, mask_buf); scs.deallocate(True)
-        pr = ttnn.softmax(scm, dim=-1); scm.deallocate(True)
+        pr = ttnn.softmax(scm, dim=-1, numeric_stable=True, compute_kernel_config=cfg); scm.deallocate(True)
         o_4h_f = ttnn.matmul(pr, v2, dtype=ttnn.float32, compute_kernel_config=cfg)
         pr.deallocate(True)
         if own_kv:
@@ -344,7 +344,7 @@ class DSALayerTT:
             k_sh.deallocate(True); v_sh.deallocate(True)
         k_tok.deallocate(True); v_tok.deallocate(True)
 
-        q_4h = ttnn.reshape(q_flat, (1, 1, M * self.n_heads, self.head_dim))
+        q_4h = ttnn.reshape(q_flat, (1, M, self.n_heads, self.head_dim))
         q_flat.deallocate(True)
         max_len = state.k_cache_paged.shape[0] * state.block_size
         k2 = ttnn.reshape(state.k_cache_paged, (1, 1, max_len, self.head_dim))
@@ -361,7 +361,7 @@ class DSALayerTT:
         q_4h.deallocate(True); kt.deallocate(True)
         scs = ttnn.mul(sc, self.scale); sc.deallocate(True)
         scm = ttnn.add(scs, mask_M_buf); scs.deallocate(True)
-        pr = ttnn.softmax(scm, dim=-1); scm.deallocate(True)
+        pr = ttnn.softmax(scm, dim=-1, numeric_stable=True, compute_kernel_config=cfg); scm.deallocate(True)
         o_4h_f = ttnn.matmul(pr, v2, dtype=ttnn.float32, compute_kernel_config=cfg)
         pr.deallocate(True)
         if own_kv:

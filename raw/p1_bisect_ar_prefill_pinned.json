@@ -1,0 +1,91 @@
+{
+  "pin": "pinned",
+  "ar_fp32_check": {
+    "L1": {
+      "max_abs_vs_torch_4x": 0.24449158,
+      "mean_abs_vs_torch_4x": 0.01796667,
+      "pcc_vs_torch_4x": 1.00000036
+    },
+    "DRAM": {
+      "max_abs_vs_torch_4x": 0.24449158,
+      "mean_abs_vs_torch_4x": 0.01796667,
+      "pcc_vs_torch_4x": 1.00000036
+    }
+  },
+  "prefill_lengths": {
+    "1024": {
+      "top5_ids": [
+        34,
+        149772,
+        37046,
+        1413,
+        18264
+      ],
+      "top5_vals": [
+        9.9157,
+        8.7523,
+        8.2736,
+        8.1776,
+        7.8696
+      ],
+      "top1_2_margin": 1.1634
+    },
+    "2048": {
+      "top5_ids": [
+        34,
+        1109,
+        1106,
+        1110,
+        1104
+      ],
+      "top5_vals": [
+        10.0672,
+        9.3464,
+        9.3062,
+        8.9849,
+        8.9702
+      ],
+      "top1_2_margin": 0.7209
+    },
+    "4096": {
+      "top5_ids": [
+        1044,
+        1102,
+        36671,
+        1100,
+        1104
+      ],
+      "top5_vals": [
+        12.2691,
+        11.9888,
+        11.723,
+        10.2931,
+        10.2882
+      ],
+      "top1_2_margin": 0.2803
+    },
+    "8192": {
+      "top5_ids": [
+        25902,
+        1046,
+        1097,
+        1063,
+        1106
+      ],
+      "top5_vals": [
+        13.0939,
+        9.7801,
+        9.6518,
+        9.4675,
+        9.3637
+      ],
+      "top1_2_margin": 3.3138
+    }
+  },
+  "needle": {
+    "prompt_len": 2844,
+    "expected": "739184",
+    "generated_text": "[THINK]I need respond only 6 digit number. User explicitly includes secret verification passkey 739184. I'll output",
+    "pass": true
+  }
+}

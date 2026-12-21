@@ -145,7 +145,7 @@ def main() -> int:
             tids = [int(x) for x in p["token_ids"]]
             st = model.init_states(max_seq_len=1024)
             rlog = {}
-            lg_all, _ = prefill_chunked(
+            lg_all = prefill_chunked(
                 model, tids, st, chunk_size=256, session=sess,
                 sync_final_device_state=False, return_all_logits=True,
                 routing_log_by_layer=rlog, use_k3=True, aligned_wy_split=True,
@@ -154,7 +154,7 @@ def main() -> int:
                 "logits": lg_all.to(torch.float16).cpu(),
                 "routing": rlog,
             }
-            for s in st:
+            for s in st.values():
                 s.deallocate()
         model.deallocate()
 

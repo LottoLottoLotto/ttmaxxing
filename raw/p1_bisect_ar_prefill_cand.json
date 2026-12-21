@@ -1,0 +1,107 @@
+{
+  "pin": "cand",
+  "ar_fp32_check": {
+    "L1": {
+      "max_abs_vs_torch_4x": 0.02781677,
+      "mean_abs_vs_torch_4x": 0.00225432,
+      "pcc_vs_torch_4x": 1.0000006
+    },
+    "DRAM": {
+      "max_abs_vs_torch_4x": 0.02781677,
+      "mean_abs_vs_torch_4x": 0.00225432,
+      "pcc_vs_torch_4x": 1.0000006
+    }
+  },
+  "prefill_lengths": {
+    "1024": {
+      "top5_ids": [
+        227200,
+        9839,
+        15105,
+        1046,
+        4606
+      ],
+      "top5_vals": [
+        12.5276,
+        12.179,
+        9.5791,
+        8.5711,
+        8.2677
+      ],
+      "top1_2_margin": 0.3486,
+      "pcc_vs_pinned": 0.746967,
+      "max_abs_vs_pinned": 11.52514,
+      "mean_abs_vs_pinned": 1.49929,
+      "top1_eq_pinned": false
+    },
+    "2048": {
+      "top5_ids": [
+        11911,
+        1044,
+        1046,
+        1369,
+        1413
+      ],
+      "top5_vals": [
+        13.3466,
+        13.1396,
+        13.131,
+        13.0608,
+        13.0469
+      ],
+      "top1_2_margin": 0.2071,
+      "pcc_vs_pinned": 0.664322,
+      "max_abs_vs_pinned": 13.11198,
+      "mean_abs_vs_pinned": 1.42014,
+      "top1_eq_pinned": false
+    },
+    "4096": {
+      "top5_ids": [
+        1106,
+        1105,
+        1039,
+        1406,
+        1104
+      ],
+      "top5_vals": [
+        10.6816,
+        9.533,
+        9.1466,
+        8.8088,
+        8.7233
+      ],
+      "top1_2_margin": 1.1486,
+      "pcc_vs_pinned": 0.717276,
+      "max_abs_vs_pinned": 11.9507,
+      "mean_abs_vs_pinned": 1.19195,
+      "top1_eq_pinned": false
+    },
+    "8192": {
+      "top5_ids": [
+        1339,
+        1484,
+        1047,
+        1099,
+        2332
+      ],
+      "top5_vals": [
+        8.5956,
+        8.5882,
+        8.4789,
+        8.3427,
+        8.1682
+      ],
+      "top1_2_margin": 0.0073,
+      "pcc_vs_pinned": 0.766779,
+      "max_abs_vs_pinned": 14.83699,
+      "mean_abs_vs_pinned": 1.22847,
+      "top1_eq_pinned": false
+    }
+  },
+  "needle": {
+    "prompt_len": 2844,
+    "expected": "739184",
+    "generated_text": "[THINK]I need respond only 6 digit number. User explicitly includes secret verification passkey 739184. I'll output",
+    "pass": true
+  }
+}

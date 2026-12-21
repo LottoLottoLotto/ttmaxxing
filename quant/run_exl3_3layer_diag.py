@@ -196,37 +196,32 @@ def main() -> int:
         tl0 = time.perf_counter()
         cal = torch.load(CAL_ACTS_DIR / f"layer_{li:02d}.pt", map_location="cpu", weights_only=False)
         ev = torch.load(EVAL_ACTS_DIR / f"layer_{li:02d}.pt", map_location="cpu", weights_only=False)
-        X_cal = cal["x"].float()          # [T_cal, 768]
-        topk_cal = cal["topk_ids"]        # [T_cal, 8]
-        topw_cal = cal.get("topk_w", None)
+        X_cal = cal["z_bf16"].float()     # [131072, 768]
+        topk_cal = cal["topk_ids"]        # [131072, 10]
+        topw_cal = cal.get("topk_w", cal.get("topk_weights", None))
         if topw_cal is not None:
             topw_cal = topw_cal.float()
-        cal_counts = torch.bincount(topk_cal.reshape(-1).long(), minlength=512)
+        cal_counts = cal["expert_counts"]
         cal_tok_sorted, cal_off = build_inv_index(topk_cal, cal_counts)
 
-        X_ev = ev["x"].float()
+        X_ev = ev["z_bf16"].float()
         topk_ev = ev["topk_ids"]
-        ev_counts = torch.bincount(topk_ev.reshape(-1).long(), minlength=512)
+        ev_counts = ev["expert_counts"]
         ev_tok_sorted, ev_off = build_inv_index(topk_ev, ev_counts)
 
         # Subsample 16,384 calibration tokens uniformly for all-token Hessian A (4x dim=4096)
         T_cal = X_cal.shape[0]
         stride = max(1, T_cal // 16384)
-        X_sub = X_cal[::stride]
+        X_sub = X_cal[::stride].contiguous()
         H1_all = (X_sub.T @ X_sub) / float(X_sub.shape[0])
-
-        # Load layer expert weights (MXFP4 -> FP32)
-        w1_b = store.get(f"layers.{li}.feed_forward.experts.w1_weight")
-        w1_s = store.get(f"layers.{li}.feed_forward.experts.w1_scale")
-        w2_b = store.get(f"layers.{li}.feed_forward.experts.w2_weight")
-        w2_s = store.get(f"layers.{li}.feed_forward.experts.w2_scale")
 
         experts = select_stratified(cal_counts, ev_counts, n_total=24)
         layer_metrics: Dict[str, List[dict]] = {a: [] for a in arm_names}
 
         for e in experts:
-            w1_ex = decode_mxfp4(w1_b[e], w1_s[e]).float()
-            w2_ex = decode_mxfp4(w2_b[e], w2_s[e]).float()
+            p = f"layers.{li}.experts.{e}"
+            w1_ex = decode_mxfp4(store.get(f"{p}.w1.weight"), store.get(f"{p}.w1.weight_scale")).float()
+            w2_ex = decode_mxfp4(store.get(f"{p}.w2.weight"), store.get(f"{p}.w2.weight_scale")).float()
 
             # Held-out routed eval inputs for expert e
             ev_idx = ev_tok_sorted[ev_off[e] : ev_off[e + 1]]

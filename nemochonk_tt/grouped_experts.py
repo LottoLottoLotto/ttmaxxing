@@ -174,12 +174,12 @@ def grouped_pack(
     num_tokens = int(x_tile_bf16.shape[-2])
     if int(group_map_u32.shape[-2]) < G or int(group_map_u32.shape[-1]) != 64:
         raise ValueError(f"grouped_pack: group_map shape {tuple(group_map_u32.shape)} incompatible with G={G}")
-    if int(experts_meta_u32.shape[-1]) < G + 1:
-        raise ValueError(f"grouped_pack: experts_meta width {int(experts_meta_u32.shape[-1])} < G+1 ({G + 1})")
+    if int(experts_meta_u32.shape[-1]) < G:
+        raise ValueError(f"grouped_pack: experts_meta width {int(experts_meta_u32.shape[-1])} < G ({G})")
     named = [
         ("width_tiles", width_tiles),
         ("expert_width", expert_width),
-        ("max_groups", G),
+        ("max_groups", min(G, expert_width - 1)),
         ("num_tokens", num_tokens),
     ]
     kernel = UnifiedKernelDescriptor(

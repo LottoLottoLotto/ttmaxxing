@@ -142,10 +142,10 @@ class NemoChonkSpecRunner:
         # Pre-allocate per-width verify buffers
         self.vbufs: Dict[int, dict] = {}
         for M in self.verify_widths:
-            ar_v = torch.empty((1, 1, M * 4, max_seq_len), dtype=torch.float32)
+            ar_v = torch.empty((1, M, 1, max_seq_len), dtype=torch.float32)
             base_ar = torch.arange(max_seq_len, dtype=torch.float32)
             for r in range(M):
-                ar_v[0, 0, r * 4 : (r + 1) * 4, :] = base_ar - float(r)
+                ar_v[0, r, 0, :] = base_ar - float(r)
             self.vbufs[M] = {
                 "toks": ttnn.from_torch(torch.zeros((1, M), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep),
                 "pos_list": [
@@ -154,10 +154,10 @@ class NemoChonkSpecRunner:
                 ],
                 "pos_f": ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
                 "arange": ttnn.from_torch(ar_v, device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
-                "mask": ttnn.from_torch(torch.full((1, 1, M * 4, max_seq_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
-                "mask_pt": torch.full((1, 1, M * 4, max_seq_len), -1e9, dtype=torch.float32),
+                "mask": ttnn.from_torch(torch.full((1, M, 1, max_seq_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+                "mask_pt": torch.full((1, M, 1, max_seq_len), -1e9, dtype=torch.float32),
                 "arange_short": ttnn.from_torch(ar_v[:, :, :, : self._short_kv_len].contiguous(), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep) if self._short_kv_len is not None else None,
-                "mask_short": ttnn.from_torch(torch.full((1, 1, M * 4, self._short_kv_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep) if self._short_kv_len is not None else None,
+                "mask_short": ttnn.from_torch(torch.full((1, M, 1, self._short_kv_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep) if self._short_kv_len is not None else None,
                 "streams": [
                     ttnn.from_torch(
                         torch.zeros((1, 1, M, 3072), dtype=torch.float32), device=self.md,
