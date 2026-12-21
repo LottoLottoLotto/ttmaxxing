@@ -205,6 +205,9 @@ def _dsa_chunk_prefill(
         v_dev = ttnn.to_torch(ttnn.get_device_tensors(state_tt.v_cache_paged)[0]).reshape(cap, 256).to(torch.bfloat16)
         state_tt.k_flat_host[:pos0] = k_dev[row_off : row_off + pos0]
         state_tt.v_flat_host[:pos0] = v_dev[row_off : row_off + pos0]
+        if getattr(state_tt, "idx_k_cache_paged", None) is not None and state_tt.idx_k_cache is not None:
+            ik_dev = ttnn.to_torch(ttnn.get_device_tensors(state_tt.idx_k_cache_paged)[0]).reshape(cap, dsa_layer.idx_head_dim).float()
+            state_tt.idx_k_cache[:pos0] = ik_dev[row_off : row_off + pos0]
         state_tt._host_synced_len = pos0
 
     # 1. Batched Q (FP32 to match decode), K, V projections on device

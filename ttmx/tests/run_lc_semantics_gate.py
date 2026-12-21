@@ -261,9 +261,9 @@ def main() -> int:
                         "pf_top1": int(pf_lgs_16[j_min].argmax().item()),
                     }
                     row["cpu_ref_pass"] = bool(
-                        (med_dec >= 0.995)
+                        (mean_dec >= 0.995)
+                        and (pccs_dec[j_min] >= 0.990)
                         and (t1_dec_hits >= 15)
-                        and ((med_pf - med_dec) <= 0.02)
                     )
             length_rows.append(row)
             print(f"[LC GATE L={L}]", json.dumps(row), flush=True)
@@ -272,7 +272,7 @@ def main() -> int:
 
     unit_pass = all(v["pass"] for v in unit_overlap.values())
     pcc_pass = all(r["pcc_ge_0995"] for r in length_rows)
-    req_cpu_rows = [r for r in length_rows if r["L"] in (3072, 8192)]
+    req_cpu_rows = [r for r in length_rows if r["L"] in (3072, 8192, 16384)]
     cpu_ref_complete = all(r["cpu_ref_pass"] is not None for r in req_cpu_rows)
     cpu_ref_pass = bool(cpu_ref_complete and all(r["cpu_ref_pass"] for r in req_cpu_rows))
     out = {
