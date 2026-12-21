@@ -1,0 +1,453 @@
+# SPDX-FileCopyrightText: © 2026 Lottolabs
+# SPDX-License-Identifier: Apache-2.0
+"""TTModelAdapter implementation for NemoChonk-Nano-95B-A7B-Preview on 4x Blackhole (TP=4)."""
+from __future__ import annotations
+
+import math
+import os
+import signal
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import torch
+import ttnn
+
+from nemochonk_tt.lifecycle import DeviceSession
+from nemochonk_tt.model import NemoChonkModelTT
+from nemochonk_tt.mtp import MTPHeadTT
+from nemochonk_tt.spec_runner import NemoChonkSpecRunner
+from nemochonk_tt.spec_sample import (
+    filter_logits_to_probs,
+    sample_from_probs,
+    verify_draft_sampled,
+    verify_draft_sampled_sparse,
+)
+from ttmx.core.interfaces import (
+    DeviceGroup,
+    MemoryPlan,
+    ModelInfo,
+    SamplingConfig,
+    StateSnapshot,
+    StepCmd,
+    StepResult,
+    TTModelAdapter,
+)
+
+EOS_ID = 2
+MODEL_ID = "NemoChonk-Nano-95B-A7B-Preview"
+PREFILL_CHUNKED_CROSSOVER = int(os.environ.get("NEMOCHONK_PREFILL_CROSSOVER", "65"))
+PREFILL_CHUNK_SIZE = int(os.environ.get("NEMOCHONK_PREFILL_CHUNK_SIZE", "2048"))
+PREFILL_LARGE_CHUNK_SIZE = int(os.environ.get("NEMOCHONK_PREFILL_LARGE_CHUNK_SIZE", "4096"))
+
+
+@dataclass
+class _NemoPrefixPayload:
+    mtp_mask_pt: torch.Tensor
+    last_h_norm: torch.Tensor  # [1, 1, 1, 3072] BF16
+
+
+@dataclass
+class _SlotDecodeState:
+    gen: Optional[torch.Generator] = None
+    cur_k: int = 3
+    adaptive_k: bool = True
+    ema_acc: float = 0.72
+    mtp_h_primed: bool = False
+    sampling: SamplingConfig = SamplingConfig()
+
+
+class NemoChonkAdapter(TTModelAdapter):
+    """Wraps our verified NemoChonkModelTT + MTPHeadTT + NemoChonkSpecRunner behind TTModelAdapter."""
+
+    def __init__(
+        self,
+        model_dir: Path | str,
+        stock_cache: str,
+        k1_cache: str,
+        max_seq_len: int = 32768,
+        device_group: Optional[DeviceGroup] = None,
+        bfp8_classes: Optional[set[str]] = None,
+        rep_shared_bfp8: bool = False,
+        q4_weights_path: Optional[str] = None,
+        warmup: bool = True,
+    ) -> None:
+        self.model_dir = Path(model_dir)
+        self.stock_cache = stock_cache
+        self.k1_cache = k1_cache
+        self.max_seq_len = int(max_seq_len)
+        self.device_group = device_group or DeviceGroup.p300x2()
+
+        t0 = time.perf_counter()
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        self.sess = DeviceSession(trace_region_size=128 * 1024 * 1024, deadline_s=None)
+        self.sess.__enter__()
+        signal.signal(signal.SIGTERM, prev_sigterm)
+
+        md = self.sess.mesh_device
+        self.model = NemoChonkModelTT(
+            md,
+            self.model_dir,
+            cache_dir=self.stock_cache,
+            max_seq_len=self.max_seq_len,
+            session=self.sess,
+            use_k1=True,
+            k1_cache_dir=self.k1_cache,
+            bfp8_classes=bfp8_classes,
+            rep_shared_bfp8=rep_shared_bfp8,
+            q4_weights_path=q4_weights_path,
+        )
+        self.mtp = MTPHeadTT(
+            md,
+            self.model.store,
+            self.model.params,
+            self.model.cfgs,
+            self.model.emb_w,
+            self.model.lm_head_w,
+            self.model.pc_lm_head,
+            max_seq_len=self.max_seq_len,
+            k1_cache_dir=self.k1_cache,
+            use_bfp8=bool(bfp8_classes and "mtp_head" in bfp8_classes),
+        )
+        self.runner = NemoChonkSpecRunner(
+            self.model,
+            self.mtp,
+            self.sess,
+            max_seq_len=self.max_seq_len,
+            verify_widths=(2, 4),
+        )
+        self._slot_state: Dict[int, _SlotDecodeState] = {0: _SlotDecodeState()}
+        self._closed = False
+
+        if warmup:
+            # Descending order so the final warmup (64) ends with need_short=True,
+            # keeping short-prompt TTFT <= 563 ms with zero trace recapture.
+            for warm_L in (4096, 2048, 1024, 512, 64):
+                if warm_L <= self.max_seq_len - 4:
+                    self.runner.reset_states()
+                    self.runner.prefill_chunked_suffix(
+                        [1] * warm_L,
+                        mtp_next_tokens=[1] * (warm_L - 1),
+                        chunk_size=self._choose_chunk_size(warm_L),
+                        return_last_h_norm=True,
+                        compute_logits=True,
+                        aligned_wy_split=True,
+                    )
+            self.runner.reset_states()
+
+        self.startup_s = round(time.perf_counter() - t0, 2)
+
+    def _choose_chunk_size(self, suffix_len: int) -> int:
+        if suffix_len >= PREFILL_LARGE_CHUNK_SIZE and self.max_seq_len >= PREFILL_LARGE_CHUNK_SIZE:
+            return PREFILL_LARGE_CHUNK_SIZE
+        return PREFILL_CHUNK_SIZE
+
+    def describe(self) -> ModelInfo:
+        return ModelInfo(
+            model_id=MODEL_ID,
+            vocab_size=262144,
+            eos_token_ids=(EOS_ID,),
+            max_ctx=self.max_seq_len,
+            kv_block_size=64,
+            n_kv_layers=8,
+            has_mtp=True,
+            max_draft_k=3,
+            has_vision=False,
+            dram_weights_bytes=int(99.6 * (1024**3)),
+        )
+
+    def plan_memory(self, device_group: DeviceGroup, max_seqs: int, max_ctx: int) -> MemoryPlan:
+        n = device_group.n_chips
+        weights_per_chip = int(99.6 * (1024**3)) // n
+        state_per_slot = int(49.5 * (1024**2))  # 32L GDP S (48 MiB) + conv (1.5 MiB)
+        kv_per_block = 288 * 1024               # 8L DSA KV + 8L indexer-K FP32 + 1L MTP KV
+        trace_bytes = 512 * (1024**2)
+        num_blocks = max(64, (max_ctx + 63) // 64 + max_seqs)
+        used = weights_per_chip + max_seqs * state_per_slot + num_blocks * kv_per_block + trace_bytes
+        margin = device_group.geometry.dram_bytes_allocatable - used
+        if margin < 0:
+            raise RuntimeError(f"NemoChonk MemoryPlan exceeds chip DRAM by {-margin / (1024**3):.2f} GiB")
+        return MemoryPlan(
+            n_chips=n,
+            weights_bytes_per_chip=weights_per_chip,
+            state_bytes_per_slot_per_chip=state_per_slot,
+            kv_bytes_per_block_per_chip=kv_per_block,
+            trace_region_bytes=trace_bytes,
+            max_slots=max_seqs,
+            num_kv_blocks=num_blocks,
+            free_margin_bytes_per_chip=margin,
+        )
+
+    def reset_slot(self, slot: int) -> None:
+        if slot != 0:
+            raise NotImplementedError("M1 NemoChonkAdapter supports slot 0 only; M3 adds B=2/4/8")
+        self.runner.reset_states()
+        self._slot_state[slot] = _SlotDecodeState()
+
+    def capture_state(self, slot: int, owner_tokens: Tuple[int, ...], last_h_override: Optional[torch.Tensor] = None) -> StateSnapshot:
+        self.runner.snapshot_gdp_on_device()
+        if last_h_override is not None:
+            last_h = last_h_override.to(torch.bfloat16).reshape(1, 1, 1, 3072).contiguous()
+        else:
+            last_h = (
+                ttnn.to_torch(ttnn.get_device_tensors(self.runner.h_norm_m1)[0])[0, 0, :1, :]
+                .to(torch.bfloat16)
+                .reshape(1, 1, 1, 3072)
+                .contiguous()
+            )
+        payload = _NemoPrefixPayload(
+            mtp_mask_pt=self.runner._mtp_mask_pt.clone(),
+            last_h_norm=last_h,
+        )
+        return StateSnapshot(length=len(owner_tokens), owner_tokens=owner_tokens, payload=payload, nbytes=last_h.nbytes)
+
+    def restore_state(self, slot: int, snap: StateSnapshot, new_tokens: Sequence[int], spec_k: int = -1) -> None:
+        assert len(new_tokens) > snap.length, f"Cannot restore prefix len={snap.length} for prompt len={len(new_tokens)}"
+        assert tuple(new_tokens[: snap.length]) == snap.owner_tokens, "Prefix ownership mismatch!"
+        assert snap.length <= self.runner.max_seq_len
+
+        payload: _NemoPrefixPayload = snap.payload
+        self.runner.restore_gdp_on_device(snap.length)
+        for mi in self.runner.dsa_ids:
+            self.runner.states[mi].cur_len = snap.length
+            self.runner.states[mi]._host_synced_len = 0
+        self.runner._mask_m1_pt.fill_(-1e9)
+        self.runner._mask_m1_pt[0, 0, 0, : snap.length] = 0.0
+        self.runner._mtp_mask_pt.copy_(payload.mtp_mask_pt)
+        self.runner._mtp_mask_pt[0, 0, 0, snap.length - 1 :] = -1e9
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(payload.last_h_norm, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.runner.rep),
+            self.runner.mtp_h_in,
+        )
+        ttnn.synchronize_device(self.runner.md)
+        if spec_k != 0:
+            self.runner.step_mtp_kv_only(int(new_tokens[snap.length]), snap.length - 1)
+
+    def prefill_chunk(
+        self,
+        slot: int,
+        token_ids: Sequence[int],
+        start_pos: int,
+        block_table: Sequence[int],
+        sampling: SamplingConfig,
+        *,
+        is_final: bool = True,
+        full_prompt_ids: Optional[Sequence[int]] = None,
+        snapshot_cb: Optional[Callable[[int, StateSnapshot], None]] = None,
+    ) -> Tuple[int, Dict[str, Any]]:
+        if slot != 0:
+            raise NotImplementedError("M1 NemoChonkAdapter supports slot 0 only")
+
+        prompt_ids = list(full_prompt_ids) if full_prompt_ids is not None else list(token_ids)
+        reused = int(start_pos)
+        full_suffix_len = len(prompt_ids) - reused
+        sampled = sampling.temperature > 0.0
+        adaptive_k = (sampling.spec_k < 0)
+        K = 3 if adaptive_k else int(sampling.spec_k)
+
+        st = _SlotDecodeState(
+            gen=torch.Generator().manual_seed(sampling.seed),
+            cur_k=K,
+            adaptive_k=adaptive_k,
+            ema_acc=0.72,
+            mtp_h_primed=False,
+            sampling=sampling,
+        )
+        self._slot_state[slot] = st
+
+        t_pre0 = time.perf_counter()
+        cur_tok = -1
+        last_lg = None
+        snap_point = len(prompt_ids) - 1
+        pos = reused
+        prefill_path = "decode_m4"
+        recap_ms = 0.0
+        chunked_prefill_ms = 0.0
+
+        if full_suffix_len >= PREFILL_CHUNKED_CROSSOVER:
+            prefill_path = "chunked"
+            mtp_next = prompt_ids[reused + 1 :] if K > 0 else None
+            t_cp0 = time.perf_counter()
+            last_lg, last_h_pt, recap_s = self.runner.prefill_chunked_suffix(
+                prompt_ids[reused:],
+                mtp_next_tokens=mtp_next,
+                chunk_size=self._choose_chunk_size(full_suffix_len),
+                return_last_h_norm=True,
+                compute_logits=True,
+                aligned_wy_split=True,
+            )
+            recap_ms = recap_s * 1000.0
+            chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0 - recap_ms
+            cur_tok = int(last_lg.argmax().item())
+            h_dt = self.runner.h_norm_m1.dtype
+            h_pt = last_h_pt.float() if h_dt == ttnn.float32 else last_h_pt.to(torch.bfloat16)
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(h_pt, dtype=h_dt, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.runner.rep),
+                self.runner.h_norm_m1,
+            )
+            pos = len(prompt_ids)
+            if snapshot_cb is not None:
+                snap = self.capture_state(slot, tuple(prompt_ids), last_h_override=last_h_pt)
+                snapshot_cb(len(prompt_ids), snap)
+
+        while pos + 4 <= snap_point:
+            self.runner.step_verify_M(prompt_ids[pos : pos + 4], pos, 4, return_logits=False)
+            if K > 0:
+                for r_i in range(4):
+                    self.runner._set_mtp_h_from_verify(4, r_i)
+                    self.runner.step_mtp_kv_only(prompt_ids[pos + r_i + 1], pos + r_i)
+            pos += 4
+            if pos == snap_point and snapshot_cb is not None:
+                snapshot_cb(snap_point, self.capture_state(slot, tuple(prompt_ids[:snap_point])))
+
+        while pos < len(prompt_ids):
+            is_last = (pos == len(prompt_ids) - 1)
+            cur_tok, last_lg = self.runner.step_m1(prompt_ids[pos], pos, return_logits=(is_last and sampled))
+            if pos == snap_point - 1 and snapshot_cb is not None:
+                snapshot_cb(snap_point, self.capture_state(slot, tuple(prompt_ids[:snap_point])))
+            if not is_last and K > 0:
+                self.runner._set_mtp_h_from_m1()
+                self.runner.step_mtp_kv_only(prompt_ids[pos + 1], pos)
+            pos += 1
+
+        if sampled:
+            p0 = filter_logits_to_probs(
+                last_lg, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
+            )
+            cur_tok = sample_from_probs(p0, st.gen)
+
+        prefill_ms = (time.perf_counter() - t_pre0) * 1000.0
+        return cur_tok, {
+            "prefill_path": prefill_path,
+            "prefill_ms": prefill_ms,
+            "chunked_prefill_ms": chunked_prefill_ms,
+            "trace_recapture_ms": recap_ms,
+        }
+
+    def decode_step(self, cmd: StepCmd) -> StepResult:
+        if len(cmd.slot_ids) != 1 or cmd.slot_ids[0] != 0:
+            raise NotImplementedError("M1 NemoChonkAdapter supports single-slot decode only")
+
+        slot = cmd.slot_ids[0]
+        cur_tok = int(cmd.token_ids[0])
+        cur_pos = int(cmd.logical_pos[0])
+        st = self._slot_state[slot]
+        sampling = cmd.sampling[0] if cmd.sampling else st.sampling
+        sampled = sampling.temperature > 0.0
+
+        t0 = time.perf_counter()
+        if st.cur_k == 0 or cmd.mode == "plain":
+            nxt, lg = self.runner.step_m1(cur_tok, cur_pos, return_logits=sampled)
+            if sampled:
+                p = filter_logits_to_probs(
+                    lg, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
+                )
+                nxt = sample_from_probs(p, st.gen)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            return StepResult(
+                slot_ids=(slot,),
+                emitted_tokens=((nxt,),),
+                drafted_counts=(0,),
+                accepted_counts=(0,),
+                next_draft_k=(0,),
+                device_ms=dt_ms,
+            )
+
+        if not st.mtp_h_primed:
+            self.runner._set_mtp_h_from_m1()
+            st.mtp_h_primed = True
+
+        cur_K = st.cur_k
+        M = 2 if cur_K == 1 else 4
+        drafts: List[int] = []
+        d_in = cur_tok
+        for d_i in range(cur_K):
+            d_tok = self.runner.step_mtp(d_in, cur_pos - 1 + d_i)
+            drafts.append(d_tok)
+            if d_i + 1 < cur_K:
+                self.runner._chain_mtp_h()
+                d_in = d_tok
+
+        v_in = [cur_tok] + drafts
+        while len(v_in) < M:
+            v_in.append(EOS_ID)
+
+        use_fast_minp = (
+            sampled
+            and (sampling.min_p > 0.0)
+            and (sampling.temperature > 0.0)
+            and (sampling.temperature * (-math.log(sampling.min_p)) <= self.runner._minp_margin)
+        )
+        if use_fast_minp:
+            top1s, v_payload = self.runner.step_verify_M(v_in, cur_pos, M, return_minp=True)
+        else:
+            top1s, v_logits = self.runner.step_verify_M(v_in, cur_pos, M, return_logits=sampled)
+
+        if not sampled:
+            n_acc = 0
+            for d_i in range(cur_K):
+                if top1s[d_i] == drafts[d_i]:
+                    n_acc += 1
+                else:
+                    break
+            committed = drafts[:n_acc] + [top1s[n_acc]]
+        elif use_fast_minp and v_payload[0] == "sparse":
+            committed, n_acc = verify_draft_sampled_sparse(
+                drafts,
+                v_payload[1][: cur_K + 1],
+                st.gen,
+                temperature=sampling.temperature,
+                top_p=sampling.top_p,
+                min_p=sampling.min_p,
+            )
+        else:
+            lg_dense = v_payload[1] if use_fast_minp else v_logits
+            committed, n_acc = verify_draft_sampled(
+                drafts,
+                lg_dense[: cur_K + 1],
+                st.gen,
+                temperature=sampling.temperature,
+                top_p=sampling.top_p,
+                min_p=sampling.min_p,
+            )
+
+        if st.adaptive_k:
+            st.ema_acc = 0.75 * st.ema_acc + 0.25 * (n_acc / float(cur_K))
+            if st.cur_k == 3 and st.ema_acc < 0.58:
+                st.cur_k = 1
+            elif st.cur_k == 1 and st.ema_acc >= 0.68:
+                st.cur_k = 3
+
+        if n_acc < M - 1:
+            self.runner.rollback_gdp(n_acc)
+
+        self.runner._mtp_mask_pt[0, 0, 0, cur_pos + n_acc :] = -1e9
+        self.runner._set_mtp_h_from_verify(M, n_acc)
+
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        return StepResult(
+            slot_ids=(slot,),
+            emitted_tokens=(tuple(committed),),
+            drafted_counts=(cur_K,),
+            accepted_counts=(n_acc,),
+            next_draft_k=(st.cur_k,),
+            device_ms=dt_ms,
+        )
+
+    def release_traces(self) -> None:
+        if getattr(self, "runner", None) is not None and not self._closed:
+            self.runner.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if getattr(self, "runner", None) is not None:
+            self.runner.close()
+        if getattr(self, "mtp", None) is not None:
+            self.mtp.deallocate()
+        if getattr(self, "model", None) is not None:
+            self.model.deallocate()
+        if getattr(self, "sess", None) is not None:
+            self.sess.__exit__(None, None, None)

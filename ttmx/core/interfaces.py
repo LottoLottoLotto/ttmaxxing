@@ -1,0 +1,283 @@
+# SPDX-FileCopyrightText: © 2026 Lottolabs
+# SPDX-License-Identifier: Apache-2.0
+"""Five frozen N-chip interfaces for TTMaxxing (NATIVE_ENGINE_DESIGN.md §3 & §10).
+
+1. DeviceGroup & ChipGeometry
+2. WeightShardPlan(N)
+3. CollectivePlan(N)
+4. TTModelAdapter (with optional ExpertTier / HostTableTier hooks)
+5. StepCmd / StepResult
+"""
+from __future__ import annotations
+
+import math
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
+
+
+# ---------------------------------------------------------------------------
+# 1. DeviceGroup & ChipGeometry
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ChipGeometry:
+    arch: Literal["blackhole", "wormhole"]
+    dram_bytes_usable: int
+    dram_bytes_allocatable: int
+    dram_channels: int
+    worker_grid: Tuple[int, int]  # (cols, rows)
+
+    @classmethod
+    def blackhole_p300c(cls) -> "ChipGeometry":
+        return cls(
+            arch="blackhole",
+            dram_bytes_usable=int(31.83 * (1024**3)),
+            dram_bytes_allocatable=int(31.0 * (1024**3)),
+            dram_channels=8,
+            worker_grid=(11, 10),
+        )
+
+
+@dataclass(frozen=True)
+class DeviceGroup:
+    chip_ids: Tuple[int, ...]
+    mesh_shape: Tuple[int, int]
+    geometry: ChipGeometry
+    interconnect: Literal["eth_ring", "pcie_p2p", "host_bounce"] = "eth_ring"
+    lock_fds: Tuple[int, ...] = ()
+
+    @property
+    def n_chips(self) -> int:
+        return len(self.chip_ids)
+
+    @classmethod
+    def p300x2(cls, lock_fds: Sequence[int] = ()) -> "DeviceGroup":
+        return cls(
+            chip_ids=(0, 1, 2, 3),
+            mesh_shape=(1, 4),
+            geometry=ChipGeometry.blackhole_p300c(),
+            interconnect="eth_ring",
+            lock_fds=tuple(lock_fds),
+        )
+
+
+# ---------------------------------------------------------------------------
+# 2. WeightShardPlan(N)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class WeightShardPlan:
+    """Dynamic per-rank tile sharding across arbitrary N chips (never assumes N == 4)."""
+
+    n_chips: int
+    tile_size: int = 32
+
+    def tile_range(self, total_tiles: int, rank: int) -> Tuple[int, int]:
+        if not (0 <= rank < self.n_chips):
+            raise ValueError(f"rank {rank} out of [0, {self.n_chips})")
+        base = total_tiles // self.n_chips
+        rem = total_tiles % self.n_chips
+        start = rank * base + min(rank, rem)
+        count = base + (1 if rank < rem else 0)
+        return (start, start + count)
+
+    def dim_range(self, dim: int, rank: int) -> Tuple[int, int]:
+        total_tiles = math.ceil(dim / self.tile_size)
+        t0, t1 = self.tile_range(total_tiles, rank)
+        return (t0 * self.tile_size, min(t1 * self.tile_size, dim))
+
+
+# ---------------------------------------------------------------------------
+# 3. CollectivePlan(N)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class CollectivePlan:
+    """Deterministic rank-ordered (0..N-1) collective policy with payload-aware link count."""
+
+    n_chips: int
+    rank_order: Tuple[int, ...]
+    decode_max_bytes_1link: int = 262_144  # <= 256 KB uses 1 link (51-58 us measured)
+    prefill_links: int = 2                 # >= 4 MB uses 2 links (28.1 GB/s measured)
+
+    @classmethod
+    def default_ring(cls, n_chips: int) -> "CollectivePlan":
+        return cls(n_chips=n_chips, rank_order=tuple(range(n_chips)))
+
+    def num_links_for_bytes(self, payload_bytes: int) -> int:
+        if self.n_chips <= 1:
+            return 0
+        return 1 if payload_bytes <= self.decode_max_bytes_1link else self.prefill_links
+
+
+# ---------------------------------------------------------------------------
+# 4. Model metadata, memory plan, tier configs, and wire structs (5)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ExpertTierConfig:
+    """Optional hybrid card/CPU expert tier (None for all-on-card models like NemoChonk)."""
+
+    total_experts: int
+    card_resident_experts: int
+    card_dtype: str      # "bfp8_b" | "bfp4_b" | "mxfp4_native" | "codebook_2b"
+    cpu_dtype: str       # "mxfp4" | "iq3_s"
+    cpu_threads: int = 8
+
+
+@dataclass(frozen=True)
+class HostTableTierConfig:
+    """Optional host/NVMe lookup table tier (e.g., DeepSeek Engram or Qwen PLE)."""
+
+    name: str
+    layer_ids: Tuple[int, ...]
+    total_bytes: int
+    backing: Literal["nvme", "host_ram"]
+
+
+@dataclass(frozen=True)
+class ModelInfo:
+    model_id: str
+    vocab_size: int
+    eos_token_ids: Tuple[int, ...]
+    max_ctx: int
+    kv_block_size: int
+    n_kv_layers: int
+    has_mtp: bool = False
+    max_draft_k: int = 0
+    has_vision: bool = False
+    dram_weights_bytes: int = 0
+    expert_tier: Optional[ExpertTierConfig] = None
+    host_table_tier: Optional[HostTableTierConfig] = None
+
+
+@dataclass(frozen=True)
+class MemoryPlan:
+    n_chips: int
+    weights_bytes_per_chip: int
+    state_bytes_per_slot_per_chip: int
+    kv_bytes_per_block_per_chip: int
+    trace_region_bytes: int
+    max_slots: int
+    num_kv_blocks: int
+    free_margin_bytes_per_chip: int
+    host_ram_bytes_required: int = 0
+
+
+@dataclass(frozen=True)
+class SamplingConfig:
+    temperature: float = 0.0
+    top_p: float = 1.0
+    top_k: int = 0
+    min_p: float = 0.005
+    seed: int = 42
+    spec_k: int = -1  # -1 = adaptive, 0 = plain M=1, 1..3 = fixed K
+    repetition_penalty: float = 1.0
+
+
+@dataclass
+class StepCmd:
+    """5. Fixed-size per-step command wire struct (host -> device)."""
+
+    mode: Literal["plain", "mtp_verify", "batched_decode"]
+    slot_ids: Tuple[int, ...]
+    token_ids: Tuple[int, ...]            # current committed token per active slot
+    logical_pos: Tuple[int, ...]          # position to write next per active slot
+    block_tables: Tuple[Tuple[int, ...], ...] = ()
+    sampling: Tuple[SamplingConfig, ...] = ()
+    max_new_remaining: Tuple[int, ...] = ()
+    return_logits: bool = False
+
+
+@dataclass
+class StepResult:
+    """5. Fixed-size per-step result wire struct (device -> host)."""
+
+    slot_ids: Tuple[int, ...]
+    emitted_tokens: Tuple[Tuple[int, ...], ...]  # 1..(K+1) emitted token IDs per slot
+    drafted_counts: Tuple[int, ...] = ()
+    accepted_counts: Tuple[int, ...] = ()
+    next_draft_k: Tuple[int, ...] = ()
+    device_ms: float = 0.0
+    host_logits: Optional[Any] = None
+
+
+@dataclass
+class DraftOut:
+    slot_ids: Tuple[int, ...]
+    draft_tokens: Tuple[Tuple[int, ...], ...]
+    device_ms: float = 0.0
+
+
+@dataclass
+class StateSnapshot:
+    length: int
+    owner_tokens: Tuple[int, ...]
+    payload: Any
+    nbytes: int = 0
+
+
+# ---------------------------------------------------------------------------
+# 4. TTModelAdapter
+# ---------------------------------------------------------------------------
+class TTModelAdapter(ABC):
+    """Narrow model-port interface shared across NemoChonk, DeepSeek, and Glimmer."""
+
+    @abstractmethod
+    def describe(self) -> ModelInfo:
+        ...
+
+    @abstractmethod
+    def plan_memory(self, device_group: DeviceGroup, max_seqs: int, max_ctx: int) -> MemoryPlan:
+        ...
+
+    @abstractmethod
+    def prefill_chunk(
+        self,
+        slot: int,
+        token_ids: Sequence[int],
+        start_pos: int,
+        block_table: Sequence[int],
+        sampling: SamplingConfig,
+        *,
+        is_final: bool = True,
+        full_prompt_ids: Optional[Sequence[int]] = None,
+        snapshot_cb: Optional[Callable[[int, StateSnapshot], None]] = None,
+    ) -> Tuple[int, Dict[str, Any]]:
+        """Prefill token_ids[start_pos : start_pos + len(token_ids)] into slot.
+
+        Returns (first_generated_token_id_or_-1_if_not_final, timing_metadata_dict).
+        """
+        ...
+
+    @abstractmethod
+    def decode_step(self, cmd: StepCmd) -> StepResult:
+        ...
+
+    def draft_step(
+        self,
+        slot_ids: Sequence[int],
+        token_ids: Sequence[int],
+        logical_pos: Sequence[int],
+        block_tables: Sequence[Sequence[int]],
+    ) -> DraftOut:
+        raise NotImplementedError("Model does not support standalone draft_step")
+
+    @abstractmethod
+    def capture_state(self, slot: int, owner_tokens: Tuple[int, ...]) -> StateSnapshot:
+        ...
+
+    @abstractmethod
+    def restore_state(self, slot: int, snap: StateSnapshot, new_tokens: Sequence[int], spec_k: int = -1) -> None:
+        ...
+
+    def encode_images(self, images: Sequence[Any]) -> Any:
+        raise NotImplementedError("Model does not support vision inputs")
+
+    @abstractmethod
+    def reset_slot(self, slot: int) -> None:
+        ...
+
+    @abstractmethod
+    def release_traces(self) -> None:
+        ...
+
+    def close(self) -> None:
+        self.release_traces()
