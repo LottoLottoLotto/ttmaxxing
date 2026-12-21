@@ -40,9 +40,12 @@ Planned strictly against the real `emx` codebase (not speculative design-doc pro
 4. **Tenstorrent Chip Locking (`accelerator: {kind: tenstorrent, devices: 4, lock: emx, reset_on_kill: true}`):**
    - `emx` acquires per-chip `flock(2)` locks (`/var/tmp/tenstorrent/chip-{n}.lock`, refusing symlinks, checking `/proc/driver/tenstorrent/<n>/pids`), passes them as inherited FDs (`ExtraFiles`), and passes `{devices}` -> `TT_VISIBLE_DEVICES`.
    - **Rule in `ttmx`:** When launched by `emx` (`TTMX_LOCK_MODE=emx` in `deploy/emx/ttmx.yaml`), `ttmx` **MUST NOT** take its own chip locks (they are already held by the inherited FDs!). In standalone mode (`TTMX_LOCK_MODE=self`, default), `ttmx` acquires `/var/tmp/tenstorrent/chip-{n}.lock` itself (refusing symlinks, checking `/proc/driver/tenstorrent/<n>/pids`).
-5. **Format Decision (`capabilities.formats`):**
-   - Real `emx` v0.3.6 only allows `gguf | safetensors | strata-config | flare-core` (`docs/SPEC.md:119`).
-   - **Decision: Use `formats: [safetensors]` (`priority: {safetensors: 0}`, opt-in via `--engine ttmx`, identical to `tt-vllm.yaml`).** All three quietbox target models (NemoChonk, DeepSeek-V4.1-Flash, Glimmer) are Hugging Face `safetensors` directories — zero `emx` spec change required, works immediately with `emx v0.3.6`.
+5. **Format Decision (`capabilities.formats: [any]` — general `emx` spec extension on local branch `ttmx-engine`):**
+   - Lotto approved updating `emx` to support any model files. Implemented a general **`any`** format in `/home/ttuser/work/upstream/endpointmaxxing` (local branch `ttmx-engine`, not pushed; `go test ./...` 100% green):
+     - `internal/spec/manifest.go`: adds `"any"` to `Formats`; `HasFormat(f)` matches `"any"` as a wildcard; `PriorityFor(f)` falls back to `routing.priority.any`.
+     - `internal/model/inspect.go`: adds `InspectAny(source)` — preserves strict `Inspect` for recognized formats (`gguf`, `safetensors`, `strata-config`, `flare-core`), and accepts any existing local file or directory as `format: "any"` (summing regular file bytes for `weights` memory placement) when pinned to an `any`-capable engine (`--engine <id>`).
+     - `internal/route/route.go`: `priority: {any: 0}` never displaces format-specific engines (`vllm`, `llama.cpp`) automatically.
+   - `deploy/emx/ttmx.yaml` declares `formats: [any]` and `priority: {any: 0}`; `ttmx/models/<name>/model.toml` carries the model metadata `emx` cannot infer (e.g., Mistral `params.json` + Tekken v15 checkpoints load directly with zero symlink or `config.json` hack!).
 
 ### 2.2 Proposed `emx` Extensions (NOT in `emx` v0.3.6 Today)
 The following features from `NATIVE_ENGINE_DESIGN.md` do **not** exist in `endpointmaxxing` v0.3.6 (`grep` confirms zero matches); they are kept **optional** in `ttmx` and labelled as **proposed `emx` extensions** (we do not push to `endpointmaxxing`; Lotto decides):

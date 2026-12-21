@@ -70,18 +70,16 @@ def main() -> int:
         results["validate_pass"] = True
         run_emx(["engine", "add", str(ROOT / "deploy" / "emx" / "ttmx.yaml"), "--trust"], env)
 
-        # 2. Register nemochonk model
+        # 2. Register raw NemoChonk checkpoint dir directly (via emx `any` format — zero symlink/config.json hack!)
         run_emx(
             [
-                "model", "add", "nemochonk", str(VIEW_DIR),
+                "model", "add", "nemochonk", "/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview",
                 "--engine", "ttmx",
                 "--devices", "4",
                 "--ctx", "4096",
                 "--var", "cache=/home/ttuser/work/scratch/nemochonk_tt_cache",
                 "--var", "k1_cache=/home/ttuser/work/scratch/nemochonk_k1_cache",
                 "--var", "kernel_cache=/home/ttuser/work/scratch/tt_metal_cache",
-                "--pre-arg", "-v",
-                "--pre-arg", "/home/ttuser/work/models:/home/ttuser/work/models:ro",
             ],
             env,
         )

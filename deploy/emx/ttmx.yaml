@@ -115,10 +115,10 @@ flags:
   tp: [--tp, "{value}"]
 
 capabilities:
-  formats: [safetensors]
+  formats: [any]
   quantizations: ["*"]
   apis: [chat, completions]
   features: [tenstorrent, docker, trace-capture, prefix-cache, speculative]
 
 routing:
-  priority: {safetensors: 0}
+  priority: {any: 0}

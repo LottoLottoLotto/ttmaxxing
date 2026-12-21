@@ -1217,3 +1217,15 @@
   4. `POST /v1/chat/completions` through `emx` gateway -> `200 OK` (`1,012.9 ms`, `content='2 + 2 = 4.'`).
   5. `emx stop nemochonk` (`SIGTERM`) -> clean shutdown in **`2.02 s`** (well inside `stop_timeout: 60s`), `pids_empty=True` on all 4 chips, `allocator_warnings=0`, `0` board resets.
 - **Card state:** Idle (`0/3` resets used), all 4 pids empty. Ready for reviewer review before M2.
+
+---
+
+### 2026-12-21T02:02Z — General `any` Format Implemented on Local `emx` Branch `ttmx-engine` (`4dfc98d`, CPU-only)
+- **Local `endpointmaxxing` commit (`ttmx-engine` @ `4dfc98d`, NOT pushed):**
+  - Added general `any` format to `emx.engine/v1` (`internal/spec/manifest.go`: `Formats`, wildcard `HasFormat`, `PriorityFor` fallback; `internal/model/inspect.go`: `InspectAny` with recursive regular-file byte sum for `weights` placement while keeping strict `Inspect` unchanged; `internal/route/route.go`, `internal/settings/settings.go`, `internal/app/app.go`, `docs/SPEC.md`, `CHANGELOG.md`, plus unit tests `internal/model/any_test.go` and `internal/route/any_test.go`).
+  - Full `go test ./...` **100% PASS** across all packages; rebuilt `~/.local/bin/emx`.
+- **Updated `ttmx`:**
+  - `deploy/emx/ttmx.yaml` switched to `formats: [any]` and `priority: {any: 0}`.
+  - Verified `emx engine validate deploy/emx/ttmx.yaml` -> `valid (ttmx, emx.engine/v1)` and `emx model add nemochonk /home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview --engine ttmx ...` -> `added nemochonk (any - -) -> ttmx` directly on the raw Mistral `params.json` checkpoint directory (removed scratch symlink view).
+  - Updated `TTMX_PLAN.md` §2.1 & `ttmx/tests/run_emx_m1_gate.py`; proposed extensions (`X-EMX-Tenant`, `/admin/status`, `/admin/tenants/{id}/evict`, `/v1/sessions`) remain listed in §2.2 as a separate later change (not built yet).
+- **Card state:** Idle (`0/3` resets used), all 4 pids empty.
