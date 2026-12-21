@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 import ttnn
+from nemochonk_tt.ops import ttmx_v86_defines
 
 from nemochonk_tt.k1_moe import _CachedProgram
 
@@ -184,6 +185,7 @@ class NemoChonkWideRMSNorm:
             core_ranges=cs,
             compile_time_args=[nt, do_w, no, 1 if self.out_fp32 else 0],
             runtime_args=[],
+            defines=ttmx_v86_defines(),
             config=comp_cfg,
         )
 

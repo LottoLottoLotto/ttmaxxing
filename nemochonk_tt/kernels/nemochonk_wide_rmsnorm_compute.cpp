@@ -8,6 +8,7 @@
 #include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
+#include "tt_compute_compat.h"
 
 namespace {
 constexpr uint32_t cb_s0 = 0;
@@ -33,11 +34,11 @@ inline void update_stream_fp32(
     cb_reserve_back(out_cb, n_tiles);
     for (uint32_t i = 0; i < n_tiles; ++i) {
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(in_cb);    copy_tile(in_cb, i, 0);
-        copy_tile_to_dst_init_short(cb_sc);    copy_tile(cb_sc, ret_idx, 1);
+        ttmx_copy_init(in_cb);    copy_tile(in_cb, i, 0);
+        ttmx_copy_init(cb_sc);    copy_tile(cb_sc, ret_idx, 1);
         mul_binary_tile_init();                mul_binary_tile(0, 1, 0);
-        copy_tile_to_dst_init_short(delta_cb); copy_tile(delta_cb, i, 1);
-        copy_tile_to_dst_init_short(cb_sc);    copy_tile(cb_sc, ws_idx, 2);
+        ttmx_copy_init(delta_cb); copy_tile(delta_cb, i, 1);
+        ttmx_copy_init(cb_sc);    copy_tile(cb_sc, ws_idx, 2);
         mul_binary_tile_init();                mul_binary_tile(1, 2, 1);
         add_binary_tile_init();                add_binary_tile(0, 1, 0);
         tile_regs_commit();
@@ -58,15 +59,15 @@ inline void read_mix_and_sq(
     // so accumulate x[i]^2 into cb_sq via ping-pong or pack x[i] then sum x[i]^2 in a single acquire!
     for (uint32_t i = 0; i < n_tiles; ++i) {
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(s0_cb); copy_tile(s0_cb, i, 0);
-        copy_tile_to_dst_init_short(cb_sc); copy_tile(cb_sc, r_base_idx + 0, 1);
+        ttmx_copy_init(s0_cb); copy_tile(s0_cb, i, 0);
+        ttmx_copy_init(cb_sc); copy_tile(cb_sc, r_base_idx + 0, 1);
         mul_binary_tile_init();             mul_binary_tile(0, 1, 0);
-        copy_tile_to_dst_init_short(s1_cb); copy_tile(s1_cb, i, 1);
-        copy_tile_to_dst_init_short(cb_sc); copy_tile(cb_sc, r_base_idx + 1, 2);
+        ttmx_copy_init(s1_cb); copy_tile(s1_cb, i, 1);
+        ttmx_copy_init(cb_sc); copy_tile(cb_sc, r_base_idx + 1, 2);
         mul_binary_tile_init();             mul_binary_tile(1, 2, 1);
         add_binary_tile_init();             add_binary_tile(0, 1, 0);
-        copy_tile_to_dst_init_short(s2_cb); copy_tile(s2_cb, i, 1);
-        copy_tile_to_dst_init_short(cb_sc); copy_tile(cb_sc, r_base_idx + 2, 2);
+        ttmx_copy_init(s2_cb); copy_tile(s2_cb, i, 1);
+        ttmx_copy_init(cb_sc); copy_tile(cb_sc, r_base_idx + 2, 2);
         mul_binary_tile_init();             mul_binary_tile(1, 2, 1);
         add_binary_tile_init();             add_binary_tile(0, 1, 0);
         tile_regs_commit();
@@ -79,13 +80,13 @@ inline void read_mix_and_sq(
     // Accumulate sum_{i=0..n_tiles-1} x[i]^2 into DEST reg 0 in a single acquire!
     cb_wait_front(cb_x, n_tiles);
     tile_regs_acquire();
-    copy_tile_to_dst_init_short(cb_x);
+    ttmx_copy_init(cb_x);
     copy_tile(cb_x, 0, 0);
     copy_tile(cb_x, 0, 1);
     mul_binary_tile_init();
     mul_binary_tile(0, 1, 0);
     for (uint32_t i = 1; i < n_tiles; ++i) {
-        copy_tile_to_dst_init_short(cb_x);
+        ttmx_copy_init(cb_x);
         copy_tile(cb_x, i, 1);
         copy_tile(cb_x, i, 2);
         mul_binary_tile_init();
@@ -111,10 +112,10 @@ inline void apply_inv_and_w(uint32_t w_cb, uint32_t out_cb, uint32_t n_tiles) {
     }
     for (uint32_t i = 0; i < n_tiles; ++i) {
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(cb_x);   copy_tile(cb_x, i, 0);
-        copy_tile_to_dst_init_short(cb_inv); copy_tile(cb_inv, 0, 1);
+        ttmx_copy_init(cb_x);   copy_tile(cb_x, i, 0);
+        ttmx_copy_init(cb_inv); copy_tile(cb_inv, 0, 1);
         mul_binary_tile_init();              mul_binary_tile(0, 1, 0);
-        copy_tile_to_dst_init_short(w_cb);   copy_tile(w_cb, i, 1);
+        ttmx_copy_init(w_cb);   copy_tile(w_cb, i, 1);
         mul_binary_tile_init();              mul_binary_tile(0, 1, 0);
         if constexpr (!kOutFp32) {
             typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
@@ -142,7 +143,7 @@ void kernel_main() {
     constexpr bool kOutFp32 = get_compile_time_arg_val(3) == 1;
     constexpr uint32_t kNumScalars = (kDoWrite ? 6u : 0u) + (kNumOuts == 2u ? 6u : 3u);
 
-    init_sfpu(cb_s0, cb_x);
+    ttmx_compute_hw_startup(cb_s0, cb_x);
 
     cb_wait_front(cb_sc, kNumScalars);
     cb_wait_front(cb_s0, kTilesPerCore);
