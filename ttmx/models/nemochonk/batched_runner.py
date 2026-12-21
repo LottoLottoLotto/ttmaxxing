@@ -26,6 +26,7 @@ from ttmx.blocks.ops import all_gather_tp, rep_mapper
 from ttmx.kernels.d2_wide import NemoChonkWideRMSNorm
 from ttmx.kernels.d3_ops import NemoChonkClampedRelu2, NemoChonkShardArgmax
 from ttmx.kernels.k1_moe import NemoChonkFusedRouter
+from ttmx.kernels.pool_slot_op import run_pool_slot_op
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.models.nemochonk.prefill import prefill_chunked
 
@@ -47,6 +48,10 @@ class NemoChonkBatchedRunner:
         self.session = session
         self.max_slots = int(max_slots)
         self.slot_ctx_len = int(slot_ctx_len)
+        tiers = [k for k in (2048, 8192) if k < self.slot_ctx_len]
+        tiers.append(self.slot_ctx_len)
+        self.kv_tiers: Tuple[int, ...] = tuple(tiers)
+        self.fast_kv_len: int = self.kv_tiers[0]
         self.batch_buckets = tuple(int(b) for b in batch_buckets)
         self.rep = rep_mapper(self.md)
         self._head_shard_mapper = ttnn.ShardTensor2dMesh(self.md, self.md.shape, dims=(None, 1))
@@ -76,13 +81,13 @@ class NemoChonkBatchedRunner:
                 for s in range(self.max_slots):
                     self.dsa_states[s][mi] = mx.init_state(max_seq_len=self.slot_ctx_len)
 
-        # Reusable zero buffers for zero_slot() (DRAM zeroing readback guarantee)
-        self._zero_S_slot = ttnn.from_torch(
+        # Reusable dummy source for pre-warming pool_slot_op mode=1 before trace capture
+        self._warm_S_src = ttnn.from_torch(
             torch.zeros(1, 6, 128, 64, dtype=torch.float32),
             dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
             mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        self._zero_conv_slot = ttnn.from_torch(
+        self._warm_conv_src = ttnn.from_torch(
             torch.zeros(1, 6, 96, 32, dtype=torch.float32),
             dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
             mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -95,10 +100,17 @@ class NemoChonkBatchedRunner:
         self.k2_bufs: Dict[int, dict] = {}
         self.cr2_dense_k: Dict[int, NemoChonkClampedRelu2] = {}
         self.cr2_dense_out: Dict[int, ttnn.Tensor] = {}
-        self._trace_names: Dict[int, str] = {}
+        self._trace_names: Dict[Tuple[int, int], str] = {}
 
         first_moe = next(m for m in model.ffns.values() if isinstance(m, ShortcutMoETT))
-        arange_pt = torch.arange(self.slot_ctx_len, dtype=torch.float32).view(1, 1, 1, self.slot_ctx_len)
+        arange_by_k = {
+            k: ttnn.from_torch(
+                torch.arange(k, dtype=torch.float32).view(1, 1, 1, k),
+                dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
+                mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for k in self.kv_tiers
+        }
 
         for B in self.batch_buckets:
             self.d2_k[B] = {
@@ -165,18 +177,18 @@ class NemoChonkBatchedRunner:
                     )
                     for _ in range(B)
                 ],
-                "arange": ttnn.from_torch(
-                    arange_pt, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
-                    mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                ),
-                "mask_list": [
-                    ttnn.from_torch(
-                        torch.zeros(1, 1, 1, self.slot_ctx_len, dtype=torch.float32),
-                        dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
-                        mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    )
-                    for _ in range(B)
-                ],
+                "arange_by_k": arange_by_k,
+                "mask_list_by_k": {
+                    k: [
+                        ttnn.from_torch(
+                            torch.zeros(1, 1, 1, k, dtype=torch.float32),
+                            dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
+                            mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                        for _ in range(B)
+                    ]
+                    for k in self.kv_tiers
+                },
                 "dsa_o_flat": ttnn.from_torch(
                     torch.zeros(1, 1, B, 1024, dtype=torch.bfloat16),
                     dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
@@ -208,22 +220,27 @@ class NemoChonkBatchedRunner:
                 ),
             }
 
-        # Pre-warm DSA KV zeroing op before trace capture so program cache is populated
+        # Pre-warm DSA KV zeroing + on-device pool_slot_op BEFORE trace capture (0 alloc warns!)
         first_dsa = next(b.mixer_idx for b in model.blocks if b.mixer_type != "M")
+        first_gdp = next(b.mixer_idx for b in model.blocks if b.mixer_type == "M")
         ttnn.mul(self.dsa_states[0][first_dsa].k_cache_paged, 0.0, output_tensor=self.dsa_states[0][first_dsa].k_cache_paged)
+        run_pool_slot_op(self.md, mode=0, src=self.gdp_S_pool[first_gdp], dst=self.gdp_S_pool[first_gdp], dst_tile_offset=0, num_tiles=48, max_tiles=64)
+        run_pool_slot_op(self.md, mode=1, src=self._warm_S_src, dst=self.gdp_S_pool[first_gdp], dst_tile_offset=0, num_tiles=48, max_tiles=64)
+        run_pool_slot_op(self.md, mode=0, src=self.gdp_conv_pool[first_gdp], dst=self.gdp_conv_pool[first_gdp], dst_tile_offset=0, num_tiles=18, max_tiles=64)
+        run_pool_slot_op(self.md, mode=1, src=self._warm_conv_src, dst=self.gdp_conv_pool[first_gdp], dst_tile_offset=0, num_tiles=18, max_tiles=64)
         ttnn.synchronize_device(self.md)
         self._compile_all_traces()
 
-    def _run_batched_graph(self, B: int) -> None:
-        """Full 72-sublayer batched decode graph for B lanes (fixed slot mapping 0..B-1 in DSA;
-        indexed slot_ids in GDP). Note: for M3a, slot_ids[b] = b for active lanes or 0xFFFFFFFF
-        for padded inactive lanes (DSA reads/writes slot b's isolated KV cache; padded lanes'
-        slot b is unused)."""
+    def _run_batched_graph(self, B: int, kv_len_limit: Optional[int] = None) -> None:
+        """Full 72-sublayer batched decode graph for B lanes at attention length `kv_len_limit`."""
         m = self.model
         vb = self.bufs[B]
+        kv_lim = self.fast_kv_len if kv_len_limit is None else int(kv_len_limit)
+        arange_t = vb["arange_by_k"][kv_lim]
+        mask_list = vb["mask_list_by_k"][kv_lim]
         for b in range(B):
-            gt_v = ttnn.gt(vb["arange"], vb["pos_f_list"][b])
-            ttnn.mul(gt_v, -1e9, output_tensor=vb["mask_list"][b])
+            gt_v = ttnn.gt(arange_t, vb["pos_f_list"][b])
+            ttnn.mul(gt_v, -1e9, output_tensor=mask_list[b])
             gt_v.deallocate(True)
 
         emb_sh = ttnn.embedding(vb["toks"], m.emb_w, layout=ttnn.TILE_LAYOUT)
@@ -270,8 +287,8 @@ class NemoChonkBatchedRunner:
             else:
                 slot_states = [self.dsa_states[b][mi] for b in range(B)]
                 mixer_out = m.mixers[mi].forward_batched_decode_inplace(
-                    in0, slot_states, B, vb["pos_list"], vb["mask_list"], vb["dsa_o_flat"],
-                    kv_len_limit=self.slot_ctx_len,
+                    in0, slot_states, B, vb["pos_list"], mask_list, vb["dsa_o_flat"],
+                    kv_len_limit=kv_lim,
                 )
 
             if blk.ffn_idx is not None:
@@ -306,78 +323,84 @@ class NemoChonkBatchedRunner:
 
     def _compile_all_traces(self) -> None:
         t0 = time.perf_counter()
-        # 1. Warmup ALL buckets first so all program-cache buffers allocate BEFORE any trace capture!
+        # 1. Warmup ALL (B, kv_lim) pairs first so ALL program-cache buffers allocate BEFORE trace capture!
         for B in self.batch_buckets:
-            self._run_batched_graph(B)
-            ttnn.synchronize_device(self.md)
-        # 2. Now capture all traces cleanly
+            for kv_lim in self.kv_tiers:
+                self._run_batched_graph(B, kv_lim)
+                ttnn.synchronize_device(self.md)
+        # 2. Capture fast_kv_len traces cleanly (higher tiers captured on demand with warm cache!)
         for B in self.batch_buckets:
-            tname = f"m3a_batched_B{B}"
+            kv_lim = self.fast_kv_len
+            tname = f"m3a_batched_B{B}_K{kv_lim}"
             with self.session.capture_trace(tname):
-                self._run_batched_graph(B)
-            self._trace_names[B] = tname
+                self._run_batched_graph(B, kv_lim)
+            self._trace_names[(B, kv_lim)] = tname
         ttnn.synchronize_device(self.md)
-        print(f"[BatchedRunner] compiled traces {list(self.batch_buckets)} in {time.perf_counter() - t0:.2f}s", flush=True)
+        for s in range(self.max_slots):
+            self.zero_slot(s)
+        print(
+            f"[BatchedRunner] compiled traces {list(self.batch_buckets)} (fast_kv={self.fast_kv_len}, tiers={self.kv_tiers}) "
+            f"in {time.perf_counter() - t0:.2f}s",
+            flush=True,
+        )
 
     def release_all_traces(self) -> None:
         for tname in list(self._trace_names.values()):
             self.session.release_trace(tname)
         self._trace_names.clear()
 
-    def ensure_trace(self, B: int) -> float:
-        """Capture trace for bucket B if released (program cache already warm -> ~180 ms)."""
-        if B in self._trace_names:
+    def kv_tier_for_pos(self, max_pos: int) -> int:
+        for k in self.kv_tiers:
+            if max_pos < k:
+                return k
+        return self.kv_tiers[-1]
+
+    def ensure_trace(self, B: int, kv_len_limit: Optional[int] = None) -> float:
+        """Capture trace for (B, kv_lim) if not active (program cache already warm -> ~180 ms)."""
+        kv_lim = self.fast_kv_len if kv_len_limit is None else int(kv_len_limit)
+        key = (B, kv_lim)
+        if key in self._trace_names:
             return 0.0
+        # Keep at most 1 active kv_lim per bucket B so trace region stays tiny
+        for old_key in [k for k in list(self._trace_names.keys()) if k[0] == B]:
+            self.session.release_trace(self._trace_names.pop(old_key))
         t0 = time.perf_counter()
-        tname = f"m3a_batched_B{B}"
+        tname = f"m3a_batched_B{B}_K{kv_lim}"
         with self.session.capture_trace(tname):
-            self._run_batched_graph(B)
+            self._run_batched_graph(B, kv_lim)
         ttnn.synchronize_device(self.md)
-        self._trace_names[B] = tname
+        self._trace_names[key] = tname
         return time.perf_counter() - t0
 
-    def _set_gdp_pool_slot(self, mi: int, slot: int, S_per_chip: Optional[List[torch.Tensor]], C_per_chip: Optional[List[torch.Tensor]]) -> None:
-        """Update [slot*6 : (slot+1)*6] independently on each of the 4 TP chips (preserves per-chip heads!)."""
-        pool_S_chips = [ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(self.gdp_S_pool[mi])]
-        pool_C_chips = [ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(self.gdp_conv_pool[mi])]
-        for cid in range(len(pool_S_chips)):
-            if S_per_chip is None:
-                pool_S_chips[cid][:, slot * 6 : (slot + 1) * 6, :, :] = 0.0
-                pool_C_chips[cid][:, slot * 6 : (slot + 1) * 6, :, :] = 0.0
-            else:
-                pool_S_chips[cid][:, slot * 6 : (slot + 1) * 6, :, :] = S_per_chip[cid]
-                pool_C_chips[cid][:, slot * 6 : (slot + 1) * 6, :, :] = C_per_chip[cid]
-        cat_S = torch.cat(pool_S_chips, dim=1).contiguous()
-        cat_C = torch.cat(pool_C_chips, dim=1).contiguous()
-        host_S = ttnn.from_torch(cat_S, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self._head_shard_mapper)
-        host_C = ttnn.from_torch(cat_C, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self._head_shard_mapper)
-        ttnn.copy_host_to_device_tensor(host_S, self.gdp_S_pool[mi])
-        ttnn.copy_host_to_device_tensor(host_C, self.gdp_conv_pool[mi])
-
-    def load_slot_from_states(self, slot: int, states: Dict[int, object]) -> None:
-        """Copy a freshly prefilled single-slot state dict into slot `slot` of the batched pools."""
+    def load_slot_from_states(self, slot: int, states: Dict[int, object], *, copy_dsa: bool = True) -> None:
+        """Copy a freshly prefilled single-slot state dict into slot `slot` of the batched pools ON-DEVICE (~1 ms!)."""
         assert 0 <= slot < self.max_slots
+        s_off = slot * 48
+        c_off = slot * 18
         for blk in self.model.blocks:
             mi = blk.mixer_idx
             st = states[mi]
             if blk.mixer_type == "M":
-                S_chips = [ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(st.S)]
-                C_chips = [ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(st.conv_packed)]
-                self._set_gdp_pool_slot(mi, slot, S_chips, C_chips)
-            else:
+                run_pool_slot_op(self.md, mode=1, src=st.S, dst=self.gdp_S_pool[mi], dst_tile_offset=s_off, num_tiles=48, max_tiles=64)
+                run_pool_slot_op(self.md, mode=1, src=st.conv_packed, dst=self.gdp_conv_pool[mi], dst_tile_offset=c_off, num_tiles=18, max_tiles=64)
+            elif copy_dsa:
                 dst = self.dsa_states[slot][mi]
-                ttnn.copy(st.k_cache_paged, dst.k_cache_paged)
-                ttnn.copy(st.v_cache_paged, dst.v_cache_paged)
-                dst.cur_len = st.cur_len
+                if st is not dst:
+                    ttnn.copy(st.k_cache_paged, dst.k_cache_paged)
+                    ttnn.copy(st.v_cache_paged, dst.v_cache_paged)
+                    dst.cur_len = st.cur_len
         ttnn.synchronize_device(self.md)
 
     def zero_slot(self, slot: int) -> None:
-        """Explicitly zero all device state (GDP S_pool, conv_pool, DSA KV) for `slot` on release."""
+        """Explicitly zero all device state (GDP S_pool, conv_pool, DSA KV) for `slot` ON-DEVICE (~2 ms!)."""
         assert 0 <= slot < self.max_slots
+        s_off = slot * 48
+        c_off = slot * 18
         for blk in self.model.blocks:
             mi = blk.mixer_idx
             if blk.mixer_type == "M":
-                self._set_gdp_pool_slot(mi, slot, None, None)
+                run_pool_slot_op(self.md, mode=0, src=self.gdp_S_pool[mi], dst=self.gdp_S_pool[mi], dst_tile_offset=s_off, num_tiles=48, max_tiles=64)
+                run_pool_slot_op(self.md, mode=0, src=self.gdp_conv_pool[mi], dst=self.gdp_conv_pool[mi], dst_tile_offset=c_off, num_tiles=18, max_tiles=64)
             else:
                 dst = self.dsa_states[slot][mi]
                 ttnn.mul(dst.k_cache_paged, 0.0, output_tensor=dst.k_cache_paged)
@@ -395,8 +418,10 @@ class NemoChonkBatchedRunner:
         return_logits: bool = False,
     ) -> Tuple[List[int], Optional[torch.Tensor]]:
         """Execute one traced B-row decode step. Inactive/padded lanes pass slot_id = -1 (0xFFFFFFFF)."""
-        assert B in self._trace_names
         assert len(slot_ids) == B and len(token_ids) == B and len(positions) == B
+        max_pos = max((int(p) for s, p in zip(slot_ids, positions) if int(s) >= 0), default=0)
+        kv_lim = self.kv_tier_for_pos(max_pos)
+        self.ensure_trace(B, kv_lim)
         vb = self.bufs[B]
 
         tok_h = ttnn.from_torch(
@@ -419,7 +444,7 @@ class NemoChonkBatchedRunner:
             ttnn.copy_host_to_device_tensor(ph, vb["pos_list"][b])
             ttnn.copy_host_to_device_tensor(pf, vb["pos_f_list"][b])
 
-        self.session.execute_trace(self._trace_names[B], blocking=False)
+        self.session.execute_trace(self._trace_names[(B, kv_lim)], blocking=False)
 
         if return_logits:
             shards = [ttnn.to_torch(t)[0, 0, :B, :].float() for t in ttnn.get_device_tensors(vb["logits"])]

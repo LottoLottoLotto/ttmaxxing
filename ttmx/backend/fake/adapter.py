@@ -175,10 +175,14 @@ class FakeModelAdapter(TTModelAdapter):
             cur_tok = int(cmd.token_ids[i])
             cur_pos = int(cmd.logical_pos[i])
             sampling = cmd.sampling[i] if i < len(cmd.sampling) else SamplingConfig()
-            hist = self._slot_history.setdefault(slot, [])
-            expected_canary = self._slot_canary.get(slot, _history_hash(hist))
-            if i < len(cmd.block_tables):
-                self._verify_blocks(cmd.block_tables[i], expected_canary)
+            if cur_pos == 0:
+                hist = []
+                self._slot_history[slot] = hist
+            else:
+                hist = self._slot_history.setdefault(slot, [])
+                expected_canary = self._slot_canary.get(slot, _history_hash(hist))
+                if i < len(cmd.block_tables):
+                    self._verify_blocks(cmd.block_tables[i], expected_canary)
             hist.append(cur_tok)
             h = _history_hash(hist)
             self._slot_canary[slot] = h

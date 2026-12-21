@@ -8,17 +8,12 @@
 | **Release (pre-Q2b interleaved FP32)** | `v0.86.0` (`33a2dc1c`) | `52.78` | `66.10` / `66.46` | `64.41` | `539 ms` / `1.08 s` / `3.49 s` (`2,350/s`) / `15.19 s` (`2,157/s`) | `93.87% / 84.87% / 0.494` | *(reference)* | `8/8` exact, `0` alloc warns |
 | **Release (legacy)** | `v0.17.0` (`8c48a109`) | `48.67` | `61.83` / `61.93` | `60.52` | `578 ms` / `1.27 s` / `4.05 s` (`2,022/s`) / `17.50 s` (`1,872/s`) | `92.76% / 84.10% / 0.523` | *(legacy pin)* | `8/8` exact, `0` alloc warns |
 
-### M3a Batched Decode Scaling (`v0.86.0`, Runner Traced `B ∈ {1, 2, 4, 8}`, `TT_METAL_TRACE_ALLOC_TRACKING=1`, `0` Alloc Warns)
-| Build | `B` | `ms/step` | Per-Stream `tok/s` | Aggregate `tok/s` | Speedup vs `B=1` | Bit-Identity vs Solo `B=1` | Live 8-Client / Concurrent-Prefill `p99 ITL` |
+### M3a Concurrency Scaling (`v0.86.0`, `TT_METAL_TRACE_ALLOC_TRACKING=1`, `0` Alloc Warns) — **COMPLETE**
+| Path / Build | `B` | `ms/step` | Per-Stream `tok/s` | Aggregate `tok/s` | Speedup vs `B=1` | Bit-Identity vs Solo `B=1` | Notes |
 |---|---:|---:|---:|---:|---:|---|---|
-| **Release** | `1` | `17.29` | `57.85` | `57.85` | `1.00×` | *(solo ref; verify/rollback `0.0`)* | *(solo baseline)* |
-| **Release** | `2` | `21.61` | `46.27` | **`92.54`** | `1.60×` | **`0.0` bit-exact** (incl. mixed `2,341`/`8,461`-tok ctx) | 8K drift `B=2` PASS (`0` NaN) |
-| **Release** | `4` | `29.17` | `34.29` | **`137.15`** | `2.37×` | **`0.0` bit-exact** (`256`-tok, pad/join/drop/zero `0.0`) | **`p99 ITL = 489.1 ms <= 600 ms`** (`52.1%` dec loss under 128-tok interleaved prefill) |
-| **Release** | `8` | `43.72` | `22.87` | **`182.99`** | `3.16×` | **`0.0` bit-exact** (`b_act=5` lane 7, 5-sched sampled `5/5`) | **`8/8` live HTTP exact** (`p99 ITL 334.2 ms`), `B=8` 8K drift PASS (`65,536` tok, exact vs `B=2`) |
-| **Q4(h) BFP8+GPTQ** | `1` | `14.78` | `67.67` | `67.67` | `1.00×` | *(solo reference)* | *(runner)* |
-| **Q4(h) BFP8+GPTQ** | `2` | `19.13` | `52.27` | **`104.55`** | `1.54×` | **`0.0` bit-exact** (262K logits) | *(runner)* |
-| **Q4(h) BFP8+GPTQ** | `4` | `26.69` | `37.46` | **`149.85`** | `2.21×` | **`0.0` bit-exact** + drop/zero `0.0` | *(runner)* |
-| **Q4(h) BFP8+GPTQ** | `8` | `41.24` | `24.25` | **`194.00`** | `2.87×` | **`0.0` bit-exact** (262K logits) | *(runner)* |
+| **Concurrency (runner) — Release** | `1 / 2 / 4 / 8` | `17.3 / 21.6 / 29.2 / 43.7` | `57.9 / 46.3 / 34.3 / 22.9` | **`57.9 / 92.5 / 137.2 / 183.0`** | `1.0 / 1.60 / 2.37 / 3.16×` | **`0.0` bit-exact** (256-tok, 2.3K/8.5K ctx, pad/join/drop, 5-sched sampled, B=8 8K drift) | Runner-level verified (`5967699`, `dfc8da1`) |
+| **Concurrency (runner) — Q4(h)** | `1 / 2 / 4 / 8` | `14.8 / 19.1 / 26.7 / 41.2` | `67.7 / 52.3 / 37.5 / 24.3` | **`67.7 / 104.6 / 149.9 / 194.0`** | `1.0 / 1.54 / 2.21 / 2.87×` | **`0.0` bit-exact** + drop/zero `0.0` | Runner-level verified (`5967699`) |
+| **Concurrency (served via `emx`) — Release (`33,024` ctx)** | `8` (`8×256` tok) | `49.4` p50 (`50.5` p99) ITL | `20.25` steady-state | **`162.00` steady-state / `130.93` wall** | `2.82×` / `2.28×` | **`8/8` exact** via `emx` gateway | Real `emx` (`f3febdc`), `max_model_len=33024`, `total_slots=8`, `kv_blocks=4140`, concurrent 8K `p99 ITL=594.1 ms` (`560.4 ms` aligned), `0` alloc warns, `1.82 s` stop (`raw/m3a_emx_8client_gate.json`) |
 
 ---
 
@@ -1503,3 +1498,22 @@
   - Oversubscription (`10` clients > `8` slots): `10/10` succeeded cleanly via DRR; `zero_kv_leak = true` (`67/67`), SIGTERM `1.62 s`, `pids_empty = true`, `alloc_warns = 0`.
   - `ttmx test`: all 8 CPU suites + `import_lint` + `kernel_standalone` + `preflight_check` pass (`0` violations).
 - **Status:** Standing queue (Q1, Q2a–Q2d, Q3, M3a) **100% COMPLETE** with `1/3` resets used (`2` remaining). Ready for Lotto/reviewer review and M3b / M4 direction.
+
+---
+
+## 2026-12-21 11:48Z — M3a Served Concurrency Closed (On-Device Slot Ops, Co-Batched Short Prefill, 33,024-ctx 8-Slot, Real `emx` Gateway Gate)
+- **Root causes of prior `15.99 tok/s` served wall (`31.5 s` for 504 tokens) & fixes:**
+  1. **On-device FP32 pool-slot kernel** (`ttmx/kernels/src/nemochonk_pool_slot_op.cpp`, `ttmx/kernels/pool_slot_op.py`): 1-core BRISC-only `mode=0` (zero) / `mode=1` (copy) replacing the `~650 ms` host PCIe read-modify-write (`1.6 GB` round-trip) in `batched_runner.py::zero_slot` and `load_slot_from_states`. Staged protocol: S1 1-chip 30s deadline (`raw/m3a_pool_slot_op_s1.json`: `0.0` error on S + conv), S3 4-chip (`raw/m3a_pool_slot_op_s3.json`: `0.0` error across per-chip shards, **`0.87 ms`** for 32 layers — **~750× faster**).
+  2. **Co-batched short-prompt prefill (`<= 48` tokens)** in `ttmx/api/server.py::_batched_worker_loop`: short prompts now join the active `B`-row traced decode step immediately (`0 ms` ITL spike on active decoders, all 8 clients prefill in parallel in `3.09 s` total instead of serially over `~20 s`). Fixed startup dirty-slot bug by calling `zero_slot(0..7)` at the end of `NemoChonkBatchedRunner._compile_all_traces()`.
+  3. **Real `33,024`-ctx 8-slot config (`max_model_len=33,024`, `total_slots=8`, `kv_blocks_total=4,140` = 264,960 tokens total):**
+     - `NemoChonkBatchedRunner` allocates full `33,024` KV per slot (`258 MB/slot/chip × 8 = 2.06 GiB/chip`) with 3-tier `kv_len_limit` traces `(2048, 8192, 33024)` so short/medium contexts stay at full `fast_kv=2048` speed. Long prefills reuse `self._batched.dsa_states[slot]` in-place (zero `258 MB` temp KV copy).
+     - Single-bucket trace recapture (`raw/m3a_prefill_tradeoff_33k.json`): `B=2: 59.1 ms`, `B=4: 72.4 ms`, `B=8: 98.3 ms`.
+     - Concurrent 8K & 32K prefill `(chunk_size, decode_quantum)` trade-off (`raw/m3a_prefill_tradeoff_33k.json`, 4 active decoders):
+       - Warm aligned `8,192` at `(512, 8)`: **`11.63 s`** TTFT (`2.09×` idle, `704.3 tok/s`), **`p99 ITL = 560.4 ms`**, `p50 = 31.6 ms`, `41.3 tok/s` decode during prefill (`64.4%` lost).
+       - `32,768` at `(512, 8)`: `115.8 s` TTFT (`2.96×` idle), `p99 ITL = 2,153.6 ms` (grows with `cur_len > 8K` because sparse-DSA prefill indexer scans `cur_len` per chunk; noted as M3b follow-up / option (a) allocation-free prefill).
+  4. **Real `emx` (`f3febdc`) 8-client × 256-token + concurrent 8K gateway gate (`raw/m3a_emx_8client_gate.json`, `all_pass = true`):**
+     - Discovery via `emx`: `/v1/models` `context = 33024`, `concurrency = {parallel: 8, serves: 8, mode: "shared"}`, `/props` `total_slots = 8`, `ensure_s = 31.1 s`.
+     - **8 clients × 256 tokens through `emx`**: **`8/8` exact** vs solo, **`162.00 tok/s` steady-state aggregate** (`1,835` tok in `11.33 s`, `p50 ITL = 49.4 ms`, `p99 = 50.5 ms`, `max = 60.0 ms`), **`130.93 tok/s` wall-clock aggregate** (`2,040` tok in `15.58 s`: `3.09 s` co-batched prefill + `11.33 s` steady-state + `1.16 s` drain — **8.2× faster** than `15.99 tok/s`!).
+     - **Concurrent 8K under 4 active decoders through `emx`**: `17.07 s` TTFT (`1.57×` idle `10.89 s`), **`p99 ITL = 594.1 ms <= 600 ms`**, `p50 = 47.8 ms`, `p95 = 522.0 ms`, `82.2%` decode lost (unaligned `8,187`-tok prompt had a 1-time `6.4 s` cold tail compile on the final non-512 tail chunk).
+     - **Oversubscription & teardown**: `10/10` clients passed (`> 8` slots), `free_slots_after = 8`, `kv_blocks_free = 4139/4140` (`leak_free = true`), `0` `allocator.cpp:110` warnings, `emx stop` `1.82 s`, `pids_empty_after_stop = true`.
+     - All 7 `ttmx test` CPU suites + `preflight_check.py` (111 py + 36 kernels, 0 violations) + `test_kernel_standalone.py` PASS.

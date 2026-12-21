@@ -1,0 +1,7 @@
+{
+  "stage": "S3_4chip",
+  "max_err_4chip": 0.0,
+  "zero_32layers_ms": 0.87,
+  "elapsed_s": 4.386,
+  "pass": true
+}

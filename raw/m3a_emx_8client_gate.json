@@ -1,0 +1,210 @@
+{
+  "stage": "M3a Final Served 8-Client (256-tok) + Concurrent 8K + Real emx Gateway Gate",
+  "emx_commit": "f3febdc949266a49b01a8c116033204ace0b2013",
+  "emx_binary_sha256": "457045b66f0970829e636feb355e086d565a1ea00e5162ee85e829067acc5923",
+  "ensure_s": 31.1,
+  "discovery": {
+    "emx_v1_models": {
+      "data": [
+        {
+          "id": "nemochonk",
+          "object": "model",
+          "created": 1797853499,
+          "owned_by": "emx",
+          "max_model_len": 33024,
+          "context_length": 33024,
+          "limits": {
+            "max_output_tokens": 33024
+          },
+          "architecture": {
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ]
+          },
+          "emx": {
+            "apis": [
+              "chat",
+              "completions",
+              "responses",
+              "messages"
+            ],
+            "concurrency": {
+              "active": 0,
+              "mode": "shared",
+              "parallel": 8,
+              "queued": 0,
+              "serves": 8
+            },
+            "context": 33024,
+            "engine": "ttmx",
+            "format": "any",
+            "hardware": {
+              "chips": [
+                0,
+                1,
+                2,
+                3
+              ],
+              "kind": "tenstorrent",
+              "loaded": true
+            },
+            "images": false,
+            "instances": [
+              {
+                "apis": [
+                  "chat",
+                  "completions",
+                  "responses",
+                  "messages"
+                ],
+                "engine": "ttmx",
+                "gpus": null,
+                "id": "nemochonk.ttmx",
+                "status": "ready"
+              }
+            ],
+            "load_seconds": 31.1,
+            "registered": true,
+            "weights": {
+              "status": "ready",
+              "id": "9f81ddf54b855a4796ab202c1b4156c319c709b46a031a4f8c16e89c98f115d3",
+              "files": [
+                {
+                  "path": "consolidated-00001-of-00004.safetensors",
+                  "bytes": 19998636842,
+                  "sha256": "f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e",
+                  "weight": true
+                },
+                {
+                  "path": "consolidated-00002-of-00004.safetensors",
+                  "bytes": 19978548978,
+                  "sha256": "6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e",
+                  "weight": true
+                },
+                {
+                  "path": "consolidated-00003-of-00004.safetensors",
+                  "bytes": 19998712196,
+                  "sha256": "c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5",
+                  "weight": true
+                },
+                {
+                  "path": "consolidated-00004-of-00004.safetensors",
+                  "bytes": 3314684526,
+                  "sha256": "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54",
+                  "weight": true
+                },
+                {
+                  "path": "consolidated.safetensors.index.json",
+                  "bytes": 5169469,
+                  "sha256": "9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c",
+                  "git_sha1": "d87754a3392d0d271fc619a5ebff6e9aa4e75761",
+                  "weight": false
+                },
+                {
+                  "path": "params.json",
+                  "bytes": 3908,
+                  "sha256": "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297",
+                  "git_sha1": "78f3dd24695a9b8bd2a19b6613fedd5a44ce8b7a",
+                  "weight": false
+                },
+                {
+                  "path": "tekken.json",
+                  "bytes": 33528416,
+                  "sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
+                  "weight": false
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "object": "list"
+    },
+    "emx_context_reported": 33024,
+    "emx_concurrency_reported": {
+      "active": 0,
+      "mode": "shared",
+      "parallel": 8,
+      "queued": 0,
+      "serves": 8
+    },
+    "backend_v1_models": {
+      "object": "list",
+      "data": [
+        {
+          "id": "nemochonk",
+          "object": "model",
+          "owned_by": "local",
+          "max_model_len": 33024
+        }
+      ]
+    },
+    "backend_props": {
+      "total_slots": 8,
+      "modalities": {
+        "vision": false
+      },
+      "default_generation_settings": {
+        "n_ctx": 33024
+      }
+    },
+    "backend_admin_status_init": {
+      "free_slots": 8,
+      "active_slots": 0,
+      "kv_blocks_free": 4139,
+      "kv_blocks_total": 4140,
+      "resident_models": [
+        "nemochonk"
+      ],
+      "max_model_len": 33024
+    },
+    "max_model_len_33024": true,
+    "total_slots_8": true
+  },
+  "concurrent_8x256_via_emx": {
+    "exact_matches_vs_solo": 8,
+    "total_tokens": 2040,
+    "wall_s": 15.58,
+    "wall_clock_agg_tok_s": 130.93,
+    "steady_state_window_s": 11.327,
+    "steady_state_tokens": 1835,
+    "steady_state_agg_tok_s": 162.0,
+    "phase_breakdown_s": {
+      "co_batched_prefill_to_all_first_tok": 3.092,
+      "steady_state_8way_decode": 11.327,
+      "drain_tail": 1.162
+    },
+    "ttft_p50_ms": 2163.9,
+    "ttft_max_ms": 3090.2,
+    "itl_p50_ms": 49.4,
+    "itl_p95_ms": 50.1,
+    "itl_p99_ms": 50.5,
+    "itl_max_ms": 60.0
+  },
+  "concurrent_8k_prefill_via_emx": {
+    "idle_8k_ttft_s": 10.885,
+    "concurrent_8k_ttft_s": 17.074,
+    "ttft_ratio_vs_idle": 1.57,
+    "baseline_4dec_agg_tok_s": 84.67,
+    "during_prefill_4dec_agg_tok_s": 15.05,
+    "decode_throughput_lost_pct": 82.2,
+    "decoders_itl_p50_ms": 47.8,
+    "decoders_itl_p95_ms": 522.0,
+    "decoders_itl_p99_ms": 594.1,
+    "decoders_itl_max_ms": 6438.1
+  },
+  "oversubscription_10_clients": {
+    "completed": 10,
+    "free_slots_after": 8,
+    "kv_blocks_free_after": 4139,
+    "kv_blocks_total": 4140,
+    "leak_free": true
+  },
+  "alloc_warnings": 0,
+  "emx_stop_s": 1.82,
+  "pids_empty_after_stop": true,
+  "all_pass": true
+}

@@ -1,0 +1,8 @@
+{
+  "stage": "S1_1chip",
+  "err_zero_S": 0.0,
+  "err_copy_S": 0.0,
+  "err_conv": 0.0,
+  "elapsed_s": 1.218,
+  "pass": true
+}

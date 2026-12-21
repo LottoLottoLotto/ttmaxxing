@@ -119,11 +119,12 @@ class NemoChonkAdapter(TTModelAdapter):
         if self.max_slots > 1:
             self.runner = None
             self.mtp = None
-            slot_ctx = min(self.max_seq_len, 4096)
+            slot_ctx = self.max_seq_len
             if warmup:
-                # Warm prefill_chunked(128) BEFORE batched trace capture so concurrent prefill has zero JIT spike!
-                st_w = self.model.init_states(max_seq_len=slot_ctx)
-                prefill_chunked(self.model, [1] * 128, st_w, chunk_size=128, session=self.sess, sync_final_device_state=True, compute_logits=True, aligned_wy_split=True)
+                # Warm prefill_chunked(4096) + sparse C=512 (>2048) BEFORE batched trace capture so solo 8K/32K and concurrent prefill have zero JIT spike!
+                st_w = self.model.init_states(max_seq_len=min(slot_ctx, 5120))
+                prefill_chunked(self.model, [1] * 4096, st_w, chunk_size=4096, session=self.sess, sync_final_device_state=False, compute_logits=False, aligned_wy_split=True)
+                prefill_chunked(self.model, [1] * 512, st_w, chunk_size=512, session=self.sess, sync_final_device_state=True, compute_logits=True, aligned_wy_split=True)
                 self.model.free_states(st_w)
             buckets = tuple(b for b in (2, 4, 8) if b <= max(2, self.max_slots))
             self._batched = NemoChonkBatchedRunner(
@@ -210,11 +211,19 @@ class NemoChonkAdapter(TTModelAdapter):
             free_margin_bytes_per_chip=margin,
         )
 
+    def _free_gdp_only_states(self, st_pf: Dict[int, object]) -> None:
+        for blk in self.model.blocks:
+            if blk.mixer_type == "M":
+                st = st_pf.get(blk.mixer_idx)
+                if st is not None:
+                    st.S.deallocate(True)
+                    st.conv_packed.deallocate(True)
+
     def reset_slot(self, slot: int) -> None:
         if self._batched is not None:
             st = self._slot_prefill_states.pop(slot, None)
             if st is not None:
-                self.model.free_states(st)
+                self._free_gdp_only_states(st)
             self._batched.zero_slot(slot)
             self._slot_state[slot] = _SlotDecodeState()
             return
@@ -320,12 +329,21 @@ class NemoChonkAdapter(TTModelAdapter):
             if start_pos == 0 or slot not in self._slot_prefill_states:
                 old = self._slot_prefill_states.pop(slot, None)
                 if old is not None:
-                    self.model.free_states(old)
-                self._slot_prefill_states[slot] = self.model.init_states(max_seq_len=self._batched.slot_ctx_len)
+                    self._free_gdp_only_states(old)
+                self._batched.zero_slot(slot)
+                # Reuse slot's persistent DSA KV cache directly in-place (zero 258 MB temp KV alloc/copy!)
+                st_new: Dict[int, object] = {}
+                for blk in self.model.blocks:
+                    mi = blk.mixer_idx
+                    if blk.mixer_type == "M":
+                        st_new[mi] = self.model.mixers[mi].init_state()
+                    else:
+                        st_new[mi] = self._batched.dsa_states[slot][mi]
+                self._slot_prefill_states[slot] = st_new
             st_pf = self._slot_prefill_states[slot]
             lg = prefill_chunked(
                 self.model, toks_chunk, st_pf,
-                chunk_size=min(len(toks_chunk), 2048),
+                chunk_size=min(len(toks_chunk), 4096),
                 session=self.sess,
                 sync_final_device_state=is_final,
                 compute_logits=is_final,
@@ -334,8 +352,8 @@ class NemoChonkAdapter(TTModelAdapter):
             chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0
             cur_tok = -1
             if is_final:
-                self._batched.load_slot_from_states(slot, st_pf)
-                self.model.free_states(st_pf)
+                self._batched.load_slot_from_states(slot, st_pf, copy_dsa=False)
+                self._free_gdp_only_states(st_pf)
                 self._slot_prefill_states.pop(slot, None)
                 if sampled:
                     p0 = _sampling.filter_logits_to_probs(lg.float(), temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p)
@@ -448,7 +466,6 @@ class NemoChonkAdapter(TTModelAdapter):
             t0 = time.perf_counter()
             max_slot_needed = max(cmd.slot_ids) + 1
             B = select_batch_bucket(max(2, max_slot_needed), self._batched.batch_buckets)
-            self._batched.ensure_trace(B)
             sids = [-1] * B
             tids = [0] * B
             poss = [0] * B
