@@ -1,0 +1,292 @@
+{
+  "tag": "cand",
+  "family": "all",
+  "ttnn_version": "unknown",
+  "alloc_tracking": "1",
+  "elapsed_s": 2.8,
+  "kernels": {
+    "stock_fillpad_11_12": {
+      "median_us": 0.0,
+      "shape": [
+        1,
+        6,
+        12,
+        1
+      ],
+      "dtype": "torch.float32",
+      "max_abs_vs_torch": 3e-06,
+      "row11_heads02_err": 3e-06,
+      "bug_present": false,
+      "max_abs_vs_pinned": 13.52125072479248,
+      "bit_exact": false
+    },
+    "stock_paged_sdpa_splitk": {
+      "median_us": 0.0,
+      "shape": [
+        1,
+        1,
+        4,
+        256
+      ],
+      "dtype": "torch.float32",
+      "err_multi_8x8": 0.000844,
+      "err_1x1": 0.000844,
+      "bug_present": false,
+      "max_abs_vs_pinned": 0.3662109375,
+      "bit_exact": false
+    },
+    "D2_WideRMSNorm": {
+      "median_us": 79.6,
+      "shape": [
+        1,
+        1,
+        1,
+        3072
+      ],
+      "dtype": "torch.float32",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "D3_ClampedRelu2": {
+      "median_us": 34.57,
+      "shape": [
+        1,
+        1,
+        1,
+        512
+      ],
+      "dtype": "torch.bfloat16",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "D4_ShardArgmax": {
+      "median_us": 35.26,
+      "shape": [
+        1,
+        1,
+        1,
+        16
+      ],
+      "dtype": "torch.uint32",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "D4b_ShardMinPFilter": {
+      "median_us": 93.2,
+      "shape": [
+        1,
+        1,
+        1,
+        256
+      ],
+      "dtype": "torch.uint32",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "K1_TopKRouting_sel": {
+      "median_us": 48.92,
+      "shape": [
+        1,
+        1,
+        1,
+        32
+      ],
+      "dtype": "torch.int32",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "K1_TopKRouting_w": {
+      "median_us": 48.92,
+      "shape": [
+        1,
+        1,
+        1,
+        32
+      ],
+      "dtype": "torch.bfloat16",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "K1_FusedRouter_sel": {
+      "median_us": 51.88,
+      "shape": [
+        1,
+        1,
+        1,
+        32
+      ],
+      "dtype": "torch.int32",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "K1_FusedRouter_lat": {
+      "median_us": 51.88,
+      "shape": [
+        1,
+        1,
+        1,
+        768
+      ],
+      "dtype": "torch.bfloat16",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "K1_BatchedExperts_M1": {
+      "median_us": 108.61,
+      "shape": [
+        1,
+        1,
+        1,
+        768
+      ],
+      "dtype": "torch.bfloat16",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "K2_GDPConv": {
+      "median_us": 46.85,
+      "shape": [
+        1,
+        6,
+        1,
+        128
+      ],
+      "dtype": "torch.float32",
+      "max_abs_vs_pinned": 2.2351741790771484e-08,
+      "bit_exact": false
+    },
+    "K2_GDPConvL2": {
+      "median_us": 64.03,
+      "shape": [
+        1,
+        6,
+        1,
+        128
+      ],
+      "dtype": "torch.float32",
+      "max_abs_vs_pinned": 5.587935447692871e-09,
+      "bit_exact": false
+    },
+    "K2_GDPRecurrence": {
+      "median_us": 84.58,
+      "shape": [
+        1,
+        6,
+        1,
+        64
+      ],
+      "dtype": "torch.float32",
+      "max_abs_vs_pinned": 1.0943040251731873e-07,
+      "bit_exact": false
+    },
+    "K2_GDPSuper_M1": {
+      "median_us": 95.34,
+      "shape": [
+        1,
+        1,
+        1,
+        384
+      ],
+      "dtype": "torch.bfloat16",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "Prefill_GDPConvSplit": {
+      "median_us": 508.28,
+      "shape": [
+        1,
+        6,
+        64,
+        128
+      ],
+      "dtype": "torch.float32",
+      "max_abs_vs_pinned": 2.9802322387695312e-08,
+      "bit_exact": false
+    },
+    "Prefill_GroupedPack": {
+      "median_us": 0.0,
+      "shape": [
+        1,
+        1,
+        672,
+        768
+      ],
+      "dtype": "torch.bfloat16",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "Prefill_GroupedExperts": {
+      "median_us": 295.93,
+      "shape": [
+        1,
+        1,
+        4096,
+        768
+      ],
+      "dtype": "torch.float32",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "Prefill_GroupedCombine": {
+      "median_us": 0.0,
+      "shape": [
+        1,
+        1,
+        64,
+        768
+      ],
+      "dtype": "torch.bfloat16",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "Prefill_KVTileCopy": {
+      "median_us": 63.5,
+      "shape": [
+        1,
+        64,
+        256
+      ],
+      "dtype": "torch.bfloat16",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "Prefill_DSATopKMask": {
+      "median_us": 131.02,
+      "shape": [
+        1,
+        1,
+        64,
+        64
+      ],
+      "dtype": "torch.bfloat16",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "Prefill_WYTinv": {
+      "median_us": 105.32,
+      "shape": [
+        6,
+        2,
+        96,
+        96
+      ],
+      "dtype": "torch.float32",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    },
+    "Prefill_WYScan": {
+      "median_us": 113.48,
+      "shape": [
+        6,
+        2,
+        32,
+        64
+      ],
+      "dtype": "torch.float32",
+      "max_abs_vs_pinned": 0.0,
+      "bit_exact": true
+    }
+  },
+  "all_custom_bit_exact": false,
+  "max_abs_any_custom": 1.0943040251731873e-07
+}

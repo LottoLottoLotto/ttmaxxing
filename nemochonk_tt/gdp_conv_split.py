@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import ttnn
+from nemochonk_tt.ops import ttmx_v86_defines
 
 KERNEL_PATH = str(Path(__file__).resolve().parent / "kernels" / "nemochonk_gdp_conv_silu_split.cpp")
 
@@ -111,7 +112,8 @@ def run_gdp_conv_silu_split(
         core_ranges=core_set,
         compile_time_args=[],
         runtime_args=rt_trisc,
-        config=comp_cfg,
+        defines=ttmx_v86_defines(),
+            config=comp_cfg,
     )
 
     prog = ttnn.ProgramDescriptor(

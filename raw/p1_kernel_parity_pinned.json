@@ -1,0 +1,244 @@
+{
+  "tag": "pinned",
+  "family": "all",
+  "ttnn_version": "unknown",
+  "alloc_tracking": "",
+  "elapsed_s": 7.77,
+  "kernels": {
+    "stock_fillpad_11_12": {
+      "median_us": 0.0,
+      "shape": [
+        1,
+        6,
+        12,
+        1
+      ],
+      "dtype": "torch.float32",
+      "max_abs_vs_torch": 13.521248,
+      "row11_heads02_err": 13.521248,
+      "bug_present": true
+    },
+    "stock_paged_sdpa_splitk": {
+      "median_us": 0.0,
+      "shape": [
+        1,
+        1,
+        4,
+        256
+      ],
+      "dtype": "torch.float32",
+      "err_multi_8x8": 0.365989,
+      "err_1x1": 0.001007,
+      "bug_present": true
+    },
+    "D2_WideRMSNorm": {
+      "median_us": 53.38,
+      "shape": [
+        1,
+        1,
+        1,
+        3072
+      ],
+      "dtype": "torch.float32"
+    },
+    "D3_ClampedRelu2": {
+      "median_us": 36.92,
+      "shape": [
+        1,
+        1,
+        1,
+        512
+      ],
+      "dtype": "torch.bfloat16"
+    },
+    "D4_ShardArgmax": {
+      "median_us": 35.6,
+      "shape": [
+        1,
+        1,
+        1,
+        16
+      ],
+      "dtype": "torch.uint32"
+    },
+    "D4b_ShardMinPFilter": {
+      "median_us": 110.13,
+      "shape": [
+        1,
+        1,
+        1,
+        256
+      ],
+      "dtype": "torch.uint32"
+    },
+    "K1_TopKRouting_sel": {
+      "median_us": 77.81,
+      "shape": [
+        1,
+        1,
+        1,
+        32
+      ],
+      "dtype": "torch.int32"
+    },
+    "K1_TopKRouting_w": {
+      "median_us": 77.81,
+      "shape": [
+        1,
+        1,
+        1,
+        32
+      ],
+      "dtype": "torch.bfloat16"
+    },
+    "K1_FusedRouter_sel": {
+      "median_us": 33.34,
+      "shape": [
+        1,
+        1,
+        1,
+        32
+      ],
+      "dtype": "torch.int32"
+    },
+    "K1_FusedRouter_lat": {
+      "median_us": 33.34,
+      "shape": [
+        1,
+        1,
+        1,
+        768
+      ],
+      "dtype": "torch.bfloat16"
+    },
+    "K1_BatchedExperts_M1": {
+      "median_us": 73.53,
+      "shape": [
+        1,
+        1,
+        1,
+        768
+      ],
+      "dtype": "torch.bfloat16"
+    },
+    "K2_GDPConv": {
+      "median_us": 31.26,
+      "shape": [
+        1,
+        6,
+        1,
+        128
+      ],
+      "dtype": "torch.float32"
+    },
+    "K2_GDPConvL2": {
+      "median_us": 52.88,
+      "shape": [
+        1,
+        6,
+        1,
+        128
+      ],
+      "dtype": "torch.float32"
+    },
+    "K2_GDPRecurrence": {
+      "median_us": 41.27,
+      "shape": [
+        1,
+        6,
+        1,
+        64
+      ],
+      "dtype": "torch.float32"
+    },
+    "K2_GDPSuper_M1": {
+      "median_us": 59.44,
+      "shape": [
+        1,
+        1,
+        1,
+        384
+      ],
+      "dtype": "torch.bfloat16"
+    },
+    "Prefill_GDPConvSplit": {
+      "median_us": 255.67,
+      "shape": [
+        1,
+        6,
+        64,
+        128
+      ],
+      "dtype": "torch.float32"
+    },
+    "Prefill_GroupedPack": {
+      "median_us": 0.0,
+      "shape": [
+        1,
+        1,
+        672,
+        768
+      ],
+      "dtype": "torch.bfloat16"
+    },
+    "Prefill_GroupedExperts": {
+      "median_us": 200.68,
+      "shape": [
+        1,
+        1,
+        4096,
+        768
+      ],
+      "dtype": "torch.float32"
+    },
+    "Prefill_GroupedCombine": {
+      "median_us": 0.0,
+      "shape": [
+        1,
+        1,
+        64,
+        768
+      ],
+      "dtype": "torch.bfloat16"
+    },
+    "Prefill_KVTileCopy": {
+      "median_us": 105.04,
+      "shape": [
+        1,
+        64,
+        256
+      ],
+      "dtype": "torch.bfloat16"
+    },
+    "Prefill_DSATopKMask": {
+      "median_us": 129.48,
+      "shape": [
+        1,
+        1,
+        64,
+        64
+      ],
+      "dtype": "torch.bfloat16"
+    },
+    "Prefill_WYTinv": {
+      "median_us": 115.12,
+      "shape": [
+        6,
+        2,
+        96,
+        96
+      ],
+      "dtype": "torch.float32"
+    },
+    "Prefill_WYScan": {
+      "median_us": 183.23,
+      "shape": [
+        6,
+        2,
+        32,
+        64
+      ],
+      "dtype": "torch.float32"
+    }
+  }
+}

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import ttnn
+from nemochonk_tt.ops import ttmx_v86_defines
 
 KERNEL_PATH = str(Path(__file__).resolve().parent / "kernels" / "nemochonk_wy_tinv.cpp")
 
@@ -108,7 +109,8 @@ def run_wy_tinv_fused(
         core_ranges=core_set,
         compile_time_args=[],
         runtime_args=rt_trisc,
-        config=comp_cfg,
+        defines=ttmx_v86_defines(),
+            config=comp_cfg,
     )
 
     prog = ttnn.ProgramDescriptor(

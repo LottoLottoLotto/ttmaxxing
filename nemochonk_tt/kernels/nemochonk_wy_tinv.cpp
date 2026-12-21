@@ -31,6 +31,8 @@
 #include "api/compute/eltwise_unary/negative.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
+#define TTMX_NEED_MATMUL 1
+#include "tt_compute_compat.h"
 #endif
 
 namespace {
@@ -169,6 +171,7 @@ void kernel_main() {
     const uint32_t n_off = (Lt * (Lt - 1)) / 2;
     const uint32_t n_tri = (Lt * (Lt + 1)) / 2;
 
+    ttmx_compute_hw_startup(cb_Ndiag, cb_Td_sfpu);
     // Wait once for constant masks: [0]=eye, [1]=m2, [2]=m4, [3]=m8, [4]=m16, [5]=m32
     cb_wait_front(cb_masks, 6);
 
@@ -181,15 +184,15 @@ void kernel_main() {
             // Base 2x2: T_d = eye - (N_d * m2) -> pack to cb_Td_sfpu and cb_Td_mm
             cb_reserve_back(cb_Td_sfpu, 1);
             cb_reserve_back(cb_Td_mm, 1);
-            unary_op_init_common(cb_Ndiag, cb_Td_sfpu);
+            ttmx_unary_reinit(cb_Ndiag, cb_Td_sfpu);
             tile_regs_acquire();
-            copy_tile_to_dst_init_short(cb_Ndiag);
+            ttmx_copy_init(cb_Ndiag);
             copy_tile(cb_Ndiag, d, 0);
-            copy_tile_to_dst_init_short(cb_masks);
+            ttmx_copy_init(cb_masks);
             copy_tile(cb_masks, 1, 1); // m2
             mul_binary_tile_init();
             mul_binary_tile(0, 1, 1);  // DST[1] = N_d * m2
-            copy_tile_to_dst_init_short(cb_masks);
+            ttmx_copy_init(cb_masks);
             copy_tile(cb_masks, 0, 0); // eye
             sub_binary_tile_init();
             sub_binary_tile(0, 1, 0);  // DST[0] = eye - N_d * m2
@@ -208,11 +211,11 @@ void kernel_main() {
 
                 // B = N_d * mask[s] -> cb_B_mm
                 cb_reserve_back(cb_B_mm, 1);
-                unary_op_init_common(cb_Ndiag, cb_B_mm);
+                ttmx_unary_reinit(cb_Ndiag, cb_B_mm);
                 tile_regs_acquire();
-                copy_tile_to_dst_init_short(cb_Ndiag);
+                ttmx_copy_init(cb_Ndiag);
                 copy_tile(cb_Ndiag, d, 0);
-                copy_tile_to_dst_init_short(cb_masks);
+                ttmx_copy_init(cb_masks);
                 copy_tile(cb_masks, s, 1);
                 mul_binary_tile_init();
                 mul_binary_tile(0, 1, 0);
@@ -225,7 +228,7 @@ void kernel_main() {
                 // TB = T_d @ B -> cb_TB_mm
                 cb_wait_front(cb_B_mm, 1);
                 cb_reserve_back(cb_TB_mm, 1);
-                mm_init(cb_Td_mm, cb_B_mm, cb_TB_mm);
+                ttmx_matmul_init(cb_Td_mm, cb_B_mm, cb_TB_mm);
                 tile_regs_acquire();
                 matmul_tiles(cb_Td_mm, cb_B_mm, 0, 0, 0);
                 tile_regs_commit();
@@ -238,7 +241,7 @@ void kernel_main() {
                 // TBT = TB @ T_d -> cb_tmp (UnpackToDestFp32)
                 cb_wait_front(cb_TB_mm, 1);
                 cb_reserve_back(cb_tmp, 1);
-                mm_init(cb_TB_mm, cb_Td_mm, cb_tmp);
+                ttmx_matmul_init(cb_TB_mm, cb_Td_mm, cb_tmp);
                 tile_regs_acquire();
                 matmul_tiles(cb_TB_mm, cb_Td_mm, 0, 0, 0);
                 tile_regs_commit();
@@ -254,11 +257,11 @@ void kernel_main() {
                     // Intermediate merge: update cb_Td_sfpu and cb_Td_mm (2-tile CBs -> zero 1-tile pop/reserve race!)
                     cb_reserve_back(cb_Td_sfpu, 1);
                     cb_reserve_back(cb_Td_mm, 1);
-                    unary_op_init_common(cb_Td_sfpu, cb_Td_sfpu);
+                    ttmx_unary_reinit(cb_Td_sfpu, cb_Td_sfpu);
                     tile_regs_acquire();
-                    copy_tile_to_dst_init_short(cb_Td_sfpu);
+                    ttmx_copy_init(cb_Td_sfpu);
                     copy_tile(cb_Td_sfpu, 0, 0);
-                    copy_tile_to_dst_init_short(cb_tmp);
+                    ttmx_copy_init(cb_tmp);
                     copy_tile(cb_tmp, 0, 1);
                     sub_binary_tile_init();
                     sub_binary_tile(0, 1, 0);
@@ -276,18 +279,18 @@ void kernel_main() {
                     // Final merge (s == 5): pack T_diag[d] -> cb_Tdiag and -T_diag[d] -> cb_negTdiag
                     cb_reserve_back(cb_Tdiag, 1);
                     cb_reserve_back(cb_negTdiag, 1);
-                    unary_op_init_common(cb_Td_sfpu, cb_Tdiag);
+                    ttmx_unary_reinit(cb_Td_sfpu, cb_Tdiag);
                     tile_regs_acquire();
-                    copy_tile_to_dst_init_short(cb_Td_sfpu);
+                    ttmx_copy_init(cb_Td_sfpu);
                     copy_tile(cb_Td_sfpu, 0, 0);
-                    copy_tile_to_dst_init_short(cb_tmp);
+                    ttmx_copy_init(cb_tmp);
                     copy_tile(cb_tmp, 0, 1);
                     sub_binary_tile_init();
                     sub_binary_tile(0, 1, 0);
                     // Also compute -T_diag[d] in DST[1]: copy DST[0] not needed; re-sub (1 - 0) or negative_tile!
-                    copy_tile_to_dst_init_short(cb_Td_sfpu);
+                    ttmx_copy_init(cb_Td_sfpu);
                     copy_tile(cb_Td_sfpu, 0, 1);
-                    copy_tile_to_dst_init_short(cb_tmp);
+                    ttmx_copy_init(cb_tmp);
                     copy_tile(cb_tmp, 0, 2);
                     sub_binary_tile_init();
                     sub_binary_tile(2, 1, 1); // DST[1] = TBT - T_d = -T_diag[d]!
@@ -313,7 +316,7 @@ void kernel_main() {
             for (uint32_t c = 0; c < r; ++c) {
                 // 1. tmp = sum_{k=c..r-1} N[r, k] @ T[k, c] -> cb_TB_mm (Default)
                 cb_reserve_back(cb_TB_mm, 1);
-                mm_init(cb_Noff, cb_T, cb_TB_mm);
+                ttmx_matmul_init(cb_Noff, cb_T, cb_TB_mm);
                 tile_regs_acquire();
                 for (uint32_t k = c; k < r; ++k) {
                     matmul_tiles(cb_Noff, cb_T, off_idx(r, k), tri_idx(k, c), 0);
@@ -328,7 +331,7 @@ void kernel_main() {
                 cb_wait_front(cb_TB_mm, 1);
                 cb_reserve_back(cb_T, 1);
                 cb_reserve_back(cb_Tout, 1);
-                mm_init(cb_negTdiag, cb_TB_mm, cb_T);
+                ttmx_matmul_init(cb_negTdiag, cb_TB_mm, cb_T);
                 tile_regs_acquire();
                 matmul_tiles(cb_negTdiag, cb_TB_mm, r, 0, 0);
                 tile_regs_commit();
@@ -344,8 +347,8 @@ void kernel_main() {
             // 3. Copy diagonal T_diag[r] (UnpackToDestFp32) -> exact FP32 DST[0] -> both cb_T and cb_Tout
             cb_reserve_back(cb_T, 1);
             cb_reserve_back(cb_Tout, 1);
-            unary_op_init_common(cb_Tdiag, cb_T);
-            copy_tile_to_dst_init_short(cb_Tdiag);
+            ttmx_unary_reinit(cb_Tdiag, cb_T);
+            ttmx_copy_init(cb_Tdiag);
             tile_regs_acquire();
             copy_tile(cb_Tdiag, r, 0);
             tile_regs_commit();

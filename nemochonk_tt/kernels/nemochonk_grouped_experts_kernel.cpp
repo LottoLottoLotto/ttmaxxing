@@ -5,16 +5,18 @@
 // Streams bank-shuffled BFP8_B resident weights (w1_bank / w2_bank) ONCE per 32-token group.
 // Stage 1 (fused=1): w1 [768, 1024] + fused SFPU clamped_relu2(x) * route_weight -> BF16.
 // Stage 2 (fused=0): w2 [1024, 768] -> FP32 assignment outputs.
-#include "models/demos/deepseek_v3_b1/unified_kernels/kernel_op_api.hpp"
+#include "vendor/llk_helpers/kernel_op_api.hpp"
 #if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
 #include "api/dataflow/dataflow_api.h"
 #elif defined(COMPILE_FOR_TRISC)
 #include <cstdint>
-#include "models/demos/deepseek_v3_b1/kernel_includes/tt_metal/include/compute_kernel_api/deepseek_compute_kernel_hw_startup.h"
+#include "vendor/llk_helpers/deepseek_compute_kernel_hw_startup.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/matmul.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/pack.h"
+#define TTMX_NEED_MATMUL 1
+#include "tt_compute_compat.h"
 #endif
 #if defined(COMPILE_FOR_TRISC) && defined(TRISC_PACK)
 #include "ckernel_sfpu_silu.h"
@@ -128,7 +130,11 @@ void kernel_main() {
 
 #elif defined(COMPILE_FOR_TRISC)
     static_assert(DST_ACCUM_MODE, "grouped expert matmuls require FP32 accumulation");
+#if defined(TTMX_TT_METAL_V86) || (defined(__has_include) && __has_include("api/compute/transpose.h"))
+    compute_kernel_hw_startup(cb_x, cb_w, cb_out);
+#else
     deepseek_compute_kernel_init();
+#endif
     pack_reconfig_data_format<true>(cb_out);
     if constexpr (fused) {
         PACK(llk_math_eltwise_unary_sfpu_init<SfpuType::silu>(sfpu::silu_init<false>));
@@ -144,7 +150,7 @@ void kernel_main() {
         for (uint32_t n = 0; n < per_bank_out; ++n) {
             cb_reserve_back(cb_out, 1);
             reconfig_data_format(cb_x, cb_w);
-            mm_init(cb_x, cb_w, cb_out);
+            ttmx_matmul_init(cb_x, cb_w, cb_out);
             tile_regs_acquire();
             for (uint32_t kb = 0; kb < k_blocks; ++kb) {
                 cb_wait_front(cb_w, block_k);
@@ -155,7 +161,7 @@ void kernel_main() {
             }
             if constexpr (fused) {
                 reconfig_data_format(cb_route, cb_route);
-                copy_tile_init(cb_route);
+                ttmx_copy_init(cb_route);
                 copy_tile(cb_route, 0, 1);
             }
             tile_regs_commit();

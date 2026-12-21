@@ -12,7 +12,7 @@ import numpy as np
 import torch
 import ttnn
 
-from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
+from nemochonk_tt.unified_kernel_descriptor import (
     PerCoreRuntimeArgsDescriptor,
     UnifiedKernelDescriptor,
 )

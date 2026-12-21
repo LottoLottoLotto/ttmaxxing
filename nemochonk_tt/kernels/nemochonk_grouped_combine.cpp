@@ -7,13 +7,14 @@
 // the slots' blocks as linear 1024-datum pieces directly (FP32 DEST, slot order), rounds
 // once to BF16, and tilizes the BF16 block. Row segments keep the DRAM transaction count
 // far below per-face-row gathers, which bounded this stage.
-#include "models/demos/deepseek_v3_b1/unified_kernels/kernel_op_api.hpp"
+#include "vendor/llk_helpers/kernel_op_api.hpp"
 #if defined(COMPILE_FOR_TRISC)
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/typecast.h"
+#include "tt_compute_compat.h"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #endif
 
@@ -88,8 +89,9 @@ void kernel_main() {
     }
     noc_async_write_barrier();
 #elif defined(COMPILE_FOR_TRISC)
+    ttmx_compute_hw_startup(cb_in, cb_sum);
     for (uint32_t item = begin; item < end; ++item) {
-        unary_op_init_common(cb_in, cb_sum);
+        ttmx_unary_reinit(cb_in, cb_sum);
         cb_wait_front(cb_in, selected * chunk);
         cb_reserve_back(cb_sum, chunk);
         pack_reconfig_data_format(cb_sum);
@@ -98,7 +100,7 @@ void kernel_main() {
             add_binary_tile_init();
             for (uint32_t s = 0; s < selected; ++s) {
                 // CB0 unpacks directly to DST at full FP32 precision (host unpack mode).
-                copy_tile_to_dst_init_short_with_dt(cb_sum, cb_in);
+                ttmx_copy_init_with_dt(cb_sum, cb_in);
                 copy_tile(cb_in, s * chunk + p, s == 0 ? 0 : 1);
                 if (s != 0) add_binary_tile(0, 1, 0);
             }

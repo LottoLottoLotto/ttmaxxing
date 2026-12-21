@@ -24,6 +24,7 @@
 #include "api/compute/eltwise_unary/activations.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
+#include "tt_compute_compat.h"
 #endif
 
 namespace {
@@ -241,7 +242,7 @@ void kernel_main() {
 void kernel_main() {
     const uint32_t n_units = get_arg_val<uint32_t>(0);
 
-    unary_op_init_common(cb_taps, cb_out);
+    ttmx_compute_hw_startup(cb_taps, cb_out);
 
     for (uint32_t u = 0; u < n_units; ++u) {
         const uint32_t g        = get_arg_val<uint32_t>(1 + u * 3 + 0);
@@ -257,17 +258,17 @@ void kernel_main() {
                 cb_reserve_back(cb_out, 1);
                 tile_regs_acquire();
                 // tap 0 -> DST[0] = taps[0] * w[nh*4 + 0]
-                copy_tile_to_dst_init_short(cb_taps);
+                ttmx_copy_init(cb_taps);
                 copy_tile(cb_taps, 0, 0);
-                copy_tile_to_dst_init_short(cb_w);
+                ttmx_copy_init(cb_w);
                 copy_tile(cb_w, nh * 4u + 0u, 1);
                 mul_binary_tile_init();
                 mul_binary_tile(0, 1, 0);
                 // taps 1..3 -> DST[0] += taps[tap] * w[nh*4 + tap]
                 for (uint32_t tap = 1; tap < 4; ++tap) {
-                    copy_tile_to_dst_init_short(cb_taps);
+                    ttmx_copy_init(cb_taps);
                     copy_tile(cb_taps, tap, 1);
-                    copy_tile_to_dst_init_short(cb_w);
+                    ttmx_copy_init(cb_w);
                     copy_tile(cb_w, nh * 4u + tap, 2);
                     mul_binary_tile_init();
                     mul_binary_tile(1, 2, 1);

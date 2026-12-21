@@ -26,6 +26,8 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
+#define TTMX_NEED_MATMUL 1
+#include "tt_compute_compat.h"
 #endif
 
 namespace {
@@ -208,7 +210,7 @@ void kernel_main() {
 namespace {
 inline void copy_tiles_fp32(uint32_t in_cb, uint32_t out_cb, uint32_t count) {
     cb_reserve_back(out_cb, count);
-    copy_tile_to_dst_init_short(in_cb);
+    ttmx_copy_init(in_cb);
     for (uint32_t i = 0; i < count; ++i) {
         tile_regs_acquire();
         copy_tile(in_cb, i, 0);
@@ -231,7 +233,7 @@ void kernel_main() {
     const uint32_t n_intra = Bt * Lt;
     const uint32_t n_kdec  = kDkt * Lt;
 
-    unary_op_init_common(cb_Sin, cb_Sa);
+    ttmx_compute_hw_startup(cb_Sin, cb_Sa);
 
     // Load initial S into cb_Sa
     cb_wait_front(cb_Sin, kDkt);
@@ -251,14 +253,14 @@ void kernel_main() {
         cb_wait_front(cb_gl, 1);
 
         // Copy S_cur (UnpackToDestFp32) -> cb_Smm (Default) for matmul_tiles
-        unary_op_init_common(cb_S_cur, cb_Smm);
+        ttmx_unary_reinit(cb_S_cur, cb_Smm);
         copy_tiles_fp32(cb_S_cur, cb_Smm, kDkt);
         cb_wait_front(cb_Smm, kDkt);
 
         // 1. v_new[lt] = U[lt] - sum_{k=0..3} W[lt, k] @ S_cur[k]
         cb_reserve_back(cb_vnew, Lt);
         for (uint32_t lt = 0; lt < Lt; ++lt) {
-            mm_init(cb_W, cb_Smm, cb_tmp);
+            ttmx_matmul_init(cb_W, cb_Smm, cb_tmp);
             cb_reserve_back(cb_tmp, 1);
             tile_regs_acquire();
             for (uint32_t k = 0; k < kDkt; ++k) {
@@ -271,11 +273,11 @@ void kernel_main() {
             cb_push_back(cb_tmp, 1);
 
             cb_wait_front(cb_tmp, 1);
-            unary_op_init_common(cb_U, cb_vnew);
+            ttmx_unary_reinit(cb_U, cb_vnew);
             tile_regs_acquire();
-            copy_tile_to_dst_init_short(cb_U);
+            ttmx_copy_init(cb_U);
             copy_tile(cb_U, lt, 0);
-            copy_tile_to_dst_init_short(cb_tmp);
+            ttmx_copy_init(cb_tmp);
             copy_tile(cb_tmp, 0, 1);
             sub_binary_tile_init();
             sub_binary_tile(0, 1, 0);
@@ -290,7 +292,7 @@ void kernel_main() {
 
         // 2a. o_inter[bt] = qd[bt, :] @ S_cur -> cb_otmp
         cb_reserve_back(cb_otmp, Bt);
-        mm_init(cb_qd, cb_Smm, cb_otmp);
+        ttmx_matmul_init(cb_qd, cb_Smm, cb_otmp);
         tile_regs_acquire();
         for (uint32_t bt = 0; bt < Bt; ++bt) {
             for (uint32_t k = 0; k < kDkt; ++k) {
@@ -308,7 +310,7 @@ void kernel_main() {
 
         // 2b. o_intra[bt] = intra[bt, :] @ v_new -> cb_tmp[0..Bt-1]
         cb_reserve_back(cb_tmp, Bt);
-        mm_init(cb_intra, cb_vnew, cb_tmp);
+        ttmx_matmul_init(cb_intra, cb_vnew, cb_tmp);
         tile_regs_acquire();
         for (uint32_t bt = 0; bt < Bt; ++bt) {
             for (uint32_t lt = 0; lt < Lt; ++lt) {
@@ -326,12 +328,12 @@ void kernel_main() {
 
         // 2c. o_b[bt] = o_inter[bt] + o_intra[bt] (FP32 SFPU add) -> cb_Oout
         cb_reserve_back(cb_Oout, Bt);
-        unary_op_init_common(cb_otmp, cb_Oout);
+        ttmx_unary_reinit(cb_otmp, cb_Oout);
         for (uint32_t bt = 0; bt < Bt; ++bt) {
             tile_regs_acquire();
-            copy_tile_to_dst_init_short(cb_otmp);
+            ttmx_copy_init(cb_otmp);
             copy_tile(cb_otmp, bt, 0);
-            copy_tile_to_dst_init_short(cb_tmp);
+            ttmx_copy_init(cb_tmp);
             copy_tile(cb_tmp, bt, 1);
             add_binary_tile_init();
             add_binary_tile(0, 1, 0);
@@ -347,7 +349,7 @@ void kernel_main() {
 
         // 3. S_upd[k] = kdec[k, :] @ v_new -> cb_tmp[0..3]
         cb_reserve_back(cb_tmp, kDkt);
-        mm_init(cb_kdec, cb_vnew, cb_tmp);
+        ttmx_matmul_init(cb_kdec, cb_vnew, cb_tmp);
         tile_regs_acquire();
         for (uint32_t k = 0; k < kDkt; ++k) {
             for (uint32_t lt = 0; lt < Lt; ++lt) {
@@ -365,16 +367,16 @@ void kernel_main() {
 
         // 4. S_nxt[k] = S_cur[k] * gl + S_upd[k] (FP32 SFPU mul + add)
         cb_reserve_back(cb_S_nxt, kDkt);
-        unary_op_init_common(cb_S_cur, cb_S_nxt);
+        ttmx_unary_reinit(cb_S_cur, cb_S_nxt);
         for (uint32_t k = 0; k < kDkt; ++k) {
             tile_regs_acquire();
-            copy_tile_to_dst_init_short(cb_S_cur);
+            ttmx_copy_init(cb_S_cur);
             copy_tile(cb_S_cur, k, 0);
-            copy_tile_to_dst_init_short(cb_gl);
+            ttmx_copy_init(cb_gl);
             copy_tile(cb_gl, 0, 1);
             mul_binary_tile_init();
             mul_binary_tile(0, 1, 0);
-            copy_tile_to_dst_init_short(cb_tmp);
+            ttmx_copy_init(cb_tmp);
             copy_tile(cb_tmp, k, 1);
             add_binary_tile_init();
             add_binary_tile(0, 1, 0);
@@ -402,7 +404,7 @@ void kernel_main() {
 
     // Push final S to BRISC
     cb_wait_front(cb_S_cur, kDkt);
-    unary_op_init_common(cb_S_cur, cb_Sout);
+    ttmx_unary_reinit(cb_S_cur, cb_Sout);
     copy_tiles_fp32(cb_S_cur, cb_Sout, kDkt);
     cb_pop_front(cb_S_cur, kDkt);
 }

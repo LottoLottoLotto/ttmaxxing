@@ -4,7 +4,7 @@
 // token), tilize them in compute, and write the group's tiles. Row-sized reads keep the
 // DRAM transaction count ~128x below per-face-row gathers, which bound this stage.
 // Workers take whole groups round-robin; empty group slots (0xffffffff) are zero rows.
-#include "models/demos/deepseek_v3_b1/unified_kernels/kernel_op_api.hpp"
+#include "vendor/llk_helpers/kernel_op_api.hpp"
 #if defined(COMPILE_FOR_TRISC)
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
