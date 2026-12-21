@@ -1275,3 +1275,20 @@
   - Chat through `emx` gateway: `200 OK` (`1,086.5 ms`, `2 + 2 = 4.`).
   - `emx stop nemochonk` (`SIGTERM`): `2.02 s`, `pids_empty=True`, `alloc_warns=0`, `0` resets.
 - Updated `raw/emx_push_ready.txt`. Ready for reviewer to push `ttmx-engine`. Proceeding to M2 CPU/fake-backend work next.
+
+## 2026-12-21 — TTMaxxing (`ttmx`) Milestone M2 Complete (`m2_all_pass: true`)
+- **Scope:** Full `emx` contract (`deploy/emx/ttmx.yaml` `apis: [chat, completions, responses, messages]`, `emx engine validate` PASS), multi-dialect HTTP server (`ttmx/api/server.py`: `/v1/chat/completions`, `/v1/completions`, Anthropic `/v1/messages` non-stream + SSE, OpenAI `/v1/responses`, `TTMX_API_KEY` via `Bearer` + `x-api-key`, `/admin/status` KV block counts, SSE abort `finally: gen_iter.close()`), `SnapshotStore` wired into `InProcessEngine`, CPU contract suite (`ttmx/tests/test_m2_contract.py`), and `ttmx check-model nemochonk` (fake mode PASS).
+- **Two real prefix-reuse bugs caught & fixed by the live M2 gate:**
+  1. `nemochonk_tt/prefill.py:500`: `_ik_dev_chunks` was freed at the end of chunked prefill without syncing to `state_tt.idx_k_cache`, causing prefix-reuse suffixes exceeding `topk=2048` to upload all-zero indexer keys. Fixed by syncing `_ik_dev_chunks` to `idx_k_cache` before deallocation (`< 1 ms` for 8 layers).
+  2. `nemochonk_tt/spec_runner.py` + `nemochonk_tt/gdp.py` + `ttmx/models/nemochonk/adapter.py`: `conv_tail3_rm` was freed at the end of chunked prefill and cleared on restore, forcing resumed suffixes onto the FP32 K2 conv1d fallback instead of the BF16 parallel conv1d path. Fixed with pre-allocated `_snap_tail3`, zero-alloc `_tail3_borrowed` restore, and capturing the GDP snapshot inside `prefill_chunked_suffix` before `recapture_traces()` (zero active traces -> `0` allocator warnings).
+- **Live 4-Chip M2 Card Gate through real `emx` (`f3febdc`, sha `457045b6...`) — `raw/ttmx_m2_gate.json` (`m2_all_pass: true`):**
+  - Discovery: `ensure_s = 34.1 s`, default `context = 33024`, `total_slots = 1`, `vision = false` — **PASS**.
+  - All 6 API dialects through `emx` gateway (`/v1/chat/completions` non-stream + stream, `/v1/completions`, `/v1/messages` non-stream + stream, `/v1/responses`) — **6/6 PASS**.
+  - Prefix reuse exactness (64-token greedy continuation vs fresh):
+    - `2048+512`: `cached_tokens=2048`, **64/64 exact**, TTFT `1,613.0 -> 619.7 ms` (**2.60×**) — **PASS**.
+    - `4096+256`: `cached_tokens=4096`, **64/64 exact**, TTFT `2,667.1 -> 575.0 ms` (**4.64×**) — **PASS**.
+    - `8192+128`: `cached_tokens=8192`, **64/64 exact**, TTFT `4,511.6 -> 770.1 ms` (**5.86×**) — **PASS**.
+  - Tenant isolation (`X-EMX-Tenant: tenant_a` vs `tenant_b`): `cross_tenant_b_cached = 0`; `POST /admin/tenants/tenant_a/evict` evicted 1 snapshot + scrubbed 129 blocks; `post_evict_a_cached = 0` — **PASS**.
+  - 20 mid-stream client aborts: `kv_blocks_free: 519 -> 519` (`0` leaked blocks), `active_slots = 0` (`0` leaked slots) — **PASS**.
+  - Clean `SIGTERM` stop (`emx stop nemochonk`): `stop_s = 2.02 s`, `stop_rc = 0`, `pids_empty = true`, `allocator_warnings = 0`, `0/3` resets used.
+- **Holding M3** per reviewer instruction until engine-survey take-aways arrive (and holding `mtp_step_short` as its own separate gated commit).

@@ -230,6 +230,11 @@ class NemoChonkSpecRunner:
         self._z0_cp_dev = ttnn.clone(first_gdp_st.conv_packed)
         self._snap_S = {mi: ttnn.clone(self.states[mi].S) for mi in self.gdp_ids}
         self._snap_cp = {mi: ttnn.clone(self.states[mi].conv_packed) for mi in self.gdp_ids}
+        self._snap_tail3 = {
+            mi: ttnn.zeros((1, 1, 32, 4224), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md)
+            for mi in self.gdp_ids
+        }
+        self._snap_has_tail3 = False
         self._recap_S = {mi: ttnn.clone(self.states[mi].S) for mi in self.gdp_ids}
         self._recap_cp = {mi: ttnn.clone(self.states[mi].conv_packed) for mi in self.gdp_ids}
 
@@ -635,8 +640,10 @@ class NemoChonkSpecRunner:
             if st.conv_packed is not None:
                 ttnn.copy(self._z0_cp_dev, st.conv_packed)
             if getattr(st, "conv_tail3_rm", None) is not None:
-                st.conv_tail3_rm.deallocate(True)
+                if not getattr(st, "_tail3_borrowed", False):
+                    st.conv_tail3_rm.deallocate(True)
                 st.conv_tail3_rm = None
+                st._tail3_borrowed = False
         for mi in self.dsa_ids:
             st = self.states[mi]
             st.cur_len = 0
@@ -660,21 +667,32 @@ class NemoChonkSpecRunner:
         self.mtp.reset_state()
 
     def snapshot_gdp_on_device(self) -> None:
-        """Copy all 32 GDP (S, conv_packed) states into pre-allocated device snapshot buffers (zero D2H, zero alloc)."""
+        """Copy all 32 GDP (S, conv_packed, conv_tail3_rm) states into pre-allocated device snapshot buffers (zero D2H, zero alloc)."""
+        has_tail3 = True
         for mi in self.gdp_ids:
             st = self.states[mi]
             ttnn.copy(st.S, self._snap_S[mi])
             if st.conv_packed is not None:
                 ttnn.copy(st.conv_packed, self._snap_cp[mi])
+            if getattr(st, "conv_tail3_rm", None) is not None:
+                ttnn.copy(st.conv_tail3_rm, self._snap_tail3[mi])
+            else:
+                has_tail3 = False
+        self._snap_has_tail3 = has_tail3
 
     def restore_gdp_on_device(self, length: int) -> None:
-        """Restore all 32 GDP (S, conv_packed) states from pre-allocated device snapshot buffers (zero H2D, zero alloc)."""
+        """Restore all 32 GDP (S, conv_packed, conv_tail3_rm) states from pre-allocated device snapshot buffers (zero alloc)."""
         for mi in self.gdp_ids:
             st = self.states[mi]
             st.pos = length
             if getattr(st, "conv_tail3_rm", None) is not None:
-                st.conv_tail3_rm.deallocate(True)
+                if not getattr(st, "_tail3_borrowed", False):
+                    st.conv_tail3_rm.deallocate(True)
                 st.conv_tail3_rm = None
+                st._tail3_borrowed = False
+            if self._snap_has_tail3:
+                st.conv_tail3_rm = self._snap_tail3[mi]
+                st._tail3_borrowed = True
             ttnn.copy(self._snap_S[mi], st.S)
             if st.conv_packed is not None:
                 ttnn.copy(self._snap_cp[mi], st.conv_packed)
@@ -752,6 +770,7 @@ class NemoChonkSpecRunner:
         compute_logits: bool = False,
         aligned_wy_split: bool = True,
         timers: Optional[Dict[str, float]] = None,
+        snapshot_gdp: bool = False,
     ):
         """Run untraced `prefill_chunked` into this runner's live states, then recapture traces.
 
@@ -778,6 +797,8 @@ class NemoChonkSpecRunner:
                 compute_logits=compute_logits,
                 timers=timers,
             )
+            if snapshot_gdp:
+                self.snapshot_gdp_on_device()
         finally:
             cur_end = self.states[self.dsa_ids[0]].cur_len
             need_short = (self._short_kv_len is not None) and (cur_end < self._short_kv_len - 128)
@@ -1075,7 +1096,7 @@ class NemoChonkSpecRunner:
         for kb2 in self.k2_bufs.values():
             for t in kb2.values():
                 t.deallocate(True)
-        for t in (self._z0_S_dev, self._z0_cp_dev, *self._snap_S.values(), *self._snap_cp.values(), *self._recap_S.values(), *self._recap_cp.values()):
+        for t in (self._z0_S_dev, self._z0_cp_dev, *self._snap_S.values(), *self._snap_cp.values(), *self._snap_tail3.values(), *self._recap_S.values(), *self._recap_cp.values()):
             t.deallocate(True)
         for t in (*self.gdp_snaps_S.values(), *self.gdp_snaps_C.values()):
             t.deallocate(True)

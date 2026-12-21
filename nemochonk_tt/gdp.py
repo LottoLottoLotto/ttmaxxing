@@ -812,8 +812,9 @@ class GDPLayerTT:
             k_c_t = ttnn.empty((1, self.H, M * self.Nh, self.Dk), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md)
             v_c_t = ttnn.empty((1, self.H, M * self.Nh, self.Dv), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md)
             run_gdp_conv_silu_split(qkvg, prev_tile, self._conv_w_4tile, q_c_t, k_c_t, v_c_t, M=M)
-            if state.conv_tail3_rm is not None:
+            if state.conv_tail3_rm is not None and not getattr(state, "_tail3_borrowed", False):
                 state.conv_tail3_rm.deallocate(False)
+            state._tail3_borrowed = False
             state.conv_tail3_rm = ttnn.slice(qkvg, [0, 0, M - 32, 0], [1, 1, M, 4224])
 
             # Sync state.conv_packed from last 32 rows of qkvg so post-prefill decode/verify is bit-exact!

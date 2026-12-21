@@ -497,8 +497,16 @@ def _dsa_chunk_prefill(
     if write_paged_kv:
         twk0 = time.perf_counter()
         # k_cache_paged and v_cache_paged are ALREADY updated directly on device (ZERO host KV round-trip!).
-        # Only free temporary _ik_dev_chunks (and sync _ik_dev_chunks to idx_k_cache only if pos1 > 2048).
+        # Sync _ik_dev_chunks to host idx_k_cache before freeing so subsequent prefix-reuse suffix prefills
+        # (> topk=2048) have exact indexer K history for all cached prefix positions!
         if hasattr(state_tt, "_ik_dev_chunks") and state_tt._ik_dev_chunks:
+            if state_tt.idx_k_cache is not None:
+                off = 0
+                for ikc in state_tt._ik_dev_chunks:
+                    cl = ikc.shape[2]
+                    if off + cl <= state_tt.idx_k_cache.shape[0]:
+                        state_tt.idx_k_cache[off : off + cl] = ttnn.to_torch(ttnn.get_device_tensors(ikc)[0])[0, 0, :cl, :].float()
+                    off += cl
             for ikc in state_tt._ik_dev_chunks:
                 ikc.deallocate(True)
             state_tt._ik_dev_chunks = []
@@ -996,7 +1004,7 @@ def prefill_chunked(
                 t.deallocate(True)
         for blk in model.blocks:
             if blk.mixer_type == "M":
-                if sync_final_device_state:
+                if not sync_final_device_state:
                     st_g = states[blk.mixer_idx]
                     if getattr(st_g, "conv_tail3_rm", None) is not None:
                         st_g.conv_tail3_rm.deallocate(True)

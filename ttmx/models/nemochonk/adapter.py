@@ -186,8 +186,15 @@ class NemoChonkAdapter(TTModelAdapter):
             self.sess.release_all_traces()
             self.runner.recapture_traces(preserve_state=False, need_short=True)
 
-    def capture_state(self, slot: int, owner_tokens: Tuple[int, ...], last_h_override: Optional[torch.Tensor] = None) -> StateSnapshot:
-        self.runner.snapshot_gdp_on_device()
+    def capture_state(
+        self,
+        slot: int,
+        owner_tokens: Tuple[int, ...],
+        last_h_override: Optional[torch.Tensor] = None,
+        skip_gdp_snap: bool = False,
+    ) -> StateSnapshot:
+        if not skip_gdp_snap:
+            self.runner.snapshot_gdp_on_device()
         if last_h_override is not None:
             last_h = last_h_override.to(torch.bfloat16).reshape(1, 1, 1, 3072).contiguous()
         else:
@@ -275,6 +282,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 return_last_h_norm=True,
                 compute_logits=True,
                 aligned_wy_split=True,
+                snapshot_gdp=(snapshot_cb is not None),
             )
             recap_ms = recap_s * 1000.0
             chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0 - recap_ms
@@ -287,7 +295,10 @@ class NemoChonkAdapter(TTModelAdapter):
             )
             pos = len(prompt_ids)
             if snapshot_cb is not None:
-                snapshot_cb(len(prompt_ids), self.capture_state(slot, tuple(prompt_ids), last_h_override=last_h_pt))
+                snapshot_cb(
+                    len(prompt_ids),
+                    self.capture_state(slot, tuple(prompt_ids), last_h_override=last_h_pt, skip_gdp_snap=True),
+                )
 
         while pos + 4 <= snap_point:
             self.runner.step_verify_M(prompt_ids[pos : pos + 4], pos, 4, return_logits=False)
