@@ -64,6 +64,9 @@ class ExpertPolicyStore:
     def keys(self):
         return self.base.keys()
 
+    def has(self, key: str) -> bool:
+        return self.base.has(key)
+
     def set_policy(
         self,
         mode: str,

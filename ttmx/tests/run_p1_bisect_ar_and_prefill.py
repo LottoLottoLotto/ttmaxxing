@@ -20,11 +20,11 @@ import torch
 import ttnn
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_tt.lifecycle import DeviceSession
-from nemochonk_tt.model import NemoChonkModelTT
-from nemochonk_tt.ops import all_reduce_tp
-from nemochonk_tt.prefill import prefill_chunked
-from nemochonk_tt.tekken_fast import FastTekkenV15
+from ttmx.backend.ttnn.lifecycle import DeviceSession
+from ttmx.models.nemochonk.model import NemoChonkModelTT
+from ttmx.blocks.ops import all_reduce_tp
+from ttmx.models.nemochonk.prefill import prefill_chunked
+from ttmx.models.nemochonk.tekken_fast import FastTekkenV15
 
 MODEL_DIR = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
 REF_PT = Path("/home/ttuser/work/nemochonk/raw/p1_prefill_logits_pinned.pt")

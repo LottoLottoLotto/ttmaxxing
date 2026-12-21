@@ -86,7 +86,7 @@ def gdp_wy_recurrence_pure_device(
     # Reshape inputs to [H_local, nb, ...]
     # Tile-multiple shapes (k_c, v_c, q_c) are zero-copy views; W=1 shapes (g_m, beta_m)
     # MUST use safe_reshape_tile to avoid upstream ReshapeTiledProgramFactory mapping_tensor aliasing.
-    from nemochonk_tt.ops import safe_reshape_tile
+    from ttmx.blocks.ops import safe_reshape_tile
     k_sub = ttnn.reshape(k_c, (H_local, nb, L, Dk))
     v_sub = ttnn.reshape(v_c, (H_local, nb, L, Dv))
     q_blk = ttnn.reshape(q_c, (H_local, nb, B, Dk))
@@ -136,7 +136,7 @@ def gdp_wy_recurrence_pure_device(
     # Exact recursive block-triangular inverse: 1-launch all-core TRISC-FPU kernel (23x faster than stock!)
     import os as _os
     if _os.environ.get("NEMOCHONK_WY_TINV", "1") == "1" and L % 32 == 0 and L >= 64:
-        from nemochonk_tt.wy_tinv import run_wy_tinv_fused
+        from ttmx.kernels.wy_tinv import run_wy_tinv_fused
         T = ttnn.empty((H_local, nb, L, L), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
         run_wy_tinv_fused(N, T, H_local=H_local, nb=nb, L=L)
         N.deallocate(False)
@@ -194,7 +194,7 @@ def gdp_wy_recurrence_pure_device(
     # Scan over nb blocks
     import os as _os
     if _os.environ.get("NEMOCHONK_WY_SCAN", "1") == "1" and Dk == 128 and Dv == 64 and B in (32, 64):
-        from nemochonk_tt.wy_scan import run_wy_scan_fused
+        from ttmx.kernels.wy_scan import run_wy_scan_fused
         O_out = ttnn.empty((H_local, nb, B, Dv), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
         S_out = ttnn.empty((1, H_local, Dk, Dv), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
         run_wy_scan_fused(

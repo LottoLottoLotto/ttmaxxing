@@ -18,7 +18,7 @@ from typing import Optional
 import torch
 import ttnn
 
-from nemochonk_tt.ops import (
+from ttmx.blocks.ops import (
     all_reduce_tp,
     exact_layernorm,
     make_1d_mcast_cfg,

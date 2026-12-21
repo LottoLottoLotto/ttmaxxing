@@ -82,10 +82,10 @@ def run_card_sweep(
     out_path: Path,
 ):
     import ttnn
-    from nemochonk_tt.lifecycle import DeviceSession
-    from nemochonk_tt.model import NemoChonkModelTT
-    from nemochonk_tt.prefill import prefill_chunked
-    from nemochonk_tt.traced_runner import NemoChonkK1MegaRunner
+    from ttmx.backend.ttnn.lifecycle import DeviceSession
+    from ttmx.models.nemochonk.model import NemoChonkModelTT
+    from ttmx.models.nemochonk.prefill import prefill_chunked
+    from ttmx.models.nemochonk.traced_runner import NemoChonkK1MegaRunner
 
     torch.set_num_threads(1)
     s6 = json.loads(STEP6A_PROMPTS_PATH.read_text())

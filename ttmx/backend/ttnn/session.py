@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from typing import List, Literal, Sequence
 
-from nemochonk_tt.lifecycle import DeviceSession  # canonical implementation; no second copy
+from ttmx.backend.ttnn.lifecycle import DeviceSession  # canonical implementation; no second copy
 
 DEFAULT_LOCK_PATTERN = "/var/tmp/tenstorrent/chip-{n}.lock"
 

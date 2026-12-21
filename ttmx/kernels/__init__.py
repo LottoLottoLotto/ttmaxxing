@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Tuple
 
-KERNEL_ROOT = Path(__file__).resolve().parents[2] / "nemochonk_tt" / "kernels"
+KERNEL_ROOT = Path(__file__).resolve().parent / "src"
 
 
 @dataclass(frozen=True)

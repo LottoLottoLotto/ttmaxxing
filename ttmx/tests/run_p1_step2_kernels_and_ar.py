@@ -22,7 +22,7 @@ import torch
 import ttnn
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_tt.ops import all_reduce_tp, rep_mapper
+from ttmx.blocks.ops import all_reduce_tp, rep_mapper
 from ttmx.backend.ttnn import DeviceSession
 
 
@@ -67,7 +67,7 @@ def bench_traced_all_reduce(sess: DeviceSession) -> Dict[str, Any]:
 
 
 def check_d2_wide_tiny(md) -> Dict[str, Any]:
-    from nemochonk_tt.d2_wide import NemoChonkWideRMSNorm
+    from ttmx.kernels.d2_wide import NemoChonkWideRMSNorm
     rep = rep_mapper(md)
     g = torch.Generator().manual_seed(3)
     s_pts = [torch.randn((1, 1, 1, 3072), generator=g, dtype=torch.float32) for _ in range(3)]

@@ -23,7 +23,7 @@ import torch
 import ttnn
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_tt.spec_sample import (
+from ttmx.blocks.spec_sample import (
     filter_logits_to_probs,
     sample_position_keyed,
     verify_draft_position_keyed_sparse,

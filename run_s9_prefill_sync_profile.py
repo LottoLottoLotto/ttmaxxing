@@ -10,11 +10,11 @@ import torch
 import ttnn
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_tt.gdp import _l2_normalize_fp32
-from nemochonk_tt.gdp_wy_prefill import _get_wy_constants, gdp_wy_recurrence_pure_device
-from nemochonk_tt.lifecycle import DeviceSession
-from nemochonk_tt.model import NemoChonkModelTT
-from nemochonk_tt.ops import all_reduce_tp, exact_rmsnorm
+from ttmx.blocks.gdp import _l2_normalize_fp32
+from ttmx.blocks.gdp_wy_prefill import _get_wy_constants, gdp_wy_recurrence_pure_device
+from ttmx.backend.ttnn.lifecycle import DeviceSession
+from ttmx.models.nemochonk.model import NemoChonkModelTT
+from ttmx.blocks.ops import all_reduce_tp, exact_rmsnorm
 
 MODEL_DIR = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
 

@@ -15,14 +15,14 @@ from typing import Optional, Tuple
 
 import torch
 import ttnn
-from nemochonk_tt.ops import ttmx_v86_defines
+from ttmx.blocks.ops import ttmx_v86_defines
 
-from nemochonk_tt.unified_kernel_descriptor import (
+from ttmx.kernels.unified_kernel_descriptor import (
     PerCoreRuntimeArgsDescriptor,
     UnifiedKernelDescriptor,
 )
 
-_KERNELS = Path(__file__).resolve().parent / "kernels"
+_KERNELS = Path(__file__).resolve().parent / "src"
 _ROUTING_KERNEL = _KERNELS / "nemochonk_routing.cpp"
 _ROUTING_FUSED_READER = _KERNELS / "nemochonk_routing_fused_reader.cpp"
 _ROUTING_FUSED_COMPUTE = _KERNELS / "nemochonk_routing_fused_compute.cpp"

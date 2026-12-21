@@ -5,7 +5,7 @@
   "emx_commit": "f3febdc949266a49b01a8c116033204ace0b2013",
   "emx_binary_sha256": "457045b66f0970829e636feb355e086d565a1ea00e5162ee85e829067acc5923",
   "emx_home": "/home/ttuser/work/scratch/emx_m2_default_test",
-  "ensure_s": 61.23,
+  "ensure_s": 185.3,
   "discovery": {
     "gateway_context": 33024,
     "props": {
@@ -75,9 +75,9 @@
       "first_diff_idx": null,
       "n_fresh": 64,
       "n_hit": 64,
-      "fresh_ttft_ms": 1988.82,
-      "hit_ttft_ms": 1047.73,
-      "speedup_x": 1.9,
+      "fresh_ttft_ms": 18250.68,
+      "hit_ttft_ms": 1439.15,
+      "speedup_x": 12.68,
       "passed": true
     },
     {
@@ -87,9 +87,9 @@
       "first_diff_idx": null,
       "n_fresh": 64,
       "n_hit": 64,
-      "fresh_ttft_ms": 3361.49,
-      "hit_ttft_ms": 980.3,
-      "speedup_x": 3.43,
+      "fresh_ttft_ms": 15887.14,
+      "hit_ttft_ms": 2000.1,
+      "speedup_x": 7.94,
       "passed": true
     },
     {
@@ -99,9 +99,9 @@
       "first_diff_idx": null,
       "n_fresh": 64,
       "n_hit": 64,
-      "fresh_ttft_ms": 4771.63,
-      "hit_ttft_ms": 968.36,
-      "speedup_x": 4.93,
+      "fresh_ttft_ms": 11019.29,
+      "hit_ttft_ms": 1971.77,
+      "speedup_x": 5.59,
       "passed": true
     }
   ],
@@ -134,11 +134,11 @@
   "needle_http": {
     "status": 200,
     "prompt_tokens": 2855,
-    "elapsed_s": 6.33,
+    "elapsed_s": 49.21,
     "content_tail": "739184",
     "passed": true
   },
-  "stop_s": 1.64,
+  "stop_s": 3.28,
   "stop_rc": 0,
   "safety": {
     "pids_empty": true,

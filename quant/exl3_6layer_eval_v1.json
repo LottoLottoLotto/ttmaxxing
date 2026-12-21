@@ -1,0 +1,55 @@
+{
+  "eval_set": "/home/ttuser/work/nemochonk/quant/eval_set_v1.json",
+  "layers": [
+    5,
+    16,
+    27,
+    34,
+    50,
+    66
+  ],
+  "variants": {
+    "exl3_blend": {
+      "vs_fp32": {
+        "routing_agree_pct": 94.23,
+        "tf_top1_pct": 85.641,
+        "mean_kl": 0.481799,
+        "p95_kl": 3.344106,
+        "last_pcc_min": 0.794107,
+        "last_pcc_med": 0.98977,
+        "last_pcc_mean": 0.972775
+      },
+      "vs_bf16_iface": {
+        "routing_agree_pct": 94.129,
+        "tf_top1_pct": 84.231,
+        "mean_kl": 0.495853,
+        "p95_kl": 3.409682,
+        "last_pcc_min": 0.914459,
+        "last_pcc_med": 0.994835,
+        "last_pcc_mean": 0.986389
+      },
+      "elapsed_s": 205.0
+    },
+    "plain_bfp4": {
+      "vs_fp32": {
+        "routing_agree_pct": 94.007,
+        "tf_top1_pct": 84.551,
+        "mean_kl": 0.510283,
+        "p95_kl": 3.689483,
+        "last_pcc_min": 0.769502,
+        "last_pcc_med": 0.991943,
+        "last_pcc_mean": 0.972407
+      },
+      "vs_bf16_iface": {
+        "routing_agree_pct": 94.009,
+        "tf_top1_pct": 84.103,
+        "mean_kl": 0.493486,
+        "p95_kl": 3.504243,
+        "last_pcc_min": 0.772685,
+        "last_pcc_med": 0.992962,
+        "last_pcc_mean": 0.976124
+      },
+      "elapsed_s": 386.4
+    }
+  }
+}

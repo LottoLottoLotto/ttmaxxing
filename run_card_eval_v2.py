@@ -34,9 +34,9 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_tt.lifecycle import DeviceSession
-from nemochonk_tt.model import NemoChonkModelTT
-from nemochonk_tt.prefill import prefill_chunked
+from ttmx.backend.ttnn.lifecycle import DeviceSession
+from ttmx.models.nemochonk.model import NemoChonkModelTT
+from ttmx.models.nemochonk.prefill import prefill_chunked
 
 MODEL_DIR = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
 STOCK_CACHE = os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache")

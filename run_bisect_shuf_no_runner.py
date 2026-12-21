@@ -14,7 +14,7 @@ s6 = json.loads(Path("/home/ttuser/work/scratch/step6a_prompts.json").read_text(
 seq_4097 = [int(x) for x in s6["seq_8k"][:4097]]
 PREFIX_LENGTHS = list(range(1, 131)) + [191,192,193,255,256,257,511,512,513,1023,1024,1025,2047,2048,2049,4097]
 
-with DeviceSession(trace_region_size=64 * 1024 * 1024, deadline_s=600.0) as sess:
+with DeviceSession(trace_region_size=64 * 1024 * 1024, deadline_s=1200.0) as sess:
     md = sess.mesh_device
     model = NemoChonkModelTT(
         md, MODEL_DIR, cache_dir=STOCK_CACHE, max_seq_len=4160,

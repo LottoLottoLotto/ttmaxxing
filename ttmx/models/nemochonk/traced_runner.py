@@ -18,13 +18,13 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import ttnn
 
-from nemochonk_tt.d2_wide import NemoChonkWideRMSNorm
-from nemochonk_tt.d3_ops import NemoChonkClampedRelu2
-from nemochonk_tt.k1_moe import NemoChonkFusedRouter
-from nemochonk_tt.lifecycle import assert_dynamic_segment_audited
-from nemochonk_tt.model import NemoChonkModelTT
-from nemochonk_tt.moe import ShortcutMoETT
-from nemochonk_tt.ops import all_gather_tp, col_mapper, exact_rmsnorm, rep_mapper, wide_read_tt
+from ttmx.kernels.d2_wide import NemoChonkWideRMSNorm
+from ttmx.kernels.d3_ops import NemoChonkClampedRelu2
+from ttmx.kernels.k1_moe import NemoChonkFusedRouter
+from ttmx.backend.ttnn.lifecycle import assert_dynamic_segment_audited
+from ttmx.models.nemochonk.model import NemoChonkModelTT
+from ttmx.blocks.moe import ShortcutMoETT
+from ttmx.blocks.ops import all_gather_tp, col_mapper, exact_rmsnorm, rep_mapper, wide_read_tt
 
 
 def _wide_write_inplace(streams_buf: List, update, ws: List[float], rets: List[float]):
@@ -568,7 +568,7 @@ class NemoChonkK1MegaRunner:
         self._trace_captured = True
 
     def _compile_mega_trace(self, audit_out_path: Optional[Path]):
-        from nemochonk_tt.lifecycle import TraceAllocationAuditor
+        from ttmx.backend.ttnn.lifecycle import TraceAllocationAuditor
 
         t0 = time.perf_counter()
         # 1. Warmup untraced run (compiles all kernels + caches all 28 K1 ProgramDescriptors)

@@ -8,11 +8,11 @@ import struct
 from pathlib import Path
 
 import ttnn
-from nemochonk_tt.ops import ttmx_v86_defines
+from ttmx.blocks.ops import ttmx_v86_defines
 
-from nemochonk_tt.k1_moe import _CachedProgram
+from ttmx.kernels.k1_moe import _CachedProgram
 
-_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
+_KERNELS_DIR = Path(__file__).resolve().parent / "src"
 _CR2_READER = _KERNELS_DIR / "nemochonk_clamped_relu2_reader.cpp"
 _CR2_COMPUTE = _KERNELS_DIR / "nemochonk_clamped_relu2_compute.cpp"
 _CR2_WRITER = _KERNELS_DIR / "nemochonk_clamped_relu2_writer.cpp"

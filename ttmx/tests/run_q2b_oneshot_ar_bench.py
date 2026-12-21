@@ -17,8 +17,8 @@ import torch
 import ttnn
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_tt.lifecycle import DeviceSession
-from nemochonk_tt.ops import all_reduce_tp
+from ttmx.backend.ttnn.lifecycle import DeviceSession
+from ttmx.blocks.ops import all_reduce_tp
 
 
 def main() -> int:

@@ -17,7 +17,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import ttnn
 
-from nemochonk_tt.k2_gdp import (
+from ttmx.kernels.k2_gdp import (
     NemoChonkGDPConv,
     NemoChonkGDPConvL2,
     NemoChonkGDPFusedRecurrence,
@@ -25,7 +25,7 @@ from nemochonk_tt.k2_gdp import (
     NemoChonkGDPSuper,
     pack_conv_weights_for_k2,
 )
-from nemochonk_tt.ops import (
+from ttmx.blocks.ops import (
     all_reduce_tp,
     col_mapper,
     exact_rmsnorm,
@@ -801,7 +801,7 @@ class GDPLayerTT:
         # (state.pos > 0) from a non-parallel path and conv_tail3_rm is None, fall back to K2 conv1d
         # which reads the exact 3-token history from state.conv_packed!
         if use_parallel_conv:
-            from nemochonk_tt.gdp_conv_split import run_gdp_conv_silu_split
+            from ttmx.kernels.gdp_conv_split import run_gdp_conv_silu_split
             if getattr(self, "_conv_w_4tile", None) is None:
                 self._conv_w_4tile = ttnn.concat(
                     [ttnn.repeat(self.qkv_conv_4[k], (1, 1, 32, 1)) for k in range(4)], dim=2
@@ -877,7 +877,7 @@ class GDPLayerTT:
 
         # 4. Fused FP32 3-Householder recurrence + readout (or Chunked WY Parallel for M >= 64!)
         if (not save_snaps) and M >= 64 and (M % 32 == 0):
-            from nemochonk_tt.gdp_wy_prefill import gdp_wy_recurrence_pure_device
+            from ttmx.blocks.gdp_wy_prefill import gdp_wy_recurrence_pure_device
             import os as _os
             _wy_b_env = int(_os.environ.get("NEMOCHONK_WY_B", "64"))
             wy_B = 64 if (_wy_b_env == 64 and M >= 512 and M % 64 == 0) else 32

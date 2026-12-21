@@ -19,14 +19,14 @@ import torch
 import ttnn
 
 from nemochonk_ref import decode_mxfp4, sigmoid_bias_topk
-from nemochonk_tt.k1_moe import (
+from ttmx.kernels.k1_moe import (
     NemoChonkBatchedExperts,
     NemoChonkFusedRouter,
     NemoChonkTopKRouting,
     shuffle_for_banks,
     to_bank_sharded_bfp8,
 )
-from nemochonk_tt.ops import (
+from ttmx.blocks.ops import (
     all_reduce_tp,
     clamped_relu2_tt,
     exact_rmsnorm,
@@ -429,7 +429,7 @@ class ShortcutMoETT:
 
     def get_grouped_experts(self):
         if not hasattr(self, "_grouped_experts") or self._grouped_experts is None:
-            from nemochonk_tt.grouped_experts import NemoChonkGroupedExperts
+            from ttmx.kernels.grouped_experts import NemoChonkGroupedExperts
             self._grouped_experts = NemoChonkGroupedExperts(
                 self.md, self.w1_bank, self.w2_bank,
                 latent=768, intermediate=1024, num_experts=self.num_experts, splits=4,

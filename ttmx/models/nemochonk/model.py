@@ -17,10 +17,10 @@ import torch
 import ttnn
 
 from nemochonk_ref import WeightStore, parse_sublayer_blocks
-from nemochonk_tt.dsa import DSALayerTT, DSAStateTT
-from nemochonk_tt.gdp import GDPLayerTT, GDPStateTT
-from nemochonk_tt.moe import DenseFFNTT, ShortcutMoETT
-from nemochonk_tt.ops import (
+from ttmx.blocks.dsa import DSALayerTT, DSAStateTT
+from ttmx.blocks.gdp import GDPLayerTT, GDPStateTT
+from ttmx.blocks.moe import DenseFFNTT, ShortcutMoETT
+from ttmx.blocks.ops import (
     all_gather_tp,
     col_mapper,
     deallocate_oneshot_ar_pool,

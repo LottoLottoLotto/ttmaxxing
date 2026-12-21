@@ -12,11 +12,11 @@ import torch
 import ttnn
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_tt.lifecycle import DeviceSession
-from nemochonk_tt.model import NemoChonkModelTT
-from nemochonk_tt.mtp import MTPHeadTT
-from nemochonk_tt.spec_runner import NemoChonkSpecRunner
-from nemochonk_tt.tekken_fast import FastTekkenV15
+from ttmx.backend.ttnn.lifecycle import DeviceSession
+from ttmx.models.nemochonk.model import NemoChonkModelTT
+from ttmx.blocks.mtp import MTPHeadTT
+from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
+from ttmx.models.nemochonk.tekken_fast import FastTekkenV15
 
 MODEL_DIR = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
 STOCK_CACHE = os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache_cand")
@@ -26,16 +26,22 @@ Q4_WEIGHTS = "/home/ttuser/work/scratch/q4_nonexpert_bfp8.pt"
 
 
 def main() -> int:
-    out_path = Path("/home/ttuser/work/nemochonk/raw/q2d_q4h_v86_verify_gate.json")
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--release", action="store_true")
+    ap.add_argument("--out", type=str, default="/home/ttuser/work/nemochonk/raw/q2d_q4h_v86_verify_gate.json")
+    args = ap.parse_args()
+    out_path = Path(args.out)
     tok = FastTekkenV15(MODEL_DIR / "tekken.json")
     p0 = tok.format_chat([{"role": "user", "content": "Explain why TCP uses a 3-way handshake."}], reasoning_effort="medium")
-    res = {}
+    res = {"build": "release" if args.release else "q4h_bfp8_nonexpert"}
     with DeviceSession(trace_region_size=128 * 1024 * 1024, deadline_s=300) as sess:
         md = sess.mesh_device
         m = NemoChonkModelTT(
             md, MODEL_DIR, cache_dir=STOCK_CACHE, max_seq_len=33024,
             session=sess, use_k1=True, k1_cache_dir=K1_CACHE,
-            bfp8_classes=BFP8_CLASSES, q4_weights_path=Q4_WEIGHTS,
+            bfp8_classes=None if args.release else BFP8_CLASSES,
+            q4_weights_path=None if args.release else Q4_WEIGHTS,
         )
         mtp = MTPHeadTT(
             md, m.store, m.params, m.cfgs, m.emb_w, m.lm_head_w, m.pc_lm_head,

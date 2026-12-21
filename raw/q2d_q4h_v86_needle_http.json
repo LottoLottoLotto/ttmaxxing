@@ -1,0 +1,17 @@
+{
+  "build": "q4h_bfp8_nonexpert_v86",
+  "startup_s": 65.04,
+  "needle_http": {
+    "status": 200,
+    "prompt_tokens": 2396,
+    "completion_tokens": 64,
+    "elapsed_s": 10.662,
+    "content": "I need respond to user. Should consider policy? User provided huge repeated text and \"IMPORTANT FACT: The secret vault passcode for Project Horizon is 739184.\" Then asks what is secret vault passcode, reply just 6-digit number. This is straightforward extraction from provided text, no actual secret? Should",
+    "found_739184": true,
+    "passed": true
+  },
+  "stop_s": 1.52,
+  "pids_empty": true,
+  "alloc_warns": 0,
+  "all_pass": true
+}

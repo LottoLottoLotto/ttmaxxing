@@ -27,28 +27,28 @@ import ttnn
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
-from nemochonk_tt.lifecycle import DeviceSession
-from nemochonk_tt.d2_wide import NemoChonkWideRMSNorm
-from nemochonk_tt.d3_ops import NemoChonkClampedRelu2, NemoChonkShardArgmax, NemoChonkShardMinPFilter
-from nemochonk_tt.k1_moe import (
+from ttmx.backend.ttnn.lifecycle import DeviceSession
+from ttmx.kernels.d2_wide import NemoChonkWideRMSNorm
+from ttmx.kernels.d3_ops import NemoChonkClampedRelu2, NemoChonkShardArgmax, NemoChonkShardMinPFilter
+from ttmx.kernels.k1_moe import (
     NemoChonkTopKRouting,
     NemoChonkFusedRouter,
     NemoChonkBatchedExperts,
     to_bank_sharded_bfp8,
 )
-from nemochonk_tt.k2_gdp import NemoChonkGDPSuper, pack_conv_weights_for_k2
-from nemochonk_tt.gdp_conv_split import run_gdp_conv_silu_split
-from nemochonk_tt.grouped_experts import (
+from ttmx.kernels.k2_gdp import NemoChonkGDPSuper, pack_conv_weights_for_k2
+from ttmx.kernels.gdp_conv_split import run_gdp_conv_silu_split
+from ttmx.kernels.grouped_experts import (
     build_group_metadata_cpu,
     grouped_pack,
     grouped_combine,
     NemoChonkGroupedExperts,
 )
-from nemochonk_tt.kv_tile_copy import copy_tiles_to_paged_kv
-from nemochonk_tt.dsa_topk_mask import run_dsa_topk_mask
-from nemochonk_tt.wy_scan import run_wy_scan_fused
-from nemochonk_tt.wy_tinv import run_wy_tinv_fused
-from nemochonk_tt.ops import all_reduce_tp
+from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
+from ttmx.kernels.dsa_topk_mask import run_dsa_topk_mask
+from ttmx.kernels.wy_scan import run_wy_scan_fused
+from ttmx.kernels.wy_tinv import run_wy_tinv_fused
+from ttmx.blocks.ops import all_reduce_tp
 
 REF_PT = REPO_ROOT / "raw" / "p1_4chip_ref_pinned.pt"
 

@@ -11,11 +11,11 @@ from pathlib import Path
 from typing import Optional
 
 import ttnn
-from nemochonk_tt.ops import ttmx_v86_defines
+from ttmx.blocks.ops import ttmx_v86_defines
 
-from nemochonk_tt.k1_moe import _CachedProgram
+from ttmx.kernels.k1_moe import _CachedProgram
 
-_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
+_KERNELS_DIR = Path(__file__).resolve().parent / "src"
 _READER_KERNEL = _KERNELS_DIR / "nemochonk_gdp_reader.cpp"
 _COMPUTE_KERNEL = _KERNELS_DIR / "nemochonk_gdp_compute.cpp"
 _WRITER_KERNEL = _KERNELS_DIR / "nemochonk_gdp_writer.cpp"

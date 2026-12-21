@@ -23,7 +23,7 @@ import ttnn
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
-from nemochonk_tt.lifecycle import SingleDeviceSession
+from ttmx.backend.ttnn.lifecycle import SingleDeviceSession
 
 REF_PT = REPO_ROOT / "raw" / "p1_kernel_ref_pinned.pt"
 
@@ -165,8 +165,8 @@ def run_stock_repros(dev, results, ref_tensors, out_tensors):
 
 def run_d2_family(dev, results, ref_tensors, out_tensors):
     print("\n=== Family 1: D2/D3/D4 (WideRMSNorm, ClampedRelu2, Argmax, MinPFilter) ===", flush=True)
-    from nemochonk_tt.d2_wide import NemoChonkWideRMSNorm
-    from nemochonk_tt.d3_ops import NemoChonkClampedRelu2, NemoChonkShardArgmax, NemoChonkShardMinPFilter
+    from ttmx.kernels.d2_wide import NemoChonkWideRMSNorm
+    from ttmx.kernels.d3_ops import NemoChonkClampedRelu2, NemoChonkShardArgmax, NemoChonkShardMinPFilter
 
     g = torch.Generator().manual_seed(201)
     # 1. NemoChonkWideRMSNorm (M=1, D=3072)
@@ -207,7 +207,7 @@ def run_d2_family(dev, results, ref_tensors, out_tensors):
 
 def run_k1_family(dev, results, ref_tensors, out_tensors):
     print("\n=== Family 2: K1 MoE (TopKRouting, FusedRouter, BatchedExperts) ===", flush=True)
-    from nemochonk_tt.k1_moe import (
+    from ttmx.kernels.k1_moe import (
         NemoChonkTopKRouting,
         NemoChonkFusedRouter,
         NemoChonkBatchedExperts,
@@ -265,7 +265,7 @@ def run_k1_family(dev, results, ref_tensors, out_tensors):
 
 def run_k2_family(dev, results, ref_tensors, out_tensors):
     print("\n=== Family 3: K2/D3/S6 GDP (Conv, ConvL2, Recurrence, FusedRecurrence, Super) ===", flush=True)
-    from nemochonk_tt.k2_gdp import (
+    from ttmx.kernels.k2_gdp import (
         NemoChonkGDPConv,
         NemoChonkGDPConvL2,
         NemoChonkGDPRecurrence,
@@ -338,18 +338,18 @@ def run_k2_family(dev, results, ref_tensors, out_tensors):
 
 def run_prefill_family(dev, results, ref_tensors, out_tensors):
     print("\n=== Family 4: Prefill (ConvSplit, GroupedExperts, KVCopy, DSATopK, WYScan, WYTinv) ===", flush=True)
-    from nemochonk_tt.gdp_conv_split import run_gdp_conv_silu_split
-    from nemochonk_tt.grouped_experts import (
+    from ttmx.kernels.gdp_conv_split import run_gdp_conv_silu_split
+    from ttmx.kernels.grouped_experts import (
         build_group_metadata_cpu,
         grouped_pack,
         grouped_combine,
         NemoChonkGroupedExperts,
     )
-    from nemochonk_tt.k1_moe import to_bank_sharded_bfp8
-    from nemochonk_tt.kv_tile_copy import copy_tiles_to_paged_kv
-    from nemochonk_tt.dsa_topk_mask import run_dsa_topk_mask
-    from nemochonk_tt.wy_scan import run_wy_scan_fused
-    from nemochonk_tt.wy_tinv import run_wy_tinv_fused
+    from ttmx.kernels.k1_moe import to_bank_sharded_bfp8
+    from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
+    from ttmx.kernels.dsa_topk_mask import run_dsa_topk_mask
+    from ttmx.kernels.wy_scan import run_wy_scan_fused
+    from ttmx.kernels.wy_tinv import run_wy_tinv_fused
 
     g = torch.Generator().manual_seed(501)
     # 1. gdp_conv_silu_split (C=64)

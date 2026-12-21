@@ -24,7 +24,7 @@ import torch
 import ttnn
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_tt.ops import all_reduce_tp, rep_mapper
+from ttmx.blocks.ops import all_reduce_tp, rep_mapper
 from ttmx.backend.ttnn import DeviceSession
 
 
@@ -138,7 +138,7 @@ def check_custom_kernels_tiny(md) -> Dict[str, Any]:
     rep = rep_mapper(md)
     res: Dict[str, Any] = {}
     # 1. kv_tile_copy
-    from nemochonk_tt.kv_tile_copy import copy_tiles_to_paged_kv
+    from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
     src = ttnn.from_torch(torch.full((1, 1, 32, 256), 3.0, dtype=torch.bfloat16), device=md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
     dst = ttnn.from_torch(torch.zeros((2, 1, 64, 256), dtype=torch.bfloat16), device=md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
     copy_tiles_to_paged_kv(src, dst, pos0=32, C=32, head_dim=256)
@@ -148,7 +148,7 @@ def check_custom_kernels_tiny(md) -> Dict[str, Any]:
     res["kv_tile_copy"] = {"ok": (err == 0.0), "max_err": err}
 
     # 2. dsa_topk_mask
-    from nemochonk_tt.dsa_topk_mask import run_dsa_topk_mask
+    from ttmx.kernels.dsa_topk_mask import run_dsa_topk_mask
     sc = ttnn.from_torch(torch.arange(64, dtype=torch.bfloat16).reshape(1, 1, 1, 64).repeat(1, 1, 32, 1), device=md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
     mk = ttnn.empty((1, 1, 32, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=md)
     run_dsa_topk_mask(sc, mk, pos0=32, K=16)

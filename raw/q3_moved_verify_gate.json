@@ -1,0 +1,19 @@
+{
+  "build": "release",
+  "plain_m1_ms": 26.369,
+  "verify_M2": {
+    "ms": 30.121,
+    "logits_max_abs": 0.0,
+    "rollback_max_abs": 0.0,
+    "tokens_exact": true,
+    "pass": true
+  },
+  "verify_M4": {
+    "ms": 37.271,
+    "logits_max_abs": 0.0,
+    "rollback_max_abs": 0.0,
+    "tokens_exact": true,
+    "pass": true
+  },
+  "all_pass": true
+}

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent
-KERNELS_DIR = REPO_ROOT / "nemochonk_tt" / "kernels"
+KERNELS_DIR = REPO_ROOT / "ttmx" / "kernels" / "src"
 MAX_DM_RISC_LOCAL_BYTES = 256
 
 TYPE_SIZES: Dict[str, int] = {
@@ -261,7 +261,7 @@ def check_kernel_file(path: Path) -> Tuple[List[str], dict]:
     }
     return errors, info
 ALLOW_RAW_TRACE = {
-    (REPO_ROOT / "nemochonk_tt" / "lifecycle.py").resolve(),
+    (REPO_ROOT / "ttmx" / "backend" / "ttnn" / "lifecycle.py").resolve(),
     Path(__file__).resolve(),
 }
 
@@ -310,14 +310,14 @@ def check_file(path: Path) -> List[str]:
         m = RAW_TRACE_RE.search(line)
         if m:
             errors.append(
-                f"{rp}:{lineno}: forbidden raw '{m.group(0)}' outside nemochonk_tt/lifecycle.py "
+                f"{rp}:{lineno}: forbidden raw '{m.group(0)}' outside ttmx/backend/ttnn/lifecycle.py "
                 f"(use DeviceSession/SingleDeviceSession)"
             )
         fm = FORBIDDEN_MODEL_TREE_RE.search(line)
         if fm and "preflight_check.py" not in rp.name and "test_kernel_standalone.py" not in rp.name:
             errors.append(
                 f"{rp}:{lineno}: forbidden upstream model-tree import/reference '{fm.group(0)}' "
-                f"(kernels and ops must be standalone; vendor helpers under nemochonk_tt/kernels/vendor/)"
+                f"(kernels and ops must be standalone; vendor helpers under ttmx/kernels/src/vendor/)"
             )
 
     try:
@@ -350,7 +350,7 @@ def collect_files(args: List[str]) -> List[Path]:
         return files
 
     # Always check all importable package & server modules
-    for sub in ("nemochonk_tt", "server"):
+    for sub in ("ttmx",):
         d = REPO_ROOT / sub
         if d.exists():
             for p in sorted(d.rglob("*.py")):

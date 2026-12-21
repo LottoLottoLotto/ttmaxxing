@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KERNELS_DIR = REPO_ROOT / "nemochonk_tt" / "kernels"
+KERNELS_DIR = REPO_ROOT / "ttmx" / "kernels" / "src"
 
 FORBIDDEN_RE = re.compile(
     r"(models/demos/|models\.demos\.|models/tt_transformers|models\.tt_transformers|\bdeepseek_v3_b1\b)"
@@ -30,7 +30,7 @@ def test_kernels_and_ops_have_no_forbidden_includes_or_imports() -> None:
                 if m:
                     violations.append(f"{p.relative_to(REPO_ROOT)}:{lineno}: {m.group(0)}")
 
-    for pkg in ("nemochonk_tt", "ttmx"):
+    for pkg in ("ttmx",):
         base = REPO_ROOT / pkg
         if not base.exists():
             continue

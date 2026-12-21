@@ -18,9 +18,9 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_tt.lifecycle import DeviceSession
-from nemochonk_tt.model import NemoChonkModelTT
-from nemochonk_tt.prefill import prefill_chunked
+from ttmx.backend.ttnn.lifecycle import DeviceSession
+from ttmx.models.nemochonk.model import NemoChonkModelTT
+from ttmx.models.nemochonk.prefill import prefill_chunked
 
 MODEL_DIR = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
 STOCK_CACHE = os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache")
@@ -126,7 +126,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pin", type=str, required=True)
     ap.add_argument("--out", type=str, required=True)
+    ap.add_argument("--bfp8-classes", type=str, default="")
+    ap.add_argument("--q4-weights", type=str, default="")
     args = ap.parse_args()
+    bfp8_set = {c.strip() for c in args.bfp8_classes.split(",") if c.strip()} if args.bfp8_classes.strip() else None
+    q4_path = args.q4_weights.strip() or None
 
     torch.set_num_threads(1)
     ev = json.loads(EVAL_V1_JSON.read_text())
@@ -139,6 +143,7 @@ def main() -> int:
         model = NemoChonkModelTT(
             md, MODEL_DIR, cache_dir=STOCK_CACHE, max_seq_len=1024,
             session=sess, use_k1=True, k1_cache_dir=K1_CACHE,
+            bfp8_classes=bfp8_set, q4_weights_path=q4_path,
         )
         for p in ev["prompts"]:
             pid = p["id"]

@@ -1,8 +1,8 @@
 import json, sys, torch, ttnn
 from pathlib import Path
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_tt.lifecycle import DeviceSession
-from nemochonk_tt.ops import all_reduce_tp, init_oneshot_ar_pool, deallocate_oneshot_ar_pool
+from ttmx.backend.ttnn.lifecycle import DeviceSession
+from ttmx.blocks.ops import all_reduce_tp, init_oneshot_ar_pool, deallocate_oneshot_ar_pool
 
 with DeviceSession(trace_region_size=16*1024*1024, deadline_s=60) as sess:
     md = sess.mesh_device

@@ -6,7 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Union
 
-from nemochonk_tt.tekken_fast import FastTekkenV15
+from ttmx.models.nemochonk.tekken_fast import FastTekkenV15
 
 
 class NemoChonkTokenizer(FastTekkenV15):

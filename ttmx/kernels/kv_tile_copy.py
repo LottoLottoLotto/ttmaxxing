@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import ttnn
 
-KERNEL_PATH = str(Path(__file__).resolve().parent / "kernels" / "nemochonk_kv_tile_copy.cpp")
+KERNEL_PATH = str(Path(__file__).resolve().parent / "src" / "nemochonk_kv_tile_copy.cpp")
 
 
 def _build_grid_cores(device):

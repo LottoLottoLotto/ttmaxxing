@@ -15,11 +15,11 @@ import torch
 import ttnn
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_tt.lifecycle import DeviceSession
-from nemochonk_tt.model import NemoChonkModelTT
-from nemochonk_tt.mtp import MTPHeadTT
-from nemochonk_tt.spec_runner import NemoChonkSpecRunner
-from nemochonk_tt.tekken_fast import FastTekkenV15
+from ttmx.backend.ttnn.lifecycle import DeviceSession
+from ttmx.models.nemochonk.model import NemoChonkModelTT
+from ttmx.blocks.mtp import MTPHeadTT
+from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
+from ttmx.models.nemochonk.tekken_fast import FastTekkenV15
 
 MODEL_DIR = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
 STOCK_CACHE = os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache")

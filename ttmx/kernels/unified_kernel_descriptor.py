@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Union
 
 import ttnn
-from nemochonk_tt.ops import ttmx_v86_defines
+from ttmx.blocks.ops import ttmx_v86_defines
 
 
 @dataclass

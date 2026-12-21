@@ -21,8 +21,8 @@ import torch.nn.functional as F
 import ttnn
 
 from nemochonk_ref import sigmoid_bias_topk
-from nemochonk_tt.model import NemoChonkModelTT
-from nemochonk_tt.ops import (
+from ttmx.models.nemochonk.model import NemoChonkModelTT
+from ttmx.blocks.ops import (
     all_gather_tp,
     all_reduce_tp,
     clamped_relu2_tt,
@@ -227,7 +227,7 @@ def _dsa_chunk_prefill(
             state_tt.idx_k_cache[pos0:pos1] = ttnn.to_torch(ttnn.get_device_tensors(ik_tt)[0])[0, 0, :C, :].float()
 
     if use_dev_dsa:
-        from nemochonk_tt.kv_tile_copy import copy_tiles_to_paged_kv
+        from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
         cap = state_tt.k_cache_paged.shape[0] * state_tt.block_size
         if pos1 > cap:
             raise ValueError(
@@ -282,7 +282,7 @@ def _dsa_chunk_prefill(
             import os as _os
             use_dev_topk = _os.environ.get("NEMOCHONK_DSA_DEV_TOPK", "1") == "1"
             qn_tt = ttnn.linear(x_bf16, dsa_layer.idx_w_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
-            from nemochonk_tt.ops import exact_layernorm
+            from ttmx.blocks.ops import exact_layernorm
             q_in_n = exact_layernorm(x_bf16, dsa_layer.idx_q_norm_w, dsa_layer.idx_q_norm_b, dsa_layer.idx_norm_eps, out_dtype=ttnn.bfloat16)
             iq_tt = ttnn.linear(q_in_n, dsa_layer.idx_wq_b, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
             q_in_n.deallocate(True)
@@ -301,7 +301,7 @@ def _dsa_chunk_prefill(
 
             hd_idx = dsa_layer.idx_head_dim
             if use_dev_topk:
-                from nemochonk_tt.dsa_topk_mask import run_dsa_topk_mask
+                from ttmx.kernels.dsa_topk_mask import run_dsa_topk_mask
                 iq_r = safe_reshape_tile(iq_tt, (1, C, 4, hd_idx))
                 iq_tt.deallocate(False)
                 iq4 = ttnn.permute(iq_r, (0, 2, 1, 3))
@@ -462,7 +462,7 @@ def _dsa_chunk_prefill(
             qn_tt = ttnn.linear(x_bf16, dsa_layer.idx_w_proj, dtype=ttnn.float32, compute_kernel_config=cfg)
             iw_h = ttnn.to_torch(ttnn.get_device_tensors(qn_tt)[0])[0, 0, :C, :4].float()
             qn_tt.deallocate(True)
-            from nemochonk_tt.ops import exact_layernorm
+            from ttmx.blocks.ops import exact_layernorm
             q_in_n = exact_layernorm(x_bf16, dsa_layer.idx_q_norm_w, dsa_layer.idx_q_norm_b, dsa_layer.idx_norm_eps, out_dtype=ttnn.bfloat16)
             iq_tt = ttnn.linear(q_in_n, dsa_layer.idx_wq_b, dtype=ttnn.float32, compute_kernel_config=cfg)
             q_in_n.deallocate(True)
@@ -558,7 +558,7 @@ def _moe_chunk_prefill(
 
     if moe_layer.use_k1 and C > 16:
         # S3: Expert-grouped prefill (handles any C > 16 cleanly without unaligned B=16 tile slice/concat!)
-        from nemochonk_tt.grouped_experts import (
+        from ttmx.kernels.grouped_experts import (
             build_group_metadata_cpu,
             grouped_combine,
             grouped_pack,
@@ -769,7 +769,7 @@ def prefill_chunked(
 
     k1_prefill_bufs = None
     if getattr(model, "use_k1", False):
-        from nemochonk_tt.moe import ShortcutMoETT
+        from ttmx.blocks.moe import ShortcutMoETT
         first_moe = next(m for m in model.ffns.values() if isinstance(m, ShortcutMoETT))
         r16, e16 = first_moe.get_k1_for_rows(16)
         sel_b, rw_b = r16.alloc_outputs()

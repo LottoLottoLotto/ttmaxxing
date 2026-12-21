@@ -14,9 +14,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 import ttnn
 
-from nemochonk_tt.model import NemoChonkModelTT
-from nemochonk_tt.mtp import MTPHeadTT
-from nemochonk_tt.spec_runner import NemoChonkSpecRunner
+from ttmx.models.nemochonk.model import NemoChonkModelTT
+from ttmx.blocks.mtp import MTPHeadTT
+from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
 from ttmx.backend.ttnn import ChipLockManager, DeviceSession
 from ttmx.blocks import sampling as _sampling
 from ttmx.core.interfaces import (

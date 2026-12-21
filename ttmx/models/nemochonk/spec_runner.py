@@ -20,22 +20,22 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import ttnn
 
-from nemochonk_tt.d2_wide import NemoChonkWideRMSNorm
-from nemochonk_tt.d3_ops import NemoChonkClampedRelu2, NemoChonkShardArgmax, NemoChonkShardMinPFilter
-from nemochonk_tt.k1_moe import NemoChonkFusedRouter
-from nemochonk_tt.gdp import GDPStateTT
-from nemochonk_tt.lifecycle import TraceAllocationAuditor
-from nemochonk_tt.model import NemoChonkModelTT
-from nemochonk_tt.moe import ShortcutMoETT
-from nemochonk_tt.mtp import MTPHeadTT
-from nemochonk_tt.ops import all_gather_tp, col_mapper, exact_rmsnorm, rep_mapper, wide_read_tt
-from nemochonk_tt.spec_sample import (
+from ttmx.kernels.d2_wide import NemoChonkWideRMSNorm
+from ttmx.kernels.d3_ops import NemoChonkClampedRelu2, NemoChonkShardArgmax, NemoChonkShardMinPFilter
+from ttmx.kernels.k1_moe import NemoChonkFusedRouter
+from ttmx.blocks.gdp import GDPStateTT
+from ttmx.backend.ttnn.lifecycle import TraceAllocationAuditor
+from ttmx.models.nemochonk.model import NemoChonkModelTT
+from ttmx.blocks.moe import ShortcutMoETT
+from ttmx.blocks.mtp import MTPHeadTT
+from ttmx.blocks.ops import all_gather_tp, col_mapper, exact_rmsnorm, rep_mapper, wide_read_tt
+from ttmx.blocks.spec_sample import (
     filter_logits_to_probs,
     sample_from_probs,
     verify_draft_sampled,
     verify_draft_sampled_sparse,
 )
-from nemochonk_tt.traced_runner import _wide_write_inplace
+from ttmx.models.nemochonk.traced_runner import _wide_write_inplace
 
 
 class NemoChonkSpecRunner:
@@ -809,7 +809,7 @@ class NemoChonkSpecRunner:
         runs `prefill_chunked` (which allocates/frees chunk temporaries cleanly), then recaptures
         traces while preserving all GDP/DSA/MTP state.
         """
-        from nemochonk_tt.prefill import prefill_chunked
+        from ttmx.models.nemochonk.prefill import prefill_chunked
 
         self.sess.release_all_traces()
         try:

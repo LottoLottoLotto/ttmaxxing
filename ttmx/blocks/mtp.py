@@ -30,15 +30,15 @@ import torch.nn.functional as F
 import ttnn
 
 from nemochonk_ref import decode_mxfp4, rms_norm, sigmoid_bias_topk
-from nemochonk_tt.d2_wide import NemoChonkWideRMSNorm
-from nemochonk_tt.dsa import DSAStateTT
-from nemochonk_tt.k1_moe import (
+from ttmx.kernels.d2_wide import NemoChonkWideRMSNorm
+from ttmx.blocks.dsa import DSAStateTT
+from ttmx.kernels.k1_moe import (
     NemoChonkBatchedExperts,
     NemoChonkTopKRouting,
     shuffle_for_banks,
     to_bank_sharded_bfp8,
 )
-from nemochonk_tt.ops import (
+from ttmx.blocks.ops import (
     all_gather_tp,
     all_reduce_tp,
     clamped_relu2_tt,
@@ -351,7 +351,7 @@ class MTPHeadTT:
         if pos_end > self._kv_cap:
             raise ValueError(f"MTP prefill pos_end={pos_end} exceeds kv_cap={self._kv_cap}")
 
-        from nemochonk_tt.kv_tile_copy import copy_tiles_to_paged_kv
+        from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
 
         h_src = h_in_bf16
         own_h = False

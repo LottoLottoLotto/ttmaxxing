@@ -1,25 +1,25 @@
 # Custom Kernel Provenance & Dual-Pin Compatibility Audit
 
-All custom kernels under `nemochonk_tt/kernels/` and Python op wrappers under `nemochonk_tt/` are **standalone**: they build using only files inside this repository plus the public `tt-metal` kernel API headers (`api/compute/*`, `api/dataflow/*`, `api/compile_time_args.h`). Zero `#include` or Python imports reference `models/demos/*`, `models/tt_transformers`, or any other model tree on either pin. This invariant is enforced mechanically by `preflight_check.py` and `ttmx/tests/test_kernel_standalone.py`.
+All custom kernels under `ttmx/kernels/src/` and Python op wrappers under `ttmx/kernels/` are **standalone**: they build using only files inside this repository plus the public `tt-metal` kernel API headers (`api/compute/*`, `api/dataflow/*`, `api/compile_time_args.h`). Zero `#include` or Python imports reference `models/demos/*`, `models/tt_transformers`, or any other model tree on either pin. This invariant is enforced mechanically by `preflight_check.py` and `ttmx/tests/test_kernel_standalone.py`.
 
-## 1. Vendored Helpers (`nemochonk_tt/kernels/vendor/llk_helpers/` & `nemochonk_tt/unified_kernel_descriptor.py`)
+## 1. Vendored Helpers (`ttmx/kernels/src/vendor/llk_helpers/` & `ttmx/kernels/unified_kernel_descriptor.py`)
 
 All vendored files below originate from Tenstorrent's `tt-metal` repository (Apache-2.0 licence; original SPDX headers preserved) at commit `8c48a109` (packaged in `ghcr.io/tenstorrent/tt-metal/tt-inference-server-src-release:0.17.0-8c48a10-f52987a`):
 
 | Local Path | Upstream Source Path (at `tt-metal` `8c48a109`) | Licence | Local Changes |
 |---|---|---|---|
-| `nemochonk_tt/unified_kernel_descriptor.py` | `models/demos/deepseek_v3_b1/unified_kernel_descriptor.py` | Apache-2.0 | Injects `TTMX_TT_METAL_V86=1` define when running on `tt-metal >= 0.86.0`; otherwise verbatim. |
-| `nemochonk_tt/kernels/vendor/llk_helpers/kernel_op_api.hpp` | `models/demos/deepseek_v3_b1/kernel_includes/tt_metal/include/compute_kernel_api/kernel_op_api.hpp` | Apache-2.0 | Guarded optional `kernel_profiler.hpp` includes with `__has_include` for `v0.86.0` header layout. |
-| `nemochonk_tt/kernels/vendor/llk_helpers/deepseek_compute_kernel_hw_startup.h` | `models/demos/deepseek_v3_b1/kernel_includes/tt_metal/include/compute_kernel_api/deepseek_compute_kernel_hw_startup.h` | Apache-2.0 | Verbatim. |
-| `nemochonk_tt/kernels/vendor/llk_helpers/custom_mm.h` | `models/demos/deepseek_v3_b1/kernel_includes/tt_metal/include/compute_kernel_api/custom_mm.h` | Apache-2.0 | Updated relative `#include "llk_api/..."` to point to local `vendor/llk_helpers/llk_api/`. |
-| `nemochonk_tt/kernels/vendor/llk_helpers/llk_api/llk_math_custom_mm_api.h` | `models/demos/deepseek_v3_b1/kernel_includes/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_math_custom_mm_api.h` | Apache-2.0 | Updated relative `#include` to `../llk_lib/llk_math_custom_mm.h`. |
-| `nemochonk_tt/kernels/vendor/llk_helpers/llk_api/llk_unpack_AB_custom_mm_api.h` | `models/demos/deepseek_v3_b1/kernel_includes/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_unpack_AB_custom_mm_api.h` | Apache-2.0 | Updated relative `#include` to `../llk_lib/llk_unpack_AB_custom_mm.h`. |
-| `nemochonk_tt/kernels/vendor/llk_helpers/llk_lib/llk_math_custom_mm.h` | `models/demos/deepseek_v3_b1/kernel_includes/tt_metal/third_party/tt_llk/tt_llk_blackhole/llk_lib/llk_math_custom_mm.h` | Apache-2.0 | Verbatim. |
-| `nemochonk_tt/kernels/vendor/llk_helpers/llk_lib/llk_unpack_AB_custom_mm.h` | `models/demos/deepseek_v3_b1/kernel_includes/tt_metal/third_party/tt_llk/tt_llk_blackhole/llk_lib/llk_unpack_AB_custom_mm.h` | Apache-2.0 | Verbatim. |
+| `ttmx/kernels/unified_kernel_descriptor.py` | `models/demos/deepseek_v3_b1/unified_kernel_descriptor.py` | Apache-2.0 | Injects `TTMX_TT_METAL_V86=1` define when running on `tt-metal >= 0.86.0`; otherwise verbatim. |
+| `ttmx/kernels/src/vendor/llk_helpers/kernel_op_api.hpp` | `models/demos/deepseek_v3_b1/kernel_includes/tt_metal/include/compute_kernel_api/kernel_op_api.hpp` | Apache-2.0 | Guarded optional `kernel_profiler.hpp` includes with `__has_include` for `v0.86.0` header layout. |
+| `ttmx/kernels/src/vendor/llk_helpers/deepseek_compute_kernel_hw_startup.h` | `models/demos/deepseek_v3_b1/kernel_includes/tt_metal/include/compute_kernel_api/deepseek_compute_kernel_hw_startup.h` | Apache-2.0 | Verbatim. |
+| `ttmx/kernels/src/vendor/llk_helpers/custom_mm.h` | `models/demos/deepseek_v3_b1/kernel_includes/tt_metal/include/compute_kernel_api/custom_mm.h` | Apache-2.0 | Updated relative `#include "llk_api/..."` to point to local `vendor/llk_helpers/llk_api/`. |
+| `ttmx/kernels/src/vendor/llk_helpers/llk_api/llk_math_custom_mm_api.h` | `models/demos/deepseek_v3_b1/kernel_includes/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_math_custom_mm_api.h` | Apache-2.0 | Updated relative `#include` to `../llk_lib/llk_math_custom_mm.h`. |
+| `ttmx/kernels/src/vendor/llk_helpers/llk_api/llk_unpack_AB_custom_mm_api.h` | `models/demos/deepseek_v3_b1/kernel_includes/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_unpack_AB_custom_mm_api.h` | Apache-2.0 | Updated relative `#include` to `../llk_lib/llk_unpack_AB_custom_mm.h`. |
+| `ttmx/kernels/src/vendor/llk_helpers/llk_lib/llk_math_custom_mm.h` | `models/demos/deepseek_v3_b1/kernel_includes/tt_metal/third_party/tt_llk/tt_llk_blackhole/llk_lib/llk_math_custom_mm.h` | Apache-2.0 | Verbatim. |
+| `ttmx/kernels/src/vendor/llk_helpers/llk_lib/llk_unpack_AB_custom_mm.h` | `models/demos/deepseek_v3_b1/kernel_includes/tt_metal/third_party/tt_llk/tt_llk_blackhole/llk_lib/llk_unpack_AB_custom_mm.h` | Apache-2.0 | Verbatim. |
 
-All other `.cpp` kernels under `nemochonk_tt/kernels/` are original NemoChonk-TT kernels (Apache-2.0, Lottolabs), with `nemochonk_experts_kernel.cpp`, `nemochonk_grouped_experts_kernel.cpp`, `nemochonk_grouped_pack.cpp`, and `nemochonk_grouped_combine.cpp` adapted from our P150 Qwen4 MoE kernels (Apache-2.0).
+All other `.cpp` kernels under `ttmx/kernels/src/` are original NemoChonk-TT kernels (Apache-2.0, Lottolabs), with `nemochonk_experts_kernel.cpp`, `nemochonk_grouped_experts_kernel.cpp`, `nemochonk_grouped_pack.cpp`, and `nemochonk_grouped_combine.cpp` adapted from our P150 Qwen4 MoE kernels (Apache-2.0).
 
-## 2. Dual-Pin Compute Compatibility Layer (`nemochonk_tt/kernels/tt_compute_compat.h`)
+## 2. Dual-Pin Compute Compatibility Layer (`ttmx/kernels/src/tt_compute_compat.h`)
 
 `tt-metal` `v0.86.0` (commit `33a2dc1c` / image `sha256:44e142d9...`) completed the **Compute API Split** (`tt-metal#35739`), separating one-time hardware startup from per-op short inits and removing legacy combined inits (`init_sfpu`, `unary_op_init_common`, `copy_tile_to_dst_init_short*`, `mm_init`, `transpose_wh_*`).
 

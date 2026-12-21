@@ -5,7 +5,7 @@ import torch
 import ttnn
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_tt.lifecycle import DeviceSession
+from ttmx.backend.ttnn.lifecycle import DeviceSession
 
 
 def l1s_bytes(md):

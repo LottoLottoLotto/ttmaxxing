@@ -3,9 +3,9 @@ from __future__ import annotations
 
 from pathlib import Path
 import ttnn
-from nemochonk_tt.ops import ttmx_v86_defines
+from ttmx.blocks.ops import ttmx_v86_defines
 
-KERNEL_PATH = str(Path(__file__).resolve().parent / "kernels" / "nemochonk_wy_scan.cpp")
+KERNEL_PATH = str(Path(__file__).resolve().parent / "src" / "nemochonk_wy_scan.cpp")
 
 
 def _build_grid_cores(device):

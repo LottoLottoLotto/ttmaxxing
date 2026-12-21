@@ -19,19 +19,19 @@ import ttnn
 REPO_ROOT = Path("/home/ttuser/work/nemochonk")
 sys.path.insert(0, str(REPO_ROOT))
 
-from nemochonk_tt.dsa_topk_mask import run_dsa_topk_mask
-from nemochonk_tt.gdp_conv_split import run_gdp_conv_silu_split
-from nemochonk_tt.grouped_experts import (
+from ttmx.kernels.dsa_topk_mask import run_dsa_topk_mask
+from ttmx.kernels.gdp_conv_split import run_gdp_conv_silu_split
+from ttmx.kernels.grouped_experts import (
     NemoChonkGroupedExperts,
     build_group_metadata_cpu,
     grouped_combine,
     grouped_pack,
 )
-from nemochonk_tt.k1_moe import to_bank_sharded_bfp8
-from nemochonk_tt.kv_tile_copy import copy_tiles_to_paged_kv
-from nemochonk_tt.lifecycle import DeviceSession
-from nemochonk_tt.wy_scan import run_wy_scan_fused
-from nemochonk_tt.wy_tinv import run_wy_tinv_fused
+from ttmx.kernels.k1_moe import to_bank_sharded_bfp8
+from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
+from ttmx.backend.ttnn.lifecycle import DeviceSession
+from ttmx.kernels.wy_scan import run_wy_scan_fused
+from ttmx.kernels.wy_tinv import run_wy_tinv_fused
 
 REF_PT = REPO_ROOT / "raw" / "p1_prefill_realdims_pinned_ref.pt"
 

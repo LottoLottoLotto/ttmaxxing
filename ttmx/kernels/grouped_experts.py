@@ -12,11 +12,11 @@ import numpy as np
 import torch
 import ttnn
 
-from nemochonk_tt.unified_kernel_descriptor import (
+from ttmx.kernels.unified_kernel_descriptor import (
     PerCoreRuntimeArgsDescriptor,
     UnifiedKernelDescriptor,
 )
-from nemochonk_tt.k1_moe import (
+from ttmx.kernels.k1_moe import (
     _accessor_args,
     _bank_args,
     _bank_cores,
@@ -27,7 +27,7 @@ from nemochonk_tt.k1_moe import (
     _scratch_cb,
 )
 
-_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
+_KERNELS_DIR = Path(__file__).resolve().parent / "src"
 _KERNEL = _KERNELS_DIR / "nemochonk_grouped_experts_kernel.cpp"
 _PACK_KERNEL = _KERNELS_DIR / "nemochonk_grouped_pack.cpp"
 _COMBINE_KERNEL = _KERNELS_DIR / "nemochonk_grouped_combine.cpp"
