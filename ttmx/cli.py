@@ -1,42 +1,118 @@
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""TTMaxxing (ttmx) CLI entry point."""
+"""TTMaxxing (ttmx) CLI: `ttmx serve | check-model | list-models`."""
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
 from typing import List, Optional
 
-from ttmx.server import serve_forever
+from ttmx import __version__
+from ttmx.api.server import serve_in_process, serve_subprocess
+from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
+from ttmx.core.registry import default_registry
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="ttmx", description="TTMaxxing Tenstorrent inference engine")
+    p.add_argument("--version", action="version", version=f"ttmx {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp = sub.add_parser("serve", help="Start the ttmx HTTP server + resident engine")
+    sp = sub.add_parser("serve", help="Start the ttmx HTTP server")
+    sp.add_argument("--model", default="nemochonk", help="Registered model plugin name or local model dir")
+    sp.add_argument("--model-dir", default="")
+    sp.add_argument("--served-model-name", default="")
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--port", type=int, default=8010)
-    sp.add_argument("--adapter", choices=("nemochonk", "mock"), default="nemochonk")
-    sp.add_argument("--model-dir", default=os.environ.get("NEMOCHONK_MODEL_DIR", "/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview"))
-    sp.add_argument("--max-seq-len", type=int, default=int(os.environ.get("NEMOCHONK_MAX_SEQ_LEN", "32768")))
+    sp.add_argument("--max-seq-len", type=int, default=32768)
+    sp.add_argument("--max-num-seqs", type=int, default=1)
+    sp.add_argument("--tp", type=int, default=4)
+    sp.add_argument("--backend", choices=("ttnn", "fake"), default="ttnn")
+    sp.add_argument("--in-process", action="store_true", help="Run engine in-process (used inside Docker / emx)")
+    sp.add_argument("--lock-mode", choices=("self", "emx", "none"), default=os.environ.get("TTMX_LOCK_MODE", "self"))
+    sp.add_argument("--stock-cache", default=os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache"))
+    sp.add_argument("--k1-cache", default=os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache"))
+    sp.add_argument("--no-warmup", action="store_true")
+
+    cp = sub.add_parser("check-model", help="Run reusable conformance harness for a registered model")
+    cp.add_argument("name", help="Registered model name (e.g. nemochonk)")
+    cp.add_argument("--mode", choices=("fake", "card"), default="fake")
+
+    sub.add_parser("list-models", help="List registered model plugins from model.toml manifests")
+
     args = p.parse_args(argv)
+    reg = default_registry()
+
+    if args.cmd == "list-models":
+        out = [
+            {
+                "name": m.name,
+                "arch": m.arch,
+                "interface_version": m.interface_version,
+                "supported_chips": list(m.supported_chips),
+                "formats": list(m.formats),
+                "max_ctx": m.max_ctx,
+            }
+            for m in reg.list_models()
+        ]
+        print(json.dumps(out, indent=2))
+        return 0
+
+    if args.cmd == "check-model":
+        from ttmx.check_model import check_model
+
+        rep = check_model(args.name, mode=args.mode)
+        print(json.dumps(rep, indent=2))
+        return 0 if rep["all_pass"] else 1
 
     if args.cmd == "serve":
-        tekken = Path(args.model_dir) / "tekken.json"
+        api_key = os.environ.get("TTMX_API_KEY", "")
+        if args.backend == "fake":
+            served_name = args.served_model_name or args.model
+            adapter = FakeModelAdapter(max_seq_len=args.max_seq_len, model_id=served_name)
+            tok = FakeTokenizer()
+            return serve_in_process(
+                args.host, args.port, adapter, tok, model_name=served_name, total_slots=args.max_num_seqs, api_key=api_key
+            )
+
+        # Resolve registered model plugin (or infer 'nemochonk' when a model dir is passed by emx)
+        model_key = args.model
+        model_dir = args.model_dir
+        if model_key not in {m.name for m in reg.list_models()} and Path(model_key).is_dir():
+            model_dir = model_key
+            model_key = "nemochonk"
+        manifest = reg.get(model_key)
+        model_dir = model_dir or manifest.default_model_dir
+        served_name = args.served_model_name or manifest.name
+
+        tok_cls = reg.load_tokenizer_cls(manifest.name)
+        tok = tok_cls(model_dir)
+
+        if args.in_process:
+            adapter_cls = reg.load_adapter_cls(manifest.name)
+            adapter = adapter_cls(
+                model_dir=model_dir,
+                stock_cache=args.stock_cache,
+                k1_cache=args.k1_cache,
+                max_seq_len=args.max_seq_len,
+                lock_mode=args.lock_mode,
+                warmup=not args.no_warmup,
+            )
+            return serve_in_process(
+                args.host, args.port, adapter, tok, model_name=served_name, total_slots=args.max_num_seqs, api_key=api_key
+            )
+
         env = os.environ.copy()
         env["NEMOCHONK_MAX_SEQ_LEN"] = str(args.max_seq_len)
-        env["NEMOCHONK_MODEL_DIR"] = str(args.model_dir)
-        if args.adapter == "mock":
-            engine_cmd = [sys.executable, "-m", "ttmx.engine", "--adapter", "mock", "--max-seq-len", str(args.max_seq_len)]
-            model_name = "Mock-NemoChonk"
-        else:
-            script = Path(__file__).resolve().parent / "scripts" / "ttmx_engine.sh"
-            engine_cmd = [str(script)]
-            model_name = "NemoChonk-Nano-95B-A7B-Preview"
-        return serve_forever(args.host, args.port, engine_cmd, tekken, model_name=model_name, env=env)
+        env["NEMOCHONK_MODEL_DIR"] = str(model_dir)
+        env["TTMX_LOCK_MODE"] = args.lock_mode
+        script = Path(__file__).resolve().parent / "scripts" / "ttmx_engine.sh"
+        return serve_subprocess(
+            args.host, args.port, [str(script)], tok, model_name=served_name, env=env, api_key=api_key
+        )
     return 0
 
 

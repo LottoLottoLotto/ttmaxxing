@@ -1,0 +1,228 @@
+# SPDX-FileCopyrightText: © 2026 Lottolabs
+# SPDX-License-Identifier: Apache-2.0
+# Engine stdin/stdout protocol adapted from Strata (MIT, Copyright (c) 2026 Niko1221 and the Strata contributors).
+"""Strata-compatible stdin/stdout engine protocol loop (depends ONLY on ttmx.core)."""
+from __future__ import annotations
+
+import queue
+import signal
+import sys
+import threading
+import time
+from typing import Dict, List, Optional, Tuple
+
+from ttmx import __version__
+from ttmx.core.interfaces import SamplingConfig, StateSnapshot, StepCmd, TTModelAdapter
+from ttmx.core.kv_pool import KVBlockPool
+from ttmx.core.snapshots import SnapshotStore
+
+
+def parse_gen_line(line: str) -> Tuple[int, Dict[str, str], List[int]]:
+    parts = line.strip().split()
+    if len(parts) < 3 or parts[0] != "GEN":
+        raise ValueError(f"bad GEN command: {line!r}")
+    max_new = int(parts[1])
+    kv: Dict[str, str] = {}
+    for tok in parts[2:-1]:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            kv[k] = v
+    prompt_ids = [int(x) for x in parts[-1].split(",") if x]
+    return max_new, kv, prompt_ids
+
+
+def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out) -> int:
+    info = adapter.describe()
+    eos_set = set(info.eos_token_ids)
+    max_ctx = info.max_ctx
+    kv_pool = KVBlockPool(
+        num_blocks=max(64, (max_ctx + info.kv_block_size - 1) // info.kv_block_size + 4),
+        block_size=info.kv_block_size,
+        assert_ownership=True,
+    )
+    snap_store = SnapshotStore(align=2048, max_snapshots=8)
+    live_snap: Optional[Tuple[str, StateSnapshot]] = None
+
+    stop_flag = threading.Event()
+    quit_flag = threading.Event()
+    cmd_q: "queue.Queue[Optional[str]]" = queue.Queue()
+
+    def _emit(msg: str) -> None:
+        proto_out.write(msg + "\n")
+        proto_out.flush()
+
+    def _reader() -> None:
+        try:
+            for raw in proto_in:
+                s = raw.strip()
+                if not s:
+                    continue
+                if s == "STOP":
+                    stop_flag.set()
+                    continue
+                if s == "QUIT":
+                    stop_flag.set()
+                    quit_flag.set()
+                    cmd_q.put(None)
+                    return
+                cmd_q.put(s)
+        finally:
+            stop_flag.set()
+            quit_flag.set()
+            cmd_q.put(None)
+
+    def _on_sigterm(signum, frame) -> None:
+        stop_flag.set()
+        quit_flag.set()
+        cmd_q.put(None)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    signal.signal(signal.SIGINT, _on_sigterm)
+
+    threading.Thread(target=_reader, name="ttmx-proto-reader", daemon=True).start()
+
+    startup_s = getattr(adapter, "startup_s", 0.0)
+    _emit(f"INFO engine={__version__} model={info.model_id} startup_s={startup_s:.2f} spec_max={info.max_draft_k}")
+    _emit(f"READY {max_ctx} stop")
+
+    req_counter = 0
+    while not quit_flag.is_set():
+        line = cmd_q.get()
+        if line is None:
+            break
+        if line.startswith("EVICT "):
+            tenant = line.split(None, 1)[1].strip()
+            n_s = snap_store.evict_tenant(tenant)
+            n_b = kv_pool.evict_tenant(tenant)
+            if live_snap is not None and live_snap[0] == tenant:
+                live_snap = None
+            _emit(f"EVICTED {tenant} {n_s} {n_b}")
+            continue
+        if not line.startswith("GEN "):
+            _emit(f"ERR unsupported command: {line.split()[0]}")
+            continue
+
+        stop_flag.clear()
+        req_counter += 1
+        req_id = f"req-{req_counter}"
+        alloc_blocks: List[int] = []
+        try:
+            max_new, kv, prompt_ids = parse_gen_line(line)
+            if len(prompt_ids) < 2:
+                _emit("ERR prompt must have at least 2 tokens")
+                continue
+            if len(prompt_ids) + max_new > max_ctx:
+                _emit(f"ERR prompt ({len(prompt_ids)}) + max_new ({max_new}) > max_ctx ({max_ctx})")
+                continue
+
+            tenant_id = kv.get("tenant", "default")
+            prefix_reuse = kv.get("prefix_reuse", "1") != "0"
+            sampling = SamplingConfig(
+                temperature=float(kv.get("temp", kv.get("temperature", "0.0"))),
+                top_p=float(kv.get("top_p", "1.0")),
+                top_k=int(kv.get("top_k", "0")),
+                min_p=float(kv.get("min_p", "0.005")),
+                seed=int(kv.get("seed", "42")),
+                spec_k=int(kv.get("spec_k", "-1")),
+            )
+
+            need_blocks = (len(prompt_ids) + max_new + info.kv_block_size - 1) // info.kv_block_size
+            alloc_blocks = kv_pool.alloc_blocks(need_blocks, tenant_id, req_id)
+            block_table = kv_pool.pad_block_table(alloc_blocks, need_blocks)
+            kv_pool.assert_valid_step({req_id: (tenant_id, block_table, need_blocks)})
+
+            t_pre0 = time.perf_counter()
+            reused = 0
+            if (
+                prefix_reuse
+                and live_snap is not None
+                and live_snap[0] == tenant_id
+                and len(prompt_ids) > live_snap[1].length
+                and tuple(prompt_ids[: live_snap[1].length]) == live_snap[1].owner_tokens
+            ):
+                adapter.restore_state(0, live_snap[1], prompt_ids, spec_k=sampling.spec_k)
+                reused = live_snap[1].length
+            else:
+                adapter.reset_slot(0)
+                reused = 0
+
+            _emit(f"REUSED {reused}")
+            new_snaps: List[StateSnapshot] = []
+            first_tok, _ = adapter.prefill_chunk(
+                0,
+                prompt_ids[reused:],
+                reused,
+                block_table,
+                sampling,
+                is_final=True,
+                full_prompt_ids=prompt_ids,
+                snapshot_cb=lambda _b, snap: new_snaps.append(snap),
+            )
+            if new_snaps:
+                live_snap = (tenant_id, new_snaps[-1])
+
+            prompt_ms = (time.perf_counter() - t_pre0) * 1000.0
+            pf_toks = max(1, len(prompt_ids) - reused)
+            _emit(f"PP {len(prompt_ids)} {len(prompt_ids)} {prompt_ms:.2f} {pf_toks / max(prompt_ms / 1000.0, 1e-6):.2f}")
+            _emit(f"T {first_tok}")
+
+            generated = 1
+            cur_tok = first_tok
+            cur_pos = len(prompt_ids)
+            accepted_total = 0
+            drafted_total = 0
+            cycles = 0
+            device_decode_ms = 0.0
+            finish = "stop" if cur_tok in eos_set else ("length" if generated >= max_new else "")
+
+            t_dec0 = time.perf_counter()
+            while not finish:
+                if stop_flag.is_set():
+                    finish = "cancel"
+                    break
+                kv_pool.assert_valid_step({req_id: (tenant_id, block_table, need_blocks)})
+                mode = "plain" if sampling.spec_k == 0 else "mtp_verify"
+                res = adapter.decode_step(
+                    StepCmd(
+                        mode=mode,
+                        slot_ids=(0,),
+                        token_ids=(cur_tok,),
+                        logical_pos=(cur_pos,),
+                        block_tables=(block_table,),
+                        sampling=(sampling,),
+                        max_new_remaining=(max_new - generated,),
+                    )
+                )
+                device_decode_ms += res.device_ms
+                cycles += 1
+                if res.drafted_counts:
+                    drafted_total += res.drafted_counts[0]
+                if res.accepted_counts:
+                    accepted_total += res.accepted_counts[0]
+
+                emitted = res.emitted_tokens[0]
+                for tok_i in emitted:
+                    _emit(f"T {tok_i}")
+                    generated += 1
+                    cur_tok = tok_i
+                    if tok_i in eos_set:
+                        finish = "stop"
+                        break
+                    if generated >= max_new:
+                        finish = "length"
+                        break
+                cur_pos += len(emitted)
+
+            decode_ms = (time.perf_counter() - t_dec0) * 1000.0
+            _emit(
+                f"DONE {generated} {len(prompt_ids)} {prompt_ms:.2f} {decode_ms:.2f} "
+                f"{finish} {accepted_total} {drafted_total} {reused} {device_decode_ms:.2f} {cycles}"
+            )
+        except Exception as exc:
+            print(f"[ttmx.protocol] error on {req_id}: {exc}", file=sys.stderr, flush=True)
+            _emit(f"ERR {exc}")
+        finally:
+            if alloc_blocks:
+                kv_pool.release_blocks(alloc_blocks, req_id)
+
+    return 0

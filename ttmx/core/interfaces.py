@@ -15,6 +15,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
+INTERFACE_VERSION = 1
+
 
 # ---------------------------------------------------------------------------
 # 1. DeviceGroup & ChipGeometry

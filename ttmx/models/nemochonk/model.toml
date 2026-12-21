@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: © 2026 Lottolabs
+# SPDX-License-Identifier: Apache-2.0
+
+[model]
+name = "nemochonk"
+arch = "nemochonk_hybrid_moe"
+interface_version = 1
+adapter = "ttmx.models.nemochonk.adapter:NemoChonkAdapter"
+tokenizer = "ttmx.models.nemochonk.loader:NemoChonkTokenizer"
+supported_chips = [4]
+formats = ["safetensors"]
+default_model_dir = "/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview"
+
+[capabilities]
+recurrent_state = true
+spec_decode = true
+vision = false
+max_ctx = 131072
+kv_block_size = 64
+
+[memory_plan]
+weights_gib_total = 99.6
+state_mib_per_slot_per_chip = 49.5
+kv_kib_per_block_per_chip = 288
+trace_region_mib = 128
+
+[prefill]
+chunked_crossover = 65
+chunk_size = 2048
+large_chunk_size = 4096

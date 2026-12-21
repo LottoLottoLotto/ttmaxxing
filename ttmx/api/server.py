@@ -2,11 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # HTTP/1.1 + Strata engine protocol client adapted from Strata serve/server.py
 # (MIT, Copyright (c) 2026 Niko1221 and the Strata contributors).
-"""Host-side HTTP server for TTMaxxing (ttmx) talking to the resident ttmx.engine over stdin/stdout."""
+"""TTMaxxing HTTP server (depends ONLY on ttmx.core and stdlib — zero model/backend imports).
+
+Supports both:
+  - InProcessEngine (for Docker / emx single-process-tree launch with clean SIGTERM teardown)
+  - EngineClient (for host HTTP server driving a subprocess over Strata's stdin/stdout protocol)
+"""
 from __future__ import annotations
 
 import json
-import os
 import signal
 import subprocess
 import sys
@@ -14,13 +18,196 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Protocol, Tuple
 
-from nemochonk_tt.tekken_fast import FastTekkenV15
 from ttmx import __version__
+from ttmx.core.interfaces import SamplingConfig, StateSnapshot, StepCmd, TTModelAdapter
+from ttmx.core.kv_pool import KVBlockPool
 
-EOS_ID = 2
+
+class TokenizerLike(Protocol):
+    def format_chat(self, messages: List[Dict[str, Any]], reasoning_effort: str = "medium") -> List[int]: ...
+    def encode_text(self, text: str) -> List[int]: ...
+    def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str: ...
+    def split_thinking_and_final(self, gen_ids: List[int]) -> Tuple[List[int], List[int]]: ...
+
+
+class EngineDriver(Protocol):
+    ready: bool
+    max_ctx: int
+    total_slots: int
+    has_vision: bool
+    startup_s: float
+    requests_served: int
+    lock: threading.Lock
+
+    def generate(self, prompt_ids: List[int], max_new: int, **kwargs: Any) -> Iterator[Tuple[str, Any]]: ...
+    def evict_tenant(self, tenant_id: str) -> Tuple[int, int]: ...
+    def close(self) -> None: ...
+
+
+class InProcessEngine:
+    """Drives a TTModelAdapter directly in-process (ideal for Docker + emx SIGTERM lifecycle)."""
+
+    def __init__(self, adapter: TTModelAdapter, total_slots: int = 1) -> None:
+        self.adapter = adapter
+        info = adapter.describe()
+        self.info = info
+        self.max_ctx = info.max_ctx
+        self.total_slots = int(total_slots)
+        self.has_vision = info.has_vision
+        self.startup_s = float(getattr(adapter, "startup_s", 0.0))
+        self.ready = True
+        self.requests_served = 0
+        self.lock = threading.Lock()
+        self._eos = set(info.eos_token_ids)
+        self._kv_pool = KVBlockPool(
+            num_blocks=max(64, (info.max_ctx + info.kv_block_size - 1) // info.kv_block_size + 4),
+            block_size=info.kv_block_size,
+            assert_ownership=True,
+        )
+        self._live_snap: Optional[Tuple[str, StateSnapshot]] = None
+        self._req_n = 0
+        self._closed = False
+
+    def generate(
+        self,
+        prompt_ids: List[int],
+        max_new: int,
+        *,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        min_p: float = 0.005,
+        seed: int = 42,
+        spec_k: int = -1,
+        prefix_reuse: bool = True,
+        tenant_id: str = "default",
+    ) -> Iterator[Tuple[str, Any]]:
+        with self.lock:
+            if self._closed:
+                raise RuntimeError("engine is closed")
+            self._req_n += 1
+            req_id = f"req-{self._req_n}"
+            sampling = SamplingConfig(
+                temperature=temperature, top_p=top_p, min_p=min_p, seed=seed, spec_k=spec_k
+            )
+            bs = self.info.kv_block_size
+            need_blocks = (len(prompt_ids) + max_new + bs - 1) // bs
+            alloc_blocks = self._kv_pool.alloc_blocks(need_blocks, tenant_id, req_id)
+            block_table = self._kv_pool.pad_block_table(alloc_blocks, need_blocks)
+            try:
+                self._kv_pool.assert_valid_step({req_id: (tenant_id, block_table, need_blocks)})
+                t_pre0 = time.perf_counter()
+                reused = 0
+                if (
+                    prefix_reuse
+                    and self._live_snap is not None
+                    and self._live_snap[0] == tenant_id
+                    and len(prompt_ids) > self._live_snap[1].length
+                    and tuple(prompt_ids[: self._live_snap[1].length]) == self._live_snap[1].owner_tokens
+                ):
+                    self.adapter.restore_state(0, self._live_snap[1], prompt_ids, spec_k=spec_k)
+                    reused = self._live_snap[1].length
+                else:
+                    self.adapter.reset_slot(0)
+                    reused = 0
+
+                yield ("reused", reused)
+                new_snaps: List[StateSnapshot] = []
+                first_tok, _ = self.adapter.prefill_chunk(
+                    0,
+                    prompt_ids[reused:],
+                    reused,
+                    block_table,
+                    sampling,
+                    is_final=True,
+                    full_prompt_ids=prompt_ids,
+                    snapshot_cb=lambda _b, snap: new_snaps.append(snap),
+                )
+                if new_snaps:
+                    self._live_snap = (tenant_id, new_snaps[-1])
+
+                prompt_ms = (time.perf_counter() - t_pre0) * 1000.0
+                yield ("tok", first_tok)
+
+                generated = 1
+                cur_tok = first_tok
+                cur_pos = len(prompt_ids)
+                accepted = 0
+                drafted = 0
+                cycles = 0
+                dev_dec_ms = 0.0
+                finish = "stop" if cur_tok in self._eos else ("length" if generated >= max_new else "")
+
+                t_dec0 = time.perf_counter()
+                while not finish:
+                    self._kv_pool.assert_valid_step({req_id: (tenant_id, block_table, need_blocks)})
+                    mode = "plain" if spec_k == 0 else "mtp_verify"
+                    res = self.adapter.decode_step(
+                        StepCmd(
+                            mode=mode,
+                            slot_ids=(0,),
+                            token_ids=(cur_tok,),
+                            logical_pos=(cur_pos,),
+                            block_tables=(block_table,),
+                            sampling=(sampling,),
+                            max_new_remaining=(max_new - generated,),
+                        )
+                    )
+                    dev_dec_ms += res.device_ms
+                    cycles += 1
+                    if res.drafted_counts:
+                        drafted += res.drafted_counts[0]
+                    if res.accepted_counts:
+                        accepted += res.accepted_counts[0]
+                    for tok_i in res.emitted_tokens[0]:
+                        yield ("tok", tok_i)
+                        generated += 1
+                        cur_tok = tok_i
+                        if tok_i in self._eos:
+                            finish = "stop"
+                            break
+                        if generated >= max_new:
+                            finish = "length"
+                            break
+                    cur_pos += len(res.emitted_tokens[0])
+
+                decode_ms = (time.perf_counter() - t_dec0) * 1000.0
+                self.requests_served += 1
+                yield (
+                    "done",
+                    {
+                        "generated": generated,
+                        "prompt_len": len(prompt_ids),
+                        "prompt_ms": prompt_ms,
+                        "decode_ms": decode_ms,
+                        "finish_reason": finish,
+                        "accepted": accepted,
+                        "drafted": drafted,
+                        "reused": reused,
+                        "device_decode_ms": dev_dec_ms,
+                        "cycles": cycles,
+                    },
+                )
+            finally:
+                self._kv_pool.release_blocks(alloc_blocks, req_id)
+
+    def evict_tenant(self, tenant_id: str) -> Tuple[int, int]:
+        with self.lock:
+            n_s = 0
+            if self._live_snap is not None and self._live_snap[0] == tenant_id:
+                self._live_snap = None
+                n_s = 1
+            n_b = self._kv_pool.evict_tenant(tenant_id)
+            return n_s, n_b
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.ready = False
+        with self.lock:
+            self.adapter.close()
 
 
 class EngineClient:
@@ -32,19 +219,15 @@ class EngineClient:
         self.lock = threading.Lock()
         self.info: Dict[str, str] = {}
         self.max_ctx: int = 0
-        self.can_stop: bool = False
+        self.total_slots: int = 1
+        self.has_vision: bool = False
+        self.startup_s: float = 0.0
         self.ready: bool = False
         self.requests_served: int = 0
         self._closed: bool = False
 
         self.proc = subprocess.Popen(
-            self.cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=sys.stderr,
-            text=True,
-            bufsize=1,
-            env=self.env,
+            self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, text=True, bufsize=1, env=self.env
         )
         assert self.proc.stdin is not None and self.proc.stdout is not None
         self._wait_ready(ready_timeout_s)
@@ -55,18 +238,16 @@ class EngineClient:
         while time.monotonic() < deadline:
             line = self.proc.stdout.readline()
             if not line:
-                rc = self.proc.poll()
-                raise RuntimeError(f"ttmx.engine exited before READY (rc={rc})")
+                raise RuntimeError(f"ttmx.engine exited before READY (rc={self.proc.poll()})")
             s = line.strip()
             if s.startswith("INFO "):
                 for part in s[5:].split():
                     if "=" in part:
                         k, v = part.split("=", 1)
                         self.info[k] = v
+                self.startup_s = float(self.info.get("startup_s", "0.0"))
             elif s.startswith("READY "):
-                parts = s.split()
-                self.max_ctx = int(parts[1])
-                self.can_stop = ("stop" in parts[2:])
+                self.max_ctx = int(s.split()[1])
                 self.ready = True
                 return
         raise TimeoutError(f"ttmx.engine did not emit READY within {timeout_s}s")
@@ -84,20 +265,17 @@ class EngineClient:
         prefix_reuse: bool = True,
         tenant_id: str = "default",
     ) -> Iterator[Tuple[str, Any]]:
-        """Yields ('reused', int), ('pp', dict), ('tok', int), ('done', dict) under exclusive lock."""
         assert self.proc.stdin is not None and self.proc.stdout is not None
         with self.lock:
             if self._closed or self.proc.poll() is not None:
                 raise RuntimeError("ttmx.engine is not running")
             ids_str = ",".join(str(int(t)) for t in prompt_ids)
             pr_flag = "1" if prefix_reuse else "0"
-            cmd = (
+            self.proc.stdin.write(
                 f"GEN {int(max_new)} temp={temperature} top_p={top_p} min_p={min_p} "
                 f"seed={int(seed)} spec_k={int(spec_k)} prefix_reuse={pr_flag} tenant={tenant_id} {ids_str}\n"
             )
-            self.proc.stdin.write(cmd)
             self.proc.stdin.flush()
-
             while True:
                 line = self.proc.stdout.readline()
                 if not line:
@@ -107,32 +285,40 @@ class EngineClient:
                     yield ("tok", int(s[2:]))
                 elif s.startswith("REUSED "):
                     yield ("reused", int(s[7:]))
-                elif s.startswith("PP "):
-                    parts = s.split()
-                    yield ("pp", {"reached": int(parts[1]), "total": int(parts[2]), "ms": float(parts[3]), "tok_s": float(parts[4])})
                 elif s.startswith("DONE "):
-                    parts = s.split()
+                    p = s.split()
                     self.requests_served += 1
                     yield (
                         "done",
                         {
-                            "generated": int(parts[1]),
-                            "prompt_len": int(parts[2]),
-                            "prompt_ms": float(parts[3]),
-                            "decode_ms": float(parts[4]),
-                            "finish_reason": parts[5],
-                            "accepted": int(parts[6]),
-                            "drafted": int(parts[7]),
-                            "reused": int(parts[8]),
-                            "device_decode_ms": float(parts[9]) if len(parts) > 9 else float(parts[4]),
-                            "cycles": int(parts[10]) if len(parts) > 10 else max(0, int(parts[1]) - 1),
+                            "generated": int(p[1]),
+                            "prompt_len": int(p[2]),
+                            "prompt_ms": float(p[3]),
+                            "decode_ms": float(p[4]),
+                            "finish_reason": p[5],
+                            "accepted": int(p[6]),
+                            "drafted": int(p[7]),
+                            "reused": int(p[8]),
+                            "device_decode_ms": float(p[9]) if len(p) > 9 else float(p[4]),
+                            "cycles": int(p[10]) if len(p) > 10 else max(0, int(p[1]) - 1),
                         },
                     )
                     return
                 elif s.startswith("ERR "):
                     raise RuntimeError(s[4:])
 
-    def close(self, timeout_s: float = 60.0) -> None:
+    def evict_tenant(self, tenant_id: str) -> Tuple[int, int]:
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        with self.lock:
+            self.proc.stdin.write(f"EVICT {tenant_id}\n")
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline().strip()
+            parts = line.split()
+            if len(parts) >= 4 and parts[0] == "EVICTED":
+                return int(parts[2]), int(parts[3])
+            return 0, 0
+
+    def close(self, timeout_s: float = 50.0) -> None:
         if self._closed:
             return
         self._closed = True
@@ -148,17 +334,25 @@ class EngineClient:
             self.proc.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
             self.proc.terminate()
-            self.proc.wait(timeout=30.0)
+            self.proc.wait(timeout=20.0)
 
 
 class TTMXHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, addr: Tuple[str, int], engine: EngineClient, tok: FastTekkenV15, model_name: str) -> None:
+    def __init__(
+        self,
+        addr: Tuple[str, int],
+        engine: EngineDriver,
+        tok: TokenizerLike,
+        model_name: str,
+        api_key: str = "",
+    ) -> None:
         self.engine = engine
         self.tok = tok
         self.model_name = model_name
+        self.api_key = api_key
         super().__init__(addr, _Handler)
 
 
@@ -176,6 +370,15 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _check_auth(self, srv: TTMXHTTPServer) -> bool:
+        if not srv.api_key:
+            return True
+        auth = self.headers.get("Authorization", "")
+        if auth == f"Bearer {srv.api_key}":
+            return True
+        self._send_json(401, {"error": {"message": "unauthorized"}})
+        return False
+
     def do_GET(self) -> None:
         srv: TTMXHTTPServer = self.server  # type: ignore[assignment]
         path = self.path.split("?", 1)[0].rstrip("/")
@@ -191,12 +394,24 @@ class _Handler(BaseHTTPRequestHandler):
                     "version": __version__,
                     "model": srv.model_name,
                     "max_seq_len": srv.engine.max_ctx,
-                    "startup_s": float(srv.engine.info.get("startup_s", "0.0")),
+                    "startup_s": srv.engine.startup_s,
                     "requests_served": srv.engine.requests_served,
                 },
             )
             return
+        if path == "/props":
+            self._send_json(
+                200,
+                {
+                    "total_slots": srv.engine.total_slots,
+                    "modalities": {"vision": srv.engine.has_vision},
+                    "default_generation_settings": {"n_ctx": srv.engine.max_ctx},
+                },
+            )
+            return
         if path == "/v1/models":
+            if not self._check_auth(srv):
+                return
             self._send_json(
                 200,
                 {
@@ -213,7 +428,19 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         if path == "/slots":
-            self._send_json(200, {"slots": [{"id": 0, "state": "idle" if not srv.engine.lock.locked() else "busy"}]})
+            self._send_json(200, {"slots": [{"id": 0, "state": "busy" if srv.engine.lock.locked() else "idle"}]})
+            return
+        if path == "/admin/status":
+            busy = int(srv.engine.lock.locked())
+            self._send_json(
+                200,
+                {
+                    "free_slots": max(0, srv.engine.total_slots - busy),
+                    "active_slots": busy,
+                    "resident_models": [srv.model_name],
+                    "max_model_len": srv.engine.max_ctx,
+                },
+            )
             return
         if path == "/metrics":
             txt = (
@@ -231,8 +458,15 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         srv: TTMXHTTPServer = self.server  # type: ignore[assignment]
         path = self.path.split("?", 1)[0].rstrip("/")
-        if path != "/v1/chat/completions":
+        if path.startswith("/admin/tenants/") and path.endswith("/evict"):
+            tenant = path.split("/")[3]
+            n_s, n_b = srv.engine.evict_tenant(tenant)
+            self._send_json(200, {"tenant": tenant, "evicted_snapshots": n_s, "scrubbed_blocks": n_b})
+            return
+        if path not in ("/v1/chat/completions", "/v1/completions"):
             self._send_json(404, {"error": {"message": f"unknown path {path}"}})
+            return
+        if not self._check_auth(srv):
             return
         if not srv.engine.ready:
             self._send_json(503, {"error": {"message": "engine not ready"}})
@@ -248,6 +482,9 @@ class _Handler(BaseHTTPRequestHandler):
         t_req0 = time.perf_counter()
         if req.get("prompt_token_ids") is not None:
             prompt_ids = [int(x) for x in req["prompt_token_ids"]]
+        elif path == "/v1/completions":
+            p_text = str(req.get("prompt", ""))
+            prompt_ids = [1] + srv.tok.encode_text(p_text)
         else:
             msgs = req.get("messages") or []
             if not msgs:
@@ -286,15 +523,9 @@ class _Handler(BaseHTTPRequestHandler):
         t_first_tok = 0.0
         try:
             for kind, val in srv.engine.generate(
-                prompt_ids,
-                max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                min_p=min_p,
-                seed=seed,
-                spec_k=spec_k,
-                prefix_reuse=prefix_reuse,
-                tenant_id=tenant_id,
+                prompt_ids, max_tokens,
+                temperature=temperature, top_p=top_p, min_p=min_p,
+                seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
             ):
                 if kind == "tok":
                     if not generated:
@@ -321,24 +552,27 @@ class _Handler(BaseHTTPRequestHandler):
         cycles = int(done_meta.get("cycles", 0))
         reused = int(done_meta.get("reused", 0))
 
+        choice = (
+            {"index": 0, "text": content_full, "finish_reason": done_meta.get("finish_reason", "length")}
+            if path == "/v1/completions"
+            else {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": final_text if final_ids else content_full,
+                    "reasoning_content": reasoning_text,
+                },
+                "finish_reason": done_meta.get("finish_reason", "length"),
+            }
+        )
         self._send_json(
             200,
             {
                 "id": req_id,
-                "object": "chat.completion",
+                "object": "text_completion" if path == "/v1/completions" else "chat.completion",
                 "created": int(time.time()),
                 "model": srv.model_name,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": final_text if final_ids else content_full,
-                            "reasoning_content": reasoning_text,
-                        },
-                        "finish_reason": done_meta.get("finish_reason", "length"),
-                    }
-                ],
+                "choices": [choice],
                 "usage": {
                     "prompt_tokens": len(prompt_ids),
                     "completion_tokens": n_gen,
@@ -392,15 +626,9 @@ class _Handler(BaseHTTPRequestHandler):
         done_meta: Dict[str, Any] = {}
         prev_text = ""
         for kind, val in srv.engine.generate(
-            prompt_ids,
-            max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            min_p=min_p,
-            seed=seed,
-            spec_k=spec_k,
-            prefix_reuse=prefix_reuse,
-            tenant_id=tenant_id,
+            prompt_ids, max_tokens,
+            temperature=temperature, top_p=top_p, min_p=min_p,
+            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
         ):
             if kind == "tok":
                 generated.append(int(val))
@@ -440,24 +668,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
-def serve_forever(
-    host: str,
-    port: int,
-    engine_cmd: List[str],
-    tekken_path: Path,
-    model_name: str = "NemoChonk-Nano-95B-A7B-Preview",
-    env: Optional[Dict[str, str]] = None,
-) -> int:
-    tok = FastTekkenV15(tekken_path)
-    engine = EngineClient(engine_cmd, env=env)
-    httpd = TTMXHTTPServer((host, port), engine, tok, model_name=model_name)
-
+def _run_http(httpd: TTMXHTTPServer, engine: EngineDriver, host: str, port: int, model_name: str) -> int:
     def _shutdown(signum, frame) -> None:
         threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
-
     print(f"ttmx server READY on http://{host}:{port} (model={model_name}, max_ctx={engine.max_ctx})", flush=True)
     try:
         httpd.serve_forever()
@@ -465,3 +681,31 @@ def serve_forever(
         httpd.server_close()
         engine.close()
     return 0
+
+
+def serve_in_process(
+    host: str,
+    port: int,
+    adapter: TTModelAdapter,
+    tok: TokenizerLike,
+    model_name: str,
+    total_slots: int = 1,
+    api_key: str = "",
+) -> int:
+    engine = InProcessEngine(adapter, total_slots=total_slots)
+    httpd = TTMXHTTPServer((host, port), engine, tok, model_name=model_name, api_key=api_key)
+    return _run_http(httpd, engine, host, port, model_name)
+
+
+def serve_subprocess(
+    host: str,
+    port: int,
+    engine_cmd: List[str],
+    tok: TokenizerLike,
+    model_name: str,
+    env: Optional[Dict[str, str]] = None,
+    api_key: str = "",
+) -> int:
+    engine = EngineClient(engine_cmd, env=env)
+    httpd = TTMXHTTPServer((host, port), engine, tok, model_name=model_name, api_key=api_key)
+    return _run_http(httpd, engine, host, port, model_name)

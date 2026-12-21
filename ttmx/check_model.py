@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: © 2026 Lottolabs
+# SPDX-License-Identifier: Apache-2.0
+"""`ttmx check-model <name>` — reusable conformance harness for any registered model plugin."""
+from __future__ import annotations
+
+import json
+import sys
+from typing import Dict, List
+
+from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
+from ttmx.core.interfaces import DeviceGroup, SamplingConfig, StepCmd
+from ttmx.core.registry import default_registry
+
+
+def check_model(name: str, mode: str = "fake") -> Dict[str, object]:
+    reg = default_registry()
+    manifest = reg.get(name)
+    dg = DeviceGroup.p300x2()
+    report: Dict[str, object] = {
+        "model": manifest.name,
+        "arch": manifest.arch,
+        "interface_version": manifest.interface_version,
+        "mode": mode,
+        "checks": {},
+    }
+    checks: Dict[str, bool] = {}
+
+    if mode == "fake":
+        adapter = FakeModelAdapter(max_seq_len=min(manifest.max_ctx, 8192), model_id=manifest.name)
+        tok = FakeTokenizer()
+        info = adapter.describe()
+        plan = adapter.plan_memory(dg, max_seqs=1, max_ctx=info.max_ctx)
+        checks["describe_and_plan_memory"] = (plan.free_margin_bytes_per_chip >= 0 and info.kv_block_size == manifest.kv_block_size)
+
+        # Determinism & verify == plain check on fake backend
+        ids = tok.format_chat([{"role": "user", "content": "Hello ttmx check-model"}])
+        t0, _ = adapter.prefill_chunk(0, ids, 0, (1,), SamplingConfig(spec_k=0))
+        res_plain = adapter.decode_step(StepCmd(mode="plain", slot_ids=(0,), token_ids=(t0,), logical_pos=(len(ids),)))
+        t1, _ = adapter.prefill_chunk(0, ids, 0, (1,), SamplingConfig(spec_k=-1))
+        res_mtp = adapter.decode_step(StepCmd(mode="mtp_verify", slot_ids=(0,), token_ids=(t1,), logical_pos=(len(ids),)))
+        checks["verify_eq_plain"] = (t0 == t1 and res_plain.emitted_tokens == res_mtp.emitted_tokens)
+        adapter.close()
+        checks["clean_close"] = True
+    else:
+        raise NotImplementedError("Use ttmx/tests/run_m1_gate.py for full 4-chip card check-model execution")
+
+    report["checks"] = checks
+    report["all_pass"] = all(checks.values())
+    return report
+
+
+if __name__ == "__main__":
+    model = sys.argv[1] if len(sys.argv) > 1 else "nemochonk"
+    mode = sys.argv[2] if len(sys.argv) > 2 else "fake"
+    rep = check_model(model, mode=mode)
+    print(json.dumps(rep, indent=2))
+    raise SystemExit(0 if rep["all_pass"] else 1)

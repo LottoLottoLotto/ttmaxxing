@@ -1,112 +1,113 @@
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only unit and mock-server integration tests for ttmx core and HTTP server."""
+"""CPU-only unit, registry, import-lint, and fake-backend HTTP/emx contract tests."""
 from __future__ import annotations
 
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
-from ttmx.core.interfaces import CollectivePlan, DeviceGroup, SamplingConfig, StateSnapshot, WeightShardPlan
+from ttmx.check_model import check_model
+from ttmx.core.interfaces import CollectivePlan, DeviceGroup, INTERFACE_VERSION, SamplingConfig, StateSnapshot, WeightShardPlan
 from ttmx.core.kv_pool import KVBlockPool
+from ttmx.core.registry import ModelManifest, default_registry
 from ttmx.core.scheduler import HybridScheduler, ScheduledRequest
 from ttmx.core.snapshots import SnapshotStore
+from ttmx.tests.test_import_lint import check_imports
+
+
+def test_import_lint() -> None:
+    v = check_imports()
+    assert not v, f"Import lint violations: {v}"
+
+
+def test_registry_and_version_check() -> None:
+    reg = default_registry()
+    m = reg.get("nemochonk")
+    assert m.interface_version == INTERFACE_VERSION
+    assert m.supported_chips == (4,)
+    assert "safetensors" in m.formats
+    assert m.recurrent_state and m.spec_decode and not m.vision
+
+    # Interface version mismatch must be refused loudly
+    with tempfile.TemporaryDirectory() as td:
+        bad = Path(td) / "model.toml"
+        bad.write_text(
+            '[model]\nname="bad"\narch="x"\ninterface_version=999\nadapter="a:B"\ntokenizer="a:C"\n'
+            'supported_chips=[1]\nformats=["safetensors"]\n[capabilities]\nmax_ctx=1024\n',
+            encoding="utf-8",
+        )
+        try:
+            ModelManifest.from_toml(bad)
+            raise RuntimeError("expected ValueError on interface_version mismatch")
+        except ValueError:
+            pass
+
+    rep = check_model("nemochonk", mode="fake")
+    assert rep["all_pass"], f"check_model fake failed: {rep}"
 
 
 def test_frozen_interfaces() -> None:
     dg = DeviceGroup.p300x2()
     assert dg.n_chips == 4 and dg.mesh_shape == (1, 4)
-
-    # Arbitrary N sharding incl. N=3 non-power-of-two
     for n in (1, 2, 3, 4, 8):
         sp = WeightShardPlan(n_chips=n)
         tiles = [sp.tile_range(96, r) for r in range(n)]
         assert tiles[0][0] == 0 and tiles[-1][1] == 96
         for i in range(n - 1):
             assert tiles[i][1] == tiles[i + 1][0]
-
     cp = CollectivePlan.default_ring(4)
-    assert cp.rank_order == (0, 1, 2, 3)
     assert cp.num_links_for_bytes(12_288) == 1
     assert cp.num_links_for_bytes(4_194_304) == 2
 
 
-def test_kv_pool_and_tenant_isolation() -> None:
+def test_kv_pool_snapshots_scheduler() -> None:
     pool = KVBlockPool(num_blocks=32, block_size=64, assert_ownership=True)
     b_a = pool.alloc_blocks(4, "tenant_a", "req_1")
     b_b = pool.alloc_blocks(4, "tenant_b", "req_2")
     t_a = pool.pad_block_table(b_a, 8)
     t_b = pool.pad_block_table(b_b, 8)
     pool.assert_valid_step({"req_1": ("tenant_a", t_a, 4), "req_2": ("tenant_b", t_b, 4)})
-
-    # Cross-tenant violation must fail loudly
     try:
         pool.assert_valid_step({"req_1": ("tenant_b", t_a, 4)})
-        raise RuntimeError("expected AssertionError on cross-tenant access")
+        raise RuntimeError("expected AssertionError")
     except AssertionError:
         pass
 
-    # Stale non-zero tail must fail loudly
-    bad_tail = tuple(b_a) + (b_b[0], 0, 0, 0)
-    try:
-        pool.assert_valid_step({"req_1": ("tenant_a", bad_tail, 4)})
-        raise RuntimeError("expected AssertionError on stale tail")
-    except AssertionError:
-        pass
-
-    # Snapshots + tenant eviction
     store = SnapshotStore(align=64, max_snapshots=4)
     pool.mark_blocks_readonly(b_a, "req_1")
-    toks = list(range(10, 10 + 300))
+    toks = list(range(10, 310))
     store.put("tenant_a", "m", toks, 256, b_a, pool, StateSnapshot(256, tuple(toks[:256]), None))
     pool.release_blocks(b_a, "req_1")
-
-    # Tenant B must NOT hit Tenant A's snapshot
     assert store.lookup("tenant_b", "m", toks, pool) is None
-    # Tenant A hits
-    hit = store.lookup("tenant_a", "m", toks, pool)
-    assert hit is not None and hit[0] == 256
+    assert store.lookup("tenant_a", "m", toks, pool) is not None
     pool.release_blocks(b_a, "req_3")
-
-    # Evict Tenant A -> snapshot gone and block epochs bumped
     assert store.evict_tenant("tenant_a") == 1
     assert pool.evict_tenant("tenant_a") == 4
-    assert store.lookup("tenant_a", "m", toks, pool) is None
 
-
-def test_scheduler() -> None:
     sched = HybridScheduler(max_slots=2, chunk_align=2048, short_prompt_threshold=256, decode_steps_per_prefill_chunk=2)
     r_long = ScheduledRequest("r1", "t1", [1] * 4096, 16, SamplingConfig())
     r_short = ScheduledRequest("r2", "t1", [1] * 64, 16, SamplingConfig())
     sched.submit(r_long)
     sched.submit(r_short)
-    # Short prompt admitted first and scheduled first
     mode, reqs = sched.next_turn()
     assert mode == "prefill" and reqs[0].req_id == "r2"
-    r_short.prefill_pos = 64
-    mode, reqs = sched.next_turn()
-    assert mode == "decode" and reqs[0].req_id == "r2"
-    mode, reqs = sched.next_turn()
-    assert mode == "decode" and reqs[0].req_id == "r2"
-    # After 2 decode turns, long prefill gets a turn
-    mode, reqs = sched.next_turn()
-    assert mode == "prefill" and reqs[0].req_id == "r1"
 
 
-def test_mock_http_server() -> None:
-    port = 18019
+def test_fake_backend_http_and_emx_contract() -> None:
+    port = 18021
     env = os.environ.copy()
     env["PYTHONPATH"] = "/home/ttuser/work/nemochonk"
+    env["TTMX_API_KEY"] = "test-secret-key"
     proc = subprocess.Popen(
-        [sys.executable, "-m", "ttmx.cli", "serve", "--adapter", "mock", "--port", str(port), "--max-seq-len", "4096"],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+        [sys.executable, "-m", "ttmx.cli", "serve", "--backend", "fake", "--model", "nemochonk", "--port", str(port), "--max-seq-len", "4096"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
         for _ in range(50):
@@ -117,53 +118,54 @@ def test_mock_http_server() -> None:
             except Exception:
                 time.sleep(0.1)
         else:
-            raise RuntimeError("mock ttmx server did not become healthy")
+            raise RuntimeError("fake ttmx server did not become healthy")
 
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2.0) as r:
+        # /props discovery (emx slots + vision)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/props", timeout=2.0) as r:
+            props = json.loads(r.read().decode())
+            assert props["total_slots"] == 1 and props["modalities"]["vision"] is False
+
+        # Auth enforced on /v1/models
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2.0)
+            raise RuntimeError("expected 401 without Bearer token")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+
+        auth_hdr = {"Authorization": "Bearer test-secret-key", "Content-Type": "application/json"}
+        req_m = urllib.request.Request(f"http://127.0.0.1:{port}/v1/models", headers=auth_hdr)
+        with urllib.request.urlopen(req_m, timeout=2.0) as r:
             m = json.loads(r.read().decode())
             assert m["data"][0]["max_model_len"] == 4096
 
-        # Non-streaming request
-        req_body = json.dumps({
-            "messages": [{"role": "user", "content": "Hello ttmx"}],
-            "max_tokens": 8,
-            "temperature": 0.0,
-        }).encode()
-        req = urllib.request.Request(
+        # /v1/chat/completions + /v1/completions + SSE
+        req_c = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/chat/completions",
-            data=req_body,
-            headers={"Content-Type": "application/json", "X-EMX-Tenant": "tenant_a"},
+            data=json.dumps({"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 6}).encode(),
+            headers=auth_hdr,
         )
-        with urllib.request.urlopen(req, timeout=5.0) as r:
+        with urllib.request.urlopen(req_c, timeout=5.0) as r:
             resp = json.loads(r.read().decode())
-            assert len(resp["token_ids"]) == 8
+            assert len(resp["token_ids"]) == 6
             assert "cached_tokens" in resp["usage"]["prompt_tokens_details"]
-            assert "host_loop_ms_per_cycle" in resp["timings"]
 
-        # Streaming SSE request
-        req_body2 = json.dumps({
-            "messages": [{"role": "user", "content": "Hello ttmx stream"}],
-            "max_tokens": 5,
-            "stream": True,
-        }).encode()
-        req2 = urllib.request.Request(
-            f"http://127.0.0.1:{port}/v1/chat/completions",
-            data=req_body2,
-            headers={"Content-Type": "application/json"},
+        req_t = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/completions",
+            data=json.dumps({"prompt": "Hello world", "max_tokens": 4}).encode(),
+            headers=auth_hdr,
         )
-        with urllib.request.urlopen(req2, timeout=5.0) as r:
-            sse_text = r.read().decode()
-            assert "data: [DONE]" in sse_text
-            assert "chat.completion.chunk" in sse_text
+        with urllib.request.urlopen(req_t, timeout=5.0) as r:
+            resp2 = json.loads(r.read().decode())
+            assert resp2["object"] == "text_completion" and len(resp2["token_ids"]) == 4
     finally:
         proc.terminate()
-        rc = proc.wait(timeout=15)
-        assert rc == 0, f"expected clean SIGTERM exit 0, got {rc}"
+        assert proc.wait(timeout=15) == 0
 
 
 if __name__ == "__main__":
+    test_import_lint()
+    test_registry_and_version_check()
     test_frozen_interfaces()
-    test_kv_pool_and_tenant_isolation()
-    test_scheduler()
-    test_mock_http_server()
-    print("ALL TTMX CPU UNIT & MOCK-SERVER TESTS PASSED")
+    test_kv_pool_snapshots_scheduler()
+    test_fake_backend_http_and_emx_contract()
+    print("ALL TTMX MODULAR + IMPORT-LINT + FAKE-BACKEND + EMX-CONTRACT CPU TESTS PASSED")

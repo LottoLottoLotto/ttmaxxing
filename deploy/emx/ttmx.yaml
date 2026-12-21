@@ -1,0 +1,124 @@
+# SPDX-FileCopyrightText: © 2026 Lottolabs
+# SPDX-License-Identifier: Apache-2.0
+spec: emx.engine/v1
+id: ttmx
+name: TTMaxxing on Tenstorrent (docker)
+description: >-
+  Tenstorrent-native modular inference engine (ttmx) for large multi-chip models
+  (NemoChonk-Nano-95B, DeepSeek-V4.1-Flash, Muse-Glimmer). Runs one container per
+  model on exclusive Tenstorrent chips with clean SIGTERM trace teardown.
+homepage: https://github.com/LottoLottoLotto/ttmaxxing
+
+binary:
+  env: DOCKER_BIN
+  candidates: [docker]
+  version: [version, --format, "{{.Client.Version}}"]
+
+vars:
+  image: "ghcr.io/tenstorrent/tt-inference-server/vllm-tt-metal-src-release-ubuntu-22.04-amd64@sha256:955f52308b34ee907d8f1446d5299769bf9e2d470490565efc5319c0bb141ebe"
+  ttmx_root: "/home/ttuser/work/nemochonk"
+  cache: "{data}/ttmx-cache/{name}"
+  k1_cache: "{cache}/k1"
+  kernel_cache: "{cache}/kernel"
+  python: /home/container_app_user/tt-metal/python_env/bin/python
+
+launch:
+  command:
+    - "{bin}"
+    - run
+    - --rm
+    - --init
+    - --name
+    - "emx-{instance}"
+    - --publish
+    - "127.0.0.1:{port}:8000"
+    - --device
+    - /dev/tenstorrent:/dev/tenstorrent
+    - -v
+    - /dev/hugepages-1G:/dev/hugepages-1G
+    - -v
+    - "{model_path}:/model:ro"
+    - -v
+    - "{ttmx_root}:/opt/ttmx:ro"
+    - -v
+    - "{cache}:/cache"
+    - -v
+    - "{k1_cache}:/k1_cache"
+    - -v
+    - "{kernel_cache}:/home/container_app_user/.cache/tt-metal-cache"
+    - --ipc=host
+    - -e
+    - ARCH_NAME=blackhole
+    - -e
+    - TT_METAL_HOME=/home/container_app_user/tt-metal
+    - -e
+    - PYTHONPATH=/home/container_app_user/tt-metal:/opt/ttmx
+    - -e
+    - "TT_VISIBLE_DEVICES={devices}"
+    - -e
+    - TTMX_LOCK_MODE=emx
+    - -e
+    - TTMX_API_KEY
+    - "{pre_args}"
+    - --entrypoint
+    - "{python}"
+    - "{image}"
+    - -m
+    - ttmx.cli
+    - serve
+    - --in-process
+    - --model
+    - /model
+    - --served-model-name
+    - "{name}"
+    - --stock-cache
+    - /cache
+    - --k1-cache
+    - /k1_cache
+    - --host
+    - 0.0.0.0
+    - --port
+    - "8000"
+  stop_signal: SIGTERM
+  stop_timeout: 60s
+  api_key_env: TTMX_API_KEY
+  cleanup:
+    - ["{bin}", rm, -f, "emx-{instance}"]
+  prepare:
+    - [mkdir, -p, "{cache}", "{k1_cache}", "{kernel_cache}"]
+
+health:
+  path: /health
+  timeout: 45m
+
+context:
+  path: /v1/models
+  field: data.0.max_model_len
+
+slots:
+  path: /props
+  field: total_slots
+
+vision:
+  path: /props
+  field: modalities.vision
+
+accelerator:
+  kind: tenstorrent
+  devices: 4
+  lock: emx
+  reset_on_kill: true
+
+flags:
+  ctx: [--max-seq-len, "{value}"]
+  parallel: [--max-num-seqs, "{value}"]
+  tp: [--tp, "{value}"]
+
+capabilities:
+  formats: [safetensors]
+  quantizations: ["*"]
+  apis: [chat, completions]
+  features: [tenstorrent, docker, trace-capture, prefix-cache, speculative]
+
+routing:
+  priority: {safetensors: 0}

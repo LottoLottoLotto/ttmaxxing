@@ -11,7 +11,7 @@ CNAME="${TTMX_CONTAINER_NAME:-ttmx_engine_$$}"
 mkdir -p "$KCACHE_DIR"
 
 # 1. Static pre-flight check before touching the cards
-python3 /home/ttuser/work/nemochonk/preflight_check.py /home/ttuser/work/nemochonk/nemochonk_tt/ttmx_adapter.py >&2
+python3 /home/ttuser/work/nemochonk/preflight_check.py /home/ttuser/work/nemochonk/ttmx/models/nemochonk/adapter.py >&2
 
 # 2. Verify all 4 Blackhole chips are idle
 for i in 0 1 2 3; do
