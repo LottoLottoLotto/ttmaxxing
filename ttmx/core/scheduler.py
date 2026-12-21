@@ -5,9 +5,72 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Literal, Optional, Tuple
+from typing import Deque, Dict, List, Literal, Optional, Sequence, Tuple
 
 from .interfaces import SamplingConfig
+
+
+@dataclass(frozen=True)
+class StepPlan:
+    """Immutable pure-function scheduling decision (zero side effects)."""
+
+    kind: Literal["idle", "prefill", "decode"]
+    slot_ids: Tuple[int, ...] = ()
+    chunk_sizes: Tuple[int, ...] = ()
+    next_decode_turns_since_prefill: int = 0
+    next_prefill_rr_cursor: int = 0
+
+
+def plan_step(
+    active_requests: Sequence["ScheduledRequest"],
+    *,
+    decode_turns_since_prefill: int,
+    decode_steps_per_prefill_chunk: int,
+    chunk_align: int,
+    solo_large_chunk: int,
+    max_seq_len: int,
+    prefill_rr_cursor: int = 0,
+) -> StepPlan:
+    """Pure function returning the next StepPlan without mutating any request or scheduler state.
+
+    Policy (survey A3):
+      - One permanent slot per request, no preemption.
+      - Decode first; prefill round-robins one aligned chunk per session, pausing only at chunk boundaries.
+    """
+    prefilling = sorted(
+        [r for r in active_requests if r.is_prefilling and not r.cancelled],
+        key=lambda r: r.slot,
+    )
+    decoding = sorted(
+        [r for r in active_requests if not r.is_prefilling and not r.finished and not r.cancelled],
+        key=lambda r: r.slot,
+    )
+    if not prefilling and not decoding:
+        return StepPlan(kind="idle", next_decode_turns_since_prefill=0, next_prefill_rr_cursor=prefill_rr_cursor)
+
+    if prefilling and (not decoding or decode_turns_since_prefill >= decode_steps_per_prefill_chunk):
+        idx = prefill_rr_cursor % len(prefilling)
+        chosen = prefilling[idx]
+        rem = len(chosen.prompt_ids) - chosen.prefill_pos
+        if (not decoding) and rem >= solo_large_chunk and max_seq_len >= solo_large_chunk:
+            c_sz = solo_large_chunk
+        else:
+            c_sz = min(rem, chunk_align)
+        return StepPlan(
+            kind="prefill",
+            slot_ids=(chosen.slot,),
+            chunk_sizes=(c_sz,),
+            next_decode_turns_since_prefill=0,
+            next_prefill_rr_cursor=(idx + 1) % max(len(prefilling), 1),
+        )
+
+    return StepPlan(
+        kind="decode",
+        slot_ids=tuple(r.slot for r in decoding),
+        chunk_sizes=(1,) * len(decoding),
+        next_decode_turns_since_prefill=decode_turns_since_prefill + 1,
+        next_prefill_rr_cursor=prefill_rr_cursor,
+    )
 
 
 @dataclass
@@ -61,6 +124,7 @@ class HybridScheduler:
         self._waiting_long: Deque[ScheduledRequest] = deque()
         self.active: Dict[int, ScheduledRequest] = {}  # slot -> request
         self._decode_turns_since_prefill: int = 0
+        self._prefill_rr_cursor: int = 0
 
     @property
     def free_slots(self) -> int:
@@ -81,26 +145,24 @@ class HybridScheduler:
             req.slot = slot
             self.active[slot] = req
 
-    def next_turn(self) -> Tuple[Literal["idle", "prefill", "decode"], List[ScheduledRequest]]:
+    def plan(self, max_seq_len: int = 33024) -> StepPlan:
+        """Pure planning helper: returns StepPlan for current active requests."""
+        return plan_step(
+            list(self.active.values()),
+            decode_turns_since_prefill=self._decode_turns_since_prefill,
+            decode_steps_per_prefill_chunk=self.decode_steps_per_prefill_chunk,
+            chunk_align=self.chunk_align,
+            solo_large_chunk=self.solo_large_chunk,
+            max_seq_len=max_seq_len,
+            prefill_rr_cursor=self._prefill_rr_cursor,
+        )
+
+    def next_turn(self, max_seq_len: int = 33024) -> Tuple[Literal["idle", "prefill", "decode"], List[ScheduledRequest]]:
         self._admit_waiting()
-        if not self.active:
-            return ("idle", [])
-
-        prefilling = [r for r in self.active.values() if r.is_prefilling and not r.cancelled]
-        decoding = [r for r in self.active.values() if not r.is_prefilling and not r.finished and not r.cancelled]
-
-        if prefilling and (not decoding or self._decode_turns_since_prefill >= self.decode_steps_per_prefill_chunk):
-            self._decode_turns_since_prefill = 0
-            # Pick shortest pending prefill first (short-prompt admission priority)
-            prefilling.sort(key=lambda r: len(r.prompt_ids) - r.prefill_pos)
-            return ("prefill", [prefilling[0]])
-
-        if decoding:
-            self._decode_turns_since_prefill += 1
-            decoding.sort(key=lambda r: r.slot)
-            return ("decode", decoding)
-
-        return ("idle", [])
+        sp = self.plan(max_seq_len=max_seq_len)
+        self._decode_turns_since_prefill = sp.next_decode_turns_since_prefill
+        self._prefill_rr_cursor = sp.next_prefill_rr_cursor
+        return (sp.kind, [self.active[s] for s in sp.slot_ids if s in self.active])
 
     def chunk_size_for(self, req: ScheduledRequest, max_seq_len: int) -> int:
         remaining = len(req.prompt_ids) - req.prefill_pos

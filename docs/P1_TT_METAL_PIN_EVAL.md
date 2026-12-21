@@ -1,0 +1,35 @@
+# P1 Design Note: `tt-metal` Pin Evaluation (`8c48a109` vs Upstream `main` `33a2dc1c`)
+
+**Date:** 2026-12-21 | **Status:** CPU-only design note (no card work until reviewed)
+**Current Pin:** `ghcr.io/tenstorrent/tt-inference-server/vllm-tt-metal-src-release-ubuntu-22.04-amd64@sha256:955f5230...` (`tt-metal` `8c48a109`)
+**Evaluated Upstream:** `/home/ttuser/work/upstream/engines-survey/tt-metal-main` (`33a2dc1ceca9a5b541344e16a487d635cdc740d6`, tag `v0.86.0-dev20261221`)
+
+---
+
+## 1. Feature-by-Feature Source Verification (Actual Code vs Survey Claims)
+
+| Upstream Feature | Verified Source (`tt-metal-main`) | Fits NemoChonk-95B? | Fits Qwen3.8 / DeepSeek-V4.1? | Verdict |
+|---|---|---|---|---|
+| **`ttnn.tools.trace_allocation_tracker`** | `ttnn/ttnn/tools/trace_allocation_tracker.py:1-120` (`TT_METAL_TRACE_ALLOC_TRACKING=1`, `TT_METAL_TRACE_ALLOC_TRACEBACKS=1`, `corruptible_allocation_scope`) | **YES — HIGH VALUE.** Turns our #1 hang class (`allocator.cpp:110` unsafe allocation surviving to `execute_trace`) into an immediate deterministic Python error with stack trace instead of silent corruption/hang. | **YES — ALL MODELS.** | **Adopt immediately on new pin.** |
+| **`GumbelSampler` (exact full-vocab device sampling)** | `models/common/sampling/tt_gumbel.py:1-120`, `kernels/gumbel_{reader,max,compute,pick,writer}.cpp` | **PARTIAL.** Trace-safe, full-vocab FP32 Gumbel-max (`logit - M + T * G`, TV error `< 1.1e-5` on 201K vocab). **Gap:** uses per-core launch counter (`STATE_WORDS`), NOT `(request_seed, abs_pos, token_id)` position-keyed hashing, and does not apply `min_p=0.005` / `top_p`. | Useful for pure temperature sampling; needs position-keyed seed + `min_p` filter to replace our D4b sparse `min_p` kernel. | **Study kernel pattern; keep our D4b + position-keyed sampler until `min_p` + position-keying are added.** |
+| **`fused_recurrent_gated_delta_rule`** | `ttnn/cpp/ttnn/operations/transformer/fused_recurrent_gated_delta_rule/fused_recurrent_gated_delta_rule.hpp:17-60` | **NO (direct drop-in).** Implements standard Gated DeltaNet (**`Nh = 1`**: single Householder update `S <- exp(g)*S + k^T * beta*(v - k*S)`). NemoChonk GDP uses **`Nh = 3`** (3 sequential Householder updates per token) AND our S6 super-kernel already fuses `conv1d + SiLU + L2 + decay + 3×HH + readout + GatedRMSNorm` into 1 launch (`~59 µs/layer`). Calling upstream 3× would lose fusion and still omit conv1d + GatedRMSNorm. | **YES for Qwen3.8 / Qwen4 (`Nh = 1`).** Built-in `T=1` decode + `T=K+1` verify + `ring` state-select mode (`initial_state_block_idx`). | **Keep S6 for NemoChonk; use upstream for any `Nh=1` Qwen model.** |
+| **`sparse_ring_sdpa`** | `ttnn/cpp/ttnn/operations/transformer/sdpa/sparse_ring_sdpa.hpp:17-55` | **NO.** Non-causal block-sparse ring attention for video/ViT (`block_size ∈ {64,128,256}`, `block_mask`, optional `pooled_k/v` Sol-Attn). Does NOT implement causal token-level DSA top-2048 selection. | Not applicable to causal LLM DSA. | **Skip.** |
+| **`rms_norm` accurate default** | `ttnn/cpp/ttnn/operations/normalization/rmsnorm/rmsnorm.hpp:14`, `rmsnorm_nanobind.cpp:30-69` | **YES (modest).** Default `rmsnorm_default_compute_config` is now `math_approx_mode=False, fp32_dest_acc_en=True, HiFi4` (Blackhole). We already pass explicit `hifi4_fp32` / use custom D2 fused wide-read+RMSNorm, so no accuracy change for us, but removes a footgun for new models. | **YES** (safer stock default for DeepSeek-V4.1 bring-up). | **Nice hygiene win.** |
+| **`all_reduce_async` fused residual / one-shot** | `models/demos/qwen38_27b_qb2/tt/decoder_tp.py:635` (C++ CCL source not present in sparse survey clone; commit `19a21178` subject only) | **POTENTIALLY HIGH VALUE — MUST VERIFY IN FULL IMAGE.** If `all_reduce_async` supports one-shot mode on 4-chip Blackhole Ring, it directly attacks our `5.27 ms` (`~53 µs × 100`) all-reduce floor. Note: NemoChonk's 3-stream `WideResidual` (`w_s * y + ret_s * s`) is not a plain `x + y` residual add, so only one-shot latency (not plain residual fusion) applies directly. | **YES** for standard residual models (DeepSeek-V4.1, Qwen3.8). | **Verify C++ API & microbenchmark 1-shot latency on 4 chips once image is pulled.** |
+| **`qwen38_27b_qb2` TP4 P300x2 demo** | `models/demos/qwen38_27b_qb2/README.md:1-50`, `tt/decoder_tp.py:625-655` | **HIGH REFERENCE VALUE.** Runs on exact same hardware (`4× Blackhole (1,4)` QB2/P300x2, `262K` ctx, `B ∈ {1, 8, 16}` padded buckets, `39.4 tok/s`, `67.9 ms` TTFT at 128/128, `direct_allreduce` over `80` width-sharded L1 cores). | Direct blueprint for our M3 `B=1/2/4/8` trace-bucket ladder and L1-sharded `all_reduce_async` on P300x2! | **Adopt `allreduce_cores=80` L1-sharded pattern in P2/M3.** |
+
+---
+
+## 2. Side-by-Side Execution Plan (Zero Disruption to Pinned Build)
+
+1. **Dual-pin container wrapper:** Never overwrite the pinned digest (`sha256:955f5230...`). Pull or build the newer `tt-metal` image under a separate tag/digest and add an optional `--tt-metal-pin {pinned,cand}` flag to `run_container.sh` (and a separate `deploy/emx/ttmx-cand.yaml` for testing), with **separate** `tt_metal_cache` (`/home/ttuser/work/scratch/tt_metal_cache_cand`) and tensor caches so JIT binaries never collide.
+2. **Staged bring-up on candidate pin (1 chip -> 4 chips):**
+   - Step 1: 4-chip dispatch ping + `TT_METAL_TRACE_ALLOC_TRACKING=1` smoke test.
+   - Step 2: Re-compile and unit-test our 5 custom kernel families (K1 MoE, S6 GDP super-kernel, K3 WY `tinv`/`scan`, D2 wide-norm, `kv_tile_copy` + `dsa_topk_mask`) — check for any `ttnn::generic_op` / `ProgramDescriptor` / `TensorAccessorArgs` / CB API breaks.
+   - Step 3: Microbenchmark `all_reduce_async` (one-shot + 80-core L1-sharded) vs our current `53 µs` ring all-reduce.
+   - Step 4: Full gate suite before any default switch.
+
+## 3. Revalidation Cost & Recommendation
+
+- **Revalidation cost:** ~3–4 hours of card + CPU time (full kernel API audit + re-running: `verify M=2/M=4 == plain` bit-exact, 8,192-token GDP drift gate, 276-length two-pass prefill sweep, 14-prompt statistical gate vs FP32 reference, 8K/32K needle over HTTP, M1 + M2 live `emx` gates, `0` `allocator.cpp:110` warnings).
+- **Recommendation:** Worth doing **as a gated side-by-side experiment** primarily for (1) `trace_allocation_tracker` (eliminates our #1 hang class mechanically), (2) `all_reduce_async` one-shot / 80-core L1-sharded latency on P300x2, and (3) upstream `fused_recurrent_gated_delta_rule` + accurate `rms_norm` for future models (Qwen3.8 / DeepSeek-V4.1). **Do not switch the default pin** until every NemoChonk gate is green on the candidate image.

@@ -13,10 +13,135 @@ Deterministic drafter (MTP-3 greedy draft tokens d_0..d_{K-1}):
 """
 from __future__ import annotations
 
+import math
 from typing import List, Tuple
 
 import torch
 import torch.nn.functional as F
+
+
+_MASK64 = 0xFFFFFFFFFFFFFFFF
+_INV_2P53 = 1.0 / float(1 << 53)
+
+
+def splitmix64_u64(x: int) -> int:
+    """Stateless 64-bit SplitMix64 mixer (deterministic across CPU/OS/Python)."""
+    z = (x + 0x9E3779B97F4A7C15) & _MASK64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return (z ^ (z >> 31)) & _MASK64
+
+
+def position_keyed_gumbel(seed: int, abs_pos: int, token_id: int) -> float:
+    """Position-keyed standard Gumbel noise G = -log(-log(u)) from (seed, abs_pos, token_id) ONLY.
+
+    Guarantees sampled output is independent of batch size, slot index, draft depth K,
+    rollback, and prefix resume (no mutable RNG state in traces).
+    """
+    h = splitmix64_u64(int(seed) & _MASK64)
+    h = splitmix64_u64(h ^ ((int(abs_pos) & _MASK64) * 0xD6E8FEB86659FD93 & _MASK64))
+    h = splitmix64_u64(h ^ ((int(token_id) & _MASK64) * 0xA0761D6478BD642F & _MASK64))
+    # Map top 53 bits to strictly open interval (0, 1) -> finite Gumbel in [-3.6, +36.7]
+    u = ((h >> 11) + 0.5) * _INV_2P53
+    return -math.log(-math.log(u))
+
+
+def sample_position_keyed_sparse(
+    ids_t: torch.Tensor,
+    probs_t: torch.Tensor,
+    seed: int,
+    abs_pos: int,
+) -> int:
+    """Exact position-keyed Gumbel-max draw over filtered sparse support (ids_t, probs_t).
+
+    Mathematically identical to full-vocab Gumbel-max over the filtered distribution because
+    excluded tokens have probability 0 (log p = -inf). Ties break to lowest token_id.
+    """
+    n = int(ids_t.numel())
+    if n == 0:
+        return 0
+    if n == 1:
+        return int(ids_t[0].item())
+    best_id = -1
+    best_score = float("-inf")
+    ids_list = ids_t.tolist()
+    probs_list = probs_t.tolist()
+    for tid, pr in zip(ids_list, probs_list):
+        if pr <= 0.0:
+            continue
+        score = math.log(pr) + position_keyed_gumbel(seed, abs_pos, int(tid))
+        if score > best_score or (score == best_score and (best_id < 0 or int(tid) < best_id)):
+            best_score = score
+            best_id = int(tid)
+    return best_id if best_id >= 0 else int(ids_list[0])
+
+
+def sample_position_keyed(
+    probs: torch.Tensor,
+    seed: int,
+    abs_pos: int,
+) -> int:
+    """Exact position-keyed Gumbel-max draw over a filtered 1D probability vector [V]."""
+    nz = torch.nonzero(probs > 0.0, as_tuple=False).squeeze(-1)
+    if nz.numel() == 0:
+        return int(probs.argmax().item())
+    if nz.numel() == 1:
+        return int(nz[0].item())
+    return sample_position_keyed_sparse(nz, probs[nz], seed=seed, abs_pos=abs_pos)
+
+
+def verify_draft_position_keyed(
+    draft_tokens: List[int],
+    target_logits: torch.Tensor,  # [K + 1, V]
+    seed: int,
+    start_pos: int,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    min_p: float = 0.005,
+) -> Tuple[List[int], int]:
+    """Bit-exact position-keyed speculative verification: draft d_i accepted iff d_i == target draw at start_pos + i."""
+    K = len(draft_tokens)
+    assert target_logits.shape[0] >= K + 1
+    committed: List[int] = []
+    for i in range(K):
+        p_i = filter_logits_to_probs(target_logits[i], temperature=temperature, top_p=top_p, min_p=min_p)
+        t_i = sample_position_keyed(p_i, seed=seed, abs_pos=start_pos + i)
+        if t_i == int(draft_tokens[i]):
+            committed.append(t_i)
+        else:
+            committed.append(t_i)
+            return committed, i
+    p_bonus = filter_logits_to_probs(target_logits[K], temperature=temperature, top_p=top_p, min_p=min_p)
+    committed.append(sample_position_keyed(p_bonus, seed=seed, abs_pos=start_pos + K))
+    return committed, K
+
+
+def verify_draft_position_keyed_sparse(
+    draft_tokens: List[int],
+    sparse_rows: List[Tuple[List[int], List[float]]],
+    seed: int,
+    start_pos: int,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    min_p: float = 0.005,
+) -> Tuple[List[int], int]:
+    """Bit-exact position-keyed speculative verification on D4b sparse min_p rows."""
+    K = len(draft_tokens)
+    assert len(sparse_rows) >= K + 1
+    committed: List[int] = []
+    for i in range(K):
+        ids_i, p_i = filter_sparse_to_probs(
+            sparse_rows[i][0], sparse_rows[i][1], temperature=temperature, top_p=top_p, min_p=min_p
+        )
+        t_i = sample_position_keyed_sparse(ids_i, p_i, seed=seed, abs_pos=start_pos + i)
+        committed.append(t_i)
+        if t_i != int(draft_tokens[i]):
+            return committed, i
+    ids_b, p_b = filter_sparse_to_probs(
+        sparse_rows[K][0], sparse_rows[K][1], temperature=temperature, top_p=top_p, min_p=min_p
+    )
+    committed.append(sample_position_keyed_sparse(ids_b, p_b, seed=seed, abs_pos=start_pos + K))
+    return committed, K
 
 
 def filter_logits_to_probs(

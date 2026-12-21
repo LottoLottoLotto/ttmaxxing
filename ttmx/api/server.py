@@ -23,7 +23,38 @@ from typing import Any, Dict, Iterator, List, Optional, Protocol, Tuple
 from ttmx import __version__
 from ttmx.core.interfaces import SamplingConfig, StateSnapshot, StepCmd, TTModelAdapter
 from ttmx.core.kv_pool import KVBlockPool
-from ttmx.core.snapshots import SnapshotStore
+from ttmx.core.snapshots import SnapshotStore, make_compat_hash
+
+
+_SUPPORTED_CHAT_KEYS = frozenset({
+    "model", "messages", "prompt_token_ids", "max_tokens", "max_completion_tokens",
+    "temperature", "top_p", "min_p", "seed", "spec_k", "prefix_reuse", "stream",
+    "stream_options", "reasoning_effort", "stop", "n", "user",
+})
+_SUPPORTED_COMPLETIONS_KEYS = frozenset({
+    "model", "prompt", "prompt_token_ids", "max_tokens", "temperature", "top_p",
+    "min_p", "seed", "spec_k", "prefix_reuse", "stream", "stop", "n", "user",
+})
+_SUPPORTED_MESSAGES_KEYS = frozenset({
+    "model", "system", "messages", "max_tokens", "temperature", "top_p", "min_p",
+    "seed", "spec_k", "prefix_reuse", "stream", "reasoning_effort", "stop_sequences",
+    "metadata",
+})
+_SUPPORTED_RESPONSES_KEYS = frozenset({
+    "model", "instructions", "input", "max_output_tokens", "max_tokens", "temperature",
+    "top_p", "min_p", "seed", "spec_k", "prefix_reuse", "reasoning_effort", "stream",
+    "user",
+})
+
+
+def _validate_request_params(req: Dict[str, Any], allowed: frozenset[str]) -> Optional[str]:
+    """Strict 400 validation: reject unknown or unsupported request parameters."""
+    unknown = sorted(k for k in req.keys() if k not in allowed)
+    if unknown:
+        return f"unsupported parameter(s): {', '.join(unknown)}"
+    if "n" in req and int(req["n"]) != 1:
+        return f"unsupported parameter value: n={req['n']} (only n=1 is supported)"
+    return None
 
 
 class TokenizerLike(Protocol):
@@ -59,9 +90,16 @@ class InProcessEngine:
         self.has_vision = info.has_vision
         self.startup_s = float(getattr(adapter, "startup_s", 0.0))
         self.ready = True
+        self.health_state = "ready"
         self.requests_served = 0
+        self.queue_wait_s_total = 0.0
+        self.prefill_s_total = 0.0
+        self.decode_s_total = 0.0
+        self.prefill_tokens_total = 0
+        self.decode_tokens_total = 0
         self.lock = threading.Lock()
         self._eos = set(info.eos_token_ids)
+        self._compat_hash = make_compat_hash(info.model_id, quant_mode="release")
         self._kv_pool = KVBlockPool(
             num_blocks=max(64, (info.max_ctx + info.kv_block_size - 1) // info.kv_block_size + 4),
             block_size=info.kv_block_size,
@@ -84,7 +122,9 @@ class InProcessEngine:
         prefix_reuse: bool = True,
         tenant_id: str = "default",
     ) -> Iterator[Tuple[str, Any]]:
+        t_q0 = time.perf_counter()
         with self.lock:
+            self.queue_wait_s_total += time.perf_counter() - t_q0
             if self._closed:
                 raise RuntimeError("engine is closed")
             self._req_n += 1
@@ -95,7 +135,9 @@ class InProcessEngine:
             bs = self.info.kv_block_size
             need_blocks = (len(prompt_ids) + max_new + bs - 1) // bs
             hit = (
-                self._snaps.lookup(tenant_id, self.info.model_id, prompt_ids, self._kv_pool)
+                self._snaps.lookup(
+                    tenant_id, self.info.model_id, prompt_ids, self._kv_pool, compat_hash=self._compat_hash
+                )
                 if prefix_reuse
                 else None
             )
@@ -138,10 +180,20 @@ class InProcessEngine:
                     snap_n_blocks = max(1, (snap.length + bs - 1) // bs)
                     snap_blocks = all_blocks[: min(snap_n_blocks, len(all_blocks))]
                     self._snaps.put(
-                        tenant_id, self.info.model_id, prompt_ids, snap.length, snap_blocks, self._kv_pool, snap
+                        tenant_id,
+                        self.info.model_id,
+                        prompt_ids,
+                        snap.length,
+                        snap_blocks,
+                        self._kv_pool,
+                        snap,
+                        compat_hash=self._compat_hash,
                     )
 
-                prompt_ms = (time.perf_counter() - t_pre0) * 1000.0
+                prompt_s = time.perf_counter() - t_pre0
+                prompt_ms = prompt_s * 1000.0
+                self.prefill_s_total += prompt_s
+                self.prefill_tokens_total += max(0, len(prompt_ids) - reused)
                 yield ("tok", first_tok)
 
                 generated = 1
@@ -156,6 +208,9 @@ class InProcessEngine:
                 t_dec0 = time.perf_counter()
                 while not finish:
                     self._kv_pool.assert_valid_step({req_id: (tenant_id, block_table, len(all_blocks))})
+                    write_blk_idx = cur_pos // bs
+                    if write_blk_idx < len(all_blocks) and write_blk_idx >= len(shared_blocks):
+                        self._kv_pool.assert_can_write(all_blocks[write_blk_idx], tenant_id, req_id)
                     mode = "plain" if spec_k == 0 else "mtp_verify"
                     res = self.adapter.decode_step(
                         StepCmd(
@@ -186,7 +241,10 @@ class InProcessEngine:
                             break
                     cur_pos += len(res.emitted_tokens[0])
 
-                decode_ms = (time.perf_counter() - t_dec0) * 1000.0
+                decode_s = time.perf_counter() - t_dec0
+                decode_ms = decode_s * 1000.0
+                self.decode_s_total += decode_s
+                self.decode_tokens_total += generated
                 self.requests_served += 1
                 yield (
                     "done",
@@ -217,6 +275,7 @@ class InProcessEngine:
             return
         self._closed = True
         self.ready = False
+        self.health_state = "closing"
         with self.lock:
             self.adapter.close()
 
@@ -459,9 +518,25 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         if path == "/metrics":
+            busy = int(srv.engine.lock.locked())
+            kv_free = getattr(getattr(srv.engine, "_kv_pool", None), "num_free_blocks", -1)
+            q_s = float(getattr(srv.engine, "queue_wait_s_total", 0.0))
+            p_s = float(getattr(srv.engine, "prefill_s_total", 0.0))
+            d_s = float(getattr(srv.engine, "decode_s_total", 0.0))
+            p_tok = int(getattr(srv.engine, "prefill_tokens_total", 0))
+            d_tok = int(getattr(srv.engine, "decode_tokens_total", 0))
+            h_ok = 1 if srv.engine.ready else 0
             txt = (
+                f"ttmx_health_ready {h_ok}\n"
                 f"ttmx_requests_served_total {srv.engine.requests_served}\n"
                 f"ttmx_max_model_len {srv.engine.max_ctx}\n"
+                f"ttmx_active_slots {busy}\n"
+                f"ttmx_kv_blocks_free {kv_free}\n"
+                f"ttmx_queue_wait_seconds_total {q_s:.6f}\n"
+                f"ttmx_prefill_seconds_total {p_s:.6f}\n"
+                f"ttmx_decode_seconds_total {d_s:.6f}\n"
+                f"ttmx_prefill_tokens_total {p_tok}\n"
+                f"ttmx_decode_tokens_total {d_tok}\n"
             ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4")
@@ -496,10 +571,24 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/v1/messages":
+            err = _validate_request_params(req, _SUPPORTED_MESSAGES_KEYS)
+            if err:
+                self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": err}})
+                return
             self._handle_anthropic_messages(srv, req)
             return
         if path == "/v1/responses":
+            err = _validate_request_params(req, _SUPPORTED_RESPONSES_KEYS)
+            if err:
+                self._send_json(400, {"error": {"message": err}})
+                return
             self._handle_openai_responses(srv, req)
+            return
+
+        allowed_keys = _SUPPORTED_COMPLETIONS_KEYS if path == "/v1/completions" else _SUPPORTED_CHAT_KEYS
+        err = _validate_request_params(req, allowed_keys)
+        if err:
+            self._send_json(400, {"error": {"message": err}})
             return
 
         t_req0 = time.perf_counter()

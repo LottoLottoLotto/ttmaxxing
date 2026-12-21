@@ -324,7 +324,7 @@ class NemoChonkAdapter(TTModelAdapter):
             p0 = _sampling.filter_logits_to_probs(
                 last_lg, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
             )
-            cur_tok = _sampling.sample_from_probs(p0, st.gen)
+            cur_tok = _sampling.sample_position_keyed(p0, seed=sampling.seed, abs_pos=len(prompt_ids) - 1)
 
         return cur_tok, {
             "prefill_path": prefill_path,
@@ -351,7 +351,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 p = _sampling.filter_logits_to_probs(
                     lg, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
                 )
-                nxt = _sampling.sample_from_probs(p, st.gen)
+                nxt = _sampling.sample_position_keyed(p, seed=sampling.seed, abs_pos=cur_pos)
             return StepResult(
                 slot_ids=(slot,),
                 emitted_tokens=((nxt,),),
@@ -400,14 +400,14 @@ class NemoChonkAdapter(TTModelAdapter):
                     break
             committed = drafts[:n_acc] + [top1s[n_acc]]
         elif use_fast_minp and v_payload[0] == "sparse":
-            committed, n_acc = _sampling.verify_draft_sampled_sparse(
-                drafts, v_payload[1][: cur_K + 1], st.gen,
+            committed, n_acc = _sampling.verify_draft_position_keyed_sparse(
+                drafts, v_payload[1][: cur_K + 1], seed=sampling.seed, start_pos=cur_pos,
                 temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p,
             )
         else:
             lg_dense = v_payload[1] if use_fast_minp else v_logits
-            committed, n_acc = _sampling.verify_draft_sampled(
-                drafts, lg_dense[: cur_K + 1], st.gen,
+            committed, n_acc = _sampling.verify_draft_position_keyed(
+                drafts, lg_dense[: cur_K + 1], seed=sampling.seed, start_pos=cur_pos,
                 temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p,
             )
 

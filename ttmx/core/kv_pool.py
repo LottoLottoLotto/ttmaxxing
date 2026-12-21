@@ -15,6 +15,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 @dataclass
 class _BlockMeta:
     owner_tenant: Optional[str] = None
+    owner_req: Optional[str] = None
     ref_count: int = 0
     epoch: int = 0
     read_only_shared: bool = False
@@ -49,12 +50,28 @@ class KVBlockPool:
             bid = self._free.pop()
             m = self._meta[bid]
             m.owner_tenant = tenant_id
+            m.owner_req = req_id
             m.ref_count = 1
             m.epoch += 1
             m.read_only_shared = False
             self._active_mutable[bid] = req_id
             out.append(bid)
         return out
+
+    def assert_can_write(self, block_id: int, tenant_id: str, req_id: str) -> None:
+        """Always-on write ownership assertion: refuses sentinel 0, read-only shared, or foreign blocks."""
+        if not self.assert_ownership:
+            return
+        if block_id <= 0 or block_id >= self.num_blocks:
+            raise AssertionError(f"KV write violation: invalid/sentinel block_id={block_id} by req={req_id}")
+        m = self._meta[block_id]
+        if m.read_only_shared:
+            raise AssertionError(f"KV write violation: req={req_id} attempted write to read-only shared block {block_id}")
+        if m.owner_tenant != tenant_id or self._active_mutable.get(block_id) != req_id:
+            raise AssertionError(
+                f"KV write ownership violation: req={req_id} (tenant={tenant_id}) cannot write block {block_id} "
+                f"(owner_tenant={m.owner_tenant}, active_req={self._active_mutable.get(block_id)})"
+            )
 
     def pin_shared_blocks(self, block_ids: Sequence[int], expected_epochs: Sequence[int], tenant_id: str) -> bool:
         """Verify epochs and tenant ownership; increment ref_count for read-only prefix sharing."""
@@ -104,6 +121,7 @@ class KVBlockPool:
             m = self._meta[bid]
             if m.owner_tenant == tenant_id and m.ref_count == 0 and bid not in self._active_mutable:
                 m.owner_tenant = None
+                m.owner_req = None
                 m.epoch += 1
                 m.read_only_shared = False
                 scrubbed += 1
