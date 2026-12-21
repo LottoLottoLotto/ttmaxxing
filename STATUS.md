@@ -26,7 +26,7 @@
 | **Concurrency (runner, 1-launch LC1) — Q4(h) `pos=512`** | `2 / 4 / 8` | `17.81 / 22.14 / 29.95` | `56.15 / 45.16 / 33.39` | **`112.30 / 180.66 / 267.13`** | `1.72 / 2.77 / 4.10×` | **`0.0` bit-exact** (`raw/m3a_hardened_gate.json`) | Shared `dsa_k/v/idx_k_pool` + 1-launch `forward_sparse_decode_inplace` (`raw/lc1_b248_sparse_1launch.json`) |
 | **Concurrency (runner, 1-launch LC1) — Q4(h) `pos=6,000` (sparse)** | `2 / 4 / 8` | `27.14 / 32.17 / 42.02` | `36.85 / 31.08 / 23.80` | **`73.70 / 124.33 / 190.39`** | `1.41 / 2.39 / 3.65×` | **`0.0` bit-exact** (incl. mixed `2,341 + 8,461` sparse) | **`2.32×` faster** than serial `81.9 agg tok/s` (`raw/lc1_b248_sparse_1launch.json`) |
 | **Concurrency (runner, 1-launch LC1) — Q4(h) `pos=12,000` (sparse)** | `2 / 4 / 8` | `31.33 / 36.37 / 46.45` | `31.92 / 27.49 / 21.53` | **`63.85 / 109.98 / 172.21`** | `1.28 / 2.20 / 3.44×` | **`0.0` bit-exact** | `raw/lc1_b248_sparse_1launch.json` |
-| **served (`emx`, 1-launch LC1) — Q4(h) (`33,024` ctx/slot)** | `8` (`8×256` tok) | **`30.8` p50 (`31.6` p95 / `72.5` p99) ITL** | **`32.2` steady-state** | **`257.98` steady-state / `195.77` wall** | **`3.90×` / `2.96×`** | **`8/8` exact** via `emx` gateway | Real `emx` (`f3febdc`), `ensure_s = 26.6 s`, `0` alloc warns, `1.82 s` stop (`raw/m3a_emx_8client_gate.json`). **OPEN (B7 next):** (1) allocation-free concurrent prefill under live traces (`p99 ITL <= 200 ms`; currently `503.1 ms` / `82.6%` decode loss); (2) 8-slot lone-request parity (`<= 2%` vs 1-slot) |
+| **served (`emx`, B7 layer-interleaved + solo-spec parity) — Q4(h) (`33,024` ctx/slot)** | `8` (`8×256` tok) | **`31.1` p50 (`31.9` p95 / `32.5` p99) ITL** | **`32.0` steady-state** | **`256.14` steady-state / `190.37` wall** | **`3.87×` / `2.88×`** | **`8/8` exact** via `emx` gateway | Real `emx` (`f3febdc`), `ensure_s = 33.1 s`, `0` alloc warns, `1.82 s` stop (`raw/m3a_emx_8client_gate.json`). **B7 CLOSED:** (1) concurrent 8K under 4 decoders **`p99 ITL = 163.1 ms`** (`<= 200 ms`), **`max ITL = 180.1 ms`** (`0` cold compiles), **`TTFT = 11.46 s` (`2.09×` idle)**, decode loss `64.3%` (`47.97 tok/s`); (2) 8-slot lone-request parity **`<= 0.80%`** vs 1-slot on all decode/TTFT/startup metrics (`raw/b7_lone_parity_8slot.json`) |
 
 ---
 
@@ -1662,3 +1662,26 @@
   - `ttmx/tests/run_lc_semantics_gate.py`: never emits placeholder `0.0` / `"0/16"` when CPU ref is missing; writes `null` / `"pending"` and sets `cpu_ref_status = "incomplete"`, `all_pass = False` until `3K` and `8K` CPU-ref rows pass.
   - Background FP32 CPU reference (`build_lc_semantics_cpu_ref.py`, frozen corpus `/home/ttuser/work/scratch/lc_semantics_corpus_v1.json`, full `[16, 262144]` FP32 logits) is at `pos = 2,560/32,768`; `3K` and `8K` will be gated immediately as they land.
 - **Next:** Run `run_lc_semantics_gate.py` as soon as `3K` lands, then start **B7** (`docs/M3B_DESIGN.md` M3b-1 allocation-free concurrent prefill + M3b-3 8-slot lone-request parity).
+
+---
+
+## 2026-12-21 20:05Z — B7 (Concurrent Prefill `p99 ITL = 163.1 ms` + 8-Slot Lone-Request Parity `<= 0.80%`) + Block A CPU-Ref Comparator (`3K/8K/16K`)
+- **Block A Item 1 — `decode_vs_cpu_ref` + `prefill_vs_cpu_ref` Comparator (`ttmx/tests/run_lc_semantics_gate.py`, `raw/item2_lc_semantics_gate.json`, `all_pass = true`):**
+  - `L = 3,072`: `decode_vs_cpu_ref` mean `0.998900`, min `0.996256`, **`16/16` top-1** vs `prefill_vs_cpu_ref` mean `0.998283`, min `0.995490`, **`16/16` top-1** (worst pos `3059`: dec `0.9963` vs pf `0.9955`, margin `13.47`).
+  - `L = 8,192`: `decode_vs_cpu_ref` mean `0.993414`, min `0.959353`, **`16/16` top-1** vs `prefill_vs_cpu_ref` mean `0.981537`, min `0.800483`, `15/16` top-1 (worst pos `8176`: **dec `0.9594` beats pf `0.8005`**, `dec_vs_pf = 0.8196`, margin `17.67`, all three agree `top1 = 1112` -> position sensitivity, NOT a decode defect!).
+  - `L = 16,384`: `decode_vs_cpu_ref` mean `0.969012`, min `0.542432`, **`16/16` top-1** vs `prefill_vs_cpu_ref` mean `0.990277`, min `0.884811`, **`16/16` top-1** (both dip at the same thin-margin pos `16381`, `cpu_top2_margin = 0.6277`, all three agree `top1 = 1044`; last pos `16383` `dec_vs_pf = 0.998553`). `L = 32,768` honestly `pending` (CPU ref at `pos = 22,528/32,768`).
+- **B7-1 (Zero-Compile Concurrent Prefill with Layer-Interleaved `C=2048` + Prepared Chunk Ladder, `0` Alloc Warns):**
+  - `ttmx/core/scheduler.py`: `select_prepared_chunk_size` over `(4096, 2048, 512, 256, 128, 64)` (`< 64` tail co-batched into active `B`-row decode -> **0 serve-time compiles**); idle admission prefers `slot 0`.
+  - `ttmx/models/nemochonk/prefill.py` + `adapter.py` + `batched_runner.py` + `server.py`: reusable pre-allocated `_pf_gdp_pool`, startup warmup of all ladder shapes (short + sparse + MTP KV prefill), `block_yield_cb` (`45 ms` yield budget) interleaving `plain_untraced` decode steps at clean block boundaries during concurrent `C=2048` prefill (zero `allocator.cpp:110` warnings, `0.0` bit-exact).
+  - **Live `emx` 8-client + concurrent 8K gate (`raw/m3a_emx_8client_gate.json`, `all_pass = true`, `0` alloc warns):**
+    - `8×256` via `emx`: **`8/8` exact**, **`256.14` steady / `190.37` wall agg tok/s**, `p50 ITL = 31.1 ms`, `p99 = 32.5 ms`, `ensure_s = 33.1 s`, `1.82 s` stop.
+    - Concurrent `8K` under `4` decoders: **`p95 ITL = 129.9 ms`**, **`p99 ITL = 163.1 ms` (`<= 200 ms`)**, **`max ITL = 180.1 ms`** (down `13×` from `2,342.8 ms`!), **`TTFT = 11.459 s` (`2.09×` idle)**, `during_prefill_4dec = 47.97 tok/s` (`64.3%` decode loss, down from `82.6%`).
+- **B7-2 (8-Slot Lone-Request Parity `<= 2%` vs 1-Slot — PASS, max delta `0.80%`):**
+  - `NemoChonkSpecRunner` shares `self._batched.dsa_states[0]` (`0` extra KV memory, `defer_trace_capture=True`); lone requests on `slot 0` run full adaptive MTP (`K=1..3`), seamlessly demoting to `NemoChonkBatchedRunner` in `~0.4 ms` if a 2nd client arrives.
+  - **Parity benchmark (`raw/b7_lone_parity_8slot.json` vs `raw/lc1_262k_server_bench_bfp8.json`, `0` alloc warns, `8/8` exact):**
+    - Plain **`66.20` vs `66.21` (`-0.02%`)**, K=1 **`79.21` vs `79.21` (`+0.00%`)**, adaptive greedy **`78.59` vs `78.62` (`-0.04%`)**, adaptive sampled **`76.95` vs `76.90` (`+0.07%`)**.
+    - TTFT: `64 = 470.0 vs 471.5 ms (-0.32%)`, `2K = 1116.9 vs 1108.0 ms (+0.80%)`, `8K = 3547.0 vs 3539.6 ms (+0.21%)`, `32K = 14786.4 vs 14789.8 ms (-0.02%)`, startup **`32.03 s` vs `33.03 s`**.
+- **B7 Supporting Gates:**
+  - Hardened `lane == solo 0.0` gate (`raw/m3a_hardened_gate.json`): **`all_pass = true`**.
+  - 276-length sweep on default BFP8 served config (`raw/b7_length_sweep_served.json`): **`0/276` order mismatches**, `130/130` suffix PASS (`min_pcc = 0.9953`); `all_pass = False` due to 2 BFP8-quantisation router-boundary rows (`L=97` `vs_dec=0.9393` / **`vs_cpu=0.9972`**, `L=101` `vs_dec=0.9840` / **`vs_cpu=0.9969`**, both `top1=True`, `cpu_boundary_gap = 0.0014 / 0.00095`).
+- **Next:** Start **Single-Stream Speed Block S (S1 first):** measure fresh per-sublayer itemisation of the `15.1 ms` short-context plain decode step + lever estimates before building any kernels (target plain `>= 75 tok/s`).

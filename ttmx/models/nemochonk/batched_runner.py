@@ -194,29 +194,29 @@ class NemoChonkBatchedRunner:
                 "in0": ttnn.from_torch(
                     torch.zeros(1, 1, B, 3072, dtype=torch.float32),
                     dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
-                    mesh_mapper=self.rep, memory_config=ttnn.L1_MEMORY_CONFIG,
+                    mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 ),
                 "in1": ttnn.from_torch(
                     torch.zeros(1, 1, B, 3072, dtype=torch.float32),
                     dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
-                    mesh_mapper=self.rep, memory_config=ttnn.L1_MEMORY_CONFIG,
+                    mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 ),
             }
             r_b, e_b = first_moe.get_k1_for_rows(B)
             sel_b, rw_b = r_b.alloc_outputs()
             h_b, out_b = e_b.alloc_buffers()
             self.k1_bufs[B] = {
-                "scores": ttnn.empty([1, 1, B, first_moe.num_experts], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
-                "keys": ttnn.empty([1, 1, B, first_moe.num_experts], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "scores": ttnn.empty([1, 1, B, first_moe.num_experts], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.DRAM_MEMORY_CONFIG),
+                "keys": ttnn.empty([1, 1, B, first_moe.num_experts], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.DRAM_MEMORY_CONFIG),
                 "sel": sel_b, "rw": rw_b, "h": h_b, "out": out_b,
                 "rf_k": NemoChonkFusedRouter(self.md, num_experts=first_moe.num_experts, latent=768, top_k=first_moe.topk, rows=B, routed_scale=first_moe.routed_scale),
-                "lat": ttnn.empty([1, 1, B, 768], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
-                "su_in": ttnn.empty([1, 1, B, 4864 if getattr(model, "rep_shared_bfp8", False) else 1792], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
+                "lat": ttnn.empty([1, 1, B, 768], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.DRAM_MEMORY_CONFIG),
+                "su_in": ttnn.empty([1, 1, B, 4864 if getattr(model, "rep_shared_bfp8", False) else 1792], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.DRAM_MEMORY_CONFIG),
                 "cr2_k": NemoChonkClampedRelu2(self.md, dim=4096 if getattr(model, "rep_shared_bfp8", False) else 1024, clamp_scale=first_moe.clamp_scale, grid_x=8, grid_y=4, out_fp32=True),
                 "rnorm_k": NemoChonkWideRMSNorm(self.md, dim=768, rows=B, do_write=False, num_outs=1, eps=model.norm_eps, grid_x=8, grid_y=3, out_fp32=True),
             }
             self.cr2_dense_k[B] = NemoChonkClampedRelu2(self.md, dim=3072, clamp_scale=first_moe.clamp_scale, grid_x=8, grid_y=4)
-            self.cr2_dense_out[B] = ttnn.empty([1, 1, B, 3072], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)
+            self.cr2_dense_out[B] = ttnn.empty([1, 1, B, 3072], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             self.k2_bufs[B] = {
                 "d3_norm": ttnn.from_torch(
                     torch.zeros(1, 1, B, 384, dtype=torch.bfloat16),
@@ -291,14 +291,14 @@ class NemoChonkBatchedRunner:
                     ttnn.from_torch(
                         torch.zeros(1, 1, B, 3072, dtype=torch.float32),
                         dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
-                        mesh_mapper=self.rep, memory_config=ttnn.L1_MEMORY_CONFIG,
+                        mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     )
                     for _ in range(3)
                 ],
                 "h_norm": ttnn.from_torch(
                     torch.zeros(1, 1, B, 3072, dtype=torch.float32),
                     dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
-                    mesh_mapper=self.rep, memory_config=ttnn.L1_MEMORY_CONFIG,
+                    mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 ),
                 "logits": ttnn.from_torch(
                     torch.zeros(1, 1, B, 65536, dtype=torch.float32),
@@ -486,7 +486,6 @@ class NemoChonkBatchedRunner:
         tname = f"m3a_batched_B{B}_K{kv_lim}"
         with self.session.capture_trace(tname):
             self._run_batched_graph(B, kv_lim)
-        ttnn.synchronize_device(self.md)
         self._trace_names[key] = tname
         return time.perf_counter() - t0
 
@@ -570,12 +569,16 @@ class NemoChonkBatchedRunner:
         positions: Sequence[int],
         *,
         return_logits: bool = False,
+        skip_trace: bool = False,
     ) -> Tuple[List[int], Optional[torch.Tensor]]:
-        """Execute one traced B-row decode step. Inactive/padded lanes pass slot_id = -1 (0xFFFFFFFF)."""
+        """Execute one B-row decode step (traced by default; untraced when skip_trace=True
+        while a concurrent chunked prefill is in flight to avoid 170ms recapture per chunk)."""
         assert len(slot_ids) == B and len(token_ids) == B and len(positions) == B
         max_pos = max((int(p) for s, p in zip(slot_ids, positions) if int(s) >= 0), default=0)
         kv_lim = self.kv_tier_for_pos(max_pos)
-        self.ensure_trace(B, kv_lim)
+        use_traced = (not skip_trace) or ((B, kv_lim) in self._trace_names)
+        if use_traced:
+            self.ensure_trace(B, kv_lim)
         vb = self.bufs[B]
 
         tok_h = ttnn.from_torch(
@@ -617,7 +620,10 @@ class NemoChonkBatchedRunner:
                 ttnn.copy_host_to_device_tensor(pt_b_h, vb["pt_B"])
                 vb["last_slot_ids"] = s_tuple
 
-        self.session.execute_trace(self._trace_names[(B, kv_lim)], blocking=False)
+        if use_traced:
+            self.session.execute_trace(self._trace_names[(B, kv_lim)], blocking=False)
+        else:
+            self._run_batched_graph(B, kv_lim)
 
         if return_logits:
             shards = [ttnn.to_torch(t)[0, 0, :B, :].float() for t in ttnn.get_device_tensors(vb["logits"])]

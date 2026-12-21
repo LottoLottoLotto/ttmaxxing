@@ -814,6 +814,8 @@ def prefill_chunked(
     mtp_next_tokens: Optional[List[int]] = None,
     return_last_h_norm: bool = False,
     compute_logits: bool = True,
+    block_yield_cb=None,
+    block_yield_budget_s: float = 0.045,
 ):
     """Prefill `token_ids` in chunks of `chunk_size`, updating `states`, and return last-position FP32 logits [262144].
     When use_k3=True (default): GDP conv1d + 3x Householder recurrence runs 100% on-device via K3 (zero host CPU!).
@@ -845,7 +847,7 @@ def prefill_chunked(
         return k3_bufs_cache[C_cur]
 
     k1_prefill_bufs = None
-    if getattr(model, "use_k1", False):
+    if getattr(model, "use_k1", False) and (T < 64 or (T % 32 != 0)):
         from ttmx.blocks.moe import ShortcutMoETT
         first_moe = next(m for m in model.ffns.values() if isinstance(m, ShortcutMoETT))
         r16, e16 = first_moe.get_k1_for_rows(16)
@@ -889,7 +891,8 @@ def prefill_chunked(
         if timers is not None:
             timers["embed"] += time.perf_counter() - t0
 
-        for blk in model.blocks:
+        t_last_yield = time.perf_counter()
+        for blk_i, blk in enumerate(model.blocks):
             mi = blk.mixer_idx
             tw0 = time.perf_counter()
             a_read = wide_read_tt(streams, model.attn_read_facs[mi])
@@ -987,6 +990,10 @@ def prefill_chunked(
                     layer_hook(f"after_ffn_{fi}", streams[0], C)
                 if timers is not None:
                     timers["wide_norm"] += time.perf_counter() - tw3
+            if block_yield_cb is not None and (blk_i + 1) < len(model.blocks):
+                if (time.perf_counter() - t_last_yield) >= block_yield_budget_s:
+                    block_yield_cb()
+                    t_last_yield = time.perf_counter()
 
         need_full_h_norm = return_all_logits or (mtp_head is not None and mtp_next_tokens is not None)
         if need_full_h_norm:

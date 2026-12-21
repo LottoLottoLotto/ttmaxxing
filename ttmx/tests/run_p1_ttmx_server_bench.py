@@ -66,6 +66,7 @@ def main() -> int:
     ap.add_argument("--q4-weights", type=str, default="")
     ap.add_argument("--out", type=str, default="")
     ap.add_argument("--max-seq-len", type=int, default=262144)
+    ap.add_argument("--max-num-seqs", type=int, default=1)
     args = ap.parse_args()
     assert check_pids_empty(), "ABORT: device pids non-empty!"
 
@@ -89,11 +90,12 @@ def main() -> int:
             "--tt-metal-pin", args.pin,
             "--port", str(port),
             "--max-seq-len", str(args.max_seq_len),
+            "--max-num-seqs", str(args.max_num_seqs),
         ],
         env=env, stdout=log_f, stderr=subprocess.STDOUT,
     )
 
-    res: Dict[str, Any] = {"pin": args.pin, "max_seq_len": args.max_seq_len, "decode": {}, "ttft": {}}
+    res: Dict[str, Any] = {"pin": args.pin, "max_seq_len": args.max_seq_len, "max_num_seqs": args.max_num_seqs, "decode": {}, "ttft": {}}
     try:
         for _ in range(300):
             if proc.poll() is not None:

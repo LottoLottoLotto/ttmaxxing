@@ -47,6 +47,8 @@ class NemoChonkSpecRunner:
         session,
         verify_widths: Tuple[int, ...] = (2, 4),
         max_seq_len: int = 2048,
+        external_dsa_states: Optional[Dict[int, object]] = None,
+        defer_trace_capture: bool = False,
     ):
         assert model.use_k1, "NemoChonkSpecRunner requires model loaded with use_k1=True"
         self.model = model
@@ -60,9 +62,20 @@ class NemoChonkSpecRunner:
         self.verify_widths = tuple(verify_widths)
         self.max_M = max(self.verify_widths) if self.verify_widths else 1
         self.max_seq_len = max_seq_len
+        self._external_dsa_states = external_dsa_states
+        self._defer_trace_capture = bool(defer_trace_capture)
         session.assert_no_active_trace("NemoChonkSpecRunner.__init__")
 
-        self.states = model.init_states(max_seq_len=max_seq_len)
+        if external_dsa_states is not None:
+            self.states = {}
+            for blk in model.blocks:
+                mi = blk.mixer_idx
+                if blk.mixer_type == "M":
+                    self.states[mi] = model.mixers[mi].init_state()
+                else:
+                    self.states[mi] = external_dsa_states[mi]
+        else:
+            self.states = model.init_states(max_seq_len=max_seq_len)
         self.gdp_ids = [blk.mixer_idx for blk in model.blocks if blk.mixer_type == "M"]
         self.dsa_ids = [blk.mixer_idx for blk in model.blocks if blk.mixer_type == "*"]
 
@@ -153,7 +166,7 @@ class NemoChonkSpecRunner:
         # Pre-allocate per-width verify buffers
         self.vbufs: Dict[int, dict] = {}
         first_dsa_st = self.states[self.dsa_ids[0]]
-        num_kv_blocks = int(first_dsa_st.k_cache_paged.shape[0])
+        num_kv_blocks = int(first_dsa_st.page_table.shape[1]) if getattr(first_dsa_st, "page_table", None) is not None else int(first_dsa_st.k_cache_paged.shape[0])
         for M in self.verify_widths:
             ar_v = torch.empty((1, M, 1, mask_alloc_len), dtype=torch.float32)
             base_ar = torch.arange(mask_alloc_len, dtype=torch.float32)
@@ -187,7 +200,7 @@ class NemoChonkSpecRunner:
                     ttnn.from_torch(
                         torch.zeros((1, 1, M, 3072), dtype=torch.float32), device=self.md,
                         dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep,
-                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                        memory_config=(ttnn.DRAM_MEMORY_CONFIG if self._external_dsa_states is not None else ttnn.L1_MEMORY_CONFIG),
                     )
                     for _ in range(3)
                 ],
@@ -672,8 +685,13 @@ class NemoChonkSpecRunner:
             if not rep["passed"]:
                 raise RuntimeError(f"Verify M={M0} audit FAILED: {rep}")
 
-        # 3. Reset states, capture all traces cleanly
+        # 3. Reset states, capture all traces cleanly (unless deferred for 8-slot shared-trace mode)
         self.reset_states()
+        if self._defer_trace_capture:
+            self._mtp_captured_buckets = []
+            self.capture_s = round(time.perf_counter() - t0, 2)
+            print(f"NemoChonkSpecRunner: warmed M=1, verify={self.verify_widths}, mtp, rollback (deferred capture) in {self.capture_s}s.", flush=True)
+            return
         with self.sess.capture_trace("decode_m1", cq_id=0):
             self._run_m1_graph()
         if self._short_kv_len is not None:
@@ -1330,4 +1348,8 @@ class NemoChonkSpecRunner:
         for mi in self.gdp_ids:
             for sn in self.gdp_snaps[mi]:
                 sn.deallocate()
-        self.model.free_states(self.states)
+        if self._external_dsa_states is not None:
+            for mi in self.gdp_ids:
+                self.states[mi].deallocate()
+        else:
+            self.model.free_states(self.states)

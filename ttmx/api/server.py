@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterator, List, Optional, Protocol, Tuple
 from ttmx import __version__
 from ttmx.core.interfaces import SamplingConfig, StateSnapshot, StepCmd, TTModelAdapter
 from ttmx.core.kv_pool import KVBlockPool
-from ttmx.core.scheduler import HybridScheduler, ScheduledRequest
+from ttmx.core.scheduler import HybridScheduler, ScheduledRequest, select_prepared_chunk_size
 from ttmx.core.snapshots import SnapshotStore, make_compat_hash
 
 
@@ -117,8 +117,9 @@ class InProcessEngine:
         self._req_meta: Dict[str, dict] = {}
         self._worker: Optional[threading.Thread] = None
         if self.total_slots > 1:
-            c_chunk = int(os.environ.get("TTMX_CONCURRENT_CHUNK", "512"))
-            d_quant = int(os.environ.get("TTMX_DECODE_QUANTUM", "4"))
+            c_chunk = int(os.environ.get("TTMX_CONCURRENT_CHUNK", "2048"))
+            d_quant = int(os.environ.get("TTMX_DECODE_QUANTUM", "1"))
+            self._block_yield_budget_s = float(os.environ.get("TTMX_PREFILL_YIELD_MS", "45.0")) / 1000.0
             self._sched = HybridScheduler(
                 max_slots=self.total_slots,
                 chunk_align=2048,
@@ -154,8 +155,8 @@ class InProcessEngine:
                     "prompt_ms": meta["prompt_ms"],
                     "decode_ms": decode_s * 1000.0,
                     "finish_reason": reason,
-                    "accepted": 0,
-                    "drafted": 0,
+                    "accepted": meta.get("accepted", 0),
+                    "drafted": meta.get("drafted", 0),
                     "reused": 0,
                     "device_decode_ms": meta["dev_dec_ms"],
                     "cycles": meta["cycles"],
@@ -193,13 +194,74 @@ class InProcessEngine:
             if kind == "idle" or not batch:
                 continue
 
-            # Co-batch short-prompt prefill (<= 48 tokens) directly inside the B-row traced decode step
-            # so all short-prompt clients prefill in parallel with 0 ms ITL spike on active decoders!
-            if kind == "prefill" and len(batch[0].prompt_ids) <= 48:
+            # B7-2: If >1 request is now active while solo-spec (slot 0 MTP) was active, demote seamlessly (~0.4 ms)
+            if getattr(self.adapter, "is_solo_spec_active", lambda: False)():
+                with self._sched_cond:
+                    n_live_all = sum(1 for r in self._sched.active.values() if not r.cancelled and not r.finished)
+                if n_live_all > 1:
+                    self.adapter.demote_solo_spec_to_batched()
+
+            # B7-2: Lone request on slot 0 uses NemoChonkSpecRunner directly (100% parity with 1-slot!)
+            if kind == "prefill" and getattr(self.adapter, "supports_solo_spec", False):
+                with self._sched_cond:
+                    is_truly_solo = (
+                        len(self._sched.active) == 1
+                        and not self._sched._tenant_order
+                        and batch[0].slot == 0
+                        and batch[0].prefill_pos == 0
+                    )
+                if is_truly_solo:
+                    req = batch[0]
+                    meta = self._req_meta.get(req.req_id)
+                    if meta is not None and meta["t_pre0"] == 0.0:
+                        meta["t_pre0"] = time.perf_counter()
+                        self.queue_wait_s_total += meta["t_pre0"] - meta["t_sub"]
+                    try:
+                        first_tok, _ = self.adapter.prefill_chunk(
+                            0,
+                            req.prompt_ids,
+                            0,
+                            req.block_ids,
+                            req.sampling,
+                            is_final=True,
+                            use_solo_spec=True,
+                            full_prompt_ids=req.prompt_ids,
+                        )
+                    except Exception as exc:
+                        if meta is not None:
+                            meta["out_q"].put(("error", exc))
+                        with self._sched_cond:
+                            req.cancelled = True
+                            self._finish_batched_req(req, "error")
+                        continue
+                    req.prefill_pos = len(req.prompt_ids)
+                    self.prefill_tokens_total += len(req.prompt_ids)
+                    t_now = time.perf_counter()
+                    if meta is not None:
+                        p_s = t_now - meta["t_pre0"]
+                        meta["prompt_ms"] = p_s * 1000.0
+                        self.prefill_s_total += p_s
+                        meta["t_dec0"] = t_now
+                        meta["out_q"].put(("reused", 0))
+                        meta["out_q"].put(("tok", first_tok))
+                    req.generated_ids.append(first_tok)
+                    req.decode_pos = len(req.prompt_ids)
+                    done_reason = "stop" if first_tok in self._eos else ("length" if len(req.generated_ids) >= req.max_new_tokens else "")
+                    if done_reason:
+                        with self._sched_cond:
+                            self._finish_batched_req(req, done_reason)
+                    continue
+
+            # B7-1: Co-batch any prefill with < 64 tokens remaining (short prompts OR <64 tails of long prompts)
+            # directly inside the B-row traced decode step -> ZERO serve-time compiles, ZERO ITL pause!
+            def _is_tail_cobatch(r: ScheduledRequest) -> bool:
+                return r.is_prefilling and not r.cancelled and not r.finished and (len(r.prompt_ids) - r.prefill_pos) < 64
+
+            if kind == "prefill" and _is_tail_cobatch(batch[0]):
                 with self._sched_cond:
                     long_pf = [
                         r for r in self._sched.active.values()
-                        if r.is_prefilling and not r.cancelled and not r.finished and len(r.prompt_ids) > 48
+                        if r.is_prefilling and not r.cancelled and not r.finished and (len(r.prompt_ids) - r.prefill_pos) >= 64
                     ]
                     if long_pf:
                         batch = [long_pf[0]]
@@ -207,13 +269,13 @@ class InProcessEngine:
                         kind = "decode"
                         batch = [
                             r for r in self._sched.active.values()
-                            if not r.cancelled and not r.finished and (not r.is_prefilling or len(r.prompt_ids) <= 48)
+                            if not r.cancelled and not r.finished and (not r.is_prefilling or _is_tail_cobatch(r))
                         ]
             elif kind == "decode":
                 with self._sched_cond:
                     short_pf = [
                         r for r in self._sched.active.values()
-                        if r.is_prefilling and not r.cancelled and not r.finished and len(r.prompt_ids) <= 48
+                        if _is_tail_cobatch(r)
                     ]
                 if short_pf:
                     seen = {r.req_id for r in batch}
@@ -229,9 +291,31 @@ class InProcessEngine:
                 if meta is not None and meta["t_pre0"] == 0.0:
                     meta["t_pre0"] = time.perf_counter()
                     self.queue_wait_s_total += meta["t_pre0"] - meta["t_sub"]
-                c_sz = self._sched.chunk_size_for(req, self.max_ctx)
+                raw_cap = self._sched.chunk_size_for(req, self.max_ctx)
+                rem_toks = len(req.prompt_ids) - req.prefill_pos
+                c_sz = select_prepared_chunk_size(rem_toks, raw_cap)
+                if c_sz <= 0:
+                    c_sz = rem_toks
                 chunk = req.prompt_ids[req.prefill_pos : req.prefill_pos + c_sz]
-                is_final = (req.prefill_pos + len(chunk) >= len(req.prompt_ids))
+                rem_after = rem_toks - len(chunk)
+                is_final = (rem_after <= 0)
+                finalize_to_decode = (rem_after < 64)
+
+                def _yield_to_decoders() -> None:
+                    with self._sched_cond:
+                        decs = [
+                            r for r in self._sched.active.values()
+                            if r.slot != req.slot and not r.cancelled and not r.finished and (not r.is_prefilling or _is_tail_cobatch(r))
+                        ]
+                    if not decs:
+                        return
+                    self._execute_batched_decode_turn(decs, force_untraced=True)
+
+                with self._sched_cond:
+                    has_other_decoders = any(
+                        r.slot != req.slot and not r.cancelled and not r.finished and not r.is_prefilling
+                        for r in self._sched.active.values()
+                    )
                 try:
                     first_tok, _ = self.adapter.prefill_chunk(
                         req.slot,
@@ -240,6 +324,9 @@ class InProcessEngine:
                         req.block_ids,
                         req.sampling,
                         is_final=is_final,
+                        finalize_to_decode=finalize_to_decode,
+                        block_yield_cb=(_yield_to_decoders if has_other_decoders else None),
+                        block_yield_budget_s=self._block_yield_budget_s,
                         full_prompt_ids=req.prompt_ids,
                     )
                 except Exception as exc:
@@ -270,91 +357,112 @@ class InProcessEngine:
                 live = [r for r in batch if not r.cancelled and not r.finished]
                 if not live:
                     continue
-                t_now0 = time.perf_counter()
-                toks_in: List[int] = []
-                pos_in: List[int] = []
-                samp_in: List[SamplingConfig] = []
-                rem_in: List[int] = []
+                self._execute_batched_decode_turn(live, force_untraced=False)
+
+    def _execute_batched_decode_turn(self, live: List[ScheduledRequest], *, force_untraced: bool = False) -> None:
+        assert self._sched is not None
+        t_now0 = time.perf_counter()
+        toks_in: List[int] = []
+        pos_in: List[int] = []
+        samp_in: List[SamplingConfig] = []
+        rem_in: List[int] = []
+        for r in live:
+            if r.is_prefilling:
+                meta = self._req_meta.get(r.req_id)
+                if meta is not None and meta["t_pre0"] == 0.0:
+                    meta["t_pre0"] = t_now0
+                    self.queue_wait_s_total += t_now0 - meta["t_sub"]
+                toks_in.append(r.prompt_ids[r.prefill_pos])
+                pos_in.append(r.prefill_pos)
+                is_last_pf = (r.prefill_pos == len(r.prompt_ids) - 1)
+                samp_in.append(r.sampling if is_last_pf else SamplingConfig(temperature=0.0))
+                rem_in.append(r.max_new_tokens)
+            else:
+                toks_in.append(r.generated_ids[-1])
+                pos_in.append(r.decode_pos)
+                samp_in.append(r.sampling)
+                rem_in.append(r.max_new_tokens - len(r.generated_ids))
+        with self._sched_cond:
+            has_chunked_pf = force_untraced or any(
+                r.is_prefilling and not r.cancelled and not r.finished and (len(r.prompt_ids) - r.prefill_pos) >= 64
+                for r in self._sched.active.values()
+            )
+        solo_spec_mode = (
+            (not force_untraced)
+            and getattr(self.adapter, "is_solo_spec_active", lambda: False)()
+            and len(live) == 1
+            and not live[0].is_prefilling
+            and live[0].sampling.spec_k != 0
+        )
+        step_mode = "spec" if solo_spec_mode else ("plain_untraced" if has_chunked_pf else "plain")
+        cmd = StepCmd(
+            mode=step_mode,
+            slot_ids=tuple(r.slot for r in live),
+            token_ids=tuple(toks_in),
+            logical_pos=tuple(pos_in),
+            block_tables=tuple(tuple(r.block_ids) for r in live),
+            sampling=tuple(samp_in),
+            max_new_remaining=tuple(rem_in),
+        )
+        try:
+            res = self.adapter.decode_step(cmd)
+        except Exception as exc:
+            with self._sched_cond:
                 for r in live:
-                    if r.is_prefilling:
-                        meta = self._req_meta.get(r.req_id)
-                        if meta is not None and meta["t_pre0"] == 0.0:
-                            meta["t_pre0"] = t_now0
-                            self.queue_wait_s_total += t_now0 - meta["t_sub"]
-                        toks_in.append(r.prompt_ids[r.prefill_pos])
-                        pos_in.append(r.prefill_pos)
-                        is_last_pf = (r.prefill_pos == len(r.prompt_ids) - 1)
-                        samp_in.append(r.sampling if is_last_pf else SamplingConfig(temperature=0.0))
-                        rem_in.append(r.max_new_tokens)
-                    else:
-                        toks_in.append(r.generated_ids[-1])
-                        pos_in.append(r.decode_pos)
-                        samp_in.append(r.sampling)
-                        rem_in.append(r.max_new_tokens - len(r.generated_ids))
-                cmd = StepCmd(
-                    mode="plain",
-                    slot_ids=tuple(r.slot for r in live),
-                    token_ids=tuple(toks_in),
-                    logical_pos=tuple(pos_in),
-                    block_tables=tuple(tuple(r.block_ids) for r in live),
-                    sampling=tuple(samp_in),
-                    max_new_remaining=tuple(rem_in),
-                )
-                try:
-                    res = self.adapter.decode_step(cmd)
-                except Exception as exc:
-                    with self._sched_cond:
-                        for r in live:
-                            m_err = self._req_meta.get(r.req_id)
-                            if m_err is not None:
-                                m_err["out_q"].put(("error", exc))
-                            r.cancelled = True
-                            self._finish_batched_req(r, "error")
-                    continue
-                t_step_done = time.perf_counter()
-                for idx_r, r in enumerate(live):
-                    meta = self._req_meta.get(r.req_id)
-                    if r.is_prefilling:
-                        r.prefill_pos += 1
-                        self.prefill_tokens_total += 1
-                        if r.prefill_pos >= len(r.prompt_ids):
-                            first_tok = res.emitted_tokens[idx_r][0]
-                            if meta is not None:
-                                p_s = t_step_done - meta["t_pre0"]
-                                meta["prompt_ms"] = p_s * 1000.0
-                                self.prefill_s_total += p_s
-                                meta["t_dec0"] = t_step_done
-                                if not r.cancelled:
-                                    meta["out_q"].put(("reused", 0))
-                                    meta["out_q"].put(("tok", first_tok))
-                            r.generated_ids.append(first_tok)
-                            r.decode_pos = len(r.prompt_ids)
-                            done_reason = "stop" if first_tok in self._eos else ("length" if len(r.generated_ids) >= r.max_new_tokens else "")
-                            if done_reason or r.cancelled:
-                                with self._sched_cond:
-                                    self._finish_batched_req(r, done_reason or "cancelled")
-                        elif r.cancelled:
-                            with self._sched_cond:
-                                self._finish_batched_req(r, "cancelled")
-                        continue
+                    m_err = self._req_meta.get(r.req_id)
+                    if m_err is not None:
+                        m_err["out_q"].put(("error", exc))
+                    r.cancelled = True
+                    self._finish_batched_req(r, "error")
+            return
+        t_step_done = time.perf_counter()
+        for idx_r, r in enumerate(live):
+            meta = self._req_meta.get(r.req_id)
+            if r.is_prefilling:
+                r.prefill_pos += 1
+                self.prefill_tokens_total += 1
+                if r.prefill_pos >= len(r.prompt_ids):
+                    first_tok = res.emitted_tokens[idx_r][0]
                     if meta is not None:
-                        meta["dev_dec_ms"] += res.device_ms
-                        meta["cycles"] += 1
-                    done_reason = ""
-                    for tok_i in res.emitted_tokens[idx_r]:
-                        r.generated_ids.append(tok_i)
-                        if meta is not None and not r.cancelled:
-                            meta["out_q"].put(("tok", tok_i))
-                        if tok_i in self._eos:
-                            done_reason = "stop"
-                            break
-                        if len(r.generated_ids) >= r.max_new_tokens:
-                            done_reason = "length"
-                            break
-                    r.decode_pos += len(res.emitted_tokens[idx_r])
+                        p_s = t_step_done - meta["t_pre0"]
+                        meta["prompt_ms"] = p_s * 1000.0
+                        self.prefill_s_total += p_s
+                        meta["t_dec0"] = t_step_done
+                        if not r.cancelled:
+                            meta["out_q"].put(("reused", 0))
+                            meta["out_q"].put(("tok", first_tok))
+                    r.generated_ids.append(first_tok)
+                    r.decode_pos = len(r.prompt_ids)
+                    done_reason = "stop" if first_tok in self._eos else ("length" if len(r.generated_ids) >= r.max_new_tokens else "")
                     if done_reason or r.cancelled:
                         with self._sched_cond:
                             self._finish_batched_req(r, done_reason or "cancelled")
+                elif r.cancelled:
+                    with self._sched_cond:
+                        self._finish_batched_req(r, "cancelled")
+                continue
+            if meta is not None:
+                meta["dev_dec_ms"] += res.device_ms
+                meta["cycles"] += 1
+                if idx_r < len(res.accepted_counts):
+                    meta["accepted"] = meta.get("accepted", 0) + res.accepted_counts[idx_r]
+                if idx_r < len(res.drafted_counts):
+                    meta["drafted"] = meta.get("drafted", 0) + res.drafted_counts[idx_r]
+            done_reason = ""
+            for tok_i in res.emitted_tokens[idx_r]:
+                r.generated_ids.append(tok_i)
+                if meta is not None and not r.cancelled:
+                    meta["out_q"].put(("tok", tok_i))
+                if tok_i in self._eos:
+                    done_reason = "stop"
+                    break
+                if len(r.generated_ids) >= r.max_new_tokens:
+                    done_reason = "length"
+                    break
+            r.decode_pos += len(res.emitted_tokens[idx_r])
+            if done_reason or r.cancelled:
+                with self._sched_cond:
+                    self._finish_batched_req(r, done_reason or "cancelled")
 
     def _generate_batched(
         self,

@@ -1,0 +1,59 @@
+{
+  "pin": "cand",
+  "max_seq_len": 33024,
+  "max_num_seqs": 8,
+  "decode": {
+    "plain_m1_greedy": {
+      "tokens": 2040,
+      "decode_s": 30.814,
+      "tok_s": 66.2,
+      "client_tok_s": 61.67
+    },
+    "k1_greedy": {
+      "tokens": 2040,
+      "decode_s": 25.756,
+      "tok_s": 79.21,
+      "client_tok_s": 72.57
+    },
+    "adaptive_greedy": {
+      "tokens": 2040,
+      "decode_s": 25.957,
+      "tok_s": 78.59,
+      "client_tok_s": 72.06
+    },
+    "adaptive_sampled": {
+      "tokens": 2040,
+      "decode_s": 26.509,
+      "tok_s": 76.95,
+      "client_tok_s": 70.45
+    }
+  },
+  "ttft": {
+    "64": {
+      "ttft_ms": 470.0,
+      "wall_ms": 470.8,
+      "tok_s": 136.2
+    },
+    "2048": {
+      "ttft_ms": 1116.9,
+      "wall_ms": 1118.1,
+      "tok_s": 1833.7
+    },
+    "8192": {
+      "ttft_ms": 3547.0,
+      "wall_ms": 3548.1,
+      "tok_s": 2309.6
+    },
+    "32768": {
+      "ttft_ms": 14786.4,
+      "wall_ms": 14788.1,
+      "tok_s": 2216.1
+    }
+  },
+  "startup_s": 32.03,
+  "exact_k1_8_of_8": true,
+  "exact_adaptive_8_of_8": true,
+  "stop_s": 1.32,
+  "pids_empty": true,
+  "alloc_warns": 0
+}

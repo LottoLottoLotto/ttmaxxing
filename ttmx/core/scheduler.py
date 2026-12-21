@@ -22,6 +22,27 @@ class StepPlan:
     next_prefill_rr_cursor: int = 0
 
 
+PREPARED_CHUNK_LADDER: Tuple[int, ...] = (4096, 2048, 512, 256, 128, 64)
+
+
+def select_prepared_chunk_size(
+    remaining: int,
+    cap: int,
+    ladder: Tuple[int, ...] = PREPARED_CHUNK_LADDER,
+) -> int:
+    """Select the largest prepared chunk size <= min(remaining, cap) from `ladder`.
+
+    Returns 0 when `remaining < min(ladder)` (e.g. < 64 tokens), signalling that the
+    tail should be co-batched directly into the active traced decode step (zero serve-time
+    compiles, zero ITL pause).
+    """
+    lim = min(int(remaining), int(cap))
+    for c in ladder:
+        if c <= lim:
+            return c
+    return 0
+
+
 def select_batch_bucket(n_active: int, buckets: Tuple[int, ...] = (1, 2, 4, 8)) -> int:
     """Return smallest supported batch trace bucket >= n_active."""
     if n_active <= 0:
@@ -194,7 +215,11 @@ class HybridScheduler:
             req = self._pop_next_waiting()
             if req is None:
                 break
-            slot = self._free_slots.pop()
+            if not self.active and 0 in self._free_slots:
+                self._free_slots.remove(0)
+                slot = 0
+            else:
+                slot = self._free_slots.pop()
             req.slot = slot
             self.active[slot] = req
 

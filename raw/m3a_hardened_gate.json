@@ -1,8 +1,8 @@
 {
   "cases": {
     "b1_regression": {
-      "plain_m1_ms": 19.131,
-      "plain_m1_tok_s": 52.27,
+      "plain_m1_ms": 20.767,
+      "plain_m1_tok_s": 48.15,
       "verify": {
         "M2": {
           "logits_max_abs": 0.0,

@@ -137,21 +137,77 @@ class NemoChonkAdapter(TTModelAdapter):
         )
         self._batched: Optional[NemoChonkBatchedRunner] = None
         self._slot_prefill_states: Dict[int, dict] = {}
+        self._solo_active: bool = False
+        self._pf_gdp_pool: Dict[int, object] = {}
+        self._pf_z0_S = None
+        self._pf_z0_cp = None
         if self.max_slots > 1:
             self.runner = None
             self.mtp = None
             slot_ctx = min(self.max_seq_len, 33024)
             self.max_seq_len = slot_ctx
             if warmup:
-                # Warm prefill_chunked(4096) + sparse C=512 (>2048) BEFORE batched trace capture so solo 8K/32K and concurrent prefill have zero JIT spike!
-                st_w = self.model.init_states(max_seq_len=min(slot_ctx, 5120))
+                # B7-1: Warm prepared chunk ladder C in {4096, 2048, 512, 256, 192, 128, 64}
+                # across BOTH short (<=2048) and sparse (>2048) positions BEFORE any trace capture
+                # so serve-time idle 8K AND concurrent prefill have ZERO cold JIT compiles!
+                st_w = self.model.init_states(max_seq_len=min(slot_ctx, 9216))
                 prefill_chunked(self.model, [1] * 4096, st_w, chunk_size=4096, session=self.sess, sync_final_device_state=False, compute_logits=False, aligned_wy_split=True)
-                prefill_chunked(self.model, [1] * 512, st_w, chunk_size=512, session=self.sess, sync_final_device_state=True, compute_logits=True, aligned_wy_split=True)
+                prefill_chunked(self.model, [1] * 4096, st_w, chunk_size=4096, session=self.sess, sync_final_device_state=False, compute_logits=False, aligned_wy_split=True)
+                for c_w in (256, 128, 64):
+                    prefill_chunked(self.model, [1] * c_w, st_w, chunk_size=c_w, session=self.sess, sync_final_device_state=(c_w == 64), compute_logits=(c_w == 64), aligned_wy_split=True)
                 self.model.free_states(st_w)
+                st_w2 = self.model.init_states(max_seq_len=min(slot_ctx, 3584))
+                prefill_chunked(self.model, [1] * 2048, st_w2, chunk_size=2048, session=self.sess, sync_final_device_state=False, compute_logits=False, aligned_wy_split=True)
+                for c_w in (512, 256, 128, 64):
+                    prefill_chunked(self.model, [1] * c_w, st_w2, chunk_size=c_w, session=self.sess, sync_final_device_state=(c_w == 64), compute_logits=(c_w == 64), aligned_wy_split=True)
+                self.model.free_states(st_w2)
+            # Pre-allocate ONE reusable GDP prefill state pool (8.4 MB/chip) so concurrent prefill
+            # never allocates/deallocates 32 GDPStateTTs per request!
+            rep_m = ttnn.ReplicateTensorToMesh(md)
+            self._pf_z0_S = ttnn.from_torch(torch.zeros((1, 6, 128, 64), dtype=torch.float32), device=md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep_m)
+            self._pf_z0_cp = ttnn.from_torch(torch.zeros((1, 6, 96, 32), dtype=torch.float32), device=md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep_m)
+            for blk in self.model.blocks:
+                if blk.mixer_type == "M":
+                    self._pf_gdp_pool[blk.mixer_idx] = self.model.mixers[blk.mixer_idx].init_state()
             buckets = tuple(b for b in (2, 4, 8) if b <= max(2, self.max_slots))
             self._batched = NemoChonkBatchedRunner(
                 self.model, self.sess, max_slots=self.max_slots, slot_ctx_len=slot_ctx, batch_buckets=buckets,
             )
+            # B7-2: Share slot 0's DSA KV pool with MTPHeadTT + NemoChonkSpecRunner (0 extra KV!)
+            # so a lone client on an 8-slot server runs the exact same adaptive-MTP path as 1-slot!
+            self._batched.release_all_traces()
+            self.mtp = MTPHeadTT(
+                md,
+                self.model.store,
+                self.model.params,
+                self.model.cfgs,
+                self.model.emb_w,
+                self.model.lm_head_w,
+                self.model.pc_lm_head,
+                max_seq_len=slot_ctx,
+                k1_cache_dir=self.k1_cache,
+                use_bfp8=bool(bfp8_classes and "mtp_head" in bfp8_classes),
+            )
+            self.runner = NemoChonkSpecRunner(
+                self.model,
+                self.mtp,
+                self.sess,
+                max_seq_len=slot_ctx,
+                verify_widths=(2, 4),
+                external_dsa_states=self._batched.dsa_states[0],
+                defer_trace_capture=True,
+            )
+            if warmup:
+                self.runner.prefill_chunked_suffix(
+                    [1] * 64,
+                    mtp_next_tokens=[1] * 63,
+                    chunk_size=64,
+                    return_last_h_norm=True,
+                    compute_logits=False,
+                    aligned_wy_split=True,
+                )
+                self.sess.release_all_traces()
+                self.runner.reset_states()
             self._slot_state: Dict[int, _SlotDecodeState] = {s: _SlotDecodeState() for s in range(self.max_slots)}
         else:
             self.mtp = MTPHeadTT(
@@ -233,19 +289,49 @@ class NemoChonkAdapter(TTModelAdapter):
             free_margin_bytes_per_chip=margin,
         )
 
+    def _zero_pf_gdp_pool(self) -> None:
+        for mi, st in self._pf_gdp_pool.items():
+            st.pos = 0
+            ttnn.copy(self._pf_z0_S, st.S)
+            if st.conv_packed is not None:
+                ttnn.copy(self._pf_z0_cp, st.conv_packed)
+            if getattr(st, "conv_tail3_rm", None) is not None:
+                if not getattr(st, "_tail3_borrowed", False):
+                    st.conv_tail3_rm.deallocate(True)
+                st.conv_tail3_rm = None
+                st._tail3_borrowed = False
+
     def _free_gdp_only_states(self, st_pf: Dict[int, object]) -> None:
         for blk in self.model.blocks:
             if blk.mixer_type == "M":
                 st = st_pf.get(blk.mixer_idx)
-                if st is not None:
+                if st is not None and st is not self._pf_gdp_pool.get(blk.mixer_idx):
                     st.S.deallocate(True)
                     st.conv_packed.deallocate(True)
 
+    @property
+    def supports_solo_spec(self) -> bool:
+        return self.runner is not None
+
+    def is_solo_spec_active(self) -> bool:
+        return self._solo_active
+
+    def demote_solo_spec_to_batched(self) -> None:
+        """Hand off an active lone request on slot 0 from NemoChonkSpecRunner to NemoChonkBatchedRunner (~0.4 ms)."""
+        if not self._solo_active or self._batched is None or self.runner is None:
+            return
+        self.sess.release_all_traces()
+        self._batched.load_slot_from_states(0, self.runner.states, copy_dsa=False)
+        self._solo_active = False
+
     def reset_slot(self, slot: int) -> None:
         if self._batched is not None:
-            st = self._slot_prefill_states.pop(slot, None)
-            if st is not None:
-                self._free_gdp_only_states(st)
+            self._slot_prefill_states.pop(slot, None)
+            if slot == 0 and self._solo_active and self.runner is not None:
+                self.runner.reset_states()
+                self._solo_active = False
+                self._slot_state[slot] = _SlotDecodeState()
+                return
             self._batched.zero_slot(slot)
             self._slot_state[slot] = _SlotDecodeState()
             return
@@ -257,7 +343,7 @@ class NemoChonkAdapter(TTModelAdapter):
     def ensure_short_traces(self) -> None:
         if self.runner._short_kv_len is not None and "decode_m1_short" not in self.sess._captured_traces:
             self.sess.release_all_traces()
-            self.runner.recapture_traces(preserve_state=False, need_short=True)
+            self.runner.recapture_traces(preserve_state=False, need_short=True, cur_end=0)
 
     def capture_state(
         self,
@@ -309,10 +395,21 @@ class NemoChonkAdapter(TTModelAdapter):
         sampling: SamplingConfig,
         *,
         is_final: bool = True,
+        finalize_to_decode: bool = False,
+        use_solo_spec: bool = False,
+        block_yield_cb: Optional[Callable[[], None]] = None,
+        block_yield_budget_s: float = 0.045,
         full_prompt_ids: Optional[Sequence[int]] = None,
         snapshot_cb: Optional[Callable[[int, StateSnapshot], None]] = None,
     ) -> Tuple[int, Dict[str, Any]]:
-        if self._batched is not None:
+        if self._batched is not None and use_solo_spec and slot == 0 and self.runner is not None:
+            if not self._solo_active:
+                self._batched.release_all_traces()
+                self.runner.reset_states()
+                self._solo_active = True
+        elif self._batched is not None:
+            if self._solo_active:
+                self.demote_solo_spec_to_batched()
             t_pre0 = time.perf_counter()
             toks_chunk = list(token_ids)
             sampled = sampling.temperature > 0.0
@@ -349,34 +446,39 @@ class NemoChonkAdapter(TTModelAdapter):
             self._batched.release_all_traces()
             t_cp0 = time.perf_counter()
             if start_pos == 0 or slot not in self._slot_prefill_states:
-                old = self._slot_prefill_states.pop(slot, None)
-                if old is not None:
-                    self._free_gdp_only_states(old)
+                self._slot_prefill_states.pop(slot, None)
                 self._batched.zero_slot(slot)
-                # Reuse slot's persistent DSA KV cache directly in-place (zero 258 MB temp KV alloc/copy!)
+                # Reuse pre-allocated GDP pool + slot's persistent DSA KV cache directly in-place!
+                reuse_pool = (len(self._slot_prefill_states) == 0 and bool(self._pf_gdp_pool))
+                if reuse_pool:
+                    self._zero_pf_gdp_pool()
                 st_new: Dict[int, object] = {}
                 for blk in self.model.blocks:
                     mi = blk.mixer_idx
                     if blk.mixer_type == "M":
-                        st_new[mi] = self.model.mixers[mi].init_state()
+                        st_new[mi] = self._pf_gdp_pool[mi] if reuse_pool else self.model.mixers[mi].init_state()
                     else:
                         st_new[mi] = self._batched.dsa_states[slot][mi]
                 self._slot_prefill_states[slot] = st_new
             st_pf = self._slot_prefill_states[slot]
+            sync_dev = bool(is_final or finalize_to_decode)
             lg = prefill_chunked(
                 self.model, toks_chunk, st_pf,
                 chunk_size=min(len(toks_chunk), 4096),
                 session=self.sess,
-                sync_final_device_state=is_final,
+                sync_final_device_state=sync_dev,
                 compute_logits=is_final,
                 aligned_wy_split=True,
+                block_yield_cb=block_yield_cb,
+                block_yield_budget_s=block_yield_budget_s,
             )
             chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0
             cur_tok = -1
-            if is_final:
+            if sync_dev:
                 self._batched.load_slot_from_states(slot, st_pf, copy_dsa=False)
                 self._free_gdp_only_states(st_pf)
                 self._slot_prefill_states.pop(slot, None)
+            if is_final:
                 if sampled:
                     p0 = _sampling.filter_logits_to_probs(lg.float(), temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p)
                     cur_tok = _sampling.sample_position_keyed(p0, seed=sampling.seed, abs_pos=start_pos + len(toks_chunk) - 1)
@@ -484,7 +586,9 @@ class NemoChonkAdapter(TTModelAdapter):
         }
 
     def decode_step(self, cmd: StepCmd) -> StepResult:
-        if self._batched is not None:
+        if self._batched is not None and not (self._solo_active and len(cmd.slot_ids) == 1 and cmd.slot_ids[0] == 0 and self.runner is not None):
+            if self._solo_active:
+                self.demote_solo_spec_to_batched()
             t0 = time.perf_counter()
             max_slot_needed = max(cmd.slot_ids) + 1
             B = select_batch_bucket(max(2, max_slot_needed), self._batched.batch_buckets)
@@ -496,7 +600,9 @@ class NemoChonkAdapter(TTModelAdapter):
                 sids[s] = s
                 tids[s] = int(cmd.token_ids[i])
                 poss[s] = int(cmd.logical_pos[i])
-            out_toks, lgs = self._batched.step_batched(B, sids, tids, poss, return_logits=any_sampled)
+            out_toks, lgs = self._batched.step_batched(
+                B, sids, tids, poss, return_logits=any_sampled, skip_trace=(cmd.mode == "plain_untraced"),
+            )
             emitted: List[Tuple[int, ...]] = []
             for i, s in enumerate(cmd.slot_ids):
                 sc = cmd.sampling[i] if i < len(cmd.sampling) else SamplingConfig()
@@ -652,10 +758,16 @@ class NemoChonkAdapter(TTModelAdapter):
             return
         self._closed = True
         try:
-            if getattr(self, "_batched", None) is not None:
-                self._batched.close()
             if getattr(self, "runner", None) is not None:
                 self.runner.close()
+            if getattr(self, "_batched", None) is not None:
+                self._batched.close()
+            for st in getattr(self, "_pf_gdp_pool", {}).values():
+                st.deallocate()
+            if getattr(self, "_pf_z0_S", None) is not None:
+                self._pf_z0_S.deallocate(True)
+            if getattr(self, "_pf_z0_cp", None) is not None:
+                self._pf_z0_cp.deallocate(True)
             if getattr(self, "mtp", None) is not None:
                 self.mtp.deallocate()
             if getattr(self, "model", None) is not None:

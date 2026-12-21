@@ -181,14 +181,23 @@ def main() -> int:
                 _, lg = runner.step_m1(int(tid), (L - 16) + j, return_logits=True)
                 dec_lgs.append(lg.clone().float())
 
-            # 2. Sparse prefill of full L tokens -> exact last-position logits at pos = L-1
+            # 2. Sparse prefill of full L tokens (same 2048 chunk boundaries) -> exact last 16 positions' logits
             runner.reset_states()
             sess.release_all_traces()
-            lg_pf_last = prefill_chunked(
-                model, prefix + tail16, runner.states,
+            split_pos = ((L - 1) // 2048) * 2048
+            if split_pos > 0:
+                _ = prefill_chunked(
+                    model, all_ids[:split_pos], runner.states,
+                    chunk_size=2048, session=sess, sync_final_device_state=False,
+                    compute_logits=False, aligned_wy_split=True,
+                )
+            lg_pf_tail = prefill_chunked(
+                model, all_ids[split_pos:L], runner.states,
                 chunk_size=2048, session=sess, sync_final_device_state=True,
-                compute_logits=True, aligned_wy_split=True,
-            ).float()
+                compute_logits=True, return_all_logits=True, aligned_wy_split=True,
+            )
+            pf_lgs_16 = lg_pf_tail[-16:].float()
+            lg_pf_last = pf_lgs_16[-1]
 
             last_pcc = pcc(dec_lgs[-1], lg_pf_last)
             last_max_abs = float((dec_lgs[-1] - lg_pf_last).abs().max().item())
@@ -207,17 +216,43 @@ def main() -> int:
             row["decode_vs_cpu_ref_mean_pcc_16"] = None
             row["decode_vs_cpu_ref_min_pcc_16"] = None
             row["decode_vs_cpu_ref_top1_16"] = "pending"
+            row["prefill_vs_cpu_ref_mean_pcc_16"] = None
+            row["prefill_vs_cpu_ref_min_pcc_16"] = None
+            row["prefill_vs_cpu_ref_top1_16"] = "pending"
+            row["worst_decode_pos"] = None
             row["cpu_ref_pass"] = None
+            if CPU_REF_CACHE.is_file():
+                cpu_refs = torch.load(CPU_REF_CACHE, map_location="cpu", weights_only=False)
             if str(L) in cpu_refs and cpu_refs.get("corpus_sha256_16") == corpus_hash:
                 ref_16 = cpu_refs[str(L)]["logits_last16"].float()
                 if tuple(ref_16.shape) == (16, 262144):
-                    pccs_ref = [pcc(dec_lgs[j], ref_16[j]) for j in range(16)]
-                    t1_ref_hits = sum(1 for j in range(16) if int(dec_lgs[j].argmax()) == int(ref_16[j].argmax()))
-                    mean_p = sum(pccs_ref) / 16.0
-                    row["decode_vs_cpu_ref_mean_pcc_16"] = round(mean_p, 6)
-                    row["decode_vs_cpu_ref_min_pcc_16"] = round(min(pccs_ref), 6)
-                    row["decode_vs_cpu_ref_top1_16"] = f"{t1_ref_hits}/16"
-                    row["cpu_ref_pass"] = bool(mean_p >= 0.990)
+                    pccs_dec = [pcc(dec_lgs[j], ref_16[j]) for j in range(16)]
+                    pccs_pf = [pcc(pf_lgs_16[j], ref_16[j]) for j in range(16)]
+                    t1_dec_hits = sum(1 for j in range(16) if int(dec_lgs[j].argmax()) == int(ref_16[j].argmax()))
+                    t1_pf_hits = sum(1 for j in range(16) if int(pf_lgs_16[j].argmax()) == int(ref_16[j].argmax()))
+                    mean_dec = sum(pccs_dec) / 16.0
+                    mean_pf = sum(pccs_pf) / 16.0
+                    j_min = min(range(16), key=lambda j: pccs_dec[j])
+                    top2_vals = torch.topk(ref_16[j_min], k=2).values
+                    cpu_margin = float((top2_vals[0] - top2_vals[1]).item())
+                    row["decode_vs_cpu_ref_mean_pcc_16"] = round(mean_dec, 6)
+                    row["decode_vs_cpu_ref_min_pcc_16"] = round(pccs_dec[j_min], 6)
+                    row["decode_vs_cpu_ref_top1_16"] = f"{t1_dec_hits}/16"
+                    row["prefill_vs_cpu_ref_mean_pcc_16"] = round(mean_pf, 6)
+                    row["prefill_vs_cpu_ref_min_pcc_16"] = round(min(pccs_pf), 6)
+                    row["prefill_vs_cpu_ref_top1_16"] = f"{t1_pf_hits}/16"
+                    row["worst_decode_pos"] = {
+                        "abs_pos": (L - 16) + j_min,
+                        "offset_in_16": j_min,
+                        "dec_vs_cpu_pcc": round(pccs_dec[j_min], 6),
+                        "pf_vs_cpu_pcc": round(pccs_pf[j_min], 6),
+                        "dec_vs_pf_pcc": round(pcc(dec_lgs[j_min], pf_lgs_16[j_min]), 6),
+                        "cpu_top2_margin": round(cpu_margin, 4),
+                        "cpu_top1": int(ref_16[j_min].argmax().item()),
+                        "dec_top1": int(dec_lgs[j_min].argmax().item()),
+                        "pf_top1": int(pf_lgs_16[j_min].argmax().item()),
+                    }
+                    row["cpu_ref_pass"] = bool(mean_dec >= 0.990)
             length_rows.append(row)
             print(f"[LC GATE L={L}]", json.dumps(row), flush=True)
 
