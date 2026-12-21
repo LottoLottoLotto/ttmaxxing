@@ -180,6 +180,20 @@ class NemoChonkSpecRunner:
         self.mtp_pos_f = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.mtp_mask = ttnn.from_torch(torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self._mtp_mask_pt = torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32)
+        # Q4: Context-bucketed MTP ladder (2048, 8192) so draft attention never transposes/softmaxes full max_seq_len
+        self._mtp_buckets: List[int] = [b for b in (2048, 8192) if b < max_seq_len]
+        self._arange_mtp_b: Dict[int, ttnn.Tensor] = {}
+        self._mtp_mask_b: Dict[int, ttnn.Tensor] = {}
+        self._mtp_captured_buckets: List[int] = []
+        for b in self._mtp_buckets:
+            self._arange_mtp_b[b] = ttnn.from_torch(
+                torch.arange(b, dtype=torch.float32).reshape(1, 1, 1, b),
+                device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep,
+            )
+            self._mtp_mask_b[b] = ttnn.from_torch(
+                torch.full((1, 1, 1, b), -1e9, dtype=torch.float32),
+                device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep,
+            )
         self.mtp_h_in = ttnn.from_torch(torch.zeros((1, 1, 1, 3072), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.mtp_h_out = ttnn.from_torch(torch.zeros((1, 1, 1, 3072), dtype=torch.bfloat16), device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self.mtp_logits = ttnn.from_torch(torch.zeros((1, 1, 1, 262144), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_mapper(self.md))
@@ -525,13 +539,16 @@ class NemoChonkSpecRunner:
         self.minp_k[M].run(lg_sh, vb["minp_out"])
         lg_sh.deallocate(False)
 
-    def _run_mtp_graph(self):
-        gt_mtp = ttnn.gt(self._arange_m1, self.mtp_pos_f)
-        ttnn.mul(gt_mtp, -1e9, output_tensor=self.mtp_mask)
+    def _run_mtp_graph(self, kv_len_limit: Optional[int] = None):
+        arange_t = self._arange_mtp_b[kv_len_limit] if kv_len_limit is not None else self._arange_m1
+        mask_t = self._mtp_mask_b[kv_len_limit] if kv_len_limit is not None else self.mtp_mask
+        gt_mtp = ttnn.gt(arange_t, self.mtp_pos_f)
+        ttnn.mul(gt_mtp, -1e9, output_tensor=mask_t)
         gt_mtp.deallocate(True)
         self.mtp.forward_step_inplace(
-            self.mtp_tok, self.mtp_h_in, self.mtp_pos, self.mtp_mask, self.mtp_k1_bufs,
+            self.mtp_tok, self.mtp_h_in, self.mtp_pos, mask_t, self.mtp_k1_bufs,
             self.mtp_h_out, self.mtp_logits, self.mtp_am_idx, self.mtp_am_val,
+            kv_len_limit=kv_len_limit,
         )
         # Chain mtp_h_out -> mtp_h_in on device (eliminates host D2H+tilize+H2D round-trip!)
         ttnn.copy(self.mtp_h_out, self.mtp_h_in)
@@ -577,6 +594,8 @@ class NemoChonkSpecRunner:
                 self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
         self.sess.check_health("spec_warmup_mtp")
         self._run_mtp_graph()
+        for b in self._mtp_buckets:
+            self._run_mtp_graph(kv_len_limit=b)
         self._run_mtp_kv_only_graph()
         self._run_set_mtp_h_m1()
         for M in self.verify_widths:
@@ -617,6 +636,12 @@ class NemoChonkSpecRunner:
         self.reset_states()
         with self.sess.capture_trace("mtp_step", cq_id=0):
             self._run_mtp_graph()
+        self._mtp_captured_buckets = []
+        for b in self._mtp_buckets:
+            self.reset_states()
+            with self.sess.capture_trace(f"mtp_step_b{b}", cq_id=0):
+                self._run_mtp_graph(kv_len_limit=b)
+            self._mtp_captured_buckets.append(b)
         with self.sess.capture_trace("mtp_kv_only", cq_id=0):
             self._run_mtp_kv_only_graph()
         with self.sess.capture_trace("set_mtp_h_m1", cq_id=0):
@@ -741,6 +766,12 @@ class NemoChonkSpecRunner:
                     self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
         with self.sess.capture_trace("mtp_step", cq_id=0):
             self._run_mtp_graph()
+        self._mtp_captured_buckets = []
+        for b in self._mtp_buckets:
+            if need_short or b > self.max_seq_len // 4:
+                with self.sess.capture_trace(f"mtp_step_b{b}", cq_id=0):
+                    self._run_mtp_graph(kv_len_limit=b)
+                self._mtp_captured_buckets.append(b)
         with self.sess.capture_trace("mtp_kv_only", cq_id=0):
             self._run_mtp_kv_only_graph()
         with self.sess.capture_trace("set_mtp_h_m1", cq_id=0):
@@ -962,7 +993,12 @@ class NemoChonkSpecRunner:
         ttnn.copy_host_to_device_tensor(self._get_pos_h(mtp_pos), self.mtp_pos)
         ttnn.copy_host_to_device_tensor(self._get_pos_f(mtp_pos), self.mtp_pos_f)
 
-        self.sess.execute_trace("mtp_step", cq_id=0, blocking=False)
+        tname = "mtp_step"
+        for b in self._mtp_captured_buckets:
+            if mtp_pos < b:
+                tname = f"mtp_step_b{b}"
+                break
+        self.sess.execute_trace(tname, cq_id=0, blocking=False)
 
         raw4 = ttnn.to_torch(self.mtp_am_out, mesh_composer=self._am_comp).reshape(4, -1).to(torch.int64).tolist()
         best_tok, best_val = 0, float("-inf")
@@ -1133,6 +1169,9 @@ class NemoChonkSpecRunner:
                 p.deallocate(True)
             for s in vb["streams"]:
                 s.deallocate(True)
+        for b in self._mtp_buckets:
+            self._arange_mtp_b[b].deallocate(True)
+            self._mtp_mask_b[b].deallocate(True)
         for t in (self.mtp_tok, self.mtp_pos, self.mtp_pos_f, self.mtp_mask, self.mtp_h_in, self.mtp_h_out, self.mtp_logits, self.mtp_am_idx, self.mtp_am_val, self.mtp_am_out):
             t.deallocate(True)
         for mi in self.gdp_ids:

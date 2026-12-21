@@ -468,6 +468,7 @@ class MTPHeadTT:
         logits_out_buf,
         argmax_idx_buf,
         argmax_val_buf,
+        kv_len_limit: Optional[int] = None,
     ):
         """Single traced MTP step: (tok_id_buf, h_in_buf) -> updates h_out_buf, logits_out_buf, argmax_*."""
         cfg = self.cfgs["hifi4_fp32"]
@@ -510,14 +511,25 @@ class MTPHeadTT:
         max_len = self.k_cache_paged.shape[0] * self.block_size
         k2 = ttnn.reshape(self.k_cache_paged, (1, 1, max_len, self.head_dim))
         v2 = ttnn.reshape(self.v_cache_paged, (1, 1, max_len, self.head_dim))
-        kt = ttnn.transpose(k2, -2, -1)
+        if kv_len_limit is not None and kv_len_limit < max_len:
+            k_use = ttnn.slice(k2, [0, 0, 0, 0], [1, 1, kv_len_limit, self.head_dim])
+            v_use = ttnn.slice(v2, [0, 0, 0, 0], [1, 1, kv_len_limit, self.head_dim])
+            k2.deallocate(False); v2.deallocate(False)
+            own_kv_use = True
+        else:
+            k_use, v_use, own_kv_use = k2, v2, False
+        kt = ttnn.transpose(k_use, -2, -1)
+        if own_kv_use:
+            k_use.deallocate(True)
         sc = ttnn.matmul(q_4h, kt, dtype=ttnn.float32, compute_kernel_config=cfg)
         q_4h.deallocate(True); kt.deallocate(True)
         scs = ttnn.mul(sc, self.scale); sc.deallocate(True)
         scm = ttnn.add(scs, mask_buf); scs.deallocate(True)
         pr = ttnn.softmax(scm, dim=-1); scm.deallocate(True)
-        o_4h_f = ttnn.matmul(pr, v2, dtype=ttnn.float32, compute_kernel_config=cfg)
+        o_4h_f = ttnn.matmul(pr, v_use, dtype=ttnn.float32, compute_kernel_config=cfg)
         pr.deallocate(True)
+        if own_kv_use:
+            v_use.deallocate(True)
         o_4h = ttnn.typecast(o_4h_f, ttnn.bfloat16); o_4h_f.deallocate(True)
         o_flat = ttnn.reshape(o_4h, (1, 1, 1, self.n_heads_local * self.head_dim)); o_4h.deallocate(False)
         y_p = ttnn.linear(o_flat, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)

@@ -1,0 +1,73 @@
+{
+  "pin": "pinned",
+  "max_seq_len": 33024,
+  "mtp_buckets": [
+    2048,
+    8192
+  ],
+  "verify_m2": {
+    "logits_max_abs": 0.0,
+    "rollback_max_abs": 0.0,
+    "pass": true
+  },
+  "verify_m4": {
+    "logits_max_abs": 0.0,
+    "rollback_max_abs": 0.0,
+    "pass": true
+  },
+  "crossover": {
+    "pos_2046_mtp_step_b2048": {
+      "tok_b": 0,
+      "tok_f": 0,
+      "max_abs": 0.0,
+      "exact": true
+    },
+    "pos_2047_mtp_step_b2048": {
+      "tok_b": 0,
+      "tok_f": 0,
+      "max_abs": 0.0,
+      "exact": true
+    },
+    "pos_2048_mtp_step_b8192": {
+      "tok_b": 0,
+      "tok_f": 0,
+      "max_abs": 0.0,
+      "exact": true
+    },
+    "pos_2049_mtp_step_b8192": {
+      "tok_b": 0,
+      "tok_f": 0,
+      "max_abs": 0.0,
+      "exact": true
+    },
+    "pos_8191_mtp_step_b8192": {
+      "tok_b": 0,
+      "tok_f": 0,
+      "max_abs": 0.0,
+      "exact": true
+    },
+    "pos_8192_mtp_step": {
+      "tok_b": 0,
+      "tok_f": 0,
+      "max_abs": 0.0,
+      "exact": true
+    }
+  },
+  "crossover_all_exact": true,
+  "bucket_trace_ms": {
+    "mtp_step_b2048": 2.023,
+    "mtp_step_b8192": 2.385,
+    "mtp_step": 3.279
+  },
+  "greedy_8_of_8": {
+    "exact": 8,
+    "total": 8,
+    "pass": true
+  },
+  "sampled_kinv_8_of_8": {
+    "exact": 8,
+    "total": 8,
+    "pass": true
+  },
+  "all_pass": true
+}
