@@ -1,0 +1,7 @@
+{"n_bytes": 536870912, "results": [
+  {"threads": 1, "read_gbs": 28.83, "copy_gbs": 30.11, "triad_gbs": 33.46},
+  {"threads": 2, "read_gbs": 45.41, "copy_gbs": 30.10, "triad_gbs": 33.73},
+  {"threads": 4, "read_gbs": 46.43, "copy_gbs": 29.70, "triad_gbs": 32.58},
+  {"threads": 8, "read_gbs": 45.73, "copy_gbs": 28.86, "triad_gbs": 31.66},
+  {"threads": 16, "read_gbs": 35.85, "copy_gbs": 28.15, "triad_gbs": 31.32}
+]}

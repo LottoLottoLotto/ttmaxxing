@@ -1159,3 +1159,16 @@
   - Incorporates our `tt-quietbox` lessons (`DeviceSession` / zero-alloc-under-trace, `preflight_check.py` stack guard, program-cache hash & `override_runtime_arguments` hygiene, static-VC `<false>`, 276-length two-pass sweep gate, payload-aware CCL `num_links`).
   - Defines M1 (single-seq behind `ttmx`, 8/8 64-tok identical, TTFT & decode within 5%), M2 (`emx` conformance + prefix reuse + tenant isolation), and M3 (`B=2/4/8` concurrency bit-identical to solo `B=1`).
 - **Card state:** Idle (`0/3` resets used). Awaiting reviewer sign-off on `TTMX_PLAN.md` before building M1.
+
+---
+
+### 2026-12-21T00:22Z — `TTMX_PLAN.md` Updated With `TTMX_BRIEF.md`, Strata Reuse, DeepSeek Capacity & Measured DDR5 Floor (CPU-only)
+- **Read-only clones & licences verified:**
+  - `LottoLottoLotto/Strata` (`lottolabs/qwen3.8-flash-next-coder-p150` @ `da3fbdd`) at `/home/ttuser/work/upstream/strata-fnx` — **MIT** (`LICENSE:1-21`).
+  - `Niko1221/Strata` (`v0.2.13` @ `d2f0964`) at `/home/ttuser/work/upstream/strata-dsv41` — **MIT** + Project Maya **MIT** (`third_party/project-maya/LICENSE:1-10`).
+- **CPU-only DDR5 bandwidth measured (`raw/cpu_ddr5_bw_bench.json`):** Peak read `46.43 GB/s` at 4 threads (`45.73 GB/s` at 8T, `35.85 GB/s` at 16T; copy `30.11 GB/s`, triad `33.73 GB/s`).
+- **DeepSeek-V4.1-Flash-1214 checkpoint & profile verified (read-only on 40/48 landed shards; download untouched):**
+  - `18.80 MB`/routed expert MXFP4 (`288.78 GB` total across 15,360 experts); TP=4 fits dense (`~4.0 GiB/chip`) + `~5,500` BFP4_B hot experts (`~102 GiB`) on 4 chips, `~9,860` MXFP4 cold experts (`185.4 GB`) in `249 GiB` RAM, `202.8 GB` engram on NVMe.
+  - From `data/dsv41/profile-2.25.bin`: `5,600` card residents -> `66.18%` hit rate -> `81.2` CPU experts/tok (`1.526 GB`) -> **`32.9 ms/tok` DDR5 read floor** (`27.4 ms/tok` with `--experts 5`; vs `64.9 ms/tok` PCIe x4 H2D alone, proving CPU compute beats PCIe streaming 2×).
+- **Updated `TTMX_PLAN.md`:** Covers Strata `serve/` + engine protocol adoption vs `emx`/core code, unified `TTModelAdapter` across NemoChonk + DeepSeek + Glimmer, DeepSeek capacity & CPU-expert floor, M1–M5 order & gates, risks, and `[measured]`/`[reported]`/`[inference]` labels throughout.
+- **Card state:** Idle (`0/3` resets used). Awaiting reviewer sign-off before building M1.
