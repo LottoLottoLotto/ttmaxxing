@@ -288,7 +288,13 @@ def main() -> int:
         pool.release_blocks(b_a1, "req_a1"); pool.release_blocks(b_a2, "req_a2"); pool.release_blocks(b_a3, "req_a3")
         br.zero_slot(1)
         first_dsa = next(b.mixer_idx for b in m.blocks if b.mixer_type != "M")
-        freed_k_max = float(ttnn.to_torch(ttnn.get_device_tensors(br.dsa_states[1][first_dsa].k_cache_paged)[0]).float().abs().max().item())
+        st1 = br.dsa_states[1][first_dsa]
+        k_t = ttnn.to_torch(ttnn.get_device_tensors(st1.k_cache_paged)[0]).float()
+        if getattr(st1, "slot_row_offset", 0) > 0:
+            b0 = st1.slot_row_offset // st1.block_size
+            bps = br._blocks_per_slot
+            k_t = k_t[b0 : b0 + bps]
+        freed_k_max = float(k_t.abs().max().item())
         ok_blk = (non_contig and cross_tenant_blocked and freed_k_max == 0.0 and len(pool._free) == 63)
         res["cases"]["fragmented_blocks_and_zeroing"] = {
             "non_contiguous_blocks": non_contig,

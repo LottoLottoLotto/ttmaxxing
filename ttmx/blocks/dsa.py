@@ -54,14 +54,21 @@ def _make_idx_1d_pc(S: int, in0_block_w: int, relu: bool = False):
     )
 
 
-def alloc_lc1_scratch_bufs(mesh_device, B: int, K: int = 2048) -> dict:
-    """Pre-allocate trace-safe LC1 sparse-decode scratch buffers (shared across all 8 DSA layers)."""
+def alloc_lc1_scratch_bufs(mesh_device, B: int, K: int = 2048, layer_keys=None) -> dict:
+    """Pre-allocate trace-safe LC1 sparse-decode scratch buffers (shared across DSA layers,
+    with per-layer 64B `meta_by_layer` so each DSA layer tracks its own exact 17-bit pivot)."""
     rep = rep_mapper(mesh_device)
     n_w = workers_per_lane_for_B(B, max_s=262144)
+    meta_default = ttnn.from_torch(torch.zeros((B, 16), dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
+    meta_by_layer = {}
+    if layer_keys is not None:
+        for lk in layer_keys:
+            meta_by_layer[lk] = ttnn.from_torch(torch.zeros((B, 16), dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
     return {
         "w_iw": ttnn.from_torch(torch.zeros((1, 1, B, B * 4), dtype=torch.float32), device=mesh_device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
         "coarse_hist": ttnn.from_torch(torch.zeros((B * n_w, 1024), dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep),
-        "meta": ttnn.from_torch(torch.zeros((B, 16), dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep),
+        "meta": meta_default,
+        "meta_by_layer": meta_by_layer,
         "cand": ttnn.from_torch(torch.zeros((B * n_w, 2048 * 2), dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep),
         "counts": ttnn.from_torch(torch.zeros((B * n_w, 16), dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep),
         "out_idx": ttnn.from_torch(torch.zeros((B, K), dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep),
@@ -93,6 +100,7 @@ class DSAStateTT:
     idx_k_cache: Optional[torch.Tensor] = None      # [cur_len, 64] FP32 (on device or host)
     cur_len: int = 0
     block_size: int = 64
+    slot_row_offset: int = 0
 
     def deallocate(self):
         self.k_cache_paged.deallocate(True)
@@ -669,6 +677,7 @@ class DSALayerTT:
         pt_B_buf,
         lc1_bufs: dict,
         kv_len_limit: Optional[int] = None,
+        layer_key=None,
     ):
         """LC1 Unified On-Device Sparse Top-2048 Exact FP32 MQA Decode for ALL callers
         (B=1 plain, M=2/4 verify, and B=2/4/8 batched lanes) and ALL context lengths (0..262K).
@@ -757,26 +766,26 @@ class DSALayerTT:
                 own_ik = True
             else:
                 ik_use = ik_2d
-            ik_t = ttnn.transpose(ik_use, -2, -1)
-            if own_ik:
-                ik_use.deallocate(True)
             ik_2d.deallocate(False)
 
-            S_eff = int(ik_t.shape[3])
-            pc_mm1 = _make_idx_1d_pc(S_eff, in0_block_w=2, relu=True) if S_eff >= 8192 else None
+            S_eff = int(ik_use.shape[2])
+            pc_mm1 = _make_idx_1d_pc(S_eff, in0_block_w=(1 if S_eff >= 131072 else 2), relu=True) if S_eff >= 8192 else None
             pc_mm2 = _make_idx_1d_pc(S_eff, in0_block_w=1, relu=False) if S_eff >= 8192 else None
             rel_sc = ttnn.matmul(
-                iq, ik_t, dtype=ttnn.float32,
+                iq, ik_use, transpose_b=True, dtype=ttnn.bfloat16,
                 activation=None if pc_mm1 is not None else "relu",
                 program_config=pc_mm1, compute_kernel_config=cfg,
             )
-            iq.deallocate(True); ik_t.deallocate(True)
+            iq.deallocate(True)
+            if own_ik:
+                ik_use.deallocate(True)
             tot_sc = ttnn.matmul(lc1_bufs["w_iw"], rel_sc, dtype=ttnn.float32, program_config=pc_mm2, compute_kernel_config=cfg)
             rel_sc.deallocate(True)
 
+            meta_t = lc1_bufs.get("meta_by_layer", {}).get(layer_key, lc1_bufs["meta"])
             run_dsa_topk_pipeline(
                 tot_sc, pos_B_buf, pt_B_buf,
-                lc1_bufs["coarse_hist"], lc1_bufs["meta"], lc1_bufs["cand"], lc1_bufs["counts"],
+                lc1_bufs["coarse_hist"], meta_t, lc1_bufs["cand"], lc1_bufs["counts"],
                 lc1_bufs["out_idx"], lc1_bufs["out_len"],
                 B=B, K=self.topk, max_blocks=num_blocks, max_seq_len=pool_len,
                 skip_sparse_stages=False,

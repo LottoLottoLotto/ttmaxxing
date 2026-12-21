@@ -13,7 +13,7 @@ ttmx test          # or: make test (runs all 6 CPU suites + import lint + standa
 
 ## Serving via `ttmx` / `emx`
 ```bash
-ttmx serve --model nemochonk --port 8010 --max-seq-len 33024
+ttmx serve --model nemochonk --port 8010 --max-seq-len 262144
 ttmx serve --model nemochonk --tt-metal-pin pinned --port 8010 --max-seq-len 33024  # legacy pin
 emx engine validate deploy/emx/ttmx.yaml
 ```

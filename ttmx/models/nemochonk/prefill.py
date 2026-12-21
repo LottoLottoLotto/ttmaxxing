@@ -200,10 +200,11 @@ def _dsa_chunk_prefill(
     # Only pull k_cache_paged -> k_flat_host if we are actually entering the tiny CPU tail path
     if (not use_dev_dsa) and pos0 > 0 and getattr(state_tt, "_host_synced_len", 0) < pos0:
         cap = state_tt.k_cache_paged.shape[0] * state_tt.block_size
+        row_off = int(getattr(state_tt, "slot_row_offset", 0))
         k_dev = ttnn.to_torch(ttnn.get_device_tensors(state_tt.k_cache_paged)[0]).reshape(cap, 256).to(torch.bfloat16)
         v_dev = ttnn.to_torch(ttnn.get_device_tensors(state_tt.v_cache_paged)[0]).reshape(cap, 256).to(torch.bfloat16)
-        state_tt.k_flat_host[:pos0] = k_dev[:pos0]
-        state_tt.v_flat_host[:pos0] = v_dev[:pos0]
+        state_tt.k_flat_host[:pos0] = k_dev[row_off : row_off + pos0]
+        state_tt.v_flat_host[:pos0] = v_dev[row_off : row_off + pos0]
         state_tt._host_synced_len = pos0
 
     # 1. Batched Q (FP32 to match decode), K, V projections on device
@@ -229,17 +230,18 @@ def _dsa_chunk_prefill(
     if use_dev_dsa:
         from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
         cap = state_tt.k_cache_paged.shape[0] * state_tt.block_size
-        if pos1 > cap:
+        row_off = int(getattr(state_tt, "slot_row_offset", 0))
+        if row_off + pos1 > cap:
             raise ValueError(
-                f"DSA prefill pos1={pos1} exceeds paged KV cache capacity {cap}; "
+                f"DSA prefill row_off+pos1={row_off + pos1} exceeds paged KV cache capacity {cap}; "
                 f"initialize model/runner with max_seq_len >= {pos1}."
             )
         # Write K, V, and idx_K directly into paged caches on device (ZERO host round-trip!)
-        copy_tiles_to_paged_kv(k_tt, state_tt.k_cache_paged, pos0=pos0, C=C, head_dim=256)
-        copy_tiles_to_paged_kv(v_tt, state_tt.v_cache_paged, pos0=pos0, C=C, head_dim=256)
+        copy_tiles_to_paged_kv(k_tt, state_tt.k_cache_paged, pos0=row_off + pos0, C=C, head_dim=256)
+        copy_tiles_to_paged_kv(v_tt, state_tt.v_cache_paged, pos0=row_off + pos0, C=C, head_dim=256)
         if ik_tt is not None and getattr(state_tt, "idx_k_cache_paged", None) is not None:
             ik_bf16 = ttnn.typecast(ik_tt, ttnn.bfloat16)
-            copy_tiles_to_paged_kv(ik_bf16, state_tt.idx_k_cache_paged, pos0=pos0, C=C, head_dim=dsa_layer.idx_head_dim)
+            copy_tiles_to_paged_kv(ik_bf16, state_tt.idx_k_cache_paged, pos0=row_off + pos0, C=C, head_dim=dsa_layer.idx_head_dim)
             ik_bf16.deallocate(True)
 
         if pos0 == 0:
@@ -250,8 +252,8 @@ def _dsa_chunk_prefill(
             k_tt.deallocate(True); v_tt.deallocate(True)
             k_flat = ttnn.reshape(state_tt.k_cache_paged, (1, 1, cap, 256))
             v_flat = ttnn.reshape(state_tt.v_cache_paged, (1, 1, cap, 256))
-            k_all = ttnn.slice(k_flat, [0, 0, 0, 0], [1, 1, pos1, 256])
-            v_all = ttnn.slice(v_flat, [0, 0, 0, 0], [1, 1, pos1, 256])
+            k_all = ttnn.slice(k_flat, [0, 0, row_off, 0], [1, 1, row_off + pos1, 256])
+            v_all = ttnn.slice(v_flat, [0, 0, row_off, 0], [1, 1, row_off + pos1, 256])
             k_flat.deallocate(False); v_flat.deallocate(False)
             own_kv = True
 

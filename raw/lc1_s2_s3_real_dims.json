@@ -3,8 +3,8 @@
     "B1_S2048_short": {
       "S": 2048,
       "B": 1,
-      "traced_ms_1layer": 0.2825,
-      "traced_ms_8layers": 2.26,
+      "traced_ms_1layer": 0.281,
+      "traced_ms_8layers": 2.248,
       "min_sparse_overlap": null,
       "all_4_chips_equal": true,
       "pass": true
@@ -12,8 +12,8 @@
     "B1_S8192": {
       "S": 8192,
       "B": 1,
-      "traced_ms_1layer": 0.664,
-      "traced_ms_8layers": 5.312,
+      "traced_ms_1layer": 0.5007,
+      "traced_ms_8layers": 4.006,
       "min_sparse_overlap": 2046,
       "all_4_chips_equal": true,
       "pass": true
@@ -21,8 +21,8 @@
     "B1_S32768": {
       "S": 32768,
       "B": 1,
-      "traced_ms_1layer": 0.8037,
-      "traced_ms_8layers": 6.429,
+      "traced_ms_1layer": 0.6013,
+      "traced_ms_8layers": 4.811,
       "min_sparse_overlap": 2044,
       "all_4_chips_equal": true,
       "pass": true
@@ -30,8 +30,8 @@
     "B1_S262144": {
       "S": 262144,
       "B": 1,
-      "traced_ms_1layer": 1.9332,
-      "traced_ms_8layers": 15.466,
+      "traced_ms_1layer": 1.3063,
+      "traced_ms_8layers": 10.45,
       "min_sparse_overlap": 2044,
       "all_4_chips_equal": true,
       "pass": true
@@ -39,13 +39,13 @@
     "B8_S32768_mixed": {
       "S": 32768,
       "B": 8,
-      "traced_ms_1layer": 1.4042,
-      "traced_ms_8layers": 11.234,
+      "traced_ms_1layer": 1.1605,
+      "traced_ms_8layers": 9.284,
       "min_sparse_overlap": 2042,
       "all_4_chips_equal": true,
       "pass": true
     }
   },
   "all_pass": true,
-  "elapsed_s": 8.229
+  "elapsed_s": 11.721
 }

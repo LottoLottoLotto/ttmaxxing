@@ -225,7 +225,7 @@ def main() -> int:
             "gateway_context": ctx_reported,
             "props": props,
             "initial_admin_status": adm0,
-            "passed": (ctx_reported == 33024 and st_p == 200 and props.get("total_slots") == 1 and props.get("modalities", {}).get("vision") is False),
+            "passed": (ctx_reported == 262144 and st_p == 200 and props.get("total_slots") == 1 and props.get("modalities", {}).get("vision") is False),
         }
         print(f"Discovery: ctx={ctx_reported}, props={props}, init_free_blocks={init_free_blocks}", flush=True)
 

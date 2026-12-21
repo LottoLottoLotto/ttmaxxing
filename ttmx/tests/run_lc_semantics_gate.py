@@ -49,6 +49,10 @@ def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 def build_fixed_real_corpus_ids(tok: FastTekkenV15, min_len: int = 33000) -> tuple[List[int], str]:
+    freeze = Path("/home/ttuser/work/scratch/lc_semantics_corpus_v1.json")
+    if freeze.is_file():
+        d = json.loads(freeze.read_text())
+        return d["ids"][:min_len], d["corpus_sha256_16"]
     corpus = ""
     for p in [
         "/home/ttuser/work/nemochonk/docs/PLACEMENT_STUDY.md",
@@ -200,13 +204,14 @@ def main() -> int:
                 "top1_match": (t1_dec == t1_pf),
                 "pcc_ge_0995": (last_pcc >= 0.995),
             }
-            if str(L) in cpu_refs:
+            if str(L) in cpu_refs and cpu_refs.get("corpus_sha256_16") == corpus_hash:
                 ref_16 = cpu_refs[str(L)]["logits_last16"].float()
-                pccs_ref = [pcc(dec_lgs[j], ref_16[j]) for j in range(16)]
-                t1_ref_hits = sum(1 for j in range(16) if int(dec_lgs[j].argmax()) == int(ref_16[j].argmax()))
-                row["decode_vs_cpu_ref_mean_pcc_16"] = round(sum(pccs_ref) / 16.0, 6)
-                row["decode_vs_cpu_ref_min_pcc_16"] = round(min(pccs_ref), 6)
-                row["decode_vs_cpu_ref_top1_16"] = f"{t1_ref_hits}/16"
+                if tuple(ref_16.shape) == (16, 262144):
+                    pccs_ref = [pcc(dec_lgs[j], ref_16[j]) for j in range(16)]
+                    t1_ref_hits = sum(1 for j in range(16) if int(dec_lgs[j].argmax()) == int(ref_16[j].argmax()))
+                    row["decode_vs_cpu_ref_mean_pcc_16"] = round(sum(pccs_ref) / 16.0, 6)
+                    row["decode_vs_cpu_ref_min_pcc_16"] = round(min(pccs_ref), 6)
+                    row["decode_vs_cpu_ref_top1_16"] = f"{t1_ref_hits}/16"
             length_rows.append(row)
             print(f"[LC GATE L={L}]", json.dumps(row), flush=True)
 

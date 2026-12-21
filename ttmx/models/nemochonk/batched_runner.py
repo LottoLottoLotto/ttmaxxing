@@ -21,12 +21,13 @@ import torch
 import ttnn
 
 from ttmx.backend.ttnn.lifecycle import DeviceSession
-from ttmx.blocks.dsa import alloc_lc1_scratch_bufs
+from ttmx.blocks.dsa import DSAStateTT, alloc_lc1_scratch_bufs
 from ttmx.blocks.moe import ShortcutMoETT
 from ttmx.blocks.ops import all_gather_tp, rep_mapper
 from ttmx.kernels.d2_wide import NemoChonkWideRMSNorm
 from ttmx.kernels.d3_ops import NemoChonkClampedRelu2, NemoChonkShardArgmax
 from ttmx.kernels.k1_moe import NemoChonkFusedRouter
+from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
 from ttmx.kernels.pool_slot_op import run_pool_slot_op
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.models.nemochonk.prefill import prefill_chunked
@@ -52,28 +53,38 @@ class NemoChonkBatchedRunner:
         self.slot_ctx_len = int(slot_ctx_len)
         self.use_batched_paged_sdpa = bool(use_batched_paged_sdpa)
         self.use_lc1_sparse = not self.use_batched_paged_sdpa
-        self.lc1_b1_bufs = alloc_lc1_scratch_bufs(self.md, 1, K=2048) if self.use_lc1_sparse else None
+        self.dsa_ids = [b.mixer_idx for b in model.blocks if b.mixer_type != "M"]
         if self.use_batched_paged_sdpa:
             self.kv_tiers = (self.slot_ctx_len,)
+        elif self.use_lc1_sparse:
+            # 2 tiers: fast <=2048 (skip_sparse=True) and full sparse (>2048, 1-launch batched over shared pool)
+            self.kv_tiers = (2048, self.slot_ctx_len) if self.slot_ctx_len > 2048 else (self.slot_ctx_len,)
         else:
             tiers = [k for k in (2048, 8192) if k < self.slot_ctx_len]
             tiers.append(self.slot_ctx_len)
             self.kv_tiers = tuple(tiers)
         self.fast_kv_len: int = self.kv_tiers[0]
         self.batch_buckets = tuple(int(b) for b in batch_buckets)
+        self.lc1_bufs: Dict[int, dict] = (
+            {B: alloc_lc1_scratch_bufs(self.md, B, K=2048, layer_keys=self.dsa_ids) for B in self.batch_buckets}
+            if self.use_lc1_sparse else {}
+        )
         self.rep = rep_mapper(self.md)
         self._head_shard_mapper = ttnn.ShardTensor2dMesh(self.md, self.md.shape, dims=(None, 1))
 
         # 1. Per-layer indexed GDP state pools: [1, max_slots * 6, 128, 64] FP32 and [1, max_slots * 6, 96, 32] FP32
         self.gdp_S_pool: Dict[int, ttnn.Tensor] = {}
         self.gdp_conv_pool: Dict[int, ttnn.Tensor] = {}
-        # 2. Per-slot DSA states OR shared paged KV pool (M3b-2 Step A)
+        # 2. Shared paged DSA KV + indexer K pools (1-launch batched LC1 sparse decode!)
         self.dsa_states: List[Dict[int, object]] = [{} for _ in range(self.max_slots)]
         self.dsa_k_pool: Dict[int, ttnn.Tensor] = {}
         self.dsa_v_pool: Dict[int, ttnn.Tensor] = {}
+        self.dsa_idx_k_pool: Dict[int, ttnn.Tensor] = {}
         self._blocks_per_slot = (self.slot_ctx_len + 63) // 64
+        self._aligned_slot_len = self._blocks_per_slot * 64
         self.dsa_pt_rows: List[ttnn.Tensor] = []
-        if self.use_batched_paged_sdpa:
+        self._use_shared_dsa_pool = self.use_batched_paged_sdpa or self.use_lc1_sparse
+        if self._use_shared_dsa_pool:
             for s in range(self.max_slots):
                 self.dsa_pt_rows.append(
                     ttnn.from_torch(
@@ -81,6 +92,17 @@ class NemoChonkBatchedRunner:
                         dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md, mesh_mapper=self.rep,
                     )
                 )
+        self._zero_chunk_rows = min(2048, self._aligned_slot_len)
+        self._zero_kv_chunk = ttnn.from_torch(
+            torch.zeros((1, 1, self._zero_chunk_rows, 256), dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
+            mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self._zero_ik_chunk = ttnn.from_torch(
+            torch.zeros((1, 1, self._zero_chunk_rows, 64), dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
+            mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
 
         for blk in model.blocks:
             mi = blk.mixer_idx
@@ -98,7 +120,7 @@ class NemoChonkBatchedRunner:
                 )
             else:
                 mx = model.mixers[mi]
-                if self.use_batched_paged_sdpa:
+                if self._use_shared_dsa_pool:
                     tot_b = self.max_slots * self._blocks_per_slot
                     self.dsa_k_pool[mi] = ttnn.from_torch(
                         torch.zeros((tot_b, 1, 64, mx.head_dim), dtype=torch.bfloat16),
@@ -110,6 +132,24 @@ class NemoChonkBatchedRunner:
                         dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
                         mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     )
+                    if self.use_lc1_sparse:
+                        self.dsa_idx_k_pool[mi] = ttnn.from_torch(
+                            torch.zeros((tot_b, 1, 64, mx.idx_head_dim), dtype=torch.bfloat16),
+                            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
+                            mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                    for s in range(self.max_slots):
+                        self.dsa_states[s][mi] = DSAStateTT(
+                            k_cache_paged=self.dsa_k_pool[mi],
+                            v_cache_paged=self.dsa_v_pool[mi],
+                            page_table=self.dsa_pt_rows[s],
+                            idx_k_cache_paged=self.dsa_idx_k_pool.get(mi),
+                            k_flat_host=torch.zeros(self._aligned_slot_len, mx.head_dim, dtype=torch.bfloat16),
+                            v_flat_host=torch.zeros(self._aligned_slot_len, mx.head_dim, dtype=torch.bfloat16),
+                            cur_len=0,
+                            block_size=64,
+                            slot_row_offset=s * self._aligned_slot_len,
+                        )
                 else:
                     for s in range(self.max_slots):
                         self.dsa_states[s][mi] = mx.init_state(max_seq_len=self.slot_ctx_len)
@@ -220,6 +260,15 @@ class NemoChonkBatchedRunner:
                     dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md,
                     mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 ),
+                "pt_rows": [
+                    ttnn.from_torch(
+                        torch.arange(b * self._blocks_per_slot, (b + 1) * self._blocks_per_slot, dtype=torch.int32).reshape(1, self._blocks_per_slot),
+                        dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md,
+                        mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    for b in range(B)
+                ],
+                "last_slot_ids": None,
                 "arange_by_k": arange_by_k,
                 "mask_list_by_k": {
                     k: [
@@ -266,7 +315,11 @@ class NemoChonkBatchedRunner:
         # Pre-warm DSA KV zeroing + on-device pool_slot_op BEFORE trace capture (0 alloc warns!)
         first_dsa = next(b.mixer_idx for b in model.blocks if b.mixer_type != "M")
         first_gdp = next(b.mixer_idx for b in model.blocks if b.mixer_type == "M")
-        if not self.use_batched_paged_sdpa:
+        if self._use_shared_dsa_pool:
+            copy_tiles_to_paged_kv(self._zero_kv_chunk, self.dsa_k_pool[first_dsa], pos0=0, C=self._zero_chunk_rows, head_dim=256)
+            if first_dsa in self.dsa_idx_k_pool:
+                copy_tiles_to_paged_kv(self._zero_ik_chunk, self.dsa_idx_k_pool[first_dsa], pos0=0, C=self._zero_chunk_rows, head_dim=64)
+        else:
             ttnn.mul(self.dsa_states[0][first_dsa].k_cache_paged, 0.0, output_tensor=self.dsa_states[0][first_dsa].k_cache_paged)
             if getattr(self.dsa_states[0][first_dsa], "idx_k_cache_paged", None) is not None:
                 ttnn.mul(self.dsa_states[0][first_dsa].idx_k_cache_paged, 0.0, output_tensor=self.dsa_states[0][first_dsa].idx_k_cache_paged)
@@ -338,9 +391,10 @@ class NemoChonkBatchedRunner:
                         vb["pos_list"], self.dsa_pt_rows[:B], vb["pos_B"], vb["pt_B"],
                     )
                 elif self.use_lc1_sparse:
-                    slot_states = [self.dsa_states[b][mi] for b in range(B)]
-                    mixer_out = m.mixers[mi].forward_batched_sparse_decode_inplace(
-                        in0, slot_states, B, vb["pos_list"], self.lc1_b1_bufs, kv_len_limit=kv_lim,
+                    mixer_out = m.mixers[mi].forward_sparse_decode_inplace(
+                        in0, self.dsa_k_pool[mi], self.dsa_v_pool[mi], self.dsa_idx_k_pool[mi],
+                        B, vb["pos_list"], vb["pt_rows"], vb["pos_B"], vb["pt_B"],
+                        self.lc1_bufs[B], kv_len_limit=(2048 if kv_lim <= 2048 else None), layer_key=mi,
                     )
                 else:
                     slot_states = [self.dsa_states[b][mi] for b in range(B)]
@@ -444,10 +498,28 @@ class NemoChonkBatchedRunner:
             elif copy_dsa:
                 dst = self.dsa_states[slot][mi]
                 if st is not dst:
-                    ttnn.copy(st.k_cache_paged, dst.k_cache_paged)
-                    ttnn.copy(st.v_cache_paged, dst.v_cache_paged)
-                    if getattr(st, "idx_k_cache_paged", None) is not None and getattr(dst, "idx_k_cache_paged", None) is not None:
-                        ttnn.copy(st.idx_k_cache_paged, dst.idx_k_cache_paged)
+                    if self._use_shared_dsa_pool:
+                        cap_s = st.k_cache_paged.shape[0] * st.block_size
+                        c_copy = ((max(st.cur_len, 64) + 63) // 64) * 64
+                        c_copy = min(c_copy, cap_s, self._aligned_slot_len)
+                        row_off = slot * self._aligned_slot_len
+                        kf = ttnn.reshape(st.k_cache_paged, (1, 1, cap_s, 256))
+                        vf = ttnn.reshape(st.v_cache_paged, (1, 1, cap_s, 256))
+                        copy_tiles_to_paged_kv(kf, self.dsa_k_pool[mi], pos0=row_off, C=c_copy, head_dim=256)
+                        copy_tiles_to_paged_kv(vf, self.dsa_v_pool[mi], pos0=row_off, C=c_copy, head_dim=256)
+                        kf.deallocate(False); vf.deallocate(False)
+                        if getattr(st, "idx_k_cache_paged", None) is not None and mi in self.dsa_idx_k_pool:
+                            cap_ik = int(st.idx_k_cache_paged.shape[0]) * int(st.idx_k_cache_paged.shape[2])
+                            dim_ik = int(st.idx_k_cache_paged.shape[3])
+                            c_copy_ik = min(c_copy, cap_ik)
+                            ikf = ttnn.reshape(st.idx_k_cache_paged, (1, 1, cap_ik, dim_ik))
+                            copy_tiles_to_paged_kv(ikf, self.dsa_idx_k_pool[mi], pos0=row_off, C=c_copy_ik, head_dim=dim_ik)
+                            ikf.deallocate(False)
+                    else:
+                        ttnn.copy(st.k_cache_paged, dst.k_cache_paged)
+                        ttnn.copy(st.v_cache_paged, dst.v_cache_paged)
+                        if getattr(st, "idx_k_cache_paged", None) is not None and getattr(dst, "idx_k_cache_paged", None) is not None:
+                            ttnn.copy(st.idx_k_cache_paged, dst.idx_k_cache_paged)
                     dst.cur_len = st.cur_len
         ttnn.synchronize_device(self.md)
 
@@ -461,6 +533,20 @@ class NemoChonkBatchedRunner:
             if blk.mixer_type == "M":
                 run_pool_slot_op(self.md, mode=0, src=self.gdp_S_pool[mi], dst=self.gdp_S_pool[mi], dst_tile_offset=s_off, num_tiles=48, max_tiles=64)
                 run_pool_slot_op(self.md, mode=0, src=self.gdp_conv_pool[mi], dst=self.gdp_conv_pool[mi], dst_tile_offset=c_off, num_tiles=18, max_tiles=64)
+            elif self._use_shared_dsa_pool:
+                row_off = slot * self._aligned_slot_len
+                rem = self._aligned_slot_len
+                off = 0
+                while rem > 0:
+                    c_step = min(self._zero_chunk_rows, rem)
+                    copy_tiles_to_paged_kv(self._zero_kv_chunk, self.dsa_k_pool[mi], pos0=row_off + off, C=c_step, head_dim=256)
+                    copy_tiles_to_paged_kv(self._zero_kv_chunk, self.dsa_v_pool[mi], pos0=row_off + off, C=c_step, head_dim=256)
+                    if mi in self.dsa_idx_k_pool:
+                        copy_tiles_to_paged_kv(self._zero_ik_chunk, self.dsa_idx_k_pool[mi], pos0=row_off + off, C=c_step, head_dim=64)
+                    off += c_step
+                    rem -= c_step
+                if self.dsa_states[slot].get(mi) is not None:
+                    self.dsa_states[slot][mi].cur_len = 0
             elif not self.use_batched_paged_sdpa:
                 dst = self.dsa_states[slot][mi]
                 ttnn.mul(dst.k_cache_paged, 0.0, output_tensor=dst.k_cache_paged)
@@ -508,9 +594,22 @@ class NemoChonkBatchedRunner:
             if not self.use_batched_paged_sdpa:
                 pf = ttnn.from_torch(torch.full((1, 1, 1, 1), float(max(eff_pos, 0)), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
                 ttnn.copy_host_to_device_tensor(pf, vb["pos_f_list"][b])
-        if self.use_batched_paged_sdpa:
+        if self._use_shared_dsa_pool:
             pb_h = ttnn.from_torch(torch.tensor(eff_pos_list, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
             ttnn.copy_host_to_device_tensor(pb_h, vb["pos_B"])
+            s_tuple = tuple(int(s) for s in slot_ids)
+            if vb["last_slot_ids"] != s_tuple:
+                bps = self._blocks_per_slot
+                pt_rows_pt = []
+                for b, s in enumerate(s_tuple):
+                    es = s if 0 <= s < self.max_slots else 0
+                    row = torch.arange(es * bps, (es + 1) * bps, dtype=torch.int32).reshape(1, bps)
+                    pt_rows_pt.append(row)
+                    rh = ttnn.from_torch(row, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+                    ttnn.copy_host_to_device_tensor(rh, vb["pt_rows"][b])
+                pt_b_h = ttnn.from_torch(torch.cat(pt_rows_pt, dim=0), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+                ttnn.copy_host_to_device_tensor(pt_b_h, vb["pt_B"])
+                vb["last_slot_ids"] = s_tuple
 
         self.session.execute_trace(self._trace_names[(B, kv_lim)], blocking=False)
 

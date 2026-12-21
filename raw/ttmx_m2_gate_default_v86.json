@@ -5,27 +5,27 @@
   "emx_commit": "f3febdc949266a49b01a8c116033204ace0b2013",
   "emx_binary_sha256": "457045b66f0970829e636feb355e086d565a1ea00e5162ee85e829067acc5923",
   "emx_home": "/home/ttuser/work/scratch/emx_m2_default_test",
-  "ensure_s": 36.62,
+  "ensure_s": 32.61,
   "discovery": {
-    "gateway_context": 33024,
+    "gateway_context": 262144,
     "props": {
       "total_slots": 1,
       "modalities": {
         "vision": false
       },
       "default_generation_settings": {
-        "n_ctx": 33024
+        "n_ctx": 262144
       }
     },
     "initial_admin_status": {
       "free_slots": 1,
       "active_slots": 0,
-      "kv_blocks_free": 520,
-      "kv_blocks_total": 521,
+      "kv_blocks_free": 4100,
+      "kv_blocks_total": 4101,
       "resident_models": [
         "nemochonk"
       ],
-      "max_model_len": 33024
+      "max_model_len": 262144
     },
     "passed": true
   },
@@ -75,9 +75,9 @@
       "first_diff_idx": null,
       "n_fresh": 64,
       "n_hit": 64,
-      "fresh_ttft_ms": 2132.72,
-      "hit_ttft_ms": 1269.07,
-      "speedup_x": 1.68,
+      "fresh_ttft_ms": 1656.29,
+      "hit_ttft_ms": 818.5,
+      "speedup_x": 2.02,
       "passed": true
     },
     {
@@ -87,9 +87,9 @@
       "first_diff_idx": null,
       "n_fresh": 64,
       "n_hit": 64,
-      "fresh_ttft_ms": 2957.3,
-      "hit_ttft_ms": 1232.99,
-      "speedup_x": 2.4,
+      "fresh_ttft_ms": 2515.92,
+      "hit_ttft_ms": 762.16,
+      "speedup_x": 3.3,
       "passed": true
     },
     {
@@ -99,9 +99,9 @@
       "first_diff_idx": null,
       "n_fresh": 64,
       "n_hit": 64,
-      "fresh_ttft_ms": 4629.25,
-      "hit_ttft_ms": 1269.33,
-      "speedup_x": 3.65,
+      "fresh_ttft_ms": 3923.97,
+      "hit_ttft_ms": 549.55,
+      "speedup_x": 7.14,
       "passed": true
     }
   ],
@@ -118,27 +118,27 @@
   },
   "abort_leak_check": {
     "aborts": 20,
-    "init_free_blocks": 520,
+    "init_free_blocks": 4100,
     "end_admin_status": {
       "free_slots": 1,
       "active_slots": 0,
-      "kv_blocks_free": 520,
-      "kv_blocks_total": 521,
+      "kv_blocks_free": 4100,
+      "kv_blocks_total": 4101,
       "resident_models": [
         "nemochonk"
       ],
-      "max_model_len": 33024
+      "max_model_len": 262144
     },
     "passed": true
   },
   "needle_http": {
     "status": 200,
     "prompt_tokens": 2855,
-    "elapsed_s": 3.78,
+    "elapsed_s": 4.59,
     "content_tail": "739184",
     "passed": true
   },
-  "stop_s": 1.42,
+  "stop_s": 1.62,
   "stop_rc": 0,
   "safety": {
     "pids_empty": true,

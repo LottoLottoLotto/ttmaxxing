@@ -15,9 +15,9 @@ default_model_dir = "/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview"
 recurrent_state = true
 spec_decode = true
 vision = false
-max_ctx = 33024
+max_ctx = 262144
 kv_block_size = 64
-notes = "LC1 unified on-device sparse top-2048 FP32-MQA decode active across B=1, verify M=2/4, and B=2/4/8; default max_ctx=33024 pending 262K gate"
+notes = "LC1 unified on-device sparse top-2048 FP32-MQA decode active across B=1, verify M=2/4, and 1-launch batched B=2/4/8; default max_ctx=262144 validated 9/9 needles (59K/122K/250K)"
 
 [memory_plan]
 weights_gib_total = 102.4

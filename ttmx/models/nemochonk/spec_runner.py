@@ -77,10 +77,12 @@ class NemoChonkSpecRunner:
         self.use_paged_sdpa: bool = (os.environ.get("NEMOCHONK_EXPERIMENTAL_DENSE_PAGED_SDPA", "0") == "1")
         self.use_lc1_sparse: bool = not self.use_paged_sdpa
         self._short_kv_len: Optional[int] = (2048 if (max_seq_len > 2048 and not self.use_paged_sdpa) else None)
-        self._sparse_buckets: List[int] = [b for b in (8192, 32768) if b < max_seq_len] if self.use_lc1_sparse else []
+        self._sparse_buckets: List[int] = [b for b in (8192, 32768, 65536, 131072) if b < max_seq_len] if self.use_lc1_sparse else []
+        self._verify_max_len: int = min(max_seq_len, 33024) if self.use_lc1_sparse else max_seq_len
+        self._verify_sparse_buckets: List[int] = [b for b in (8192,) if b < self._verify_max_len] if self.use_lc1_sparse else []
         mask_alloc_len = 32 if (self.use_paged_sdpa or self.use_lc1_sparse) else max_seq_len
         self.lc1_bufs: Dict[int, dict] = (
-            {M: alloc_lc1_scratch_bufs(self.md, M, K=2048) for M in (1, *self.verify_widths)}
+            {M: alloc_lc1_scratch_bufs(self.md, M, K=2048, layer_keys=self.dsa_ids) for M in (1, *self.verify_widths)}
             if self.use_lc1_sparse else {}
         )
         self.tok_m1 = ttnn.from_torch(torch.zeros((1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
@@ -190,8 +192,9 @@ class NemoChonkSpecRunner:
                 "minp_out": ttnn.empty([1, 1, M, 256], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG),
             }
 
-        # Pre-allocate MTP buffers (MTP uses dense MQA over its own KV cache with context ladder)
-        mtp_mask_len = 32 if self.use_paged_sdpa else max_seq_len
+        # Pre-allocate MTP buffers (MTP uses dense MQA up to 33K; adaptive guard falls back to plain >=32K)
+        mtp_mask_len = 32 if self.use_paged_sdpa else min(max_seq_len, 33024)
+        self._mtp_full_len: Optional[int] = (mtp_mask_len if (not self.use_paged_sdpa and max_seq_len > mtp_mask_len) else None)
         self.mtp_tok = ttnn.from_torch(torch.zeros((1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.mtp_pos = ttnn.from_torch(torch.zeros((1,), dtype=torch.int32), device=self.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.mtp_pos_f = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
@@ -199,7 +202,7 @@ class NemoChonkSpecRunner:
         self.mtp_mask = ttnn.from_torch(torch.full((1, 1, 1, mtp_mask_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         self._mtp_mask_pt = torch.full((1, 1, 1, mtp_mask_len), -1e9, dtype=torch.float32)
         # Q4: Context-bucketed MTP ladder (2048, 8192) for dense path; paged SDPA is O(cur_pos) natively!
-        self._mtp_buckets: List[int] = [] if self.use_paged_sdpa else [b for b in (2048, 8192) if b < max_seq_len]
+        self._mtp_buckets: List[int] = [] if self.use_paged_sdpa else [b for b in (2048, 8192) if b < mtp_mask_len]
         self._arange_mtp_b: Dict[int, ttnn.Tensor] = {}
         self._mtp_mask_b: Dict[int, ttnn.Tensor] = {}
         self._mtp_captured_buckets: List[int] = []
@@ -333,7 +336,7 @@ class NemoChonkSpecRunner:
                         mixer_out = m.mixers[mi].forward_sparse_decode_inplace(
                             in0, st.k_cache_paged, st.v_cache_paged, st.idx_k_cache_paged,
                             1, [self.pos_m1], [st.page_table], self.pos_m1, st.page_table,
-                            self.lc1_bufs[1], kv_len_limit=kv_len_limit,
+                            self.lc1_bufs[1], kv_len_limit=kv_len_limit, layer_key=mi,
                         )
                     else:
                         mixer_out = m.mixers[mi].forward_decode_inplace(in0, self.states[mi], self.pos_m1, mask_buf, kv_len_limit=kv_len_limit, use_paged_sdpa=self.use_paged_sdpa)
@@ -486,7 +489,7 @@ class NemoChonkSpecRunner:
                         mixer_out = m.mixers[mi].forward_sparse_decode_inplace(
                             in0, st.k_cache_paged, st.v_cache_paged, st.idx_k_cache_paged,
                             M, vb["pos_list"], [st.page_table] * M, vb["pos_B"], vb["pt_B"],
-                            self.lc1_bufs[M], kv_len_limit=kv_len_limit,
+                            self.lc1_bufs[M], kv_len_limit=kv_len_limit, layer_key=mi,
                         )
                     else:
                         mixer_out = m.mixers[mi].forward_verify_M_inplace(in0, self.states[mi], M, vb["pos_list"], mask_buf, kv_len_limit=kv_len_limit, use_paged_sdpa=self.use_paged_sdpa)
@@ -576,6 +579,7 @@ class NemoChonkSpecRunner:
         lg_sh.deallocate(False)
 
     def _run_mtp_graph(self, kv_len_limit: Optional[int] = None):
+        eff_lim = kv_len_limit if kv_len_limit is not None else self._mtp_full_len
         arange_t = self._arange_mtp_b[kv_len_limit] if kv_len_limit is not None else self._arange_mtp_full
         mask_t = self._mtp_mask_b[kv_len_limit] if kv_len_limit is not None else self.mtp_mask
         if not self.use_paged_sdpa:
@@ -585,7 +589,7 @@ class NemoChonkSpecRunner:
         self.mtp.forward_step_inplace(
             self.mtp_tok, self.mtp_h_in, self.mtp_pos, mask_t, self.mtp_k1_bufs,
             self.mtp_h_out, self.mtp_logits, self.mtp_am_idx, self.mtp_am_val,
-            kv_len_limit=kv_len_limit, use_paged_sdpa=self.use_paged_sdpa,
+            kv_len_limit=eff_lim, use_paged_sdpa=self.use_paged_sdpa,
         )
         # Chain mtp_h_out -> mtp_h_in on device (eliminates host D2H+tilize+H2D round-trip!)
         ttnn.copy(self.mtp_h_out, self.mtp_h_in)
@@ -628,10 +632,10 @@ class NemoChonkSpecRunner:
             self._run_m1_graph(kv_len_limit=b)
         for M in self.verify_widths:
             self.sess.check_health(f"spec_warmup_m{M}")
-            self._run_verify_M_graph(M)
+            self._run_verify_M_graph(M, kv_len_limit=self._verify_max_len if self._verify_max_len < self.max_seq_len else None)
             if self._short_kv_len is not None:
                 self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
-            for b in self._sparse_buckets:
+            for b in self._verify_sparse_buckets:
                 self._run_verify_M_graph(M, kv_len_limit=b)
         self.sess.check_health("spec_warmup_mtp")
         self._run_mtp_graph()
@@ -649,8 +653,9 @@ class NemoChonkSpecRunner:
         # 2. Zero-trace allocation audit on M=2 verify (or first width)
         if self.verify_widths:
             M0 = self.verify_widths[0]
+            v_lim0 = self._verify_max_len if self._verify_max_len < self.max_seq_len else None
             aud = TraceAllocationAuditor(self.sess, f"spec_verify_m{M0}", self._run_verify_M_graph)
-            aud.check_op(f"verify_m{M0}", lambda: self._run_verify_M_graph(M0))
+            aud.check_op(f"verify_m{M0}", lambda: self._run_verify_M_graph(M0, kv_len_limit=v_lim0))
             audit_dir = Path(os.environ.get("TTMX_AUDIT_DIR", "/tmp/ttmx_audit"))
             rep = aud.finalize(audit_dir / f"alloc_audit_verify_m{M0}.json")
             print(f"[SpecRunner audit M={M0}] max_dram_delta={rep['max_dram_delta_per_bank']} "
@@ -673,12 +678,12 @@ class NemoChonkSpecRunner:
         for M in self.verify_widths:
             self.reset_states()
             with self.sess.capture_trace(f"verify_m{M}", cq_id=0):
-                self._run_verify_M_graph(M)
+                self._run_verify_M_graph(M, kv_len_limit=self._verify_max_len if self._verify_max_len < self.max_seq_len else None)
             if self._short_kv_len is not None:
                 self.reset_states()
                 with self.sess.capture_trace(f"verify_m{M}_short", cq_id=0):
                     self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
-            for b in self._sparse_buckets:
+            for b in self._verify_sparse_buckets:
                 self.reset_states()
                 with self.sess.capture_trace(f"verify_m{M}_b{b}", cq_id=0):
                     self._run_verify_M_graph(M, kv_len_limit=b)
@@ -804,28 +809,35 @@ class NemoChonkSpecRunner:
             pb_h = ttnn.from_torch(torch.tensor([dummy_pos + r for r in range(M)], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
             ttnn.copy_host_to_device_tensor(pb_h, vb["pos_B"])
 
-        # Only recapture the sparse buckets actually reachable from cur_end (saves ~0.5s TTFT per prefill!)
+        # Only recapture the ONE active sparse bucket reachable from cur_end (saves ~0.5s TTFT per prefill!)
         active_sparse = [
             b for b in self._sparse_buckets
             if cur_end is None or cur_end < b - 64
         ]
-        with self.sess.capture_trace("decode_m1", cq_id=0):
-            self._run_m1_graph()
+        if cur_end is not None and active_sparse:
+            active_sparse = [active_sparse[0]]
+        need_full_m1 = (cur_end is None) or (not active_sparse) or (cur_end >= active_sparse[-1] - 512)
+        if need_full_m1:
+            with self.sess.capture_trace("decode_m1", cq_id=0):
+                self._run_m1_graph()
         if self._short_kv_len is not None and need_short:
             with self.sess.capture_trace("decode_m1_short", cq_id=0):
                 self._run_m1_graph(kv_len_limit=self._short_kv_len)
         for b in active_sparse:
             with self.sess.capture_trace(f"decode_m1_b{b}", cq_id=0):
                 self._run_m1_graph(kv_len_limit=b)
+        need_verify = (cur_end is None) or (cur_end < self._verify_max_len - 64)
         for M in self.verify_widths:
-            with self.sess.capture_trace(f"verify_m{M}", cq_id=0):
-                self._run_verify_M_graph(M)
-            if self._short_kv_len is not None and need_short:
-                with self.sess.capture_trace(f"verify_m{M}_short", cq_id=0):
-                    self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
-            for b in active_sparse:
-                with self.sess.capture_trace(f"verify_m{M}_b{b}", cq_id=0):
-                    self._run_verify_M_graph(M, kv_len_limit=b)
+            if need_verify:
+                with self.sess.capture_trace(f"verify_m{M}", cq_id=0):
+                    self._run_verify_M_graph(M, kv_len_limit=self._verify_max_len if self._verify_max_len < self.max_seq_len else None)
+                if self._short_kv_len is not None and need_short:
+                    with self.sess.capture_trace(f"verify_m{M}_short", cq_id=0):
+                        self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
+                for b in self._verify_sparse_buckets:
+                    if cur_end is None or cur_end < b - 64:
+                        with self.sess.capture_trace(f"verify_m{M}_b{b}", cq_id=0):
+                            self._run_verify_M_graph(M, kv_len_limit=b)
         with self.sess.capture_trace("mtp_step", cq_id=0):
             self._run_mtp_graph()
         self._mtp_captured_buckets = []

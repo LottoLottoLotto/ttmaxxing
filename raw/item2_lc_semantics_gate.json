@@ -1,6 +1,6 @@
 {
   "stage": "Item2_Long_Context_Semantics_Gate",
-  "corpus_sha256_16": "2f6556e60a2a1a57",
+  "corpus_sha256_16": "9eb3fec08045bc3d",
   "max_seq_len": 33024,
   "precision": "bfp8",
   "use_paged_sdpa": false,
@@ -29,37 +29,43 @@
   "decode_vs_prefill_lengths": [
     {
       "L": 3072,
-      "decode_vs_prefill_last_pcc": 0.999154,
-      "decode_vs_prefill_last_max_abs": 0.7219,
+      "decode_vs_prefill_last_pcc": 0.999121,
+      "decode_vs_prefill_last_max_abs": 0.6849,
       "top1_decode": 1048,
       "top1_prefill": 1048,
       "top1_match": true,
-      "pcc_ge_0995": true
+      "pcc_ge_0995": true,
+      "decode_vs_cpu_ref_mean_pcc_16": 0.0,
+      "decode_vs_cpu_ref_min_pcc_16": 0.0,
+      "decode_vs_cpu_ref_top1_16": "0/16"
     },
     {
       "L": 8192,
-      "decode_vs_prefill_last_pcc": 0.997335,
-      "decode_vs_prefill_last_max_abs": 0.8332,
+      "decode_vs_prefill_last_pcc": 0.997313,
+      "decode_vs_prefill_last_max_abs": 0.8361,
       "top1_decode": 1010,
       "top1_prefill": 1010,
       "top1_match": true,
-      "pcc_ge_0995": true
+      "pcc_ge_0995": true,
+      "decode_vs_cpu_ref_mean_pcc_16": 0.0,
+      "decode_vs_cpu_ref_min_pcc_16": 0.0,
+      "decode_vs_cpu_ref_top1_16": "0/16"
     },
     {
       "L": 16384,
-      "decode_vs_prefill_last_pcc": 0.997663,
-      "decode_vs_prefill_last_max_abs": 0.8399,
-      "top1_decode": 1483,
-      "top1_prefill": 1483,
+      "decode_vs_prefill_last_pcc": 0.998561,
+      "decode_vs_prefill_last_max_abs": 1.795,
+      "top1_decode": 27776,
+      "top1_prefill": 27776,
       "top1_match": true,
       "pcc_ge_0995": true
     },
     {
       "L": 32768,
-      "decode_vs_prefill_last_pcc": 0.997727,
-      "decode_vs_prefill_last_max_abs": 1.0495,
-      "top1_decode": 21951,
-      "top1_prefill": 21951,
+      "decode_vs_prefill_last_pcc": 0.996446,
+      "decode_vs_prefill_last_max_abs": 1.7204,
+      "top1_decode": 1784,
+      "top1_prefill": 1784,
       "top1_match": true,
       "pcc_ge_0995": true
     }
@@ -67,5 +73,5 @@
   "unit_pass": true,
   "pcc_pass": true,
   "all_pass": true,
-  "elapsed_s": 87.4
+  "elapsed_s": 84.7
 }

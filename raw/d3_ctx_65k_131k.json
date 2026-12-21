@@ -2,12 +2,12 @@
   "stage": "D3_long_ctx_65k_131k",
   "precision": "bfp8",
   "max_seq_len": 262144,
-  "use_paged_sdpa": true,
-  "startup_s": 25.62,
+  "use_paged_sdpa": false,
+  "startup_s": 35.59,
   "dram_per_chip": {
     "total_gib": 31.742,
-    "alloc_gib": 28.252,
-    "free_gib": 3.49
+    "alloc_gib": 28.786,
+    "free_gib": 2.956
   },
   "verify_exactness": {
     "verify_m4_max_abs": 0.0,
@@ -20,23 +20,23 @@
       "placement": "early",
       "code": "EMERALD-65K-E741",
       "prompt_len": 58721,
-      "ttft_s": 43.088,
-      "prefill_tok_s": 1362.8,
-      "plain_decode_tok_s": 62.79,
+      "ttft_s": 32.279,
+      "prefill_tok_s": 1819.2,
+      "plain_decode_tok_s": 40.67,
       "needle_hit": true,
-      "reply_preview": "I should respond with the exact code from user text. This is straightforward extraction, no safety issue? User asks secret fact code. It's provided in prompt, not actual secret. I should output exact code EMERALD-65K-E741. No extra.EMERALD-65K-E741"
+      "reply_preview": "I should respond with the exact code from user text. This is straightforward extraction, no safety issue? User provided secret fact and asks exact code. I should output EMERALD-65K-E741. No extra.EMERALD-65K-E741"
     },
     {
       "bucket": "65k",
       "placement": "middle",
       "code": "EMERALD-65K-M529",
       "prompt_len": 58721,
-      "ttft_s": 38.133,
-      "prefill_tok_s": 1539.9,
-      "plain_decode_tok_s": 63.07,
+      "ttft_s": 31.965,
+      "prefill_tok_s": 1837.0,
+      "plain_decode_tok_s": 41.41,
       "needle_hit": true,
-      "reply_preview": "I should respond with the exact code from user text. This is straightforward extraction, no safety issue? User provided secret fact and asks exact code. I should output EMERALD-65K-M529 only. Should consider policy? No explicit policy besides system. It's user",
-      "adaptive_mtp_decode_tok_s": 65.66,
+      "reply_preview": "I should respond with the exact code from user text. This is straightforward extraction, no safety issue? User provided secret fact and asks exact code. I'll output EMERALD-65K-M529. Ensure exact.EMERALD-65K-M529",
+      "adaptive_mtp_decode_tok_s": 41.41,
       "adaptive_mtp_exact_vs_plain": true,
       "adaptive_mtp_needle_hit": true
     },
@@ -45,9 +45,9 @@
       "placement": "late",
       "code": "EMERALD-65K-L983",
       "prompt_len": 58721,
-      "ttft_s": 38.114,
-      "prefill_tok_s": 1540.7,
-      "plain_decode_tok_s": 62.68,
+      "ttft_s": 31.988,
+      "prefill_tok_s": 1835.7,
+      "plain_decode_tok_s": 41.99,
       "needle_hit": true,
       "reply_preview": "I should respond with the exact code from user text. Should consider policy? User asks secret fact in prompt. It's just provided code, no safety issue. I'll output exact EMERALD-65K-L983. Ensure no extra.EMERALD-65K-L983"
     },
@@ -56,23 +56,23 @@
       "placement": "early",
       "code": "EMERALD-131K-E741",
       "prompt_len": 122417,
-      "ttft_s": 172.136,
-      "prefill_tok_s": 711.2,
-      "plain_decode_tok_s": 54.16,
+      "ttft_s": 95.069,
+      "prefill_tok_s": 1287.7,
+      "plain_decode_tok_s": 37.38,
       "needle_hit": true,
-      "reply_preview": "I should respond with the exact code from user text. Should consider policy? User asks secret fact in prompt. It's user-provided, no issue. I'll output exact EMERALD-131K-E741. No extra.EMERALD-131K-E741"
+      "reply_preview": "I should respond with the exact code from user. Should consider policy? User provided secret fact and asks extract. It's not actual sensitive credential? It's a fictional code in prompt. I can comply. Exact EMERALD-131K-E741. No extra.EMERALD-131K-E741"
     },
     {
       "bucket": "131k",
       "placement": "middle",
       "code": "EMERALD-131K-M529",
       "prompt_len": 122417,
-      "ttft_s": 156.902,
-      "prefill_tok_s": 780.2,
-      "plain_decode_tok_s": 54.36,
+      "ttft_s": 94.725,
+      "prefill_tok_s": 1292.3,
+      "plain_decode_tok_s": 37.48,
       "needle_hit": true,
-      "reply_preview": "I should respond with the exact code from user text. Should consider policy? User asks secret fact in prompt. It's not actual secret, just provided. I can respond exact code EMERALD-131K-M529. No issue. Respond only exact code.EMERALD-131K-M529",
-      "adaptive_mtp_decode_tok_s": 52.13,
+      "reply_preview": "I should respond with the exact code from user text. Should consider policy? User asks secret fact in prompt. It's not actual sensitive? I can provide exact code. No issue. I'll output EMERALD-131K-M529 only.EMERALD-131K-M529",
+      "adaptive_mtp_decode_tok_s": 37.46,
       "adaptive_mtp_exact_vs_plain": true,
       "adaptive_mtp_needle_hit": true
     },
@@ -81,23 +81,23 @@
       "placement": "late",
       "code": "EMERALD-131K-L983",
       "prompt_len": 122417,
-      "ttft_s": 157.47,
-      "prefill_tok_s": 777.4,
-      "plain_decode_tok_s": 54.36,
+      "ttft_s": 94.718,
+      "prefill_tok_s": 1292.4,
+      "plain_decode_tok_s": 38.02,
       "needle_hit": true,
-      "reply_preview": "I should respond with the exact code from user text. Should consider policy? User provided secret fact and asks extract. It's not actual sensitive? I can comply. Exact code EMERALD-131K-L983. I'll respond with just the code.EMERALD-131K-L983"
+      "reply_preview": "I should respond with the exact code from user text. This is straightforward extraction, no safety issue? User provided secret fact and asks exact code. I'll output EMERALD-131K-L983. Ensure exact.EMERALD-131K-L983"
     }
   ],
   "prefix_reuse_65k": {
     "prefix_len": 65536,
     "suffix_len": 128,
-    "fresh_ttft_s": 43.375,
-    "reuse_ttft_s": 1.233,
+    "fresh_ttft_s": 35.31,
+    "reuse_ttft_s": 0.682,
     "cached_tokens": 65536,
-    "speedup": 35.18,
+    "speedup": 51.77,
     "exact_32tok": true,
     "pass": true
   },
   "all_pass": true,
-  "elapsed_s": 924.6
+  "elapsed_s": 628.4
 }
