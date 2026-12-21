@@ -150,3 +150,37 @@ All gates run with `TT_METAL_TRACE_ALLOC_TRACKING=1` active on `cand`, `0` `allo
   1. `ttnn.softmax` row-position dependence (`1.192e-7` on `cand` vs `0.0` on `pinned`; added to conformance gate `run_p1_kernel_parity.py::stock_softmax_row_pos`); mitigated by `(1, M, 4, D)` verify DSA layout.
   2. `l1_small_size=0` CCL semaphore L1 fragmentation clash in `scaled_dot_product_attention`; fixed by `l1_small_size=65536` in `open_p300x2_mesh`.
 - **`all_reduce` FP32 accuracy (both pins):** `all_reduce_async.cpp:93-140` gathers exact FP32 over the wire (`0.0` error) then calls `ttnn::sum` with no `compute_kernel_config` (`pinned` LoFi/BF16 `rel_max = 5.7e-3`, `cand` TF32 `5.9e-4`). Exact FP32 (`0.0` error) is achievable via `ttnn.all_gather(dim=3)` + 3× FP32 `ttnn.add` at `50.15 us/call` vs stock `26.87 us/call` (`raw/p1_ar_exact_fp32_cand.json`). On `eval_set_v1`, `cand`'s 10× better `all_reduce` closed ~7% of the routing gap (`+0.22 pp`) and ~18% of the top-1 gap (`+1.09 pp`) vs `ref_bf16_iface` (`96.92% / 89.87% / 0.243 KL`) — a real secondary contributor, not the main source of the remaining ~3 pp routing gap.
+
+---
+
+### 5.5 Post-Q4 Switch Gate PASSED & Default Pin Switched to `v0.86.0-dev20261221` (`33a2dc1c`)
+
+After Q4 (`fb3ccc6`: context-bucketed MTP ladder `[2048, 8192, max_seq_len]`, `mtp_step` trace `5.825 → 2.051 ms` at `b2048` on `cand`, non-vacuous crossover `0.0` across all 8 boundary positions + negative control `1.391` + cross-bucket prefix reuse `1984→2240` `32/32` exact in `raw/q4_crossover_real_cand.json`), **every single row meets the `>= -2%` switch rule at `max_seq_len = 33,024`**:
+
+#### Idle-CPU Same-Session Runner Table (`max_seq_len=33024`, `raw/p1_q1_samesession_{pinned,cand}.json`)
+| Metric | `pinned` (`8c48a109`) | `cand` (`33a2dc1c`) | Delta |
+|---|---:|---:|---:|
+| Startup (load + capture) | `39.59 s` | **`34.90 s`** | **`-11.8%`** |
+| Traced 100× `all_reduce_tp` (FP32 / BF16) | `3.977 / 3.650 ms` | **`2.681 / 1.879 ms`** | **`-32.6% / -48.5%`** |
+| Plain M=1 decode | `48.61 tok/s` (`20.57 ms`) | **`52.81 tok/s`** (`18.94 ms`) | **`+8.6%`** |
+| Verify M=2 / M=4 | `24.36 / 31.25 ms` | **`22.80 / 29.42 ms`** | **`-6.4% / -5.9%`** |
+| `mtp_k1_greedy` (4 × 64 tok) | `61.42 tok/s` (`26.64 ms/cyc`) | **`66.67 tok/s`** (`24.87 ms/cyc`) | **`+8.5%`** |
+| `mtp_k3_greedy` (4 × 64 tok) | `59.09 tok/s` (`38.42 ms/cyc`) | **`61.86 tok/s`** (`36.05 ms/cyc`) | **`+4.7%`** |
+| `mtp_adaptive_greedy` (4 × 64 tok) | `63.45 tok/s` (`31.03 ms/cyc`) | **`67.93 tok/s`** (`29.21 ms/cyc`) | **`+7.1%`** |
+| `mtp_adaptive_sampled` (4 × 64 tok) | `59.80 tok/s` (`31.21 ms/cyc`) | **`64.18 tok/s`** (`28.87 ms/cyc`) | **`+7.3%`** |
+| Prefill warm `1K / 8K / 32K` | `1,087 / 2,067 / 1,895 tok/s` | **`1,218 / 2,396 / 2,175 tok/s`** | **`+12.0% / +15.9% / +14.8%`** |
+
+#### Idle-CPU 8-Prompt Token-Weighted `ttmx serve` Benchmark (`2,040` tok/mode, `max_seq_len=33024`, `raw/p1_ttmx_server_bench_{pinned,cand}.json`)
+| Metric (`ttmx serve`) | `pinned` (`8c48a109`) | `cand` (`33a2dc1c`) | Delta |
+|---|---:|---:|---:|
+| `plain_m1_greedy` (2,040 tok) | `48.67 tok/s` (client `45.63`) | **`52.78 tok/s`** (client `49.46`) | **`+8.4%`** |
+| `k1_greedy` (`8/8` exact) | `61.83 tok/s` (client `56.87`) | **`66.10 tok/s`** (client `60.80`) | **`+6.9%`** |
+| `adaptive_greedy` (`8/8` exact) | `61.93 tok/s` (client `56.94`) | **`66.46 tok/s`** (client `61.10`) | **`+7.3%`** |
+| `adaptive_sampled` (2,040 tok) | `60.52 tok/s` (client `55.57`) | **`64.41 tok/s`** (client `59.20`) | **`+6.4%`** |
+| TTFT `L=64` | `578.1 ms` | **`538.8 ms`** | **`-6.8%`** |
+| TTFT `L=2,048` | `1,267.9 ms` (`1,615 tok/s`) | **`1,076.8 ms`** (`1,902 tok/s`) | **`+17.8%`** |
+| TTFT `L=8,192` | `4,051.7 ms` (`2,022 tok/s`) | **`3,486.3 ms`** (`2,350 tok/s`) | **`+16.2%`** |
+| TTFT `L=32,768` | `17,504.4 ms` (`1,872 tok/s`) | **`15,194.5 ms`** (`2,157 tok/s`) | **`+15.2%`** |
+| SIGTERM stop / `pids_empty` / `alloc_warns` | `3.57 s` / `True` / `0` | **`1.52 s` / `True` / `0`** | clean |
+
+**Default pin switched** in `ttmx/backend/ttnn/pin.py`, `run_container.sh`, `ttmx/cli.py`, `ttmx/scripts/ttmx_engine.sh`, `deploy/emx/ttmx.yaml`, and `README.md` (`--tt-metal-pin pinned` retained for legacy `8c48a109`). Live `emx` M1+M2+Needle HTTP gate re-verified on the new default `deploy/emx/ttmx.yaml` (`raw/ttmx_m2_gate_default_v86.json`).

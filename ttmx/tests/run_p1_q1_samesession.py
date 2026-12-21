@@ -185,29 +185,92 @@ def main() -> int:
                 "rollback_eq_plain": rb_exact,
             }
 
-        # 4. MTP K=3 greedy & sampled (4 prompts x 64 tokens via runner.generate_mtp)
-        for mode in ("greedy", "sampled"):
-            tot_toks = 0
-            tot_s = 0.0
+        # 4. MTP K=1 greedy, K=3 greedy/sampled, and Adaptive greedy/sampled (4 prompts x 64 tokens)
+        def _run_mtp_suite(K_init: int, adaptive: bool, sampled: bool) -> dict:
+            from ttmx.blocks import sampling as _sampling
+            tot_toks, tot_cyc, tot_s = 0, 0, 0.0
             for pi, pr in enumerate(prompts_mtp):
-                out_d = runner.generate_mtp(
-                    pr,
-                    K=3,
-                    max_new_tokens=64,
-                    eos_id=2,
-                    sampled=(mode == "sampled"),
-                    temperature=1.0,
-                    top_p=1.0,
-                    min_p=0.005,
-                    seed=42 + pi,
-                )
-                tot_s += float(out_d["decode_s"])
-                tot_toks += max(len(out_d["tokens"]) - 1, 0)
-            report[f"mtp_k3_{mode}"] = {
+                if not adaptive:
+                    out_d = runner.generate_mtp(
+                        pr, K=K_init, max_new_tokens=64, eos_id=2,
+                        sampled=sampled, temperature=1.0, top_p=1.0, min_p=0.005, seed=42 + pi,
+                    )
+                    tot_s += float(out_d["decode_s"])
+                    tot_toks += max(len(out_d["tokens"]) - 1, 0)
+                    tot_cyc += int(out_d["cycles"])
+                else:
+                    runner.reset_states()
+                    cur_t = -1
+                    for pos, tid in enumerate(pr):
+                        is_last = (pos == len(pr) - 1)
+                        cur_t, pl = runner.step_m1(tid, pos, return_minp=(is_last and sampled))
+                        if not is_last:
+                            runner._set_mtp_h_from_m1()
+                            runner.step_mtp_kv_only(pr[pos + 1], pos)
+                    if sampled:
+                        ids_t, p_t = _sampling.filter_sparse_to_probs(pl[1][0], pl[1][1], temperature=1.0, top_p=1.0, min_p=0.005)
+                        cur_t = int(_sampling.sample_position_keyed_sparse(ids_t, p_t, seed=42 + pi, abs_pos=len(pr) - 1))
+                    gen = [cur_t]
+                    runner._set_mtp_h_from_m1()
+                    cpos = len(pr)
+                    cur_k, ema = 3, 0.70
+                    t0_g = time.perf_counter()
+                    while len(gen) < 64 and gen[-1] != 2:
+                        M_cur = 2 if cur_k == 1 else 4
+                        drafts = []
+                        d_in = cur_t
+                        for di in range(cur_k):
+                            dt = runner.step_mtp(d_in, cpos - 1 + di)
+                            drafts.append(dt)
+                            d_in = dt
+                        v_in = [cur_t] + drafts
+                        while len(v_in) < M_cur:
+                            v_in.append(2)
+                        top1s, vpl = runner.step_verify_M(v_in, cpos, M_cur, return_minp=sampled)
+                        if not sampled:
+                            n_acc = 0
+                            for di in range(cur_k):
+                                if top1s[di] == drafts[di]:
+                                    n_acc += 1
+                                else:
+                                    break
+                            committed = drafts[:n_acc] + [top1s[n_acc]]
+                        else:
+                            committed, n_acc = _sampling.verify_draft_position_keyed_sparse(
+                                drafts, vpl[1][: cur_k + 1], seed=42 + pi, start_pos=cpos,
+                                temperature=1.0, top_p=1.0, min_p=0.005,
+                            )
+                        ema = 0.75 * ema + 0.25 * (n_acc / float(cur_k))
+                        if cur_k == 3 and ema < 0.58:
+                            cur_k = 1
+                        elif cur_k == 1 and ema >= 0.68:
+                            cur_k = 3
+                        if n_acc < M_cur - 1:
+                            runner.rollback_gdp(n_acc)
+                        for tk in committed:
+                            gen.append(tk)
+                            if tk == 2 or len(gen) >= 64:
+                                break
+                        runner._set_mtp_h_from_verify(M_cur, n_acc)
+                        cur_t = committed[-1]
+                        cpos += n_acc + 1
+                        tot_cyc += 1
+                    tot_s += time.perf_counter() - t0_g
+                    tot_toks += max(len(gen) - 1, 0)
+            return {
                 "tok_s": round(tot_toks / max(tot_s, 1e-6), 2),
                 "tokens": tot_toks,
+                "cycles": tot_cyc,
+                "tok_per_cyc": round(tot_toks / max(tot_cyc, 1), 3),
+                "ms_per_cyc": round(tot_s * 1000.0 / max(tot_cyc, 1), 3),
                 "elapsed_s": round(tot_s, 3),
             }
+
+        report["mtp_k1_greedy"] = _run_mtp_suite(1, False, False)
+        report["mtp_k3_greedy"] = _run_mtp_suite(3, False, False)
+        report["mtp_k3_sampled"] = _run_mtp_suite(3, False, True)
+        report["mtp_adaptive_greedy"] = _run_mtp_suite(3, True, False)
+        report["mtp_adaptive_sampled"] = _run_mtp_suite(3, True, True)
 
         # 5. Prefill warm at 1K, 8K, 32K
         report["prefill_warm"] = {}

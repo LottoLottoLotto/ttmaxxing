@@ -138,14 +138,18 @@ def build_real_tokens(total_len: int) -> List[int]:
 def main() -> int:
     import argparse
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pin", choices=("pinned", "cand"), default="pinned")
+    ap.add_argument("--pin", choices=("default", "pinned", "cand"), default="default")
     args = ap.parse_args()
-    is_cand = (args.pin == "cand")
-    emx_home = Path("/home/ttuser/work/scratch/emx_m2_cand_test") if is_cand else EMX_HOME
-    out_json = (ROOT / "raw" / "p1_cand_emx_m2_gate.json") if is_cand else OUT_JSON
-    engine_yaml = ROOT / "deploy" / "emx" / ("ttmx-cand.yaml" if is_cand else "ttmx.yaml")
-    engine_id = "ttmx-cand" if is_cand else "ttmx"
-    cache_sfx = "_cand" if is_cand else ""
+    is_legacy = (args.pin == "pinned")
+    is_cand_manifest = (args.pin == "cand")
+    emx_home = Path(f"/home/ttuser/work/scratch/emx_m2_{args.pin}_test")
+    out_json = ROOT / "raw" / (
+        "ttmx_m2_gate_default_v86.json" if args.pin == "default"
+        else ("p1_cand_emx_m2_gate.json" if is_cand_manifest else "ttmx_m2_gate.json")
+    )
+    engine_yaml = ROOT / "deploy" / "emx" / ("ttmx-cand.yaml" if is_cand_manifest else "ttmx.yaml")
+    engine_id = "ttmx-cand" if is_cand_manifest else "ttmx"
+    cache_sfx = "" if is_legacy else "_cand"
 
     assert check_pids_empty(), "ABORT: device pids non-empty before M2 card gate!"
     assert EMX.is_file(), f"Missing emx binary at {EMX}"

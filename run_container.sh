@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Safe detached container runner for NemoChonk-TT on 2x P300c (STOCK tt-metal ONLY, no overlay).
-# Optional first flag: --tt-metal-pin {pinned|cand} (default: pinned).
-PIN="pinned"
+# Optional first flag: --tt-metal-pin {cand|pinned} (default: cand = v0.86.0-dev20261221 / 33a2dc1c).
+PIN="cand"
 if [ "${1:-}" = "--tt-metal-pin" ]; then
   PIN="${2:?pin value required (pinned|cand)}"
   shift 2

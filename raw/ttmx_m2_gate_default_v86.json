@@ -1,0 +1,152 @@
+{
+  "stage": "TTMX M2 Full Card Gate (default: Real emx + Multi-Dialect + Prefix Reuse + Tenant Isolation + 20-Abort + Needle HTTP)",
+  "pin": "default",
+  "engine_yaml": "/home/ttuser/work/nemochonk/deploy/emx/ttmx.yaml",
+  "emx_commit": "f3febdc949266a49b01a8c116033204ace0b2013",
+  "emx_binary_sha256": "457045b66f0970829e636feb355e086d565a1ea00e5162ee85e829067acc5923",
+  "emx_home": "/home/ttuser/work/scratch/emx_m2_default_test",
+  "ensure_s": 61.23,
+  "discovery": {
+    "gateway_context": 33024,
+    "props": {
+      "total_slots": 1,
+      "modalities": {
+        "vision": false
+      },
+      "default_generation_settings": {
+        "n_ctx": 33024
+      }
+    },
+    "initial_admin_status": {
+      "free_slots": 1,
+      "active_slots": 0,
+      "kv_blocks_free": 519,
+      "kv_blocks_total": 520,
+      "resident_models": [
+        "nemochonk"
+      ],
+      "max_model_len": 33024
+    },
+    "passed": true
+  },
+  "dialects": {
+    "chat_non_stream": {
+      "status": 200,
+      "completion_tokens": 20,
+      "cached_tokens": 0,
+      "passed": true
+    },
+    "chat_stream": {
+      "status": 200,
+      "has_done": true,
+      "has_chunk": true,
+      "passed": true
+    },
+    "completions": {
+      "status": 200,
+      "object": "text_completion",
+      "passed": true
+    },
+    "anthropic_messages_non_stream": {
+      "status": 200,
+      "type": "message",
+      "output_tokens": 24,
+      "passed": true
+    },
+    "anthropic_messages_stream": {
+      "status": 200,
+      "has_start": true,
+      "has_stop": true,
+      "passed": true
+    },
+    "openai_responses": {
+      "status": 200,
+      "object": "response",
+      "status_field": "completed",
+      "passed": true
+    }
+  },
+  "dialects_all_pass": true,
+  "prefix_reuse": [
+    {
+      "case": "2048+512",
+      "cached_tokens": 2048,
+      "exact_64tok": true,
+      "first_diff_idx": null,
+      "n_fresh": 64,
+      "n_hit": 64,
+      "fresh_ttft_ms": 1988.82,
+      "hit_ttft_ms": 1047.73,
+      "speedup_x": 1.9,
+      "passed": true
+    },
+    {
+      "case": "4096+256",
+      "cached_tokens": 4096,
+      "exact_64tok": true,
+      "first_diff_idx": null,
+      "n_fresh": 64,
+      "n_hit": 64,
+      "fresh_ttft_ms": 3361.49,
+      "hit_ttft_ms": 980.3,
+      "speedup_x": 3.43,
+      "passed": true
+    },
+    {
+      "case": "8192+128",
+      "cached_tokens": 8192,
+      "exact_64tok": true,
+      "first_diff_idx": null,
+      "n_fresh": 64,
+      "n_hit": 64,
+      "fresh_ttft_ms": 4771.63,
+      "hit_ttft_ms": 968.36,
+      "speedup_x": 4.93,
+      "passed": true
+    }
+  ],
+  "prefix_reuse_all_pass": true,
+  "tenant_isolation": {
+    "cross_tenant_b_cached": 0,
+    "evict_response": {
+      "tenant": "tenant_a",
+      "evicted_snapshots": 1,
+      "invalidated_blocks": 129
+    },
+    "post_evict_a_cached": 0,
+    "passed": true
+  },
+  "abort_leak_check": {
+    "aborts": 20,
+    "init_free_blocks": 519,
+    "end_admin_status": {
+      "free_slots": 1,
+      "active_slots": 0,
+      "kv_blocks_free": 519,
+      "kv_blocks_total": 520,
+      "resident_models": [
+        "nemochonk"
+      ],
+      "max_model_len": 33024
+    },
+    "passed": true
+  },
+  "needle_http": {
+    "status": 200,
+    "prompt_tokens": 2855,
+    "elapsed_s": 6.33,
+    "content_tail": "739184",
+    "passed": true
+  },
+  "stop_s": 1.64,
+  "stop_rc": 0,
+  "safety": {
+    "pids_empty": true,
+    "allocator_warnings": 0,
+    "reset_mentions": 0,
+    "log_files": [
+      "/home/ttuser/work/scratch/emx_m2_default_test/state/logs/nemochonk.ttmx.log"
+    ]
+  },
+  "m2_all_pass": true
+}

@@ -4,11 +4,28 @@
 # Launch TTMaxxing (ttmx) resident engine inside the pinned tt-metal container over stdin/stdout.
 set -euo pipefail
 
-IMAGE="ghcr.io/tenstorrent/tt-inference-server/vllm-tt-metal-src-release-ubuntu-22.04-amd64@sha256:955f52308b34ee907d8f1446d5299769bf9e2d470490565efc5319c0bb141ebe"
-PY="/home/container_app_user/tt-metal/python_env/bin/python"
-KCACHE_DIR="${TTMX_KCACHE_DIR:-/home/ttuser/work/scratch/tt_metal_cache}"
+PIN="${TTMX_TT_METAL_PIN:-cand}"
+if [ "$PIN" = "cand" ]; then
+  IMAGE="ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64@sha256:44e142d934b709a7a91290e68c2fc2d44aab2a601003bc865367fc2830b1bfd4"
+  PY="/opt/venv/bin/python3"
+  KCACHE_DIR="${TTMX_KCACHE_DIR:-/home/ttuser/work/scratch/tt_metal_cache_cand}"
+  KCACHE_MNT="/root/.cache/tt-metal-cache"
+  STOCK_CACHE="${NEMOCHONK_STOCK_CACHE:-/home/ttuser/work/scratch/nemochonk_tt_cache_cand}"
+  K1_CACHE="${NEMOCHONK_K1_CACHE:-/home/ttuser/work/scratch/nemochonk_k1_cache_cand}"
+  PYPATH="/home/ttuser/work/scratch/tt_cand_pydeps:/home/ttuser/work/nemochonk"
+  EXTRA_ENV=(-e TT_MESH_GRAPH_DESC_PATH=/opt/venv/lib/python3.10/site-packages/ttnn/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto -e TT_METAL_TRACE_ALLOC_TRACKING=1 -e TT_METAL_TRACE_ALLOC_TRACEBACKS=1)
+else
+  IMAGE="ghcr.io/tenstorrent/tt-inference-server/vllm-tt-metal-src-release-ubuntu-22.04-amd64@sha256:955f52308b34ee907d8f1446d5299769bf9e2d470490565efc5319c0bb141ebe"
+  PY="/home/container_app_user/tt-metal/python_env/bin/python"
+  KCACHE_DIR="${TTMX_KCACHE_DIR:-/home/ttuser/work/scratch/tt_metal_cache}"
+  KCACHE_MNT="/home/container_app_user/.cache/tt-metal-cache"
+  STOCK_CACHE="${NEMOCHONK_STOCK_CACHE:-/home/ttuser/work/scratch/nemochonk_tt_cache}"
+  K1_CACHE="${NEMOCHONK_K1_CACHE:-/home/ttuser/work/scratch/nemochonk_k1_cache}"
+  PYPATH="/home/container_app_user/tt-metal:/home/ttuser/work/nemochonk"
+  EXTRA_ENV=(-e TT_METAL_HOME=/home/container_app_user/tt-metal)
+fi
 CNAME="${TTMX_CONTAINER_NAME:-ttmx_engine_$$}"
-mkdir -p "$KCACHE_DIR"
+mkdir -p "$KCACHE_DIR" "$STOCK_CACHE" "$K1_CACHE"
 
 # 1. Static pre-flight check before touching the cards
 python3 /home/ttuser/work/nemochonk/preflight_check.py /home/ttuser/work/nemochonk/ttmx/models/nemochonk/adapter.py >&2
@@ -34,14 +51,14 @@ exec docker run -i --rm --init --name "$CNAME" \
   --device=/dev/tenstorrent:/dev/tenstorrent \
   --volume=/dev/hugepages-1G:/dev/hugepages-1G \
   --volume=/home/ttuser/work:/home/ttuser/work \
-  --volume="${KCACHE_DIR}:/home/container_app_user/.cache/tt-metal-cache" \
+  --volume="${KCACHE_DIR}:${KCACHE_MNT}" \
   --ipc=host \
   -e ARCH_NAME=blackhole \
-  -e TT_METAL_HOME=/home/container_app_user/tt-metal \
-  -e PYTHONPATH="/home/container_app_user/tt-metal:/home/ttuser/work/nemochonk" \
+  "${EXTRA_ENV[@]}" \
+  -e PYTHONPATH="${PYPATH}" \
   -e NEMOCHONK_MODEL_DIR="${NEMOCHONK_MODEL_DIR:-/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview}" \
-  -e NEMOCHONK_STOCK_CACHE="${NEMOCHONK_STOCK_CACHE:-/home/ttuser/work/scratch/nemochonk_tt_cache}" \
-  -e NEMOCHONK_K1_CACHE="${NEMOCHONK_K1_CACHE:-/home/ttuser/work/scratch/nemochonk_k1_cache}" \
+  -e NEMOCHONK_STOCK_CACHE="${STOCK_CACHE}" \
+  -e NEMOCHONK_K1_CACHE="${K1_CACHE}" \
   -e NEMOCHONK_MAX_SEQ_LEN="${NEMOCHONK_MAX_SEQ_LEN:-32768}" \
   -e NEMOCHONK_BFP8_CLASSES="${NEMOCHONK_BFP8_CLASSES:-}" \
   -e NEMOCHONK_REP_SHARED_BFP8="${NEMOCHONK_REP_SHARED_BFP8:-0}" \

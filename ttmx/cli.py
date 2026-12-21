@@ -36,6 +36,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp.add_argument("--stock-cache", default=os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache"))
     sp.add_argument("--k1-cache", default=os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache"))
     sp.add_argument("--no-warmup", action="store_true")
+    sp.add_argument("--tt-metal-pin", choices=("pinned", "cand"), default=os.environ.get("TTMX_TT_METAL_PIN", "cand"))
 
     cp = sub.add_parser("check-model", help="Run reusable conformance harness for a registered model")
     cp.add_argument("name", help="Registered model name (e.g. nemochonk)")
@@ -58,6 +59,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("core_and_mock", [sys.executable, str(root / "ttmx/tests/test_core_and_mock.py")]),
             ("m2_contract", [sys.executable, str(root / "ttmx/tests/test_m2_contract.py")]),
             ("m2_borrowed_design", [sys.executable, str(root / "ttmx/tests/test_m2_borrowed_design.py")]),
+            ("kernel_standalone", [sys.executable, str(root / "ttmx/tests/test_kernel_standalone.py")]),
             ("planner_and_eval", [sys.executable, str(root / "ttmx/tests/test_planner_and_eval.py")]),
             ("preflight_check", [sys.executable, str(root / "preflight_check.py")]),
         ]
@@ -133,6 +135,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         env["NEMOCHONK_MAX_SEQ_LEN"] = str(args.max_seq_len)
         env["NEMOCHONK_MODEL_DIR"] = str(model_dir)
         env["TTMX_LOCK_MODE"] = args.lock_mode
+        env["TTMX_TT_METAL_PIN"] = args.tt_metal_pin
         script = Path(__file__).resolve().parent / "scripts" / "ttmx_engine.sh"
         return serve_subprocess(
             args.host, args.port, [str(script)], tok, model_name=served_name, env=env, api_key=api_key

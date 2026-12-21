@@ -768,10 +768,9 @@ class NemoChonkSpecRunner:
             self._run_mtp_graph()
         self._mtp_captured_buckets = []
         for b in self._mtp_buckets:
-            if need_short or b > self.max_seq_len // 4:
-                with self.sess.capture_trace(f"mtp_step_b{b}", cq_id=0):
-                    self._run_mtp_graph(kv_len_limit=b)
-                self._mtp_captured_buckets.append(b)
+            with self.sess.capture_trace(f"mtp_step_b{b}", cq_id=0):
+                self._run_mtp_graph(kv_len_limit=b)
+            self._mtp_captured_buckets.append(b)
         with self.sess.capture_trace("mtp_kv_only", cq_id=0):
             self._run_mtp_kv_only_graph()
         with self.sess.capture_trace("set_mtp_h_m1", cq_id=0):

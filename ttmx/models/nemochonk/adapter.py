@@ -79,7 +79,7 @@ class NemoChonkAdapter(TTModelAdapter):
 
         t0 = time.perf_counter()
         prev_sigterm = signal.getsignal(signal.SIGTERM)
-        self.sess = DeviceSession(trace_region_size=192 * 1024 * 1024, deadline_s=None)
+        self.sess = DeviceSession(trace_region_size=128 * 1024 * 1024, deadline_s=None)
         self.sess.__enter__()
         signal.signal(signal.SIGTERM, prev_sigterm)
 

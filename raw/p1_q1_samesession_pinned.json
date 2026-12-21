@@ -1,16 +1,16 @@
 {
   "pin": "pinned",
   "max_seq_len": 33024,
-  "traced_100x_ar_fp32_ms": 3.975,
-  "traced_100x_ar_bf16_ms": 3.654,
-  "startup_load_and_capture_s": 42.41,
+  "traced_100x_ar_fp32_ms": 3.977,
+  "traced_100x_ar_bf16_ms": 3.65,
+  "startup_load_and_capture_s": 39.59,
   "m1_trace_all_reduce_counts": {
     "DataType.FLOAT32": 100
   },
   "m1_trace_all_reduce_total": 100,
   "plain_m1": {
-    "ms_per_tok": 20.53,
-    "tok_s": 48.71,
+    "ms_per_tok": 20.57,
+    "tok_s": 48.61,
     "first_8_toks": [
       34,
       1073,
@@ -23,44 +23,74 @@
     ]
   },
   "verify_m2": {
-    "ms_per_call": 24.313,
+    "ms_per_call": 24.356,
     "verify_eq_plain": true,
     "rollback_eq_plain": true
   },
   "verify_m4": {
-    "ms_per_call": 31.288,
+    "ms_per_call": 31.246,
     "verify_eq_plain": true,
     "rollback_eq_plain": true
   },
-  "mtp_k3_greedy": {
-    "tok_s": 54.02,
+  "mtp_k1_greedy": {
+    "tok_s": 61.42,
     "tokens": 252,
-    "elapsed_s": 4.665
+    "cycles": 154,
+    "tok_per_cyc": 1.636,
+    "ms_per_cyc": 26.643,
+    "elapsed_s": 4.103
+  },
+  "mtp_k3_greedy": {
+    "tok_s": 59.09,
+    "tokens": 252,
+    "cycles": 111,
+    "tok_per_cyc": 2.27,
+    "ms_per_cyc": 38.423,
+    "elapsed_s": 4.265
   },
   "mtp_k3_sampled": {
-    "tok_s": 52.15,
+    "tok_s": 56.2,
     "tokens": 252,
-    "elapsed_s": 4.832
+    "cycles": 116,
+    "tok_per_cyc": 2.172,
+    "ms_per_cyc": 38.655,
+    "elapsed_s": 4.484
+  },
+  "mtp_adaptive_greedy": {
+    "tok_s": 63.45,
+    "tokens": 252,
+    "cycles": 128,
+    "tok_per_cyc": 1.969,
+    "ms_per_cyc": 31.026,
+    "elapsed_s": 3.971
+  },
+  "mtp_adaptive_sampled": {
+    "tok_s": 59.8,
+    "tokens": 252,
+    "cycles": 135,
+    "tok_per_cyc": 1.867,
+    "ms_per_cyc": 31.213,
+    "elapsed_s": 4.214
   },
   "prefill_warm": {
     "1k": {
       "n_tok": 1024,
-      "total_s": 0.932,
-      "recap_s": 0.392,
-      "tok_s": 1098.6
+      "total_s": 0.942,
+      "recap_s": 0.394,
+      "tok_s": 1086.9
     },
     "8k": {
       "n_tok": 8192,
-      "total_s": 4.005,
-      "recap_s": 0.22,
-      "tok_s": 2045.2
+      "total_s": 3.963,
+      "recap_s": 0.215,
+      "tok_s": 2067.3
     },
     "32k": {
       "n_tok": 32768,
-      "total_s": 17.306,
-      "recap_s": 0.202,
-      "tok_s": 1893.4
+      "total_s": 17.289,
+      "recap_s": 0.21,
+      "tok_s": 1895.3
     }
   },
-  "total_elapsed_s": 108.69
+  "total_elapsed_s": 124.15
 }

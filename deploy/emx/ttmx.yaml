@@ -15,12 +15,13 @@ binary:
   version: [version, --format, "{{.Client.Version}}"]
 
 vars:
-  image: "ghcr.io/tenstorrent/tt-inference-server/vllm-tt-metal-src-release-ubuntu-22.04-amd64@sha256:955f52308b34ee907d8f1446d5299769bf9e2d470490565efc5319c0bb141ebe"
+  image: "ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64@sha256:44e142d934b709a7a91290e68c2fc2d44aab2a601003bc865367fc2830b1bfd4"
   ttmx_root: "/home/ttuser/work/nemochonk"
+  pydeps: "/home/ttuser/work/scratch/tt_cand_pydeps"
   cache: "{data}/ttmx-cache/{name}"
   k1_cache: "{cache}/k1"
   kernel_cache: "{cache}/kernel"
-  python: /home/container_app_user/tt-metal/python_env/bin/python
+  python: /opt/venv/bin/python3
 
 launch:
   command:
@@ -41,22 +42,28 @@ launch:
     - -v
     - "{ttmx_root}:/opt/ttmx:ro"
     - -v
+    - "{pydeps}:/opt/pydeps:ro"
+    - -v
     - "{cache}:/cache"
     - -v
     - "{k1_cache}:/k1_cache"
     - -v
-    - "{kernel_cache}:/home/container_app_user/.cache/tt-metal-cache"
+    - "{kernel_cache}:/root/.cache/tt-metal-cache"
     - --ipc=host
     - -e
     - ARCH_NAME=blackhole
     - -e
-    - TT_METAL_HOME=/home/container_app_user/tt-metal
+    - TT_MESH_GRAPH_DESC_PATH=/opt/venv/lib/python3.10/site-packages/ttnn/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto
     - -e
-    - PYTHONPATH=/home/container_app_user/tt-metal:/opt/ttmx
+    - PYTHONPATH=/opt/pydeps:/opt/ttmx
     - -e
     - "TT_VISIBLE_DEVICES={devices}"
     - -e
     - TTMX_LOCK_MODE=emx
+    - -e
+    - TT_METAL_TRACE_ALLOC_TRACKING=1
+    - -e
+    - TT_METAL_TRACE_ALLOC_TRACEBACKS=1
     - -e
     - TTMX_API_KEY
     - "{pre_args}"
