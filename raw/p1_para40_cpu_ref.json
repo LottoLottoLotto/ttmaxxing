@@ -1,0 +1,98 @@
+{
+  "64": {
+    "cpu_top1": 14469,
+    "cpu_top5": [
+      14469,
+      41884,
+      69662,
+      56979,
+      82901
+    ],
+    "cpu_margin": 3.8997,
+    "pinned_top1": 14469,
+    "cand_top1": 14469,
+    "pinned_vs_cpu_pcc": 0.999465,
+    "pinned_top1_eq_cpu": true,
+    "cand_top1_eq_cpu": true
+  },
+  "128": {
+    "cpu_top1": 34,
+    "cpu_top5": [
+      34,
+      1046,
+      1396,
+      1063,
+      1045
+    ],
+    "cpu_margin": 2.9204,
+    "pinned_top1": 34,
+    "cand_top1": 34,
+    "pinned_vs_cpu_pcc": 0.96667,
+    "pinned_top1_eq_cpu": true,
+    "cand_top1_eq_cpu": true
+  },
+  "256": {
+    "cpu_top1": 36671,
+    "cpu_top5": [
+      36671,
+      162670,
+      4826,
+      1032,
+      1044
+    ],
+    "cpu_margin": 2.0412,
+    "pinned_top1": 36671,
+    "cand_top1": 36671,
+    "pinned_vs_cpu_pcc": 0.9488,
+    "pinned_top1_eq_cpu": true,
+    "cand_top1_eq_cpu": true
+  },
+  "512": {
+    "cpu_top1": 34,
+    "cpu_top5": [
+      34,
+      1046,
+      2746,
+      1320,
+      1032
+    ],
+    "cpu_margin": 1.4315,
+    "pinned_top1": 19685,
+    "cand_top1": 34,
+    "pinned_vs_cpu_pcc": 0.754123,
+    "pinned_top1_eq_cpu": false,
+    "cand_top1_eq_cpu": true
+  },
+  "608": {
+    "cpu_top1": 34,
+    "cpu_top5": [
+      34,
+      1046,
+      1032,
+      220299,
+      83016
+    ],
+    "cpu_margin": 2.2317,
+    "pinned_top1": 1044,
+    "cand_top1": 34,
+    "pinned_vs_cpu_pcc": 0.713691,
+    "pinned_top1_eq_cpu": false,
+    "cand_top1_eq_cpu": true
+  },
+  "1024": {
+    "cpu_top1": 34,
+    "cpu_top5": [
+      34,
+      1046,
+      93305,
+      1039,
+      16046
+    ],
+    "cpu_margin": 1.9956,
+    "pinned_top1": 34,
+    "cand_top1": 227200,
+    "pinned_vs_cpu_pcc": 0.742827,
+    "pinned_top1_eq_cpu": true,
+    "cand_top1_eq_cpu": false
+  }
+}

@@ -106,8 +106,47 @@ Background CPU simulation paused via `SIGSTOP` during both back-to-back runs and
 | Trace recapture | `0.202 s` | **`0.176 s`** | **`-12.9%`** |
 | `allocator.cpp:110` warnings | `0` | **`0`** | clean |
 
-### 5.4 Switch Gate Suite on `cand` (In Progress)
-- [ ] `run_d3_8k_drift_and_gates.py` (8,192-tok drift + 50/50 D4b min_p + 4/4 model-card + 2,048-tok free run)
-- [ ] `run_prefill_length_sweep_gate.py` (276-length two-pass sweep on served config)
-- [ ] Statistical gate vs FP32 reference (`run_stat_gate.py`)
-- [ ] Live `emx` + `ttmx-cand.yaml` M1 & M2 gates + idle-CPU sampled speed rerun vs `61.7` baseline
+### 5.4 Complete Q1 Switch-Gate Table (`pinned` `8c48a109` vs `cand` `33a2dc1c` / `v0.86.0-dev20261221`)
+
+All gates run with `TT_METAL_TRACE_ALLOC_TRACKING=1` active on `cand`, `0` `allocator.cpp:110` warnings, `0` resets used during Q1, and `l1_small_size=65536` in `open_p300x2_mesh` (`nemochonk_tt/lifecycle.py`). **Default pin remains `pinned` — STOPPED here for reviewer switch decision.**
+
+#### A. Idle-CPU Same-Session Performance (`max_seq_len=33024`, `raw/p1_q1_samesession_{pinned,cand}.json`, CPU solve paused via `SIGSTOP`)
+| Metric | `pinned` (`8c48a109`) | `cand` (`33a2dc1c`, warm) | Delta |
+|---|---:|---:|---:|
+| Startup (load + trace capture, warm cache) | `42.41 s` | **`19.62 s`** (`100%` JIT hit) | **`-53.7%` (2.16× faster)** |
+| Traced 100× `all_reduce_tp` (FP32 / BF16) | `3.975 / 3.654 ms` | **`2.681 / 1.890 ms`** | **`-32.6% / -48.3%`** |
+| Exact in-trace `all_reduce` count (M=1) | `100` (`FLOAT32`) | **`100` (`FLOAT32`)** | exact |
+| Plain M=1 decode (`33,024` ctx) | `20.530 ms` (`48.71 tok/s`) | **`18.947 ms` (`52.78 tok/s`)** | **`-1.58 ms` (`+8.4%`)** |
+| Plain first 8 tokens | `[34, 1073, 2731, 14852, 1376, 3236, 1058, 114556]` | **identical 8/8** | **exact** |
+| Verify M=2 (`verify==plain` & `rollback==plain`) | `24.313 ms` (`True / True`) | **`22.775 ms` (`True / True`)** | **`-1.54 ms` (`+6.3%`)** |
+| Verify M=4 (`verify==plain` & `rollback==plain`) | `31.288 ms` (`True / True`) | **`29.470 ms` (`True / True`)** | **`-1.82 ms` (`+5.8%`)** |
+| MTP K=3 greedy (`max_seq_len=33024`, 4 prompts × 64 tok) | **`54.02 tok/s`** (`4.665 s`) | `48.12 tok/s` (`5.237 s`) | `-10.9%` *(see note 1)* |
+| MTP K=3 sampled (`max_seq_len=33024`, 4 prompts × 64 tok) | **`52.15 tok/s`** (`4.832 s`) | `41.14 tok/s` (`6.126 s`) | `-21.1%` *(see note 1)* |
+| MTP K=3 greedy (`max_seq_len=4096`, `raw/p1_dsa_fix_gate_*.json`) | `61.0 / 59.2 / 59.7 / 52.3 tok/s` | **`76.3 / 74.6 / 72.0 / 61.7 tok/s`** | **`+18% to +26%`** |
+| Prefill 1K warm (`1,024` tok) | `0.932 s` (`1,098.6 tok/s`) | **`0.825 s` (`1,241.7 tok/s`)** | **`+13.0%`** |
+| Prefill 8K warm (`8,192` tok) | `4.005 s` (`2,045.2 tok/s`) | **`3.412 s` (`2,401.1 tok/s`)** | **`+17.4%`** |
+| Prefill 32K warm (`32,768` tok) | `17.306 s` (`1,893.4 tok/s`) | **`15.034 s` (`2,179.6 tok/s`)** | **`+15.1%`** |
+| Trace recapture (`8K` / `32K`) | `0.220 / 0.202 s` | **`0.174 / 0.176 s`** | **`-20.9% / -12.9%`** |
+| `allocator.cpp:110` warnings | `0` | **`0`** | clean |
+
+*Note 1 (MTP K=3 at `max_seq_len=33024` vs `4096`):* At `max_seq_len=4096`, `cand` beats `pinned` by `+18% to +26%` on MTP K=3 (`76.3 vs 61.0 tok/s`). At `max_seq_len=33024`, `MTPHeadTT` (`nemochonk_tt/mtp.py:518`) currently runs `ttnn.softmax` over all `33,024` columns (`1,032` tiles) on every draft step (3× per K=3 cycle), which is slower on `v0.86.0` than on `pinned` — directly addressed by Q4 (`mtp_step_short`, using `2,048` columns for short-context draft steps).
+
+#### B. Correctness, Exactness, Parity & Live `emx` Gates
+| Gate | Raw Artifact | Result (`cand`) |
+|---|---|---|
+| Standalone kernel lint (0 forbidden demo/model refs) | `ttmx/tests/test_kernel_standalone.py`, `preflight_check.py` | **PASS** (`0` violations) |
+| 1-chip + 4-chip + real-dims (`C=2048, G=739`) kernel parity | `raw/p1_kernel_parity_cand.json`, `raw/p1_4chip_parity_cand.json`, `raw/p1_prefill_realdims_parity_cand.json` | **PASS** (`0.0` bit-exact on all non-`silu` kernels; `<= 1.09e-7` 1-ULP on FP32 `silu_tile`) |
+| Verify M=2/M=4 == plain + rollback (full-vocab logits) + 4/4 model-card | `raw/p1_dsa_fix_gate_{pinned,cand}.json` | **PASS on BOTH pins** (`0.0` logits, `0.0` rollback, `4/4` exact) |
+| 8,192-tok GDP drift + D4b min_p + 2K free run | `raw/p1_cand_d3_d4b_gates.json` | **PASS** (drift flat `19.34→24.06`, `50/50` min_p, `4/4` model-card, `max_8gram=1`, `0` alloc warns) |
+| 276-length two-pass sweep (146 prefix + 130 suffix, served config) | `raw/p1_cand_length_sweep.json` | **PASS** (`all_pass=True`, `0/276` order mismatches, `0.9964–0.9989` at `511..4097`, `0` alloc warns) |
+| Prefill vs FP32 CPU ref (`seq_2048` at 512 / 1K / 2K) | `raw/p1_addendum_a_{pinned,cand}.json` | **PASS** (`0.9976 / 0.9977 / 0.9953`, beats `pinned` at 1K, top-1 exact at 1K/2K, top-5 5/5 at 2K) |
+| 14-prompt statistical gate vs FP32 CPU ref (`eval_set_v1`) | `raw/p1_stat14_{pinned,cand}.json` | **PASS — `cand` beats `pinned`** (routing `93.87% vs 93.65%`, top-1 `84.87% vs 83.78%`, mean KL `0.494 vs 0.562`, p95 KL `3.19 vs 4.40`) |
+| 100-prompt (20,446-tok) card-vs-card paired eval (`cand` vs `pinned`) | `raw/p1_card_eval_v2_cand_vs_pinned.json` | **PASS** (`top1=96.31%`, `routing=97.07%`, `median KL=0.00088`, `3/7655` high-conf flips = `0.039%`, `0/7087` on non-`v1_core`) |
+| Live `emx` (`f3febdc`) M1 + M2 + Needle HTTP (`deploy/emx/ttmx-cand.yaml`) | `raw/p1_cand_emx_m2_gate.json` | **PASS** (`m2_all_pass=True`, ctx `33024`, `6/6` dialects, `3/3` prefix `64/64` exact `15–21×`, tenant isol, `20` aborts `0` leaks, needle `739184` HTTP 200, SIGTERM `1.42 s`, `pids_empty=True`, `0` alloc warns) |
+
+#### C. Stock Defects & `all_reduce` Accuracy Summary (`KERNEL_HASH_AUDIT.md §5`)
+- **Fixed on `cand`:** `stock_fillpad_11_12` (`13.521 → 3e-6`), `stock_paged_sdpa_splitk` (`0.366 → 0.00084`).
+- **Candidate-only stock defects (documented + mitigated):**
+  1. `ttnn.softmax` row-position dependence (`1.192e-7` on `cand` vs `0.0` on `pinned`; added to conformance gate `run_p1_kernel_parity.py::stock_softmax_row_pos`); mitigated by `(1, M, 4, D)` verify DSA layout.
+  2. `l1_small_size=0` CCL semaphore L1 fragmentation clash in `scaled_dot_product_attention`; fixed by `l1_small_size=65536` in `open_p300x2_mesh`.
+- **`all_reduce` FP32 accuracy (both pins):** `all_reduce_async.cpp:93-140` gathers exact FP32 over the wire (`0.0` error) then calls `ttnn::sum` with no `compute_kernel_config` (`pinned` LoFi/BF16 `rel_max = 5.7e-3`, `cand` TF32 `5.9e-4`). Exact FP32 (`0.0` error) is achievable via `ttnn.all_gather(dim=3)` + 3× FP32 `ttnn.add` at `50.15 us/call` vs stock `26.87 us/call` (`raw/p1_ar_exact_fp32_cand.json`). On `eval_set_v1`, `cand`'s 10× better `all_reduce` closed ~7% of the routing gap (`+0.22 pp`) and ~18% of the top-1 gap (`+1.09 pp`) vs `ref_bf16_iface` (`96.92% / 89.87% / 0.243 KL`) — a real secondary contributor, not the main source of the remaining ~3 pp routing gap.

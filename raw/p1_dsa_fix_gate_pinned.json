@@ -1,0 +1,42 @@
+{
+  "pin": "pinned",
+  "softmax_row_pos_max_diff": 0.0,
+  "verify_m2": {
+    "logits_max_abs_vs_plain": 0.0,
+    "rollback_max_abs_vs_plain": 0.0,
+    "ms_per_call": 25.688
+  },
+  "verify_m4": {
+    "logits_max_abs_vs_plain": 0.0,
+    "rollback_max_abs_vs_plain": 0.0,
+    "ms_per_call": 34.631
+  },
+  "plain_m1_ms": 22.355,
+  "model_card_4": {
+    "capital": {
+      "exact_eq": true,
+      "len": 58,
+      "k3_tok_s": 61.0,
+      "k3_tok_per_cyc": 3.0
+    },
+    "math": {
+      "exact_eq": true,
+      "len": 94,
+      "k3_tok_s": 59.18,
+      "k3_tok_per_cyc": 2.818
+    },
+    "code": {
+      "exact_eq": true,
+      "len": 256,
+      "k3_tok_s": 59.68,
+      "k3_tok_per_cyc": 3.0
+    },
+    "haiku": {
+      "exact_eq": true,
+      "len": 256,
+      "k3_tok_s": 52.31,
+      "k3_tok_per_cyc": 2.629
+    }
+  },
+  "all_pass": true
+}

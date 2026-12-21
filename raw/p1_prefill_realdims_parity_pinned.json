@@ -1,0 +1,110 @@
+{
+  "tag": "pinned",
+  "elapsed_s": 25.77,
+  "kernels": {
+    "Real_GDPConvSplit_C2048_q": {
+      "shape": [
+        1,
+        6,
+        64,
+        128
+      ],
+      "dtype": "torch.float32"
+    },
+    "Real_GDPConvSplit_C2048_k": {
+      "shape": [
+        1,
+        6,
+        64,
+        128
+      ],
+      "dtype": "torch.float32"
+    },
+    "Real_GDPConvSplit_C2048_v": {
+      "shape": [
+        1,
+        6,
+        64,
+        64
+      ],
+      "dtype": "torch.float32"
+    },
+    "Real_WYTinv_nb64_B32": {
+      "shape": [
+        6,
+        4,
+        96,
+        96
+      ],
+      "dtype": "torch.float32"
+    },
+    "Real_WYScan_nb64_O": {
+      "shape": [
+        6,
+        4,
+        32,
+        64
+      ],
+      "dtype": "torch.float32"
+    },
+    "Real_WYScan_nb64_S": {
+      "shape": [
+        1,
+        6,
+        128,
+        64
+      ],
+      "dtype": "torch.float32"
+    },
+    "Real_GroupedPack_C2048": {
+      "shape": [
+        1,
+        1,
+        64,
+        768
+      ],
+      "dtype": "torch.bfloat16",
+      "G_real": 739,
+      "G_buf": 768
+    },
+    "Real_GroupedExperts_C2048": {
+      "shape": [
+        1,
+        1,
+        64,
+        768
+      ],
+      "dtype": "torch.float32",
+      "G_real": 739,
+      "G_buf": 768
+    },
+    "Real_GroupedCombine_C2048": {
+      "shape": [
+        1,
+        1,
+        128,
+        768
+      ],
+      "dtype": "torch.bfloat16",
+      "G_real": 739,
+      "G_buf": 768
+    },
+    "Real_KVTileCopy_C2048": {
+      "shape": [
+        1,
+        64,
+        256
+      ],
+      "dtype": "torch.bfloat16"
+    },
+    "Real_DSATopKMask_C2048": {
+      "shape": [
+        1,
+        1,
+        32,
+        256
+      ],
+      "dtype": "torch.bfloat16"
+    }
+  }
+}

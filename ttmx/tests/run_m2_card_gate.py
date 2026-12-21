@@ -136,22 +136,35 @@ def build_real_tokens(total_len: int) -> List[int]:
 
 
 def main() -> int:
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pin", choices=("pinned", "cand"), default="pinned")
+    args = ap.parse_args()
+    is_cand = (args.pin == "cand")
+    emx_home = Path("/home/ttuser/work/scratch/emx_m2_cand_test") if is_cand else EMX_HOME
+    out_json = (ROOT / "raw" / "p1_cand_emx_m2_gate.json") if is_cand else OUT_JSON
+    engine_yaml = ROOT / "deploy" / "emx" / ("ttmx-cand.yaml" if is_cand else "ttmx.yaml")
+    engine_id = "ttmx-cand" if is_cand else "ttmx"
+    cache_sfx = "_cand" if is_cand else ""
+
     assert check_pids_empty(), "ABORT: device pids non-empty before M2 card gate!"
     assert EMX.is_file(), f"Missing emx binary at {EMX}"
 
     emx_commit = subprocess.check_output(["git", "-C", str(EMX_REPO), "rev-parse", "HEAD"], text=True).strip()
     emx_sha256 = hashlib.sha256(EMX.read_bytes()).hexdigest()
 
-    shutil.rmtree(EMX_HOME, ignore_errors=True)
-    EMX_HOME.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(emx_home, ignore_errors=True)
+    emx_home.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
-    env["EMX_HOME"] = str(EMX_HOME)
+    env["EMX_HOME"] = str(emx_home)
 
     results: Dict[str, Any] = {
-        "stage": "TTMX M2 Full Card Gate (Real emx + Multi-Dialect + Prefix Reuse + Tenant Isolation + 20-Abort)",
+        "stage": f"TTMX M2 Full Card Gate ({args.pin}: Real emx + Multi-Dialect + Prefix Reuse + Tenant Isolation + 20-Abort + Needle HTTP)",
+        "pin": args.pin,
+        "engine_yaml": str(engine_yaml),
         "emx_commit": emx_commit,
         "emx_binary_sha256": emx_sha256,
-        "emx_home": str(EMX_HOME),
+        "emx_home": str(emx_home),
     }
 
     gw_port = 17778
@@ -160,16 +173,16 @@ def main() -> int:
 
     try:
         # 1. Validate & register ttmx + nemochonk
-        run_emx(["engine", "validate", str(ROOT / "deploy" / "emx" / "ttmx.yaml")], env)
-        run_emx(["engine", "add", str(ROOT / "deploy" / "emx" / "ttmx.yaml"), "--trust"], env)
+        run_emx(["engine", "validate", str(engine_yaml)], env)
+        run_emx(["engine", "add", str(engine_yaml), "--trust"], env)
         run_emx(
             [
                 "model", "add", "nemochonk", str(MODEL_DIR),
-                "--engine", "ttmx",
+                "--engine", engine_id,
                 "--devices", "4",
-                "--var", "cache=/home/ttuser/work/scratch/nemochonk_tt_cache",
-                "--var", "k1_cache=/home/ttuser/work/scratch/nemochonk_k1_cache",
-                "--var", "kernel_cache=/home/ttuser/work/scratch/tt_metal_cache",
+                "--var", f"cache=/home/ttuser/work/scratch/nemochonk_tt_cache{cache_sfx}",
+                "--var", f"k1_cache=/home/ttuser/work/scratch/nemochonk_k1_cache{cache_sfx}",
+                "--var", f"kernel_cache=/home/ttuser/work/scratch/tt_metal_cache{cache_sfx}",
             ],
             env,
         )
@@ -416,6 +429,35 @@ def main() -> int:
         }
         print(f"20-abort leak check: init={init_free_blocks}, end={adm_end}, passed={results['abort_leak_check']['passed']}", flush=True)
 
+        # 5b. Needle-in-a-haystack over HTTP through emx gateway (~2.8K tokens, code 739184)
+        filler = (
+            "The quiet harbor town maintained a ledger of tides, cargo manifests, and seasonal repairs "
+            "for vessels arriving from northern ports throughout the winter months. "
+        )
+        needle_prompt = (
+            filler * 50
+            + " IMPORTANT ARCHIVE RECORD: The vault verification passcode is 739184. "
+            + filler * 50
+            + "\n\nWhat is the vault verification passcode stated in the archive record? Reply with only the 6-digit number."
+        )
+        t_n0 = time.perf_counter()
+        st_n, r_n = http_json(
+            f"{gw_url}/v1/chat/completions", "POST",
+            {"model": "nemochonk", "messages": [{"role": "user", "content": needle_prompt}], "max_tokens": 256, "temperature": 0.0},
+            timeout=180.0,
+        )
+        n_txt = r_n.get("choices", [{}])[0].get("message", {}).get("content", "") or ""
+        n_rc = r_n.get("choices", [{}])[0].get("message", {}).get("reasoning_content", "") or ""
+        needle_ok = (st_n == 200 and ("739184" in n_txt or "739184" in n_rc))
+        results["needle_http"] = {
+            "status": st_n,
+            "prompt_tokens": r_n.get("usage", {}).get("prompt_tokens"),
+            "elapsed_s": round(time.perf_counter() - t_n0, 2),
+            "content_tail": n_txt[-120:],
+            "passed": needle_ok,
+        }
+        print(f"Needle HTTP: status={st_n}, prompt_tok={results['needle_http']['prompt_tokens']}, passed={needle_ok}", flush=True)
+
         # 6. Clean SIGTERM stop via `emx stop nemochonk`
         t_s0 = time.perf_counter()
         stop_res = run_emx(["stop", "nemochonk"], env)
@@ -437,7 +479,7 @@ def main() -> int:
         time.sleep(2.0)
 
     pids_ok = check_pids_empty()
-    logs = list((EMX_HOME / "state" / "logs").glob("*.log"))
+    logs = list((emx_home / "state" / "logs").glob("*.log"))
     alloc_warns = sum(p.read_text(errors="replace").count("allocator.cpp:110") for p in logs)
     reset_mentions = sum(p.read_text(errors="replace").count("tt-smi -r") for p in logs)
     results["safety"] = {
@@ -453,14 +495,15 @@ def main() -> int:
         and results.get("prefix_reuse_all_pass", False)
         and results.get("tenant_isolation", {}).get("passed", False)
         and results.get("abort_leak_check", {}).get("passed", False)
+        and results.get("needle_http", {}).get("passed", False)
         and results.get("stop_rc", 1) == 0
         and results.get("stop_s", 999) < 60.0
         and pids_ok
         and alloc_warns == 0
     )
     results["m2_all_pass"] = all_pass
-    OUT_JSON.write_text(json.dumps(results, indent=2))
-    print(f"\n=== TTMX M2 LIVE 4-CHIP CARD GATE: m2_all_pass={all_pass} (stop_s={results.get('stop_s')}, pids_empty={pids_ok}, alloc_warns={alloc_warns}) ===", flush=True)
+    out_json.write_text(json.dumps(results, indent=2))
+    print(f"\n=== TTMX M2 LIVE 4-CHIP CARD GATE ({args.pin}): m2_all_pass={all_pass} (stop_s={results.get('stop_s')}, pids_empty={pids_ok}, alloc_warns={alloc_warns}) ===", flush=True)
     return 0 if all_pass else 1
 
 

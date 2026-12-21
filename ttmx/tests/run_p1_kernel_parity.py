@@ -136,6 +136,32 @@ def run_stock_repros(dev, results, ref_tensors, out_tensors):
     for t in (k_tt, v_tt, q_tt, pt_tt, pos_tt, o_multi, o_1x1):
         t.deallocate(True)
 
+    # 3. Stock ttnn.softmax row-position dependence (cand v0.86.0 defect: rows 4..7 in [1,1,8,2048]
+    #    differ by up to ~1.2e-7 from identical rows 0..3 in [1,1,4,2048] under HiFi4/FP32)
+    g_sm = torch.Generator().manual_seed(42)
+    cfg_sm = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+        fp32_dest_acc_en=True, packer_l1_acc=False,
+    )
+    max_sm_diff = 0.0
+    last_p8 = None
+    for _ in range(10):
+        s8 = torch.randn(1, 1, 8, 2048, generator=g_sm, dtype=torch.float32) * 8.0
+        s8[:, :, :4, 56:] = -1e9
+        s8[:, :, 4:, 57:] = -1e9
+        t4 = _to_tt(dev, s8[:, :, 4:, :].contiguous(), ttnn.float32)
+        t8 = _to_tt(dev, s8, ttnn.float32)
+        p4 = ttnn.softmax(t4, dim=-1, numeric_stable=True, compute_kernel_config=cfg_sm)
+        p8 = ttnn.softmax(t8, dim=-1, numeric_stable=True, compute_kernel_config=cfg_sm)
+        ttnn.synchronize_device(dev)
+        p4_c = ttnn.to_torch(p4).float()
+        p8_c = ttnn.to_torch(p8).float()
+        max_sm_diff = max(max_sm_diff, float((p8_c[0, 0, 4:8, :] - p4_c[0, 0, :4, :]).abs().max().item()))
+        last_p8 = p8_c[0, 0, 4:8, :64]
+        t4.deallocate(True); t8.deallocate(True); p4.deallocate(True); p8.deallocate(True)
+    _record(results, ref_tensors, out_tensors, "stock_softmax_row_pos", last_p8, 0.0,
+            {"row_pos_max_diff": max_sm_diff, "bug_present": bool(max_sm_diff > 0.0)})
+
 
 def run_d2_family(dev, results, ref_tensors, out_tensors):
     print("\n=== Family 1: D2/D3/D4 (WideRMSNorm, ClampedRelu2, Argmax, MinPFilter) ===", flush=True)

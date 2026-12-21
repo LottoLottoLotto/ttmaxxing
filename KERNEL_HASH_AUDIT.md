@@ -116,3 +116,26 @@ Every custom kernel was audited for any loop bound, count, index, or DMA offset 
 | **Prefill `run_dsa_topk_mask`** (`nemochonk_dsa_topk_mask.cpp`) | None (loop bounds are RT `tile_row_begin..end`, `Wt`, `256` hist bins) | RT/CT-bounded | `dsa_topk_mask.py`: `C % 32 == 0, pos1 % 32 == 0` |
 | **Prefill `run_wy_scan_fused`** (`nemochonk_wy_scan.cpp`) | None (loop bounds are RT `nb, Bt, Lt`) | RT/CT-bounded | `wy_scan.py`: `B % 32 == 0, L % 32 == 0` |
 | **Prefill `run_wy_tinv_fused`** (`nemochonk_wy_tinv.cpp`) | None (loop bounds are RT `mat_begin..mat_end, Lt`) | RT/CT-bounded | `wy_tinv.py`: `L % 32 == 0, L >= 64` |
+
+---
+
+## 5. Upstream `tt-metal` Stock-Op Numerical & Tile-Layout Findings (`pinned` `8c48a109` vs `cand` `33a2dc1c`)
+
+1. **`ttnn.softmax(..., dim=-1, numeric_stable=True, HiFi4/FP32)` row-position dependence (`v0.86.0` candidate-only defect):**
+   - **Minimal repro** (added to conformance gate `ttmx/tests/run_p1_kernel_parity.py::stock_softmax_row_pos` and standalone in `ttmx/tests/run_p1_pinned_dsa_fix_gate.py`): compare `ttnn.softmax(s8, dim=-1)[0,0,4:8,:]` against `ttnn.softmax(s8[:,:,4:,:], dim=-1)[0,0,:4,:]` on 10 random peaked `[1, 1, 8, 2048]` FP32 tensors (`s8[:,:,:4,56:]=-1e9`, `s8[:,:,4:,57:]=-1e9`).
+   - **Measured:** `pinned` (`8c48a109`): `max_abs = 0.0` (exact); `cand` (`33a2dc1c`): `max_abs = 1.192e-7` (1–4 FP32 ULPs).
+   - **Impact & fix:** On `cand`, packing `M` verify tokens into `[1, 1, M*4, kv_len]` caused 1-ULP (`2.98e-8`) differences in DSA `m12` softmax probabilities, flipping a thin MoE router margin on `"haiku"` (`K=3 != plain`). Moving verify DSA to `(1, M, 4, head_dim)` + `(1, M, 1, kv_len)` (`nemochonk_tt/dsa.py`, `nemochonk_tt/spec_runner.py`) places every verify token at rows `0..3` of its own tile, restoring `0.0` bit-exact `verify M=2/M=4 == plain`, `0.0` rollback, and `4/4` model-card exactness on BOTH pins (`raw/p1_dsa_fix_gate_{pinned,cand}.json`).
+2. **CCL L1 semaphore fragmentation clash with `scaled_dot_product_attention` (`v0.86.0` candidate-only defect when `l1_small_size=0`):**
+   - **Minimal repro:** Open mesh without `l1_small_size` (`l1_small_size=0`) on `cand`, run `all_gather`/`all_reduce` followed by `ttnn.transformer.scaled_dot_product_attention` (e.g. `run_card_eval_v2.py` prefill): `TT_THROW: Statically allocated circular buffers in program 2760 clash with L1 buffers on core range [0-0 - 10-9]. L1 buffer allocated at 862208 and static circular buffer region ends at 917632` right after `ccl_common.cpp:168: Allocating semaphores in L1`.
+   - **Fix:** Set `l1_small_size=65536` in `open_p300x2_mesh` (`nemochonk_tt/lifecycle.py:45`). Eliminates both the `ccl_common.cpp:168` warning (`0` warnings) and the SDPA L1 clash on `cand`, and is compatible with `pinned`.
+3. **`ttnn.all_reduce` (`all_reduce_async`) FP32 lossy local reduction (BOTH pins — stock defect):**
+   - **Root cause from upstream C++ source (`all_reduce_async.cpp:93-140`):** `ttnn.all_reduce(x_fp32)` dispatches to `ttnn::experimental::all_reduce_async`, which gathers exact 4-byte FP32 tiles over the ring (`all_gather_async`, wire is lossless) and then calls `local_sum_float32` → `ttnn::sum(transposed_tensor, local_rows_dim, false, memory_config)` **with NO `compute_kernel_config`** (neither `ttnn.all_reduce` nor `all_reduce_async` exposes `compute_kernel_config` in Python).
+     - On `pinned` (`8c48a109`): default `ttnn::sum` on Blackhole uses `LoFi` + `fp32_dest_acc_en=false` (BF16 7-bit mantissa truncation) → **`rel_max = 5.69e-3 .. 5.97e-3`**.
+     - On `cand` (`33a2dc1c`): default `ttnn::sum` on Blackhole uses TF32 (10-bit mantissa, still `fp32_dest_acc_en=false`) → **`rel_max = 5.86e-4 .. 7.46e-4`** (~10× more accurate, still not FP32-exact `1e-7`).
+     - Both pins are identical for `num_links=1` and `num_links=2` (`raw/p1_addendum_a_{pinned,cand}.json`).
+     - An exact FP32 (`0.0` error) path exists on `cand` (`raw/p1_ar_exact_fp32_cand.json`): `ttnn.all_gather(dim=3)` (`all_gather_wire_max_abs = 0.0`) + 3× FP32 `ttnn.add` gives **`max_abs = 0.0, rel_max = 0.0`** at **`50.15 us/call`** (`5.015 ms / 100 calls`) vs stock `ttnn.all_reduce` **`26.87 us/call`** (`2.687 ms / 100 calls`, `+2.33 ms` per 100 calls).
+   - **Model-level impact on `eval_set_v1` (14 prompts, 1,560 tokens vs FP32 CPU ref):**
+     - `ref_bf16_iface` (upstream BF16-interface emulation): routing `96.915%`, top-1 `89.872%`, mean KL `0.2429`, p95 KL `1.231`.
+     - `pinned` (`8c48a109`, `all_reduce` `5.7e-3`): routing `93.648%`, top-1 `83.782%`, mean KL `0.5623`, p95 KL `4.398`.
+     - `cand` (`33a2dc1c`, `all_reduce` `5.9e-4`): routing `93.870%` (`+0.222 pp`), top-1 `84.872%` (`+1.090 pp`), mean KL `0.4939` (`-12.2%`), p95 KL `3.194` (`-27.4%`).
+     - **Verdict:** `pinned`'s lossy BF16-truncated `all_reduce` was a real secondary contributor (`+1.1 pp` top-1, `-12%` KL, and caused `pinned` to diverge on chaotic `para*40`), **not** the main source of the remaining ~3.0 pp routing gap vs `ref_bf16_iface` (which comes from `HiFi2`/`BFP8_B` GEMMs and BF16 SrcB/CB rounding).

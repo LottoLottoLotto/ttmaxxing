@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """6-layer BFP4_B routed-expert solve using the winning EXL3/FITQ arm (`fitq_blend_ce1_gr1`).
 
-Layers: [5, 17, 29, 41, 53, 66] (6 * 512 = 3,072 experts).
+Layers: [5, 16, 27, 34, 50, 66] (6 * 512 = 3,072 experts).
 Arm:
   - w1: H1_all (16,384 strided calibration tokens), damp=0.025, comp_exp=True
   - w2: H2 = alpha * R_e + (1 - alpha) * A_e, alpha = n_e / (n_e + 2*4096), damp=0.025, comp_exp=True
@@ -31,7 +31,7 @@ from q4_gptq_gsq import gptq_gsq_bfp
 MODEL_DIR = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
 CAL_ACTS_DIR = Path("/home/ttuser/work/scratch/q4_cal_acts")
 OUT_DIR = Path("/home/ttuser/work/scratch/q4_exl3_6layer")
-LAYERS = [5, 17, 29, 41, 53, 66]
+LAYERS = [5, 16, 27, 34, 50, 66]
 
 
 def build_inv_index(topk_ids: torch.Tensor, counts: torch.Tensor):

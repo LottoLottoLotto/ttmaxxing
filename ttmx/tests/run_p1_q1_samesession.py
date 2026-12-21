@@ -44,19 +44,19 @@ def _bench_traced_ar(md, sess, dtype, n_calls: int = 100, n_reps: int = 20) -> f
     out.deallocate(True)
     ttnn.synchronize_device(md)
 
-    def _body():
+    tname = f"ar_bench_{dtype}"
+    with sess.capture_trace(tname):
         for _ in range(n_calls):
             y = all_reduce_tp(x, consume_input=False, memory_config=ttnn.L1_MEMORY_CONFIG)
             y.deallocate(True)
 
-    tid = sess.capture_trace(_body)
     for _ in range(3):
-        sess.execute_trace(tid, blocking=True)
+        sess.execute_trace(tname, blocking=True)
     t0 = time.perf_counter()
     for _ in range(n_reps):
-        sess.execute_trace(tid, blocking=True)
+        sess.execute_trace(tname, blocking=True)
     ms_per_100 = (time.perf_counter() - t0) * 1000.0 / n_reps
-    sess.release_trace(tid)
+    sess.release_trace(tname)
     x.deallocate(True)
     return round(ms_per_100, 3)
 
@@ -166,9 +166,9 @@ def main() -> int:
             top1s, _ = runner.step_verify_M(v_in, len(p0), M, return_logits=False)
             exact = (list(top1s[: M - 1]) == plain_toks[1:M])
             runner.rollback_gdp(0)
-            # Verify rollback exactness: re-run step_m1 after rollback and check identical token
-            t_after_rb, _ = runner.step_m1(plain_toks[0], len(p0), return_logits=False)
-            rb_exact = (t_after_rb == plain_toks[1])
+            # Verify rollback exactness: rollback_gdp(0) restores state AFTER plain_toks[0] (pos len(p0))
+            t_after_rb, _ = runner.step_m1(plain_toks[1], len(p0) + 1, return_logits=False)
+            rb_exact = (t_after_rb == plain_toks[2])
             runner.reset_states()
             for pos, tid in enumerate(p0):
                 runner.step_m1(tid, pos, return_logits=False)

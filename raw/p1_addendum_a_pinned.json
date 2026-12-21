@@ -1,0 +1,85 @@
+{
+  "pin": "pinned",
+  "ar_fp32_direct": {
+    "mag_1_links1": {
+      "max_abs": 0.09934616,
+      "mean_abs": 0.00896879,
+      "rel_max": 0.00568526
+    },
+    "mag_1_links2": {
+      "max_abs": 0.09934616,
+      "mean_abs": 0.00896879,
+      "rel_max": 0.00568526
+    },
+    "mag_10_links1": {
+      "max_abs": 0.99957275,
+      "mean_abs": 0.08997342,
+      "rel_max": 0.00572023
+    },
+    "mag_10_links2": {
+      "max_abs": 0.99957275,
+      "mean_abs": 0.08997342,
+      "rel_max": 0.00572023
+    },
+    "fine_1p1e4_links1": {
+      "max_abs": 0.03119993,
+      "mean_abs": 0.01551631,
+      "rel_max": 0.0059674
+    },
+    "fine_1p1e4_links2": {
+      "max_abs": 0.03119993,
+      "mean_abs": 0.01551631,
+      "rel_max": 0.0059674
+    }
+  },
+  "length_scan": {
+    "64": {
+      "top1": 14469
+    },
+    "128": {
+      "top1": 34
+    },
+    "256": {
+      "top1": 36671
+    },
+    "512": {
+      "top1": 19685
+    },
+    "608": {
+      "top1": 1044
+    },
+    "1024": {
+      "top1": 34
+    }
+  },
+  "layer_bisect_1024": [],
+  "vs_cpu_ref": {
+    "512": {
+      "pcc_vs_cpu": 0.998603,
+      "max_abs_vs_cpu": 0.68798,
+      "mean_abs_vs_cpu": 0.09318,
+      "top1_card": 43560,
+      "top1_cpu": 43560,
+      "top1_eq_cpu": true,
+      "top5_overlap_cpu": 4
+    },
+    "1024": {
+      "pcc_vs_cpu": 0.996151,
+      "max_abs_vs_cpu": 1.22326,
+      "mean_abs_vs_cpu": 0.22061,
+      "top1_card": 78010,
+      "top1_cpu": 78010,
+      "top1_eq_cpu": true,
+      "top5_overlap_cpu": 5
+    },
+    "2048": {
+      "pcc_vs_cpu": 0.995792,
+      "max_abs_vs_cpu": 1.47453,
+      "mean_abs_vs_cpu": 0.15153,
+      "top1_card": 32879,
+      "top1_cpu": 32879,
+      "top1_eq_cpu": true,
+      "top5_overlap_cpu": 5
+    }
+  }
+}

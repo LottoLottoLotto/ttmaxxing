@@ -42,7 +42,12 @@ class _TraceCaptureHandle:
         self.trace_id = trace_id
 
 
-def open_p300x2_mesh(fabric_config=None, num_command_queues: int = 2, trace_region_size: int = 0):
+def open_p300x2_mesh(
+    fabric_config=None,
+    num_command_queues: int = 2,
+    trace_region_size: int = 0,
+    l1_small_size: int = 65536,
+):
     """Open the 2x2 P300x2 Blackhole mesh with 1D fabric and reshape to 1x4 (TP=4)."""
     if fabric_config is None:
         fabric_config = ttnn.FabricConfig.FABRIC_1D_RING
@@ -52,6 +57,8 @@ def open_p300x2_mesh(fabric_config=None, num_command_queues: int = 2, trace_regi
         kwargs["num_command_queues"] = num_command_queues
     if trace_region_size > 0:
         kwargs["trace_region_size"] = trace_region_size
+    if l1_small_size > 0:
+        kwargs["l1_small_size"] = l1_small_size
     mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(2, 2), **kwargs)
     mesh_device.reshape(ttnn.MeshShape(1, 4))
     return mesh_device
