@@ -2,13 +2,13 @@
   "stage": "TTMX Real emx v0.3.6 M1 Gate",
   "emx_home": "/home/ttuser/work/scratch/emx_m1_test",
   "validate_pass": true,
-  "ensure_s": 36.61,
+  "ensure_s": 31.09,
   "gateway_models": {
     "data": [
       {
         "id": "nemochonk",
         "object": "model",
-        "created": 1797817097,
+        "created": 1797818596,
         "owned_by": "emx",
         "max_model_len": 4096,
         "context_length": 4096,
@@ -37,7 +37,7 @@
           },
           "context": 4096,
           "engine": "ttmx",
-          "format": "safetensors",
+          "format": "any",
           "hardware": {
             "chips": [
               0,
@@ -61,19 +61,12 @@
               "status": "ready"
             }
           ],
-          "load_seconds": 36.6,
+          "load_seconds": 31.1,
           "registered": true,
           "weights": {
             "status": "ready",
             "id": "9f81ddf54b855a4796ab202c1b4156c319c709b46a031a4f8c16e89c98f115d3",
             "files": [
-              {
-                "path": "config.json",
-                "bytes": 105,
-                "sha256": "e3065f42aec67c0c899c50ea3b18a896459b90c152b33951f4f9bf4ac7b0db89",
-                "git_sha1": "44427c4a61d34e7498804d37cc010cd6de42cf0e",
-                "weight": false
-              },
               {
                 "path": "consolidated-00001-of-00004.safetensors",
                 "bytes": 19998636842,
@@ -125,9 +118,21 @@
     ],
     "object": "list"
   },
+  "discovery_check": {
+    "context_reported": 4096,
+    "slots_reported": {
+      "active": 0,
+      "mode": "single",
+      "parallel": 1,
+      "queued": 0,
+      "serves": 1
+    },
+    "context_ok": true,
+    "slots_ok": true
+  },
   "gateway_chat": {
     "status": 200,
-    "wall_ms": 1012.9,
+    "wall_ms": 1012.2,
     "usage": {
       "prompt_tokens": 29,
       "completion_tokens": 59,

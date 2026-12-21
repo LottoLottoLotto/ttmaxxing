@@ -1235,3 +1235,13 @@
 ### 2026-12-21T02:06Z — Recorded Per-Point `emx` vs `ttmx` Ownership Table in `TTMX_PLAN.md` §2.4 (CPU-only)
 - Added `TTMX_PLAN.md` §2.4 documenting the side changed and rationale for all 5 integration points (model format -> `emx` changed @ `4dfc98d`; chip locks -> clean split; health/SIGTERM -> `ttmx` fast teardown inside `emx`'s 60s contract; context/slots/vision -> `ttmx` standard fields; tenant/status/evict/sessions -> general `emx.engine/v1` manifest hooks to be added on local branch `ttmx-engine` in M2/M3).
 - Card state: Idle (`0/3` resets used), all 4 pids empty.
+
+---
+
+### 2026-12-21T02:05Z — `endpointmaxxing` Branch `ttmx-engine` Ready for Reviewer Push (`raw/emx_push_ready.txt`)
+- All 4 push-readiness conditions verified and logged:
+  1. `go test -count=1 ./...` (`raw/emx_go_test.log`), `go vet ./...` (`raw/emx_go_vet.log`), `emx engine validate deploy/emx/ttmx.yaml` (`raw/emx_validate.log`) — all PASS.
+  2. Live e2e card gate (`raw/ttmx_emx_m1_gate.json`, `all_pass: true`) directly on raw `/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview` (`any` format): `context=4096`, `emx.concurrency={parallel:1, serves:1, mode:single}`, gateway chat `200 OK` (`1012.2 ms`, `2 + 2 = 4.`), `SIGTERM` stop in `2.02 s`, all 4 pids empty, `0` alloc warnings, `0` resets.
+  3. Publication hygiene on `main..ttmx-engine` (`4dfc98d`): 0 internal path/token matches, `Lottolabs <193017663+LottoLottoLotto@users.noreply.github.com>`, `docs/SPEC.md` + `CHANGELOG.md` updated.
+  4. Feature branch `ttmx-engine` off `main` (`b6b1bfd`), not pushed.
+- Wrote `raw/emx_push_ready.txt`. Cards idle (`0/3` resets used).

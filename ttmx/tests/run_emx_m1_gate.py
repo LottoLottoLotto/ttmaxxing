@@ -51,16 +51,9 @@ def main() -> int:
     env = os.environ.copy()
     env["EMX_HOME"] = str(EMX_HOME)
 
-    # Ensure read-only symlink view + config.json shim exists
-    VIEW_DIR.mkdir(parents=True, exist_ok=True)
+    # Verify raw NemoChonk checkpoint dir exists (no symlink or config.json shim needed with `any` format!)
     src_dir = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
-    for item in src_dir.iterdir():
-        dst = VIEW_DIR / item.name
-        if not dst.exists() and not dst.is_symlink():
-            dst.symlink_to(item)
-    (VIEW_DIR / "config.json").write_text(
-        json.dumps({"model_type": "nemochonk", "architectures": ["NemoChonkForCausalLM"], "max_position_embeddings": 131072})
-    )
+    assert src_dir.is_dir(), f"Missing model dir {src_dir}"
 
     results: Dict[str, Any] = {"stage": "TTMX Real emx v0.3.6 M1 Gate", "emx_home": str(EMX_HOME)}
     gw_proc = None
@@ -105,10 +98,25 @@ def main() -> int:
         run_emx(["ensure", "nemochonk"], env)
         results["ensure_s"] = round(time.perf_counter() - t0, 2)
 
-        # 5. Query /v1/models through emx gateway
+        # 5. Query /v1/models through emx gateway and verify context + slots discovery
         with urllib.request.urlopen(f"http://127.0.0.1:{gw_port}/v1/models", timeout=10.0) as r:
             models_resp = json.loads(r.read().decode())
         results["gateway_models"] = models_resp
+        m0 = next((m for m in models_resp.get("data", []) if m.get("id") == "nemochonk"), {})
+        emx_meta = m0.get("emx", {})
+        ctx_reported = m0.get("context_length") or m0.get("max_model_len") or emx_meta.get("context")
+        slots_reported = emx_meta.get("concurrency")
+        slots_ok = (
+            (slots_reported == 1)
+            or (isinstance(slots_reported, dict) and slots_reported.get("serves") == 1 and slots_reported.get("parallel") == 1)
+        )
+        results["discovery_check"] = {
+            "context_reported": ctx_reported,
+            "slots_reported": slots_reported,
+            "context_ok": (ctx_reported == 4096),
+            "slots_ok": slots_ok,
+        }
+        print(f"emx gateway /v1/models discovery: context={ctx_reported}, slots(emx.concurrency)={slots_reported}", flush=True)
 
         # 6. Send chat completion through emx gateway
         req = urllib.request.Request(
@@ -166,6 +174,8 @@ def main() -> int:
     }
     all_pass = (
         results.get("validate_pass", False)
+        and results.get("discovery_check", {}).get("context_ok", False)
+        and results.get("discovery_check", {}).get("slots_ok", False)
         and results.get("gateway_chat", {}).get("non_empty", False)
         and results.get("stop_rc", 1) == 0
         and results.get("stop_s", 999) < 60.0

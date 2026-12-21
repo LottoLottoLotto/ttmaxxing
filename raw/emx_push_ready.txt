@@ -1,0 +1,33 @@
+endpointmaxxing push-readiness checklist
+========================================
+
+Repo: /home/ttuser/work/upstream/endpointmaxxing
+Branch: ttmx-engine (feature branch off main @ b6b1bfd, tag v0.3.6; not main; no force-push)
+Pushed: NO (reviewer pushes)
+
+Commits (main..ttmx-engine):
+  4dfc98d64f4aede8b7eff799586079f68e7cd119  Lottolabs <193017663+LottoLottoLotto@users.noreply.github.com>  spec: add general 'any' model format for engine-validated files/directories
+
+Condition 1 — Tests, Vet & Manifest Validation:
+  - go test -count=1 ./... : PASS (all packages green)
+    log: /home/ttuser/work/nemochonk/raw/emx_go_test.log
+  - go vet ./...           : PASS (0 issues)
+    log: /home/ttuser/work/nemochonk/raw/emx_go_vet.log
+  - emx engine validate /home/ttuser/work/nemochonk/deploy/emx/ttmx.yaml : PASS (valid (ttmx, emx.engine/v1))
+    log: /home/ttuser/work/nemochonk/raw/emx_validate.log
+
+Condition 2 — End-to-End Card Gate (directly on raw Mistral params.json NemoChonk dir):
+  - artifact: /home/ttuser/work/nemochonk/raw/ttmx_emx_m1_gate.json (all_pass: true)
+  - model add: `added nemochonk (any - -) -> ttmx` (no symlink or config.json shim)
+  - discovery (/v1/models): context=4096, emx.concurrency={'active': 0, 'mode': 'single', 'parallel': 1, 'queued': 0, 'serves': 1}
+  - gateway chat (/v1/chat/completions): 200 OK (1012.2 ms, content='2 + 2 = 4.')
+  - SIGTERM stop (`emx stop nemochonk`): rc=0 in 2.02 s (< 60 s stop_timeout), all 4 /proc/driver/tenstorrent/{0..3}/pids empty, 0 allocator.cpp:110 warnings, 0 board resets
+
+Condition 3 — Publication Hygiene:
+  - git diff main..HEAD grep for `/var/tmp|/home/(lotto|ttuser)|hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}` : CLEAN (0 matches)
+  - Commit message: public-facing
+  - Git identity: Lottolabs <193017663+LottoLottoLotto@users.noreply.github.com>
+  - Docs updated: docs/SPEC.md, CHANGELOG.md ([Unreleased])
+
+Condition 4 — Branch Hygiene:
+  - Feature branch `ttmx-engine` off `main` (b6b1bfd), clean working tree, never pushed.
