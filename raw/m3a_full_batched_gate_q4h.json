@@ -1,0 +1,61 @@
+{
+  "build": "q4h_bfp8_nonexpert",
+  "prompts": 8,
+  "n_steps": 8,
+  "bit_identity": {
+    "B2": {
+      "max_abs_all_lanes": 0.0,
+      "lane0_max_abs": 0.0,
+      "lane1_max_abs": 0.0,
+      "tokens_exact": true,
+      "pass": true
+    },
+    "B4": {
+      "max_abs_all_lanes": 0.0,
+      "lane0_max_abs": 0.0,
+      "lane3_max_abs": 0.0,
+      "tokens_exact": true,
+      "pass": true
+    },
+    "B8": {
+      "max_abs_all_lanes": 0.0,
+      "lane0_max_abs": 0.0,
+      "lane7_max_abs": 0.0,
+      "tokens_exact": true,
+      "pass": true
+    }
+  },
+  "throughput": {
+    "B1": {
+      "ms_per_step": 14.777,
+      "per_stream_tok_s": 67.67,
+      "aggregate_tok_s": 67.67
+    },
+    "B2": {
+      "ms_per_step": 19.13,
+      "per_stream_tok_s": 52.27,
+      "aggregate_tok_s": 104.55,
+      "speedup_vs_B1": 1.54
+    },
+    "B4": {
+      "ms_per_step": 26.693,
+      "per_stream_tok_s": 37.46,
+      "aggregate_tok_s": 149.85,
+      "speedup_vs_B1": 2.21
+    },
+    "B8": {
+      "ms_per_step": 41.238,
+      "per_stream_tok_s": 24.25,
+      "aggregate_tok_s": 194.0,
+      "speedup_vs_B1": 2.87
+    }
+  },
+  "midstream_drop_and_zeroing": {
+    "remaining_lanes_max_abs": 0.0,
+    "zero_S_max_abs": 0.0,
+    "zero_conv_max_abs": 0.0,
+    "zero_K_max_abs": 0.0,
+    "pass": true
+  },
+  "all_pass": true
+}

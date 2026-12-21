@@ -970,6 +970,59 @@ class GDPLayerTT:
         yp = ttnn.linear(bufs["d3_norm"], self.wo, dtype=ttnn.float32, program_config=pc_wo, memory_config=mem_act, compute_kernel_config=cfg)
         return all_reduce_tp(yp, num_links=ar_links if is_small else 2, memory_config=mem_act, consume_input=True)
 
+    def get_s6_super_batched(self, B: int, max_slots: int) -> NemoChonkGDPSuper:
+        if not hasattr(self, "_s6_super_batched"):
+            self._s6_super_batched = {}
+        key = (int(B), int(max_slots))
+        op = self._s6_super_batched.get(key)
+        if op is None:
+            op = NemoChonkGDPSuper(
+                self.md,
+                num_heads=self.H,
+                d_k=self.Dk,
+                d_v=self.Dv,
+                num_householder=self.Nh,
+                steps=1,
+                qkvg_col_tiles=146,
+                gate_col_tile0=132,
+                db_col_tile0=144,
+                save_snaps=False,
+                l2_eps=1e-6,
+                norm_eps=self.norm_eps,
+                batch_size=B,
+                max_slots=max_slots,
+            )
+            self._s6_super_batched[key] = op
+        return op
+
+    def forward_d3_batched_inplace(
+        self,
+        x_bf16,
+        S_pool,
+        conv_pool,
+        slot_ids_tt,
+        B: int,
+        max_slots: int,
+        bufs: dict,
+        ar_links: int = 1,
+    ):
+        """M3a batched decode GDP: wqkvgdb + B*12-core indexed NemoChonkGDPSuper + wo + all_reduce."""
+        cfg = self.cfgs["hifi4_fp32"]
+        qkvgdb = ttnn.linear(
+            x_bf16, self.wqkvgdb, dtype=ttnn.float32,
+            program_config=self.pc_qkvgdb, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+        )
+        self.get_s6_super_batched(B, max_slots).run(
+            qkvgdb, self.conv_w_k2, conv_pool, S_pool, self.db_params_tt, self.o_norm_w,
+            bufs["d3_norm"], slot_ids=slot_ids_tt,
+        )
+        qkvgdb.deallocate(False)
+        yp = ttnn.linear(
+            bufs["d3_norm"], self.wo, dtype=ttnn.float32,
+            program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+        )
+        return all_reduce_tp(yp, num_links=ar_links, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
+
     def deallocate(self):
         for t in (self.wqkvg, self.w_db, self.wqkvgdb, self.wo, self.neg_exp_A, self.dt_bias, self.db_params_tt, self.o_norm_w, self.conv_w_k2):
             t.deallocate(True)
