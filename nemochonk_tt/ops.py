@@ -235,9 +235,32 @@ def all_reduce_tp(
                 return out
             return y_il
 
-    if use_bf16:
-        t_bf = ttnn.typecast(tensor, ttnn.bfloat16, memory_config=memory_config)
+    # On v0.86.0+, ttnn.all_reduce caches 128 B/bank of L1_SMALL GlobalSemaphores per distinct
+    # logical shape (65536 B / 128 B = 512 shapes max -> OOM after ~170 distinct prefill lengths).
+    # Padding untraced prefill heights (M > 4, M % 32 != 0) to tile multiples bounds distinct
+    # shapes by 32x (< 32 KB L1_SMALL forever) and is 100% bit-exact.
+    pad_m_orig = None
+    src = tensor
+    src_owned = False
+    if (
+        _supports_oneshot_ar()
+        and tensor.layout == ttnn.TILE_LAYOUT
+        and len(tensor.shape) == 4
+        and int(tensor.shape[2]) > 4
+        and int(tensor.shape[2]) % 32 != 0
+    ):
+        pad_m_orig = int(tensor.shape[2])
+        m_pad = ((pad_m_orig + 31) // 32) * 32
+        src = ttnn.pad(tensor, [(0, 0), (0, 0), (0, m_pad - pad_m_orig), (0, 0)], 0.0)
+        src_owned = True
         if consume_input:
+            tensor.deallocate(False)
+
+    if use_bf16:
+        t_bf = ttnn.typecast(src, ttnn.bfloat16, memory_config=memory_config)
+        if src_owned:
+            src.deallocate(True)
+        elif consume_input:
             tensor.deallocate(False)
         out_bf = ttnn.all_reduce(
             t_bf,
@@ -249,16 +272,24 @@ def all_reduce_tp(
         t_bf.deallocate(True)
         out = ttnn.typecast(out_bf, ttnn.float32, memory_config=memory_config)
         out_bf.deallocate(True)
-        return out
-    out = ttnn.all_reduce(
-        tensor,
-        cluster_axis=1,
-        num_links=num_links,
-        topology=topology,
-        memory_config=memory_config,
-    )
-    if consume_input:
-        tensor.deallocate(False)
+    else:
+        out = ttnn.all_reduce(
+            src,
+            cluster_axis=1,
+            num_links=num_links,
+            topology=topology,
+            memory_config=memory_config,
+        )
+        if src_owned:
+            src.deallocate(True)
+        elif consume_input:
+            tensor.deallocate(False)
+
+    if pad_m_orig is not None:
+        sh = [int(d) for d in out.shape]
+        out_s = ttnn.slice(out, [0, 0, 0, 0], [sh[0], sh[1], pad_m_orig, sh[3]])
+        out.deallocate(True)
+        return out_s
     return out
 
 
@@ -363,6 +394,7 @@ def to_norm_weight_fp32(mesh_device, w_1d: torch.Tensor, shard: str = "rep"):
 
 _ONES_COL_CACHE: dict[tuple[int, int, float], object] = {}
 _HIFI4_FP32_CFG: Optional[object] = None
+_HIFI4_FP32_NO_ACC_CFG: Optional[object] = None
 
 
 def safe_sum_last_dim_fp32(x, scale: float = 1.0):
@@ -389,6 +421,27 @@ def safe_sum_last_dim_fp32(x, scale: float = 1.0):
     orig_shape = tuple(int(d) for d in x.shape)
     M = orig_shape[-2]
     D = orig_shape[-1]
+
+    # Q2c: On v0.86.0+ (where FillPad program-hash collision is fixed), prefill shapes (M > 4)
+    # call stock ttnn.sum(..., compute_kernel_config=HiFi4/fp32) directly — eliminating
+    # safe_reshape_tile and pad/slice overhead (3.9x faster on [1, 6, 4096, 128]).
+    # Legacy pinned v0.17.0 keeps the workaround; traced decode (M <= 4) stays on HiFi4 matmul.
+    if M > 4 and _supports_oneshot_ar():
+        global _HIFI4_FP32_NO_ACC_CFG
+        if _HIFI4_FP32_NO_ACC_CFG is None:
+            _HIFI4_FP32_NO_ACC_CFG = ttnn.WormholeComputeKernelConfig(
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=False,
+            )
+        s = ttnn.sum(x, dim=-1, keepdim=True, compute_kernel_config=_HIFI4_FP32_NO_ACC_CFG)
+        if scale == 1.0:
+            return s
+        out = ttnn.mul(s, scale)
+        s.deallocate(True)
+        return out
+
     batch_prod = 1
     for d in orig_shape[:-2]:
         batch_prod *= d

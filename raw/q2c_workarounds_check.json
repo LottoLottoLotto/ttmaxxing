@@ -1,0 +1,9 @@
+{
+  "sum_11_12_collision": {
+    "stock_sum_hifi4_err": 2.9e-05,
+    "safe_sum_err": 2.9e-05,
+    "stock_sum_still_buggy": false,
+    "prefill_4096x128_stock_sum_ms": 0.042,
+    "prefill_4096x128_safe_sum_ms": 0.164
+  }
+}

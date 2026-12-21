@@ -40,6 +40,19 @@ def check_model(name: str, mode: str = "fake") -> Dict[str, object]:
         t1, _ = adapter.prefill_chunk(0, ids, 0, (1,), SamplingConfig(spec_k=-1))
         res_mtp = adapter.decode_step(StepCmd(mode="mtp_verify", slot_ids=(0,), token_ids=(t1,), logical_pos=(len(ids),)))
         checks["verify_eq_plain"] = (t0 == t1 and res_plain.emitted_tokens == res_mtp.emitted_tokens)
+
+        # Determinism: same build twice -> identical tokens & logits across prefill + decode
+        run_a, run_b = [], []
+        for out_list in (run_a, run_b):
+            ta, _ = adapter.prefill_chunk(0, ids, 0, (1,), SamplingConfig(spec_k=0))
+            out_list.append(ta)
+            cur = ta
+            for s in range(7):
+                r_s = adapter.decode_step(StepCmd(mode="plain", slot_ids=(0,), token_ids=(cur,), logical_pos=(len(ids) + s,)))
+                cur = r_s.emitted_tokens[0][0]
+                out_list.append(cur)
+        checks["same_build_twice_identical"] = (run_a == run_b)
+
         adapter.close()
         checks["clean_close"] = True
     else:

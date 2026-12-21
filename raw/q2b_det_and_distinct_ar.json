@@ -1,0 +1,19 @@
+{
+  "distinct_4shards_op": {
+    "oneshot_vs_interleaved_max_abs": 0.015625,
+    "oneshot_vs_interleaved_mean_abs": 0.0008000990492291749,
+    "interleaved_vs_torch_max_abs": 0.024862289428710938,
+    "oneshot_vs_torch_max_abs": 0.024862289428710938,
+    "bit_exact": false
+  },
+  "same_build_twice_prefill": {
+    "L177": {
+      "max_abs_run1_vs_run2": 0.0,
+      "bit_identical": true
+    },
+    "L256": {
+      "max_abs_run1_vs_run2": 0.0,
+      "bit_identical": true
+    }
+  }
+}
