@@ -1,13 +1,13 @@
 # Q5 / M3 Design Note: Batched Decode (`B ∈ {2, 4, 8}`) on TP=4 (`4× Blackhole`)
 
-**Date:** 2026-12-21 | **Status:** CPU-only design note — **STOP for reviewer sign-off before any M3 kernel runs on the cards.**
-**Scope:** Concurrent multi-sequence decode for NemoChonk-Nano-95B-A7B on `4× Blackhole` (`1×4` TP=4 Ring, `31.0 GiB/chip` allocatable) inside `ttmx`.
+**Date:** 2026-12-21 (Amended per reviewer sign-off conditions) | **Status:** Direction approved (M3a); **STOP — no M3 kernels on cards until Q4 + pin switch complete and amended note is reviewed.** CPU/fake-backend scheduler work may proceed in parallel.
+**Scope:** Concurrent multi-sequence plain decode (`B ∈ {2, 4, 8}`, `B=1` adaptive MTP untouched) for NemoChonk-Nano-95B-A7B on `4× Blackhole` (`1×4` TP=4 Ring, `31.0 GiB/chip` allocatable) inside `ttmx`.
 
 ---
 
 ## 1. Per-Sequence State & Memory Budget (`B ∈ {1, 2, 4, 8}`)
 
-Weights at release precision (`BFP8` routed experts + `BF16` non-experts) occupy **`~24.3 GiB/chip`**, leaving **`~6.7 GiB/chip`** of DRAM headroom for KV caches, recurrent GDP/conv states, trace buffers, and scratchpad (and **`~7.5 GiB/chip`** under Q4(h) `BFP8` non-experts).
+Weights at release precision (`BFP8` routed experts + `BF16` non-experts) occupy **`~24.3 GiB/chip`**, leaving **`~6.7 GiB/chip`** of DRAM headroom (`~7.5 GiB/chip` under Q4(h) `BFP8` non-experts).
 
 Per active sequence slot (`max_seq_len = 33,024`, `block_size = 64` -> `516` blocks/seq):
 
@@ -17,85 +17,127 @@ Per active sequence slot (`max_seq_len = 33,024`, `block_size = 64` -> `516` blo
 | **GDP Conv1d State** (32 layers, 3-tap) | `32 × [1, 1, 96, 4224]` | FP32 | `49.50 MiB` | `99.0 MiB` | `198.0 MiB` | `396.0 MiB` |
 | **DSA Paged K+V Cache** (8 layers, `H_kv=1, D=256`) | `8 × 2 × [blocks, 1, 64, 256]` | BF16 | `258.0 MiB` (at 33K) | `516 MiB` | `1,032 MiB` | `2,064 MiB` |
 | **DSA Indexer Key Cache** (8 layers, `D_idx=64`) | `8 × [blocks, 1, 64, 64]` | BF16 | `32.25 MiB` (at 33K) | `64.5 MiB` | `129.0 MiB` | `258.0 MiB` |
-| **MTP Head KV Cache** (1 layer, `H_kv=1, D=256`) | `2 × [blocks, 1, 64, 256]` | BF16 | `32.25 MiB` (at 33K) | `64.5 MiB` | `129.0 MiB` | `258.0 MiB` |
-| **Total per-slot state (at full 33K)** | — | — | **`378.0 MiB`** | **`0.74 GiB`** | **`1.48 GiB`** | **`2.95 GiB`** |
+| **MTP Head KV Cache** (1 layer, `H_kv=1, D=256`, `B=1` only) | `2 × [blocks, 1, 64, 256]` | BF16 | `32.25 MiB` (1 slot) | `32.3 MiB` | `32.3 MiB` | `32.3 MiB` |
+| **Total (at full 33K per slot)** | — | — | **`378.0 MiB`** | **`0.71 GiB`** | **`1.42 GiB`** | **`2.73 GiB`** |
 
-**Memory verdict:** Even with **all 8 slots filled to 33K simultaneously** (`2.95 GiB/chip` total state), `24.3 + 2.95 = 27.25 GiB/chip` fits comfortably inside `31.0 GiB/chip` with `~3.75 GiB/chip` left for trace region (`128 MiB`) + prefill chunk buffers (`~1.5 GiB` at `C=4096`) + shared paged KV pool! With a **shared paged KV block pool** (`KVBlockPool`), physical blocks are allocated on demand per sequence rather than statically per slot, so `B=8` with typical `4K–8K` active contexts uses `< 1.2 GiB/chip`.
+With a shared paged KV block pool (`KVBlockPool`), physical blocks are allocated on demand; `24.3 + 2.73 = 27.03 GiB/chip` fits inside `31.0 GiB/chip` even if all 8 slots reach 33K simultaneously (`~3.97 GiB/chip` left for trace region + prefill chunk buffers).
 
 ---
 
-## 2. Kernel-by-Kernel Batch-Dimension Audit (`B ∈ {2, 4, 8}`)
+## 2. Kernel-by-Kernel Batch-Dimension Audit & Strict Row-Invariance (`B ∈ {2, 4, 8}`)
 
-Good news: because our decode verify path (`M ∈ {2, 4}`) ALREADY executes multi-row steps (`rows=M`) through every dense, norm, router, and MoE kernel, **most kernels already support `rows = B` with zero or minimal changes!**
+### 2.1 Strict Bit-Identity & Row-Invariance Requirement
+**Zero tolerance:** `max_abs(logits_batched[lane] - logits_solo) == 0.0` on full-vocab logits across ALL lanes, batch sizes, neighbours, and padding. Because we already caught upstream `v0.86.0` `ttnn.softmax` depending on tile-row position (`1.192e-7` when rows `4..7` share a tile with `0..3`), **every kernel whose row range is widened MUST pass a unit-level row-invariance byte-equality test** (same input placed at row `0` vs row `r ∈ {1..B-1}`, with arbitrary neighbour rows, `max_abs == 0.0`). Any stock op that is not row-invariant MUST be wrapped (e.g. `(1, B, 4, D)` tile separation as we did for verify DSA) or replaced — never relaxed.
 
-| Layer / Kernel | Current Multi-Row Support (`M ∈ {1,2,4}`) | What Needs a Batch Dimension `B ∈ {2, 4, 8}` | Risk |
+### 2.2 Per-Kernel Audit
+| Layer / Kernel | Current Multi-Row Support (`M ∈ {1,2,4}`) | M3a Change (`B ∈ {2, 4, 8}`) | Weight Streaming & Per-Lane Cost |
 |---|---|---|---|
-| **Embedding & `lm_head` matmuls** | Stock `ttnn.embedding` / `ttnn.linear` on `[1, 1, B, D]` (padded to `[1, 1, 32, D]`) | **None** — already handles `B <= 32` in the exact same single tile-row! | Zero |
-| **`NemoChonkWideRMSNorm` (`d2_wide.py`)** | Supports `M ∈ {1, 2, 4}` (each row has its own 3 streams `[1, 1, 32, 3072]` or packed `M` rows in tile-row 0) | **Minor:** extend `M` parameter from `{1,2,4}` to `{1,2,4,8}` (all 8 rows still fit inside a SINGLE 32-row tile — `M <= 8` costs ZERO extra tiles!). | Low |
-| **`NemoChonkFusedRouter` & `NemoChonkTopKRouting` (`k1_moe.py`)** | Supports `rows ∈ {1, 2, 4}` | **Minor:** extend `rows ∈ {1, 2, 4, 8}` (`metadata_width = ((8*8+1+31)//32)*32 = 96`, still 1 tile-row of metadata). | Low |
-| **`NemoChonkBatchedExperts` (`k1_moe.py`)** | **ALREADY supports `rows ∈ {1, 2, 4, 8, 16}`** (`k1_moe.py:489`, `tile_rows = min(rows, 8)`)! | **None** — kernel already computes expert union across all `B` rows and streams each active expert weight ONCE across all `B` rows! | Zero |
-| **`NemoChonkClampedRelu2` (`d3_ops.py`)** | Operates on `[1, 1, 32, N]` tiles (rows `0..B-1` in tile 0) | **None** — `B <= 32` is already a single tile! | Zero |
-| **`NemoChonkShardArgmax` & `NemoChonkShardMinPFilter` (`d3_ops.py`)** | Currently `1 <= rows <= 4` (`d3_ops.py:192`) | **Minor:** widen `rows <= 8` (`out_u32` `[1, 1, 8, 256]`, still `8 KB` L1). | Low |
-| **`NemoChonkGDPSuper` (`k2_gdp.py`) — KEY KERNEL CHANGE** | Currently runs `steps=M` **sequentially on 1 slot's `(S, conv_st)`** (for MTP verify of 1 sequence) | **NEW batched mode (`batch_size=B, steps=1`):** Instead of 1 state iterated `M` times, pass an **indexed state pool** `S_pool [max_slots, nh, dk, dv]` + `conv_pool [max_slots, 3*32, 4224]` + `slot_ids [B]` RT/device-tensor! Each batch element `b in 0..B-1` reads/updates `S_pool[slot_ids[b]]` and `conv_pool[slot_ids[b]]` **independently** (no sequential dependency across `b` -> can parallelize across `B × 12` cores, e.g., `B=8 -> 96` of 110 Tensix cores in 1 launch!!). | **Medium** (new kernel mode -> full staged protocol!) |
-| **DSA Attention (`dsa.py`)** | Currently `paged_update_cache` + `paged_scaled_dot_product_attention_decode` for `B=1` (1 sequence) | **Stock `ttnn` batched paged decode!** `paged_update_cache` and `paged_scaled_dot_product_attention_decode` natively accept `batch = B`, `cur_pos_tensor [B]`, `page_table [B, max_blocks]` (and on `cand` `v0.86.0` the split-K bug is fixed!). Indexer `q_idx @ k_idx^T` runs per-slot or batched `[B, 1, 1, D_idx]` against paged `idx_k_cache`. | Low–Med |
-| **MTP Speculation under `B > 1`** | Single-slot `B=1` adaptive `K ∈ {1, 3}` | **Phase M3a:** Plain batched decode for `B ∈ {2, 4, 8}` (no MTP when `B > 1`; keep adaptive MTP for `B = 1` so single-stream latency is untouched!). **Phase M3b (optional):** `B=2 × M=2` (`4` total rows) if needed. | Low |
+| **Embedding & `lm_head` matmuls** | `[1, 1, 32, D]` (`M <= 32`) | None (`B <= 8` fits in tile-row 0); verify row-invariance `0.0` on `ttnn.linear`. | Weights streamed once for all `B` lanes. |
+| **`NemoChonkWideRMSNorm` (`d2_wide.py`)** | `M ∈ {1, 2, 4}` | Widen `M ∈ {1, 2, 4, 8}` (`8` rows in 1 tile); row-invariance byte-equality test. | Weights streamed once; `0` extra tiles. |
+| **`NemoChonkFusedRouter` (`k1_moe.py`)** | `rows ∈ {1, 2, 4}` | Widen `rows ∈ {1, 2, 4, 8}` (`top_k=10`, `metadata_width = ((8*10+1+31)//32)*32 = 128`). | Weights streamed once. |
+| **`NemoChonkBatchedExperts` (`k1_moe.py:489`)** | Already supports `rows ∈ {1, 2, 4, 8, 16}` (`tile_rows = min(rows, 8)`) | None; add `rows=8` row-invariance byte-equality test (`lane 0` vs `lane 7`). | Each active expert weight in union streamed once across all `B` lanes. |
+| **`NemoChonkClampedRelu2` (`d3_ops.py`)** | Single 32-row tile | None; verify row-invariance `0.0`. | Elementwise on 1 tile. |
+| **`NemoChonkShardArgmax` & `NemoChonkShardMinPFilter`** | `1 <= rows <= 4` (`d3_ops.py:192`) | Widen `rows <= 8` (`out_u32` `[1, 1, 8, 256]`, `8 KB` L1); row-invariance test. | `~0.05 ms/lane` host readback + sparse filter. |
+| **`NemoChonkGDPSuper` (`k2_gdp.py`, `gdp.py:953-971`)** | `steps=M` sequential on 1 slot | **NEW batched mode (`batch_size=B, steps=1`):** Indexed state pool `S_pool [max_slots, 6, 128, 64]` + `conv_pool [max_slots, 96, 4224]` + device `slot_ids [B]`. Each lane `b` runs independently on `12` cores (`B=8 -> 96` of 110 Tensix cores in 1 launch). Full 4-stage protocol required. | **Confirmed from `gdp.py:953-971`:** `x_bf16` is `[1, 1, 32, 3072]` (`is_small = M <= 32`), so `wqkvgdb` (`28.7 MB/layer`) and `wo` (`2.36 MB/layer`) are **streamed ONCE** for all `B <= 8` lanes (same `pc_qkvgdb` / `pc_wo` 1-tile matmul). Marginal per-lane cost is ONLY `S_pool` + `conv_pool` DRAM R/W (`1.74 MB/lane/layer` = `55.7 MB/lane` across 32 layers -> **`~0.22–0.30 ms/lane`** at ~200–250 GB/s). |
+| **DSA Attention (`dsa.py`)** | Contiguous per-slot KV (`B=1`, verify `M ∈ {2, 4}`) | **Full paged KV rework** (see §3 below). | `wq/wk/wv/wo` streamed once; paged KV + indexer read scales per lane (`~0.15–0.30 ms/lane` across 8 DSA layers). |
 
 ---
 
-## 3. Trace-Bucket Ladder & Zero-Allocation Guarantee
+## 3. Paged KV Rework (DSA KV, Indexer Keys, Snapshots, Zeroing & Pin Requirement)
 
-Following the `qwen38_27b_qb2` pattern (`P1_TT_METAL_PIN_EVAL.md §1`), capture a fixed trace ladder at startup (before serving):
-- **`B = 1` (solo):** Existing `M=1` plain + `verify M=2, M=4` + `MTP` + `rollback` traces (100% unchanged; zero regression for single-stream latency!).
-- **`B ∈ {2, 4, 8}` (batched plain decode):** One pre-captured trace per bucket (`trace_b2`, `trace_b4`, `trace_b8`), with pre-allocated pinned I/O buffers (`tok_ids [B]`, `slot_ids [B]`, `cur_pos [B]`, `page_table [B, max_blocks]`, `streams_b [3 × [1,1,32,3072]]`, `minp_out [B, 256]`).
-- **Padding rule:** Active batch size `b_act` selects the smallest bucket `B_cap >= b_act` (`1 -> 1`, `2 -> 2`, `3..4 -> 4`, `5..8 -> 8`). Padded lanes point to **sentinel slot 0** (read-only zeroed state/block, never written to any tenant's KV block; verified by `KVBlockPool.assert_can_write`).
-- **Trace region:** `128 MiB` -> `192 MiB` (still `< 0.6%` of DRAM), audited with `TraceAllocationAuditor` (`max_dram_delta = 0, max_l1_delta = 0`) and `TT_METAL_TRACE_ALLOC_TRACKING=1` on `cand`.
+Today DSA K/V, indexer keys, and MTP K/V are stored contiguously per sequence (`prefill.py` `copy_tiles_to_paged_kv` and `dsa_topk_mask` assume contiguous blocks `0..pos1//64`). M3 reworks this into a true shared `KVBlockPool` (`num_blocks_total` fixed at startup, e.g., `2,048` blocks = `131,072` tokens across all slots):
 
----
-
-## 4. Scheduler Integration (`ttmx/core/scheduler.py`)
-
-`HybridScheduler.plan_step(...) -> StepPlan` is ALREADY a pure function returning frozen `StepPlan`! M3 extends it cleanly without changing the contract:
-1. **Decode-first priority:** Whenever `len(decoding_slots) >= 1`, pack up to `max_batch = 8` decoding requests into a single `StepCmd(mode="batched_decode", slot_ids=..., token_ids=..., logical_pos=..., block_tables=..., sampling=...)` when `len >= 2` (or existing `mode="mtp_verify"` when `len == 1` and `spec_k != 0`).
-2. **Interleaved chunked prefill:** Waiting prefill requests run in bounded chunks (`C <= 2048`) between decode steps (round-robin fairness, configurable `max_prefill_chunk_during_decode`) so decode ITL stays bounded while new prompts join the active batch.
-3. **Preemption / abort:** Aborted requests immediately release their slot + KV blocks via `KVBlockPool.free_request(req_id)` (zeroing released physical blocks before reuse — see §5).
-
----
-
-## 5. Correctness, Isolation & Security Gates (Required Before M3 Acceptance)
-
-1. **Bit-Identity Gate (`slot in batch == solo`, core invariance rule):**
-   - Run 4 diverse prompts solo (`B=1`, `spec_k=0`) to record reference tokens & logits.
-   - Run the same 4 prompts concurrently in `B=2`, `B=4`, and `B=8` (with 4 dummy/padded slots and staggered arrival/lengths).
-   - **Pass criterion:** **100% bit-identical tokens** (greedy AND position-keyed sampled `seed=42, temp=1.0, min_p=0.005`) for every prompt across `B ∈ {1, 2, 4, 8}`, and `max_abs(logits_batched - logits_solo) == 0.0` (or documented FP32 tolerance if matmul reduction order differs, with 100% token equality).
-2. **Device-Level Block Ownership & Zeroing Readback Gate:**
-   - Allocate blocks for tenant A, write known non-zero sentinel pattern into device KV/indexer/GDP buffers, free/abort tenant A, verify `KVBlockPool` refuses any cross-tenant write (`assert_can_write`), and **read back the freed device pages from DRAM on all 4 chips** to prove zero stale tenant A bytes survive before reallocation to tenant B.
-3. **Staged Protocol for Batched `NemoChonkGDPSuper` (`batch_size=B`):**
-   - Stage 1: 1 chip, 1 layer, tiny dims (`B=2`, 30s deadline) vs sequential `B=1` (`max_abs == 0.0`).
-   - Stage 2: 1 chip, real dims (`B=2, 4, 8`) vs sequential `B=1` (`max_abs == 0.0`).
-   - Stage 3: 4 chips, 1 layer (`B=2, 4, 8`), zero alloc warnings, dispatch ping after.
-   - Stage 4: Full 40-block model, `TT_METAL_TRACE_ALLOC_TRACKING=1`, `0` `allocator.cpp:110` warnings.
-4. **Live `emx` Concurrency Gate:**
-   - 8 concurrent HTTP streaming clients through `emx` (`ttmx.yaml` with `slots: 8`), mixed lengths + mid-stream aborts + cross-tenant prefix reuse -> 0 errors, 0 leaked blocks, clean SIGTERM stop.
+1. **Block-table layout:**
+   - Physical pools allocated once at startup on all 4 chips:
+     - `k_pool [8, num_blocks, 1, 64, 256]` BF16, `v_pool [8, num_blocks, 1, 64, 256]` BF16
+     - `ik_pool [8, num_blocks, 1, 64, 64]` BF16 (indexer keys stored in the **same block IDs** as K/V!)
+   - Per-step device tensors (fixed addresses, updated via H2D before trace): `page_table [B, max_blocks_per_seq]` (`int32`), `cur_pos [B]` (`int32`). Padded lanes point to sentinel block `0` (read-only zeroed page).
+2. **Decode attention & top-2048 indexer over pages (per-lane lengths):**
+   - **KV update:** `ttnn.experimental.paged_update_cache(k_pool[li], k_sh, update_idxs_tensor=cur_pos, page_table=page_table)` (and same for `v_pool[li]` and `ik_pool[li]`).
+   - **Indexer top-2048 selection:** For each lane `b` with `cur_pos[b] >= 2048`, a paged gather/dot kernel (or per-lane `idx_k` paged matmul reading `ik_pool[li][page_table[b, :n_blk]]`) computes exact FP32 indexer scores over `[0..cur_pos[b]]`, selects top-2048 logical positions, and writes a per-lane mask (or gathered top-2048 K/V tile buffer `[B, 1, 2048, 256]`)!
+   - **Row-invariant FP32 DSA MQA:** To guarantee `max_abs == 0.0` (strictly immune to `paged_scaled_dot_product_attention_decode`'s BF16 intermediates AND `v0.86.0` `softmax` row-position dependence), each lane `b` runs in its own tile dimension `(1, B, 4, head_dim)` + `(1, B, 1, kv_len)` — identical to our proven `(1, M, 4, head_dim)` verify DSA layout (`0.0` bit-exact on BOTH pins)!
+   - **Pin dependency:** Because we do NOT rely on `paged_scaled_dot_product_attention_decode` for exact FP32 MQA (we use `(1, B, 4, D)` FP32 MQA over gathered/paged KV), **M3 does NOT strictly depend on `cand`'s split-K SDPA fix for correctness**, though `cand` gives `+8–17%` faster decode/prefill and `TT_METAL_TRACE_ALLOC_TRACKING=1`.
+3. **Prefill writes into non-contiguous pages:**
+   - Extend `nemochonk_kv_tile_copy.cpp` (`copy_tiles_to_paged_kv`) to accept a `page_table` device buffer (already 1 `uint32` lookup per 64-token block: `phys_blk = page_table[logical_blk]`) so chunked prefill writes K, V, and `ik` directly into arbitrary `KVBlockPool` blocks with zero host round-trips!
+4. **Snapshots & prefix reuse:**
+   - `PrefixSnapshot` stores `(block_ids: tuple[int, ...], block_epochs: tuple[int, ...], gdp_state_copy, conv_state_copy, tenant_salt, compat_hash)`. Restoring a snapshot pins those physical blocks (`refcount += 1`) after verifying `block_epochs` match (preventing ABA reuse).
+5. **Zeroing readback on free/evict:**
+   - When a block's refcount hits 0, a lightweight device clear op (`fill(0)` on that block slice in `k_pool`, `v_pool`, `ik_pool`, plus `S_pool[slot]` and `conv_pool[slot]` on slot release) runs BEFORE the block is returned to the free list. Verified by a **device DRAM readback test on all 4 chips** proving `max_abs == 0.0` across every freed page before reallocation to another tenant.
 
 ---
 
-## 6. Projected Aggregate Throughput (`B ∈ {1, 2, 4, 8}`) from Measured Verify-Row Costs
+## 4. Prefill While Others Decode (Trace Lifetime & Inter-Token Latency Bound)
 
-All projections below are **[projected]** from our measured idle-CPU 4-chip step times (`raw/p1_step3_full_cand.json` on `cand` `v0.86.0` and `raw/p1_step3_full_pinned.json` on `pinned` `8c48a109`):
-- Measured `B=1` (`M=1`) plain step: **`18.94 ms`** (`cand`) / `20.00 ms` (`pinned`).
-- Measured `M=4` verify step (4 rows through all dense/norm/router/MoE + sequential 4-step GDP): **`28.56 ms`** (`cand`) / `29.64 ms` (`pinned`).
-  - Marginal cost of 3 extra rows in `M=4` = `9.62 ms`, of which **`~6.0 ms`** is sequential `4×` GDP recurrence (`32 × 3 × ~62 µs`) and **`~3.6 ms`** is extra routed experts (union of 4 rows activates ~28–31 distinct experts/layer vs 8 for 1 row -> ~`+1.2 ms/row`).
-- In **parallel batched GDP** (`B` slots across `B × 12` cores in 1 launch), GDP stays **`~2.1 ms` flat** for `B=2, 4, 8` instead of growing `B×`!
-- Expert union growth across `B` independent sequences (`E=512, K=8`): expected distinct experts `E[U(B)] = 512 * (1 - (504/512)^B)` = `8.0` (`B=1`), `15.9` (`B=2`), `31.3` (`B=4`), `60.6` (`B=8`). At `~0.10 ms` per extra expert across 28 layers (`28 × 3.5 µs` streamed BFP8):
+Today chunked prefill runs untraced with decode traces released and recaptured (`0.174–0.353 s` measured in `raw/p1_q1_samesession_cand.json`), and we enforce **"no allocation while a trace is active"**.
 
-| Batch `B` | Est. Distinct Experts / Layer | Projected Step Time (`cand`, ms) | Projected Per-User (`tok/s`) | Projected Aggregate (`tok/s`) | Scaling vs `B=1` |
+### Measured Cost of Naive Prefill Interruption
+- At `C = 4096`: 1 chunk = `~1.70 s` (`cand`) / `~2.00 s` (`pinned`). An uninterrupted `32K` prompt = `15.0 s` (`cand`) — unacceptable `15 s` stall for `B-1` decoding users.
+- At `C = 2048`: 1 chunk = `~0.85 s` + trace release/recapture `~0.18 s` = **`~1.03 s`** stall per chunk.
+- At `C = 512`: 1 chunk = `~0.25 s` + trace release/recapture `~0.18 s` = **`~0.43 s`** stall per chunk.
+
+### Options Evaluated
+- **(a) Keep decode traces captured + 100% pre-allocated allocation-free prefill:** Eliminates `0.18 s` recapture, but requires rewriting every stock op in `prefill.py` (including dynamic `GroupedExperts` `G_buf` shapes and `DSA` indexer masks) to be zero-allocation under an active trace — high risk of violating the zero-allocation rule (`3` of our `8` hangs were allocation-under-trace). **REJECTED for M3a.**
+- **(b) Release decode traces → run 1 bounded prefill chunk (`C_load = 512` or `1024`) → recapture decode traces → run `Q_dec` decode steps (e.g., `Q_dec = 16` steps ≈ `350–450 ms` of decode):**
+  - Strictly preserves **"zero allocation while any trace is active"** (zero hang risk!).
+  - With `C_load = 512` (`~250 ms` chunk + `~180 ms` recapture = `~430 ms` stall once every `16` decode steps), **worst-case ITL <= 500 ms** and **p99 ITL <= 500 ms** under a concurrent `32K` prefill, while still sustaining `~1,000+ tok/s` effective prefill during decode!
+  - Even better: we ONLY recapture the ONE active decode bucket trace (`trace_b{B_cap}`, `~60 ms` instead of recapturing all 5 traces `~180 ms`!) — bringing worst-case stall to **`~310 ms`** at `C_load = 512` (`~600 ms` at `C_load = 1024`).
+- **(c) Unbounded `C = 4096` chunks:** `~1.9 s` ITL spike — too high.
+
+**Selected design for M3a:** **Option (b) with single-bucket lazy recapture + `C_load = 512` when `len(decoding) > 0` (`C = 4096` when `len(decoding) == 0`)**, with a hard **p99 ITL <= 600 ms** gate under a concurrent `32K` prompt arrival!
+
+---
+
+## 5. Corrected Throughput Model (Measured Coefficients, `K = 10` Routed + `1` Shared)
+
+**Active expert count settled from `params.json` (`nemochonk_tt/moe.py:106`):**
+- `num_experts = 512`, **`num_experts_per_tok = 10` routed experts** + **`1` shared expert** (`11` total per MoE layer; `28` MoE layers).
+- Expected distinct routed experts across `B` independent sequences: `E[U(B)] = 512 * (1 - (502/512)^B)`:
+  - `B=1`: `10.0` | `B=2`: `19.8` (`+9.8`) | `B=4`: `38.8` (`+28.8`) | `B=8`: `74.7` (`+64.7`).
+- **Measured coefficients (`raw/p1_q1_samesession_cand.json` & `raw/p1_step3_full_cand.json`):**
+  - `B=1` plain baseline (`cand`, `33,024` ctx): **`18.95 ms`** (`52.8 tok/s`).
+  - Extra routed experts: `M=4` verify adds `~3.6 ms` for `~21` extra distinct experts = **`0.17 ms` per extra distinct expert** across 28 layers (`low: 0.14 ms`, `high: 0.19 ms`).
+  - Parallel batched GDP (`B × 12` cores, `wqkvgdb`/`wo` streamed once): **`+0.22 to +0.30 ms/lane`** (`S_pool` + `conv_pool` DRAM R/W).
+  - Paged DSA + indexer per lane (8 layers): **`+0.15 to +0.30 ms/lane`**.
+  - Sampler + host packing (`B` rows): **`+0.05 to +0.10 ms/lane`**.
+
+| Batch `B` | `E[U(B)]` Distinct Routed Experts | Projected Step Time (`cand`, ms) `[low – high]` | Per-User (`tok/s`) `[high – low]` | Aggregate (`tok/s`) `[high – low]` | Scaling vs `B=1` |
 |---:|---:|---:|---:|---:|---:|
-| `1` (measured plain) | `8.0` | `18.94` *(measured)* | `52.8` | `52.8` | `1.00×` |
-| `1` (measured MTP-K3) | `~18` | `~13.3/tok` *(measured)* | `~75` | `~75` | `1.42×` |
-| `2` *(projected)* | `15.9` | `~20.2` | `~49.5` | **`~99`** | `1.88×` |
-| `4` *(projected)* | `31.3` | `~22.8` | `~43.9` | **`~175`** | `3.32×` |
-| `8` *(projected)* | `60.6` | `~28.0` | `~35.7` | **`~286`** | `5.41×` |
+| `1` *(measured plain)* | `10.0` | **`18.95`** | `52.8` | `52.8` | `1.00×` |
+| `2` *(projected)* | `19.8` (`+9.8`) | `20.7 – 21.5` | `48.2 – 46.5` | **`96 – 93`** | `1.76–1.83×` |
+| `4` *(projected)* | `38.8` (`+28.8`) | `24.2 – 26.5` | `41.3 – 37.7` | **`165 – 151`** | `2.86–3.13×` |
+| `8` *(projected)* | `74.7` (`+64.7`) | `30.9 – 36.1` | `32.4 – 27.7` | **`259 – 222`** | `4.20–4.90×` |
 
-*(With Q2 BF16-wire `all_reduce` / `all_reduce_async` saving `~2.5–3.5 ms/step`, `B=8` projects to **`~320–335 tok/s` aggregate** at release precision, and `~360+ tok/s` with Q4(h) BFP8 non-experts.)*
+*(All `B >= 2` rows are **[projected]** from measured `B=1` / `M=4` coefficients; actual numbers will be measured on cards after M3a bring-up.)*
 
-**STOP GATE:** Awaiting reviewer approval on this design note before writing or running any M3 batched kernel on the cards.
+---
+
+## 6. Admission Control, Shared-Pool Limits, `emx` Discovery & Fairness
+
+- **Admission & backpressure:** Requests enter a bounded waiting queue (`max_queue_depth = 64`, configurable). If the waiting queue is full OR a single request's prompt exceeds `max_model_len`, return HTTP **`429 Too Many Requests`** with `Retry-After` header (or `400` if `prompt_tokens > max_model_len`). A queued request is admitted to an active slot only when `free_slots >= 1` AND `kv_blocks_free >= ceil((prompt_tokens + min_decode_reserve) / 64)` (`min_decode_reserve = 256` tokens).
+- **Per-request max context under shared pool:** `max_model_len = 33,024` (`516` blocks) remains available to any single request; if `kv_blocks_free` runs low mid-decode, new admissions pause first, and if still exhausted, the lowest-priority / newest un-checkpointed request is cleanly paused (or returns `finish_reason="length"` if single-request pool limit hit) without ever corrupting another tenant's blocks.
+- **`emx` discovery:** `/props` reports `total_slots: 8` (matching `deploy/emx/ttmx.yaml` `slots: 8`), `/v1/models` reports `max_model_len: 33024`, and `/admin/status` reports live `active_slots`, `free_slots`, `kv_blocks_free`, `kv_blocks_total`, `queued_requests`.
+- **Tenant fairness:** Deficit round-robin (DRR) across `X-EMX-Tenant` in the admission queue and prefill chunk scheduler so one tenant submitting 8 long prompts cannot starve another tenant's interactive requests; per-tenant active-slot soft cap (`max_slots_per_tenant`, default `4` when other tenants are waiting).
+
+---
+
+## 7. Mandatory M3 Acceptance Gates (All Must Pass)
+
+1. **Strict Bit-Identity & Row-Invariance Gate (`max_abs == 0.0`):**
+   - Full-vocab `max_abs(logits_batched - logits_solo) == 0.0` for: (a) same sequence in lane `0` vs lane `B-1`; (b) with different neighbours; (c) with padded lanes; (d) `B ∈ {2, 4, 8}` vs solo `B=1`; (e) after a neighbour finishes mid-stream.
+   - Unit-level row-invariance byte-equality test (`max_abs == 0.0`) for EVERY kernel widened to `B=8` (`WideRMSNorm`, `FusedRouter`, `BatchedExperts`, `ShardArgmax`, `ShardMinPFilter`, `GDPSuper`, paged DSA).
+2. **Single-Stream Non-Regression Gate (every M3 commit):**
+   - `B=1` plain, verify `M=2/M=4`, and adaptive MTP logits bit-identical (`0.0`) and speeds within `2%` of pre-M3 baseline.
+   - **8,192-token GDP drift gate** re-passed on the batched `GDPSuper` mode (`0` NaN/Inf, flat `S_norm`).
+   - **Sampled `B`-invariance:** same `(seed, position)` produces **100% identical sampled tokens** solo vs any lane `0..B-1` across `B ∈ {1, 2, 4, 8}`.
+3. **No-Timing-Dependence Gate (`ttmx check-model`):**
+   - Replay the **same 8 requests under 5 different arrival schedules** (simultaneous, staggered, reverse order, interleaved with aborts, mixed with prefix cache hits) and assert **100% identical output tokens** per request across all 5 schedules.
+4. **Concurrent Prefill ITL Gate:**
+   - With `B=4` decoding streams active, submit a `32K` prompt; assert **p99 ITL <= 600 ms**, `0` `allocator.cpp:110` warnings, `0` leaked blocks.
+5. **Device Block Ownership & Zeroing Readback Gate:**
+   - Write non-zero sentinel for tenant A, free/abort, read back freed device pages from DRAM on all 4 chips -> **`max_abs == 0.0`** before reuse by tenant B.
+6. **Staged Protocol for Batched `NemoChonkGDPSuper`:**
+   - S1 (1 chip, 1 layer, tiny dims, `B=2`, 30s deadline) -> S2 (1 chip, real dims, `B=2,4,8`) -> S3 (4 chips, 1 layer, `B=2,4,8`, dispatch ping) -> S4 (full 40-block model, `TT_METAL_TRACE_ALLOC_TRACKING=1`, `0` alloc warnings).
+7. **Live `emx` Concurrency Gate:**
+   - 8 concurrent HTTP streaming clients through `emx` (`slots: 8`), mixed lengths + mid-stream aborts + cross-tenant prefix reuse -> `0` errors, `0` leaked blocks, clean SIGTERM stop (`pids_empty=True`).
+
+**STOP GATE:** Committed amended note for reviewer sign-off; no M3 kernels will run on cards until Q4 + pin switch are complete and M3a kernel work is released.
