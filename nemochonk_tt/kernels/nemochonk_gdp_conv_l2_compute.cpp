@@ -8,6 +8,7 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
+#include "tt_compute_compat.h"
 
 namespace {
 constexpr uint32_t cb_w = 0;        // 4 tiles: w0, w1, w2, w3
@@ -27,7 +28,7 @@ constexpr uint32_t cb_inv = 30;    // 1 tile: per-row scale/inv_norm <- writer
 
 inline void copy_one(uint32_t src_cb, uint32_t src_idx, uint32_t dst_cb, uint32_t dst_idx) {
     tile_regs_acquire();
-    copy_tile_to_dst_init_short(src_cb);
+    ttmx_copy_init(src_cb);
     copy_tile(src_cb, src_idx, 0);
     tile_regs_commit();
     tile_regs_wait();
@@ -40,7 +41,7 @@ void kernel_main() {
     constexpr uint32_t T = get_compile_time_arg_val(0);
     constexpr bool save_snaps = get_compile_time_arg_val(1) == 1;
 
-    init_sfpu(cb_w, cb_y);
+    ttmx_compute_hw_startup(cb_w, cb_y);
 
     cb_wait_front(cb_w, 4);
     cb_wait_front(cb_st_in, 3);
@@ -61,11 +62,11 @@ void kernel_main() {
         // s01 = b0 * w0 + b1 * w1 -> cb_tmp
         cb_reserve_back(cb_tmp, 1);
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(b0);   copy_tile(b0, 0, 0);
-        copy_tile_to_dst_init_short(cb_w); copy_tile(cb_w, 0, 1);
+        ttmx_copy_init(b0);   copy_tile(b0, 0, 0);
+        ttmx_copy_init(cb_w); copy_tile(cb_w, 0, 1);
         mul_binary_tile_init();            mul_binary_tile(0, 1, 0);
-        copy_tile_to_dst_init_short(b1);   copy_tile(b1, 0, 1);
-        copy_tile_to_dst_init_short(cb_w); copy_tile(cb_w, 1, 2);
+        ttmx_copy_init(b1);   copy_tile(b1, 0, 1);
+        ttmx_copy_init(cb_w); copy_tile(cb_w, 1, 2);
         mul_binary_tile_init();            mul_binary_tile(1, 2, 1);
         add_binary_tile_init();            add_binary_tile(0, 1, 0);
         tile_regs_commit();
@@ -79,14 +80,14 @@ void kernel_main() {
         cb_reserve_back(cb_y_raw, 1);
         cb_reserve_back(cb_ysq, 1);
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(b2);     copy_tile(b2, 0, 0);
-        copy_tile_to_dst_init_short(cb_w);   copy_tile(cb_w, 2, 1);
+        ttmx_copy_init(b2);     copy_tile(b2, 0, 0);
+        ttmx_copy_init(cb_w);   copy_tile(cb_w, 2, 1);
         mul_binary_tile_init();              mul_binary_tile(0, 1, 0);
-        copy_tile_to_dst_init_short(cb_x);   copy_tile(cb_x, 0, 1);
-        copy_tile_to_dst_init_short(cb_w);   copy_tile(cb_w, 3, 2);
+        ttmx_copy_init(cb_x);   copy_tile(cb_x, 0, 1);
+        ttmx_copy_init(cb_w);   copy_tile(cb_w, 3, 2);
         mul_binary_tile_init();              mul_binary_tile(1, 2, 1);
         add_binary_tile_init();              add_binary_tile(0, 1, 0);
-        copy_tile_to_dst_init_short(cb_tmp); copy_tile(cb_tmp, 0, 1);
+        ttmx_copy_init(cb_tmp); copy_tile(cb_tmp, 0, 1);
         add_binary_tile_init();              add_binary_tile(1, 0, 0);
         silu_tile_init();                    silu_tile(0);
         tile_regs_commit();
@@ -99,7 +100,7 @@ void kernel_main() {
         // y_raw^2 -> cb_ysq
         cb_wait_front(cb_y_raw, 1);
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(cb_y_raw); copy_tile(cb_y_raw, 0, 0);
+        ttmx_copy_init(cb_y_raw); copy_tile(cb_y_raw, 0, 0);
         copy_tile(cb_y_raw, 0, 1);
         mul_binary_tile_init();                mul_binary_tile(0, 1, 0);
         tile_regs_commit();
@@ -124,8 +125,8 @@ void kernel_main() {
         cb_wait_front(cb_inv, 1);
         cb_reserve_back(cb_y, 1);
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(cb_y_raw); copy_tile(cb_y_raw, 0, 0);
-        copy_tile_to_dst_init_short(cb_inv);   copy_tile(cb_inv, 0, 1);
+        ttmx_copy_init(cb_y_raw); copy_tile(cb_y_raw, 0, 0);
+        ttmx_copy_init(cb_inv);   copy_tile(cb_inv, 0, 1);
         mul_binary_tile_init();                mul_binary_tile(0, 1, 0);
         tile_regs_commit();
         tile_regs_wait();

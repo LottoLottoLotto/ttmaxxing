@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 import ttnn
+from nemochonk_tt.ops import ttmx_v86_defines
 
 from nemochonk_tt.k1_moe import _CachedProgram
 
@@ -141,6 +142,7 @@ class NemoChonkGDPRecurrence:
             core_ranges=cs,
             compile_time_args=[dkt, dvt, nh, T, save],
             runtime_args=[],
+            defines=ttmx_v86_defines(),
             config=comp_cfg,
         )
 
@@ -293,6 +295,7 @@ class NemoChonkGDPConv:
             core_ranges=cs,
             compile_time_args=[T, save],
             runtime_args=[],
+            defines=ttmx_v86_defines(),
             config=comp_cfg,
         )
 
@@ -406,6 +409,7 @@ class NemoChonkGDPConvL2:
             core_ranges=cs,
             compile_time_args=[T, save],
             runtime_args=[],
+            defines=ttmx_v86_defines(),
             config=comp_cfg,
         )
 
@@ -532,6 +536,7 @@ class NemoChonkGDPFusedRecurrence:
             core_ranges=cs,
             compile_time_args=[dkt, dvt, nh, T, save],
             runtime_args=[],
+            defines=ttmx_v86_defines(),
             config=comp_cfg,
         )
 
@@ -675,6 +680,7 @@ class NemoChonkGDPSuper:
             core_ranges=cs,
             compile_time_args=[dkt, dvt, nh, T, save],
             runtime_args=[],
+            defines=ttmx_v86_defines(),
             config=comp_cfg,
         )
 

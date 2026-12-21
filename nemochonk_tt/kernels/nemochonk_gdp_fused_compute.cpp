@@ -9,7 +9,9 @@
 #include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/transpose_wh.h"
+#define TTMX_NEED_MATMUL 1
+#define TTMX_NEED_TRANSPOSE 1
+#include "tt_compute_compat.h"
 
 namespace {
 constexpr uint32_t cb_S_in = 0;
@@ -38,7 +40,7 @@ constexpr uint32_t cb_inv = 31;      // FP32 inv_rms <- writer
 
 inline void copy_tiles_fp32(uint32_t in_cb, uint32_t out_cb, uint32_t count) {
     cb_reserve_back(out_cb, count);
-    copy_tile_to_dst_init_short(in_cb);
+    ttmx_copy_init(in_cb);
     for (uint32_t i = 0; i < count; ++i) {
         tile_regs_acquire();
         copy_tile(in_cb, i, 0);
@@ -54,10 +56,10 @@ inline void mul_sfpu_scalar_tile(uint32_t s_cb, uint32_t scalar_cb, uint32_t sca
     cb_reserve_back(out_cb, count);
     for (uint32_t i = 0; i < count; i += 2u) {
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(s_cb);
+        ttmx_copy_init(s_cb);
 #pragma GCC unroll 1
         for (uint32_t j = 0; j < 2u; ++j) copy_tile(s_cb, i + j, j);
-        copy_tile_to_dst_init_short(scalar_cb);
+        ttmx_copy_init(scalar_cb);
         copy_tile(scalar_cb, scalar_idx, 2);
         mul_binary_tile_init();
 #pragma GCC unroll 1
@@ -75,10 +77,10 @@ inline void add_sfpu_tiles(uint32_t a_cb, uint32_t b_cb, uint32_t out_cb, uint32
     cb_reserve_back(out_cb, count);
     for (uint32_t i = 0; i < count; i += 2u) {
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(a_cb);
+        ttmx_copy_init(a_cb);
 #pragma GCC unroll 1
         for (uint32_t j = 0; j < 2u; ++j) copy_tile(a_cb, i + j, j);
-        copy_tile_to_dst_init_short(b_cb);
+        ttmx_copy_init(b_cb);
 #pragma GCC unroll 1
         for (uint32_t j = 0; j < 2u; ++j) copy_tile(b_cb, i + j, 2u + j);
         add_binary_tile_init();
@@ -98,9 +100,9 @@ inline void sub_mul_sfpu_tiles(
     cb_reserve_back(out_cb, count);
     for (uint32_t i = 0; i < count; ++i) {
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(v_cb);     copy_tile(v_cb, v_off + i, 0);
-        copy_tile_to_dst_init_short(vpred_cb); copy_tile(vpred_cb, i, 1);
-        copy_tile_to_dst_init_short(beta_cb);  copy_tile(beta_cb, beta_idx, 2);
+        ttmx_copy_init(v_cb);     copy_tile(v_cb, v_off + i, 0);
+        ttmx_copy_init(vpred_cb); copy_tile(vpred_cb, i, 1);
+        ttmx_copy_init(beta_cb);  copy_tile(beta_cb, beta_idx, 2);
         sub_binary_tile_init();                sub_binary_tile(0, 1, 0);
         mul_binary_tile_init();                mul_binary_tile(0, 2, 0);
         tile_regs_commit();
@@ -113,11 +115,11 @@ inline void sub_mul_sfpu_tiles(
 
 inline void transpose_row_tiles(uint32_t in_cb, uint32_t in_off, uint32_t out_cb, uint32_t count) {
     cb_reserve_back(out_cb, count);
-    transpose_wh_init(in_cb, out_cb);
+    ttmx_transpose_init(in_cb, out_cb);
     for (uint32_t i = 0; i < count; i += 2u) {
         tile_regs_acquire();
 #pragma GCC unroll 1
-        for (uint32_t j = 0; j < 2u; ++j) transpose_wh_tile(in_cb, in_off + i + j, j);
+        for (uint32_t j = 0; j < 2u; ++j) ttmx_transpose_tile(in_cb, in_off + i + j, j);
         tile_regs_commit();
         tile_regs_wait();
 #pragma GCC unroll 1
@@ -129,7 +131,7 @@ inline void transpose_row_tiles(uint32_t in_cb, uint32_t in_off, uint32_t out_cb
 
 inline void mm_1_k_n(uint32_t a_cb, uint32_t a_off, uint32_t b_cb, uint32_t out_cb, uint32_t Kt, uint32_t Nt) {
     cb_reserve_back(out_cb, Nt);
-    mm_init(a_cb, b_cb, out_cb);
+    ttmx_matmul_init(a_cb, b_cb, out_cb);
     tile_regs_acquire();
     for (uint32_t n = 0; n < Nt; ++n) {
         for (uint32_t k = 0; k < Kt; ++k) {
@@ -145,7 +147,7 @@ inline void mm_1_k_n(uint32_t a_cb, uint32_t a_off, uint32_t b_cb, uint32_t out_
 
 inline void mm_m_1_n(uint32_t a_cb, uint32_t b_cb, uint32_t out_cb, uint32_t Mt, uint32_t Nt) {
     cb_reserve_back(out_cb, Mt * Nt);
-    mm_init(a_cb, b_cb, out_cb);
+    ttmx_matmul_init(a_cb, b_cb, out_cb);
     for (uint32_t m = 0; m < Mt; ++m) {
         tile_regs_acquire();
         for (uint32_t n = 0; n < Nt; ++n) {
@@ -168,7 +170,7 @@ void kernel_main() {
     constexpr bool save_snaps = get_compile_time_arg_val(4) == 1;
     constexpr uint32_t S_tiles = Dk_tiles * Dv_tiles;
 
-    init_sfpu(cb_S_in, cb_S_a);
+    ttmx_compute_hw_startup(cb_S_in, cb_S_a);
 
     cb_wait_front(cb_S_in, S_tiles);
     copy_tiles_fp32(cb_S_in, cb_S_a, S_tiles);
@@ -236,9 +238,9 @@ void kernel_main() {
         cb_reserve_back(cb_gated, Dv_tiles);
         for (uint32_t d = 0; d < Dv_tiles; ++d) {
             tile_regs_acquire();
-            copy_tile_to_dst_init_short(cb_gate);  copy_tile(cb_gate, d, 0);
+            ttmx_copy_init(cb_gate);  copy_tile(cb_gate, d, 0);
             silu_tile_init();                      silu_tile(0);
-            copy_tile_to_dst_init_short(cb_o_raw); copy_tile(cb_o_raw, d, 1);
+            ttmx_copy_init(cb_o_raw); copy_tile(cb_o_raw, d, 1);
             mul_binary_tile_init();                mul_binary_tile(0, 1, 0);
             tile_regs_commit();
             tile_regs_wait();
@@ -252,13 +254,13 @@ void kernel_main() {
         cb_wait_front(cb_gated, Dv_tiles);
         cb_reserve_back(cb_sq, 1);
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(cb_gated);
+        ttmx_copy_init(cb_gated);
         copy_tile(cb_gated, 0, 0);
         copy_tile(cb_gated, 0, 1);
         mul_binary_tile_init();
         mul_binary_tile(0, 1, 0);
         for (uint32_t d = 1; d < Dv_tiles; ++d) {
-            copy_tile_to_dst_init_short(cb_gated);
+            ttmx_copy_init(cb_gated);
             copy_tile(cb_gated, d, 1);
             copy_tile(cb_gated, d, 2);
             mul_binary_tile_init();
@@ -278,10 +280,10 @@ void kernel_main() {
         pack_reconfig_data_format(cb_gated, cb_out);
         for (uint32_t d = 0; d < Dv_tiles; ++d) {
             tile_regs_acquire();
-            copy_tile_to_dst_init_short(cb_gated); copy_tile(cb_gated, d, 0);
-            copy_tile_to_dst_init_short(cb_inv);   copy_tile(cb_inv, 0, 1);
+            ttmx_copy_init(cb_gated); copy_tile(cb_gated, d, 0);
+            ttmx_copy_init(cb_inv);   copy_tile(cb_inv, 0, 1);
             mul_binary_tile_init();                mul_binary_tile(0, 1, 0);
-            copy_tile_to_dst_init_short(cb_wnorm); copy_tile(cb_wnorm, d, 1);
+            ttmx_copy_init(cb_wnorm); copy_tile(cb_wnorm, d, 1);
             mul_binary_tile_init();                mul_binary_tile(0, 1, 0);
             typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
             typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(0);

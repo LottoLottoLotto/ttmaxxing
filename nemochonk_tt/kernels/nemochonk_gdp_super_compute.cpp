@@ -11,7 +11,9 @@
 #include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/transpose_wh.h"
+#define TTMX_NEED_MATMUL 1
+#define TTMX_NEED_TRANSPOSE 1
+#include "tt_compute_compat.h"
 
 namespace {
 constexpr uint32_t cb_S_in = 0;
@@ -51,7 +53,7 @@ __attribute__((noinline)) void do_acq() { tile_regs_acquire(); }
 __attribute__((noinline)) void do_cw() { tile_regs_commit(); tile_regs_wait(); }
 __attribute__((noinline)) void do_rel() { tile_regs_release(); }
 
-__attribute__((noinline)) void do_copy_init(uint32_t cb) { copy_tile_to_dst_init_short(cb); }
+__attribute__((noinline)) void do_copy_init(uint32_t cb) { ttmx_copy_init(cb); }
 __attribute__((noinline)) void do_mul_init() { mul_binary_tile_init(); }
 __attribute__((noinline)) void do_add_init() { add_binary_tile_init(); }
 
@@ -94,7 +96,7 @@ __attribute__((noinline)) void copy_one(uint32_t src_cb, uint32_t src_idx, uint3
 
 __attribute__((noinline)) void copy_tiles_fp32(uint32_t in_cb, uint32_t out_cb, uint32_t count) {
     cb_reserve_back(out_cb, count);
-    copy_tile_to_dst_init_short(in_cb);
+    ttmx_copy_init(in_cb);
     for (uint32_t i = 0; i < count; i += 4u) {
         const uint32_t n = (count - i < 4u) ? (count - i) : 4u;
         do_acq();
@@ -179,11 +181,11 @@ __attribute__((noinline)) void sub_mul_sfpu_tiles(
 
 __attribute__((noinline)) void transpose_row_tiles(uint32_t in_cb, uint32_t in_off, uint32_t out_cb, uint32_t count) {
     cb_reserve_back(out_cb, count);
-    transpose_wh_init(in_cb, out_cb);
+    ttmx_transpose_init(in_cb, out_cb);
     for (uint32_t i = 0; i < count; i += 2u) {
         do_acq();
 #pragma GCC unroll 1
-        for (uint32_t j = 0; j < 2u; ++j) transpose_wh_tile(in_cb, in_off + i + j, j);
+        for (uint32_t j = 0; j < 2u; ++j) ttmx_transpose_tile(in_cb, in_off + i + j, j);
         do_cw();
 #pragma GCC unroll 1
         for (uint32_t j = 0; j < 2u; ++j) do_pack(j, out_cb, i + j);
@@ -194,7 +196,7 @@ __attribute__((noinline)) void transpose_row_tiles(uint32_t in_cb, uint32_t in_o
 
 __attribute__((noinline)) void mm_1_k_n(uint32_t a_cb, uint32_t a_off, uint32_t b_cb, uint32_t out_cb, uint32_t Kt, uint32_t Nt) {
     cb_reserve_back(out_cb, Nt);
-    mm_init(a_cb, b_cb, out_cb);
+    ttmx_matmul_init(a_cb, b_cb, out_cb);
     do_acq();
 #pragma GCC unroll 1
     for (uint32_t n = 0; n < Nt; ++n) {
@@ -212,7 +214,7 @@ __attribute__((noinline)) void mm_1_k_n(uint32_t a_cb, uint32_t a_off, uint32_t 
 
 __attribute__((noinline)) void mm_m_1_n(uint32_t a_cb, uint32_t b_cb, uint32_t out_cb, uint32_t Mt, uint32_t Nt) {
     cb_reserve_back(out_cb, Mt * Nt);
-    mm_init(a_cb, b_cb, out_cb);
+    ttmx_matmul_init(a_cb, b_cb, out_cb);
     // Batch 4 rows per acquire when Nt == 1, 2 rows when Nt == 2 (4 DEST slots!)
     const uint32_t step = (Nt == 1u) ? 4u : ((Nt <= 2u) ? 2u : 1u);
     for (uint32_t m = 0; m < Mt; m += step) {
@@ -247,7 +249,7 @@ void kernel_main() {
     constexpr bool save_snaps = get_compile_time_arg_val(4) == 1;
     constexpr uint32_t S_tiles = Dk_tiles * Dv_tiles;
 
-    init_sfpu(cb_S_in, cb_S_a);
+    ttmx_compute_hw_startup(cb_S_in, cb_S_a);
 
     // Load initial S -> cb_S_a, conv_st -> cb_b0/b1/b2, wait for conv_w & wnorm
     cb_wait_front(cb_S_in, S_tiles);

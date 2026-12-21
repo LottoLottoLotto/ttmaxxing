@@ -17,7 +17,9 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/transpose_wh.h"
+#define TTMX_NEED_MATMUL 1
+#define TTMX_NEED_TRANSPOSE 1
+#include "tt_compute_compat.h"
 
 namespace {
 constexpr uint32_t cb_S_in = 0;
@@ -40,7 +42,7 @@ constexpr uint32_t cb_S_out = 25;
 
 inline void copy_tiles_fp32(uint32_t in_cb, uint32_t out_cb, uint32_t count) {
     cb_reserve_back(out_cb, count);
-    copy_tile_to_dst_init_short(in_cb);
+    ttmx_copy_init(in_cb);
     for (uint32_t i = 0; i < count; ++i) {
         tile_regs_acquire();
         copy_tile(in_cb, i, 0);
@@ -56,9 +58,9 @@ inline void mul_sfpu_scalar_tile(uint32_t s_cb, uint32_t scalar_cb, uint32_t sca
     cb_reserve_back(out_cb, count);
     for (uint32_t i = 0; i < count; ++i) {
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(s_cb);
+        ttmx_copy_init(s_cb);
         copy_tile(s_cb, i, 0);
-        copy_tile_to_dst_init_short(scalar_cb);
+        ttmx_copy_init(scalar_cb);
         copy_tile(scalar_cb, scalar_idx, 1);
         mul_binary_tile_init();
         mul_binary_tile(0, 1, 0);
@@ -74,9 +76,9 @@ inline void add_sfpu_tiles(uint32_t a_cb, uint32_t b_cb, uint32_t out_cb, uint32
     cb_reserve_back(out_cb, count);
     for (uint32_t i = 0; i < count; ++i) {
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(a_cb);
+        ttmx_copy_init(a_cb);
         copy_tile(a_cb, i, 0);
-        copy_tile_to_dst_init_short(b_cb);
+        ttmx_copy_init(b_cb);
         copy_tile(b_cb, i, 1);
         add_binary_tile_init();
         add_binary_tile(0, 1, 0);
@@ -93,11 +95,11 @@ inline void sub_mul_sfpu_tiles(
     cb_reserve_back(out_cb, count);
     for (uint32_t i = 0; i < count; ++i) {
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(v_cb);
+        ttmx_copy_init(v_cb);
         copy_tile(v_cb, v_off + i, 0);
-        copy_tile_to_dst_init_short(vpred_cb);
+        ttmx_copy_init(vpred_cb);
         copy_tile(vpred_cb, i, 1);
-        copy_tile_to_dst_init_short(beta_cb);
+        ttmx_copy_init(beta_cb);
         copy_tile(beta_cb, beta_idx, 2);
         sub_binary_tile_init();
         sub_binary_tile(0, 1, 0);
@@ -113,10 +115,10 @@ inline void sub_mul_sfpu_tiles(
 
 inline void transpose_row_tiles(uint32_t in_cb, uint32_t in_off, uint32_t out_cb, uint32_t count) {
     cb_reserve_back(out_cb, count);
-    transpose_wh_init(in_cb, out_cb);
+    ttmx_transpose_init(in_cb, out_cb);
     for (uint32_t i = 0; i < count; ++i) {
         tile_regs_acquire();
-        transpose_wh_tile(in_cb, in_off + i, 0);
+        ttmx_transpose_tile(in_cb, in_off + i, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, out_cb, i);
@@ -128,7 +130,7 @@ inline void transpose_row_tiles(uint32_t in_cb, uint32_t in_off, uint32_t out_cb
 // [1, Kt] (starting at a_off) @ [Kt, Nt] -> [1, Nt]
 inline void mm_1_k_n(uint32_t a_cb, uint32_t a_off, uint32_t b_cb, uint32_t out_cb, uint32_t Kt, uint32_t Nt) {
     cb_reserve_back(out_cb, Nt);
-    mm_init(a_cb, b_cb, out_cb);
+    ttmx_matmul_init(a_cb, b_cb, out_cb);
     for (uint32_t n = 0; n < Nt; ++n) {
         tile_regs_acquire();
         for (uint32_t k = 0; k < Kt; ++k) {
@@ -145,7 +147,7 @@ inline void mm_1_k_n(uint32_t a_cb, uint32_t a_off, uint32_t b_cb, uint32_t out_
 // [Mt, 1] @ [1, Nt] -> [Mt, Nt]
 inline void mm_m_1_n(uint32_t a_cb, uint32_t b_cb, uint32_t out_cb, uint32_t Mt, uint32_t Nt) {
     cb_reserve_back(out_cb, Mt * Nt);
-    mm_init(a_cb, b_cb, out_cb);
+    ttmx_matmul_init(a_cb, b_cb, out_cb);
     for (uint32_t m = 0; m < Mt; ++m) {
         for (uint32_t n = 0; n < Nt; ++n) {
             tile_regs_acquire();
@@ -169,7 +171,7 @@ void kernel_main() {
     constexpr uint32_t S_tiles = Dk_tiles * Dv_tiles;
 
     // All CBs are Float32; initialize unpack/math/pack once.
-    init_sfpu(cb_S_in, cb_S_a);
+    ttmx_compute_hw_startup(cb_S_in, cb_S_a);
 
     // Load initial state S into cb_S_a
     cb_wait_front(cb_S_in, S_tiles);
