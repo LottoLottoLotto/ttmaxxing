@@ -6,7 +6,8 @@ Branch: ttmx-engine (feature branch off main @ b6b1bfd, tag v0.3.6; not main; no
 Pushed: NO (reviewer pushes)
 
 Commits (main..ttmx-engine):
-  4dfc98d64f4aede8b7eff799586079f68e7cd119  Lottolabs <193017663+LottoLottoLotto@users.noreply.github.com>  spec: add general 'any' model format for engine-validated files/directories
+  f3febdc949266a49b01a8c116033204ace0b2013  Lottolabs <193017663+LottoLottoLotto@users.noreply.github.com>  spec: add general 'any' model format for engine-validated files/directories
+  (amended: Manifest.HasFormat kept strict; route.Rank matches 'any' engine only for Format=='any' or pinned Engine==e.ID; 4 routing tests added in internal/route/any_test.go)
 
 Condition 1 — Tests, Vet & Manifest Validation:
   - go test -count=1 ./... : PASS (all packages green)

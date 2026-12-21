@@ -63,14 +63,15 @@ def check_pids_empty() -> bool:
     return True
 
 
-def collect_app_py_baseline() -> Dict[str, List[int]]:
-    """Run existing server/app.py cleanly on the 8 prompts (64 tok greedy plain) to capture live oracle."""
-    print("=== Step 0: Capturing live 8-prompt 64-tok greedy oracle from server/app.py ===", flush=True)
+def collect_app_py_baseline() -> Tuple[Dict[str, List[int]], Dict[str, Any]]:
+    """Run existing server/app.py in the SAME session (max_seq_len=33024) for like-for-like comparison."""
+    print("=== Step 0: Capturing live like-for-like baseline from server/app.py (max_seq_len=33024) ===", flush=True)
     env = os.environ.copy()
-    env["NEMOCHONK_MAX_SEQ_LEN"] = "4096"
+    env["NEMOCHONK_MAX_SEQ_LEN"] = "33024"
     env["NEMOCHONK_PORT"] = "8000"
     subprocess.run(["bash", str(ROOT / "server" / "start_server.sh")], env=env, check=True)
     oracle: Dict[str, List[int]] = {}
+    baseline: Dict[str, Any] = {"ttft": [], "decode": {}}
     try:
         for _, pid, text in PROMPTS:
             r, _ = post_json(
@@ -79,16 +80,43 @@ def collect_app_py_baseline() -> Dict[str, List[int]]:
             )
             oracle[pid] = r["token_ids"]
             print(f"  [app.py oracle] {pid}: {len(oracle[pid])} toks, first={oracle[pid][0]}", flush=True)
+
+        # Like-for-like decode speed (plain + adaptive greedy + adaptive sampled, 8 x 512)
+        for mname, cfg in (
+            ("plain_m1_greedy", {"temperature": 0.0, "spec_k": 0, "max_tokens": 512, "prefix_reuse": False}),
+            ("adaptive_greedy", {"temperature": 0.0, "spec_k": -1, "max_tokens": 512, "prefix_reuse": False}),
+            ("adaptive_sampled", {"temperature": 0.7, "top_p": 0.95, "min_p": 0.005, "seed": 42, "spec_k": -1, "max_tokens": 512, "prefix_reuse": False}),
+        ):
+            toks = 0
+            dec_s = 0.0
+            for _, pid, text in PROMPTS:
+                r, _ = post_json("http://127.0.0.1:8000/v1/chat/completions", {"messages": [{"role": "user", "content": text}], **cfg})
+                toks += max(len(r["token_ids"]) - 1, 0)
+                dec_s += r["timings"]["decode_ms"] / 1000.0
+            baseline["decode"][mname] = round(toks / max(dec_s, 1e-6), 2)
+            print(f"  [app.py baseline] {mname}: {baseline['decode'][mname]:.2f} tok/s", flush=True)
+
+        # Like-for-like TTFT (64 / 2048 / 8192 / 32768)
+        s6 = json.loads(STEP6A_PROMPTS.read_text())
+        seq_32k = ([int(x) for x in s6["seq_8k"]] * 5)[:32768]
+        for L in (64, 2048, 8192, 32768):
+            r_t, w_t = post_json(
+                "http://127.0.0.1:8000/v1/chat/completions",
+                {"prompt_token_ids": seq_32k[:L], "max_tokens": 1, "temperature": 0.0, "spec_k": 3, "prefix_reuse": False},
+                timeout=300.0,
+            )
+            baseline["ttft"].append({"L": L, "ttft_ms": r_t["timings"]["ttft_ms"], "wall_ms": round(w_t, 1)})
+            print(f"  [app.py baseline] TTFT L={L:5d}: {r_t['timings']['ttft_ms']:7.1f} ms", flush=True)
     finally:
         subprocess.run(["bash", str(ROOT / "server" / "stop_server.sh")], check=True)
         time.sleep(2.0)
         assert check_pids_empty(), "server/app.py left non-empty device pids!"
-    return oracle
+    return oracle, baseline
 
 
 def main() -> int:
     assert check_pids_empty(), "ABORT: device pids non-empty before M1 gate!"
-    oracle = collect_app_py_baseline()
+    oracle, app_baseline = collect_app_py_baseline()
 
     print("\n=== Step 1: Starting ttmx server (max_seq_len=33024) ===", flush=True)
     port = 8010
@@ -102,7 +130,7 @@ def main() -> int:
             "-m",
             "ttmx.cli",
             "serve",
-            "--adapter",
+            "--model",
             "nemochonk",
             "--port",
             str(port),
@@ -114,7 +142,7 @@ def main() -> int:
         stderr=subprocess.STDOUT,
     )
 
-    results: Dict[str, Any] = {"stage": "TTMX M1 Gate", "exactness": {}, "needle": {}, "ttft": [], "decode": {}, "safety": {}}
+    results: Dict[str, Any] = {"stage": "TTMX M1 Gate", "app_py_baseline": app_baseline, "exactness": {}, "needle": {}, "ttft": [], "decode": {}, "safety": {}}
     try:
         # Wait up to 300s for /health
         for _ in range(300):
@@ -160,9 +188,25 @@ def main() -> int:
             }
             print(f"  {pid}: plain_eq={ok_p} mtp_eq={ok_m} (len={len(r_p['token_ids'])})", flush=True)
 
-        # --- Gate 2: 8K Needle over HTTP ---
-        print("\n=== Gate 2: 8K Needle-in-a-Haystack over ttmx HTTP ===", flush=True)
+        # --- Gate 2: API TTFT at 64 / 2048 / 8192 / 32768 (same ascending order as app.py baseline) ---
+        print("\n=== Gate 2: API TTFT at 64 / 2048 / 8192 / 32768 ===", flush=True)
         s6 = json.loads(STEP6A_PROMPTS.read_text())
+        seq_8k = [int(x) for x in s6["seq_8k"]]
+        seq_32k = (seq_8k * 5)[:32768]
+        for L in (64, 2048, 8192, 32768):
+            r_t, w_t = post_json(
+                f"{base_url}/v1/chat/completions",
+                {"prompt_token_ids": seq_32k[:L], "max_tokens": 1, "temperature": 0.0, "spec_k": 3, "prefix_reuse": False},
+                timeout=300.0,
+            )
+            ttft_ms = r_t["timings"]["ttft_ms"]
+            tok_s = L / (ttft_ms / 1000.0)
+            row = {"L": L, "ttft_ms": ttft_ms, "wall_ms": round(w_t, 1), "prefill_tok_s": round(tok_s, 1)}
+            results["ttft"].append(row)
+            print(f"  L={L:5d}: ttft={ttft_ms:7.1f} ms  ({tok_s:6.1f} tok/s)", flush=True)
+
+        # --- Gate 3: 8K Needle over HTTP ---
+        print("\n=== Gate 3: 8K Needle-in-a-Haystack over ttmx HTTP ===", flush=True)
         filler = "The archived municipal weather log notes mild winds and steady barometric pressure across the valley. "
         needle_code = "COBALT-7392841"
         haystack = (filler * 220) + f"\nIMPORTANT SECRET CODE: The vault access code is {needle_code}.\n" + (filler * 220)
@@ -188,22 +232,6 @@ def main() -> int:
             "snippet": ndl_text[:200],
         }
         print(f"  8K needle (L={r_ndl['usage']['prompt_tokens']}) passed={ndl_pass} ttft={r_ndl['timings']['ttft_ms']:.1f}ms decode={r_ndl['timings']['decode_tok_s']:.1f} tok/s", flush=True)
-
-        # --- Gate 3: TTFT at 64 / 2048 / 8192 / 32768 ---
-        print("\n=== Gate 3: API TTFT at 64 / 2048 / 8192 / 32768 ===", flush=True)
-        seq_8k = [int(x) for x in s6["seq_8k"]]
-        seq_32k = (seq_8k * 5)[:32768]
-        for L in (64, 2048, 8192, 32768):
-            r_t, w_t = post_json(
-                f"{base_url}/v1/chat/completions",
-                {"prompt_token_ids": seq_32k[:L], "max_tokens": 1, "temperature": 0.0, "spec_k": 3, "prefix_reuse": False},
-                timeout=300.0,
-            )
-            ttft_ms = r_t["timings"]["ttft_ms"]
-            tok_s = L / (ttft_ms / 1000.0)
-            row = {"L": L, "ttft_ms": ttft_ms, "wall_ms": round(w_t, 1), "prefill_tok_s": round(tok_s, 1)}
-            results["ttft"].append(row)
-            print(f"  L={L:5d}: ttft={ttft_ms:7.1f} ms  ({tok_s:6.1f} tok/s)", flush=True)
 
         # --- Gate 4: Decode Speed (plain / adaptive greedy MTP / adaptive sampled MTP) + host-loop isolation ---
         print("\n=== Gate 4: Decode Speed & Host-Loop Overhead (8 prompts x 512 toks, apples-to-apples) ===", flush=True)
@@ -268,18 +296,35 @@ def main() -> int:
         }
         print(f"  sigterm_rc={rc}, pids_empty={pids_ok}, allocator_warnings={alloc_warns}", flush=True)
 
-    # Overall M1 verdict
+    # Overall M1 verdict: within 5% of same-session server/app.py baseline at the SAME max_seq_len (33024)
     ttft_map = {r["L"]: r["ttft_ms"] for r in results["ttft"]}
+    app_ttft_map = {r["L"]: r["ttft_ms"] for r in app_baseline["ttft"]}
+    ttft_ratios = {
+        str(L): round(ttft_map[L] / max(app_ttft_map[L], 1e-6), 4)
+        for L in (64, 2048, 8192, 32768)
+        if L in ttft_map and L in app_ttft_map
+    }
+    decode_ratios = {
+        m: round(results["decode"][m]["wall_tok_s"] / max(app_baseline["decode"][m], 1e-6), 4)
+        for m in ("plain_m1_greedy", "adaptive_greedy", "adaptive_sampled")
+        if m in results["decode"] and m in app_baseline["decode"]
+    }
+    results["criterion"] = {
+        "description": "within 5% of same-session server/app.py baseline at max_seq_len=33024 (TTFT ratio <= 1.05, decode tok/s ratio >= 0.95)",
+        "max_seq_len": 33024,
+        "ttft_ratios_ttmx_over_app": ttft_ratios,
+        "decode_ratios_ttmx_over_app": decode_ratios,
+    }
+    print(f"\n=== Same-Session Ratios (ttmx / app.py @ 33024) ===", flush=True)
+    print(f"  TTFT ratios (<= 1.05):   {ttft_ratios}", flush=True)
+    print(f"  Decode ratios (>= 0.95): {decode_ratios}", flush=True)
     m1_pass = (
         all(v["plain_eq_app"] and v["mtp_eq_app"] for v in results["exactness"].values())
         and results["needle"].get("passed", False)
-        and ttft_map.get(64, 9999) <= 595.0
-        and ttft_map.get(2048, 9999) <= 1305.0
-        and ttft_map.get(8192, 99999) <= 4220.0
-        and ttft_map.get(32768, 99999) <= 18200.0
-        and results["decode"]["plain_m1_greedy"]["wall_tok_s"] >= 47.4
-        and results["decode"]["adaptive_greedy"]["wall_tok_s"] >= 65.7
-        and results["decode"]["adaptive_sampled"]["wall_tok_s"] >= 61.1
+        and len(ttft_ratios) == 4
+        and all(r <= 1.05 for r in ttft_ratios.values())
+        and len(decode_ratios) == 3
+        and all(r >= 0.95 for r in decode_ratios.values())
         and results["sse_smoke_pass"]
         and results["safety"]["sigterm_rc"] == 0
         and results["safety"]["pids_empty"]

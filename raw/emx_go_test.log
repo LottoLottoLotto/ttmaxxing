@@ -1,25 +1,25 @@
 ?   	github.com/LottoLottoLotto/endpointmaxxing/cmd/emx	[no test files]
 ?   	github.com/LottoLottoLotto/endpointmaxxing/internal/app	[no test files]
-ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/audit	0.040s
+ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/audit	0.023s
 ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/bench	0.035s
-ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/cli	0.063s
-ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/config	0.008s
+ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/cli	0.059s
+ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/config	0.011s
 ?   	github.com/LottoLottoLotto/endpointmaxxing/internal/errs	[no test files]
-ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/gateway	8.098s
+ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/gateway	8.083s
 ?   	github.com/LottoLottoLotto/endpointmaxxing/internal/gpu	[no test files]
 ?   	github.com/LottoLottoLotto/endpointmaxxing/internal/keys	[no test files]
-ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/lock	0.002s
+ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/lock	0.003s
 ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/mesh	0.003s
 ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/meter	0.002s
-ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/model	0.009s
+ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/model	0.010s
 ?   	github.com/LottoLottoLotto/endpointmaxxing/internal/paths	[no test files]
-ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/placement	0.003s
+ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/placement	0.002s
 ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/policy	0.004s
-ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/proc	0.425s
-ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/route	0.005s
-ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/runtime	0.021s
+ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/proc	0.419s
+ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/route	0.006s
+ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/runtime	0.022s
 ?   	github.com/LottoLottoLotto/endpointmaxxing/internal/settings	[no test files]
-ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/spec	0.004s
+ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/spec	0.005s
 ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/store	0.040s
-ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/tenstorrent	0.003s
-ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/weights	0.028s
+ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/tenstorrent	0.005s
+ok  	github.com/LottoLottoLotto/endpointmaxxing/internal/weights	0.029s

@@ -1,5 +1,34 @@
 {
   "stage": "TTMX M1 Gate",
+  "app_py_baseline": {
+    "ttft": [
+      {
+        "L": 64,
+        "ttft_ms": 553.43,
+        "wall_ms": 554.9
+      },
+      {
+        "L": 2048,
+        "ttft_ms": 1254.84,
+        "wall_ms": 1258.0
+      },
+      {
+        "L": 8192,
+        "ttft_ms": 4025.06,
+        "wall_ms": 4027.4
+      },
+      {
+        "L": 32768,
+        "ttft_ms": 17349.73,
+        "wall_ms": 17352.9
+      }
+    ],
+    "decode": {
+      "plain_m1_greedy": 50.15,
+      "adaptive_greedy": 60.56,
+      "adaptive_sampled": 61.71
+    }
+  },
   "exactness": {
     "code_1": {
       "plain_eq_app": true,
@@ -53,61 +82,61 @@
   "needle": {
     "prompt_tokens": 7527,
     "passed": true,
-    "ttft_ms": 4848.67,
-    "wall_ms": 5777.8,
-    "decode_tok_s": 46.32,
+    "ttft_ms": 4881.79,
+    "wall_ms": 5813.6,
+    "decode_tok_s": 46.19,
     "snippet": "COBALT-7392841\nI should respond with just the code. User provided secret code in prompt. This is benign extraction. I'll output COBALT-7392841. Ensure no extra."
   },
   "ttft": [
     {
       "L": 64,
-      "ttft_ms": 948.37,
-      "wall_ms": 949.1,
-      "prefill_tok_s": 67.5
+      "ttft_ms": 552.68,
+      "wall_ms": 553.4,
+      "prefill_tok_s": 115.8
     },
     {
       "L": 2048,
-      "ttft_ms": 1202.56,
-      "wall_ms": 1203.4,
-      "prefill_tok_s": 1703.0
+      "ttft_ms": 1209.12,
+      "wall_ms": 1210.0,
+      "prefill_tok_s": 1693.8
     },
     {
       "L": 8192,
-      "ttft_ms": 4385.39,
-      "wall_ms": 4386.7,
-      "prefill_tok_s": 1868.0
+      "ttft_ms": 4046.95,
+      "wall_ms": 4048.0,
+      "prefill_tok_s": 2024.2
     },
     {
       "L": 32768,
-      "ttft_ms": 17887.97,
-      "wall_ms": 17890.1,
-      "prefill_tok_s": 1831.8
+      "ttft_ms": 17469.8,
+      "wall_ms": 17471.4,
+      "prefill_tok_s": 1875.7
     }
   ],
   "decode": {
     "plain_m1_greedy": {
       "dec_toks": 3565,
       "cycles": 3565,
-      "engine_tok_s": 50.1,
-      "wall_tok_s": 50.1,
-      "device_tok_s": 50.14,
-      "median_host_loop_ms_per_cycle": 0.012
+      "engine_tok_s": 50.07,
+      "wall_tok_s": 50.07,
+      "device_tok_s": 50.11,
+      "median_host_loop_ms_per_cycle": 0.013
     },
     "adaptive_greedy": {
       "dec_toks": 3565,
-      "cycles": 1657,
+      "cycles": 1658,
       "engine_tok_s": 64.2,
       "wall_tok_s": 64.2,
       "device_tok_s": 64.23,
-      "median_host_loop_ms_per_cycle": 0.016
+      "median_host_loop_ms_per_cycle": 0.017
     },
     "adaptive_sampled": {
-      "dec_toks": 3483,
-      "cycles": 1710,
-      "engine_tok_s": 61.57,
-      "wall_tok_s": 61.57,
-      "device_tok_s": 61.6,
-      "median_host_loop_ms_per_cycle": 0.017
+      "dec_toks": 3509,
+      "cycles": 1736,
+      "engine_tok_s": 61.34,
+      "wall_tok_s": 61.34,
+      "device_tok_s": 61.38,
+      "median_host_loop_ms_per_cycle": 0.019
     }
   },
   "safety": {
@@ -119,16 +148,16 @@
     "status": "ok",
     "engine": "ttmx",
     "version": "0.1.0",
-    "model": "NemoChonk-Nano-95B-A7B-Preview",
+    "model": "nemochonk",
     "max_seq_len": 33024,
-    "startup_s": 30.01,
+    "startup_s": 30.59,
     "requests_served": 0
   },
   "models": {
     "object": "list",
     "data": [
       {
-        "id": "NemoChonk-Nano-95B-A7B-Preview",
+        "id": "nemochonk",
         "object": "model",
         "owned_by": "local",
         "max_model_len": 33024
@@ -136,5 +165,20 @@
     ]
   },
   "sse_smoke_pass": true,
-  "m1_all_pass": false
+  "criterion": {
+    "description": "within 5% of same-session server/app.py baseline at max_seq_len=33024 (TTFT ratio <= 1.05, decode tok/s ratio >= 0.95)",
+    "max_seq_len": 33024,
+    "ttft_ratios_ttmx_over_app": {
+      "64": 0.9986,
+      "2048": 0.9636,
+      "8192": 1.0054,
+      "32768": 1.0069
+    },
+    "decode_ratios_ttmx_over_app": {
+      "plain_m1_greedy": 0.9984,
+      "adaptive_greedy": 1.0601,
+      "adaptive_sampled": 0.994
+    }
+  },
+  "m1_all_pass": true
 }

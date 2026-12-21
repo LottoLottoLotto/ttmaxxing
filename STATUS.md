@@ -1245,3 +1245,23 @@
   3. Publication hygiene on `main..ttmx-engine` (`4dfc98d`): 0 internal path/token matches, `Lottolabs <193017663+LottoLottoLotto@users.noreply.github.com>`, `docs/SPEC.md` + `CHANGELOG.md` updated.
   4. Feature branch `ttmx-engine` off `main` (`b6b1bfd`), not pushed.
 - Wrote `raw/emx_push_ready.txt`. Cards idle (`0/3` resets used).
+
+---
+
+### 2026-12-21T02:36Z — M1 GATE PASSED (`m1_all_pass=true`) + `emx` `ttmx-engine` (`f3febdc`) Push-Ready
+- **M1 Like-for-Like Gate (`raw/ttmx_m1_gate.json`, `m1_all_pass: true`, same session @ `max_seq_len=33024`, largest validated context):**
+  - Exactness: `8/8` plain & `8/8` adaptive MTP-3 100% token-for-token identical to `server/app.py`.
+  - 8K Needle over HTTP (`L=7527`, `COBALT-7392841`): `passed=True` (`4,881.8 ms`, `46.2 tok/s`).
+  - TTFT (`ttmx` vs `server/app.py` @ `33,024`):
+    - `L=64`: `552.7 ms` vs `553.4 ms` (`0.9986×`)
+    - `L=2048`: `1,209.1 ms` vs `1,254.8 ms` (`0.9636×`)
+    - `L=8192`: `4,046.9 ms` (`2,024.2 tok/s`) vs `4,025.1 ms` (`1.0054×`)
+    - `L=32768`: `17,469.8 ms` (`1,875.7 tok/s`) vs `17,349.7 ms` (`1.0069×`)
+  - Decode (`ttmx` vs `server/app.py` @ `33,024`, 8 prompts × 512 toks):
+    - `plain_m1_greedy`: `50.07` vs `50.15 tok/s` (`0.9984×`, `host_loop=0.013 ms/cycle`)
+    - `adaptive_greedy`: `64.20` vs `60.56 tok/s` (`1.0601×`, `host_loop=0.017 ms/cycle`)
+    - `adaptive_sampled`: `61.34` vs `61.71 tok/s` (`0.9940×`, `host_loop=0.019 ms/cycle`)
+  - Safety: SSE `True`, `sigterm_rc=0`, `pids_empty=True`, `allocator_warnings=0`, `0/3` resets used.
+  - Note on `S8` (`69.2 tok/s`): `S8` ran at `NEMOCHONK_MAX_SEQ_LEN=4096`; at `33,024` ctx, `MTPHeadTT` scans all `33,024` KV positions per draft step (`~2.5 ms/cycle`). `mtp_step_short` was reverted from M1 and deferred to a separate post-M1 commit with its full decode-path + short->long crossover gate.
+- **`emx` `ttmx-engine` (`f3febdc`) push-ready (`raw/emx_push_ready.txt`):** `Manifest.HasFormat` kept strict; `route.Rank` restricts `any` engines to `Format=='any'` or pinned `Engine==e.ID`; 4 routing tests added; `go test -count=1 ./...` & `go vet ./...` green; `emx engine validate` pass; `DIFF_HYGIENE_CLEAN`; 0 tracked `.pyc` files (`dac08a4`).
+- **Card state:** Idle (`0/3` resets used), all 4 pids empty.
