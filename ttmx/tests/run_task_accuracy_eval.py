@@ -140,10 +140,18 @@ def score_gsm8k(content: str, gold: str) -> Tuple[bool, str]:
     return ok, pred_str
 
 
-def extract_python_code(content: str, code_prompt: str) -> str:
+def extract_python_code(content: str, code_prompt: str, entry_point: str = "") -> str:
     m = re.search(r"```(?:python)?\s*\n(.*?)```", content, re.DOTALL)
     code = m.group(1) if m else content
     if "def " in code:
+        # Prepend prompt's own imports + helper definitions preceding def <entry_point>(
+        # (fixes HumanEval/38 encode_cyclic, HumanEval/50 encode_shift, and any task with helpers).
+        if entry_point:
+            ep_idx = code_prompt.find(f"def {entry_point}(")
+            if ep_idx > 0:
+                prefix = code_prompt[:ep_idx].rstrip()
+                if prefix:
+                    return prefix + "\n\n" + code
         return code
     return code_prompt + code
 
@@ -156,7 +164,7 @@ def score_humaneval_sandbox(items_and_outputs: List[Tuple[dict, str]]) -> List[b
         runner_file = td / "run_tests.py"
         payload = []
         for item, content in items_and_outputs:
-            code = extract_python_code(content, item["code_prompt"])
+            code = extract_python_code(content, item["code_prompt"], entry_point=item.get("entry_point", ""))
             # Include imports from code_prompt if model omitted them
             header_lines = []
             for ln in item["code_prompt"].splitlines():
@@ -575,6 +583,35 @@ def compare_builds(rel_path: Path, bfp8_path: Path, out_path: Path) -> int:
     return 0
 
 
+def rescore_humaneval_file(in_path: Path, out_path: Path) -> int:
+    """Offline rescore of HumanEval from saved completions using prompt helper prepending."""
+    data = json.loads(in_path.read_text(encoding="utf-8"))
+    he_rows = data["humaneval"]
+    he_items, _ = load_humaneval(len(he_rows))
+    assert [it["id"] for it in he_items] == [r["id"] for r in he_rows], "HumanEval ID mismatch"
+    old_pass = sum(1 for r in he_rows if r["pass"])
+    new_flags = score_humaneval_sandbox(list(zip(he_items, [r["content"] for r in he_rows])))
+    flipped = []
+    for r, ok in zip(he_rows, new_flags):
+        new_p = bool(ok) and (not bool(r.get("truncated", False)))
+        if new_p != bool(r["pass"]):
+            flipped.append({"id": r["id"], "old": bool(r["pass"]), "new": new_p})
+        r["pass"] = new_p
+    new_pass = sum(1 for r in he_rows if r["pass"])
+    data["summary"]["humaneval"]["pass"] = new_pass
+    data["summary"]["humaneval"]["acc"] = round(new_pass / max(len(he_rows), 1), 4)
+    data["humaneval_rescore_delta"] = {
+        "old_pass": old_pass,
+        "old_acc": round(old_pass / max(len(he_rows), 1), 4),
+        "new_pass": new_pass,
+        "new_acc": round(new_pass / max(len(he_rows), 1), 4),
+        "flipped": flipped,
+    }
+    out_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"file": str(out_path), **data["humaneval_rescore_delta"]}, indent=2), flush=True)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--build", choices=("bfp8", "release"), default="bfp8")
@@ -590,7 +627,12 @@ def main() -> int:
     ap.add_argument("--base-url", type=str, default="")
     ap.add_argument("--out", type=str, default="")
     ap.add_argument("--compare", nargs=2, metavar=("REL_JSON", "BFP8_JSON"))
+    ap.add_argument("--rescore-humaneval", type=str, default="")
     args = ap.parse_args()
+    if args.rescore_humaneval:
+        in_p = Path(args.rescore_humaneval)
+        out_p = Path(args.out) if args.out else in_p.with_name(in_p.stem + "_rescored.json")
+        return rescore_humaneval_file(in_p, out_p)
     if args.compare:
         out_p = Path(args.out) if args.out else (ROOT / "raw" / "task_accuracy_paired.json")
         return compare_builds(Path(args.compare[0]), Path(args.compare[1]), out_p)

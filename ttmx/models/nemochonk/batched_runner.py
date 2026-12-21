@@ -98,6 +98,12 @@ class NemoChonkBatchedRunner:
             dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
             mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        # Pre-allocated reusable page-table buffer for unaligned-tail prefill (0 device allocs!)
+        self._pt_tail_buf = ttnn.from_torch(
+            torch.zeros((1, self._blocks_per_slot), dtype=torch.int32),
+            dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md,
+            mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
 
         for blk in model.blocks:
             mi = blk.mixer_idx
@@ -134,7 +140,7 @@ class NemoChonkBatchedRunner:
                             mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                         )
                     for s in range(self.max_slots):
-                        self.dsa_states[s][mi] = DSAStateTT(
+                        st_dsa = DSAStateTT(
                             k_cache_paged=self.dsa_k_pool[mi],
                             v_cache_paged=self.dsa_v_pool[mi],
                             page_table=None,
@@ -145,6 +151,8 @@ class NemoChonkBatchedRunner:
                             cur_len=0,
                             block_size=64,
                         )
+                        st_dsa.pt_tail_buf = self._pt_tail_buf
+                        self.dsa_states[s][mi] = st_dsa
                 else:
                     for s in range(self.max_slots):
                         self.dsa_states[s][mi] = mx.init_state(max_seq_len=self.slot_ctx_len)
