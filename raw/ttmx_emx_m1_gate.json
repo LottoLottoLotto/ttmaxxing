@@ -1,19 +1,34 @@
 {
-  "stage": "TTMX Real emx v0.3.6 M1 Gate",
+  "stage": "TTMX Real emx f3febdc E2E Gate",
+  "emx_commit": "f3febdc949266a49b01a8c116033204ace0b2013",
+  "emx_binary_sha256": "457045b66f0970829e636feb355e086d565a1ea00e5162ee85e829067acc5923",
   "emx_home": "/home/ttuser/work/scratch/emx_m1_test",
   "validate_pass": true,
-  "ensure_s": 31.09,
+  "unpinned_gguf_route_check": {
+    "ttmx_candidate": {
+      "engine": "ttmx",
+      "compatible": false,
+      "installed": true,
+      "score": 0,
+      "reasons": [
+        "does not load gguf"
+      ]
+    },
+    "picked_engine": "",
+    "passed": true
+  },
+  "ensure_s": 33.6,
   "gateway_models": {
     "data": [
       {
         "id": "nemochonk",
         "object": "model",
-        "created": 1797818596,
+        "created": 1797820664,
         "owned_by": "emx",
-        "max_model_len": 4096,
-        "context_length": 4096,
+        "max_model_len": 33024,
+        "context_length": 33024,
         "limits": {
-          "max_output_tokens": 4096
+          "max_output_tokens": 33024
         },
         "architecture": {
           "input_modalities": [
@@ -35,7 +50,7 @@
             "queued": 0,
             "serves": 1
           },
-          "context": 4096,
+          "context": 33024,
           "engine": "ttmx",
           "format": "any",
           "hardware": {
@@ -61,7 +76,7 @@
               "status": "ready"
             }
           ],
-          "load_seconds": 31.1,
+          "load_seconds": 33.6,
           "registered": true,
           "weights": {
             "status": "ready",
@@ -119,7 +134,8 @@
     "object": "list"
   },
   "discovery_check": {
-    "context_reported": 4096,
+    "context_reported": 33024,
+    "expected_default_context": 33024,
     "slots_reported": {
       "active": 0,
       "mode": "single",
@@ -132,7 +148,7 @@
   },
   "gateway_chat": {
     "status": 200,
-    "wall_ms": 1012.2,
+    "wall_ms": 1086.5,
     "usage": {
       "prompt_tokens": 29,
       "completion_tokens": 59,

@@ -1265,3 +1265,13 @@
   - Note on `S8` (`69.2 tok/s`): `S8` ran at `NEMOCHONK_MAX_SEQ_LEN=4096`; at `33,024` ctx, `MTPHeadTT` scans all `33,024` KV positions per draft step (`~2.5 ms/cycle`). `mtp_step_short` was reverted from M1 and deferred to a separate post-M1 commit with its full decode-path + short->long crossover gate.
 - **`emx` `ttmx-engine` (`f3febdc`) push-ready (`raw/emx_push_ready.txt`):** `Manifest.HasFormat` kept strict; `route.Rank` restricts `any` engines to `Format=='any'` or pinned `Engine==e.ID`; 4 routing tests added; `go test -count=1 ./...` & `go vet ./...` green; `emx engine validate` pass; `DIFF_HYGIENE_CLEAN`; 0 tracked `.pyc` files (`dac08a4`).
 - **Card state:** Idle (`0/3` resets used), all 4 pids empty.
+
+---
+
+### 2026-12-21T02:39Z — `emx` `f3febdc` Rebuilt Binary E2E Gate PASSED (`all_pass: true`) — Ready to Push
+- Rebuilt `~/.local/bin/emx` from `f3febdc949266a49b01a8c116033204ace0b2013` (`sha256: 457045b66f0970829e636feb355e086d565a1ea00e5162ee85e829067acc5923`) and re-ran `ttmx/tests/run_emx_m1_gate.py` (`raw/ttmx_emx_m1_gate.json`, `all_pass: true`):
+  - Check (a) unpinned GGUF route (`emx --json route dummy.gguf`): `ttmx` `compatible: False` (`does not load gguf`), `picked: ''`, `passed: True`.
+  - Check (b) default context (no `--ctx` flag): `/v1/models` reports `context=33024`, `emx.concurrency={'active': 0, 'mode': 'single', 'parallel': 1, 'queued': 0, 'serves': 1}`.
+  - Chat through `emx` gateway: `200 OK` (`1,086.5 ms`, `2 + 2 = 4.`).
+  - `emx stop nemochonk` (`SIGTERM`): `2.02 s`, `pids_empty=True`, `alloc_warns=0`, `0` resets.
+- Updated `raw/emx_push_ready.txt`. Ready for reviewer to push `ttmx-engine`. Proceeding to M2 CPU/fake-backend work next.

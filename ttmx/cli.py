@@ -27,7 +27,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp.add_argument("--served-model-name", default="")
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--port", type=int, default=8010)
-    sp.add_argument("--max-seq-len", type=int, default=32768)
+    sp.add_argument("--max-seq-len", type=int, default=33024)
     sp.add_argument("--max-num-seqs", type=int, default=1)
     sp.add_argument("--tp", type=int, default=4)
     sp.add_argument("--backend", choices=("ttnn", "fake"), default="ttnn")

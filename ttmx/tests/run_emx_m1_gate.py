@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""Real endpointmaxxing (emx v0.3.6) end-to-end launch + gateway chat + SIGTERM gate for ttmx."""
+"""Real endpointmaxxing (emx v0.3.6 + f3febdc) end-to-end launch + routing + default-ctx + SIGTERM gate."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import time
 import urllib.request
@@ -14,9 +16,9 @@ from pathlib import Path
 from typing import Any, Dict
 
 ROOT = Path("/home/ttuser/work/nemochonk")
+EMX_REPO = Path("/home/ttuser/work/upstream/endpointmaxxing")
 EMX = Path.home() / ".local" / "bin" / "emx"
 EMX_HOME = Path("/home/ttuser/work/scratch/emx_m1_test")
-VIEW_DIR = Path("/home/ttuser/work/scratch/nemochonk_emx_view")
 OUT_JSON = ROOT / "raw" / "ttmx_emx_m1_gate.json"
 
 
@@ -41,21 +43,36 @@ def run_emx(args: list[str], env: Dict[str, str], check: bool = True) -> subproc
     return res
 
 
+def write_minimal_gguf(path: Path) -> None:
+    """Write a minimal valid GGUF v3 header with general.architecture='llama' for emx route test."""
+    k = b"general.architecture"
+    v = b"llama"
+    hdr = b"GGUF" + struct.pack("<IQQ", 3, 0, 1)
+    kv = struct.pack("<Q", len(k)) + k + struct.pack("<I", 8) + struct.pack("<Q", len(v)) + v
+    path.write_bytes(hdr + kv)
+
+
 def main() -> int:
-    assert check_pids_empty(), "ABORT: device pids non-empty before emx M1 gate!"
+    assert check_pids_empty(), "ABORT: device pids non-empty before emx e2e gate!"
     assert EMX.is_file(), f"Missing emx binary at {EMX}"
 
-    # Prepare clean isolated EMX_HOME (never touches ~/.config/emx)
+    emx_commit = subprocess.check_output(["git", "-C", str(EMX_REPO), "rev-parse", "HEAD"], text=True).strip()
+    emx_sha256 = hashlib.sha256(EMX.read_bytes()).hexdigest()
+
     shutil.rmtree(EMX_HOME, ignore_errors=True)
     EMX_HOME.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["EMX_HOME"] = str(EMX_HOME)
 
-    # Verify raw NemoChonk checkpoint dir exists (no symlink or config.json shim needed with `any` format!)
     src_dir = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
     assert src_dir.is_dir(), f"Missing model dir {src_dir}"
 
-    results: Dict[str, Any] = {"stage": "TTMX Real emx v0.3.6 M1 Gate", "emx_home": str(EMX_HOME)}
+    results: Dict[str, Any] = {
+        "stage": "TTMX Real emx f3febdc E2E Gate",
+        "emx_commit": emx_commit,
+        "emx_binary_sha256": emx_sha256,
+        "emx_home": str(EMX_HOME),
+    }
     gw_proc = None
     try:
         # 1. Validate & register ttmx manifest
@@ -63,13 +80,28 @@ def main() -> int:
         results["validate_pass"] = True
         run_emx(["engine", "add", str(ROOT / "deploy" / "emx" / "ttmx.yaml"), "--trust"], env)
 
-        # 2. Register raw NemoChonk checkpoint dir directly (via emx `any` format — zero symlink/config.json hack!)
+        # 1b. Check (a): `emx route` for an unpinned GGUF must NOT mark ttmx compatible or select it
+        dummy_gguf = EMX_HOME / "dummy.gguf"
+        write_minimal_gguf(dummy_gguf)
+        route_res = run_emx(["--json", "route", str(dummy_gguf)], env, check=False)
+        route_data = json.JSONDecoder().raw_decode(route_res.stdout.lstrip())[0] if route_res.stdout.strip() else {}
+        cands = route_data.get("candidates", route_data if isinstance(route_data, list) else [])
+        ttmx_cand = next((c for c in cands if c.get("engine") == "ttmx"), None)
+        picked = route_data.get("engine", "") if isinstance(route_data, dict) else ""
+        unpinned_gguf_ok = (ttmx_cand is not None and not ttmx_cand.get("compatible", True) and picked != "ttmx")
+        results["unpinned_gguf_route_check"] = {
+            "ttmx_candidate": ttmx_cand,
+            "picked_engine": picked,
+            "passed": unpinned_gguf_ok,
+        }
+        print(f"Check (a) unpinned GGUF route: ttmx_cand={ttmx_cand}, picked={picked!r}, passed={unpinned_gguf_ok}", flush=True)
+
+        # 2. Check (b): Register raw NemoChonk dir with NO --ctx flag (must default to 33024)
         run_emx(
             [
-                "model", "add", "nemochonk", "/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview",
+                "model", "add", "nemochonk", str(src_dir),
                 "--engine", "ttmx",
                 "--devices", "4",
-                "--ctx", "4096",
                 "--var", "cache=/home/ttuser/work/scratch/nemochonk_tt_cache",
                 "--var", "k1_cache=/home/ttuser/work/scratch/nemochonk_k1_cache",
                 "--var", "kernel_cache=/home/ttuser/work/scratch/tt_metal_cache",
@@ -98,7 +130,7 @@ def main() -> int:
         run_emx(["ensure", "nemochonk"], env)
         results["ensure_s"] = round(time.perf_counter() - t0, 2)
 
-        # 5. Query /v1/models through emx gateway and verify context + slots discovery
+        # 5. Query /v1/models through emx gateway and verify default context (33024) + slots discovery
         with urllib.request.urlopen(f"http://127.0.0.1:{gw_port}/v1/models", timeout=10.0) as r:
             models_resp = json.loads(r.read().decode())
         results["gateway_models"] = models_resp
@@ -112,11 +144,12 @@ def main() -> int:
         )
         results["discovery_check"] = {
             "context_reported": ctx_reported,
+            "expected_default_context": 33024,
             "slots_reported": slots_reported,
-            "context_ok": (ctx_reported == 4096),
+            "context_ok": (ctx_reported == 33024),
             "slots_ok": slots_ok,
         }
-        print(f"emx gateway /v1/models discovery: context={ctx_reported}, slots(emx.concurrency)={slots_reported}", flush=True)
+        print(f"Check (b) /v1/models discovery (no --ctx): context={ctx_reported}, slots={slots_reported}", flush=True)
 
         # 6. Send chat completion through emx gateway
         req = urllib.request.Request(
@@ -174,6 +207,7 @@ def main() -> int:
     }
     all_pass = (
         results.get("validate_pass", False)
+        and results.get("unpinned_gguf_route_check", {}).get("passed", False)
         and results.get("discovery_check", {}).get("context_ok", False)
         and results.get("discovery_check", {}).get("slots_ok", False)
         and results.get("gateway_chat", {}).get("non_empty", False)
@@ -184,7 +218,7 @@ def main() -> int:
     )
     results["all_pass"] = all_pass
     OUT_JSON.write_text(json.dumps(results, indent=2))
-    print(f"\n=== REAL EMX M1 GATE PASS: {all_pass} (stop_s={results.get('stop_s')}, pids_empty={pids_ok}, alloc_warns={alloc_warns}) ===", flush=True)
+    print(f"\n=== REAL EMX f3febdc E2E GATE PASS: {all_pass} (stop_s={results.get('stop_s')}, pids_empty={pids_ok}, alloc_warns={alloc_warns}) ===", flush=True)
     return 0 if all_pass else 1
 
 

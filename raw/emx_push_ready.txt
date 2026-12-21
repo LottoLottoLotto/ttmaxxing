@@ -7,7 +7,12 @@ Pushed: NO (reviewer pushes)
 
 Commits (main..ttmx-engine):
   f3febdc949266a49b01a8c116033204ace0b2013  Lottolabs <193017663+LottoLottoLotto@users.noreply.github.com>  spec: add general 'any' model format for engine-validated files/directories
-  (amended: Manifest.HasFormat kept strict; route.Rank matches 'any' engine only for Format=='any' or pinned Engine==e.ID; 4 routing tests added in internal/route/any_test.go)
+  (Manifest.HasFormat kept strict; route.Rank matches 'any' engine only for Format=='any' or pinned Engine==e.ID; 4 routing tests in internal/route/any_test.go)
+
+Tested emx binary:
+  path:   /home/ttuser/.local/bin/emx
+  commit: f3febdc949266a49b01a8c116033204ace0b2013
+  sha256: 457045b66f0970829e636feb355e086d565a1ea00e5162ee85e829067acc5923
 
 Condition 1 — Tests, Vet & Manifest Validation:
   - go test -count=1 ./... : PASS (all packages green)
@@ -17,11 +22,12 @@ Condition 1 — Tests, Vet & Manifest Validation:
   - emx engine validate /home/ttuser/work/nemochonk/deploy/emx/ttmx.yaml : PASS (valid (ttmx, emx.engine/v1))
     log: /home/ttuser/work/nemochonk/raw/emx_validate.log
 
-Condition 2 — End-to-End Card Gate (directly on raw Mistral params.json NemoChonk dir):
+Condition 2 — End-to-End Card Gate (rebuilt f3febdc binary, raw NemoChonk dir, NO --ctx flag):
   - artifact: /home/ttuser/work/nemochonk/raw/ttmx_emx_m1_gate.json (all_pass: true)
+  - Check (a) unpinned GGUF route (`emx --json route dummy.gguf`): ttmx compatible=False (reasons: ['does not load gguf']), picked='', passed=True
+  - Check (b) default context (no --ctx flag): gateway /v1/models reports context=33024, emx.concurrency={'active': 0, 'mode': 'single', 'parallel': 1, 'queued': 0, 'serves': 1}
   - model add: `added nemochonk (any - -) -> ttmx` (no symlink or config.json shim)
-  - discovery (/v1/models): context=4096, emx.concurrency={'active': 0, 'mode': 'single', 'parallel': 1, 'queued': 0, 'serves': 1}
-  - gateway chat (/v1/chat/completions): 200 OK (1012.2 ms, content='2 + 2 = 4.')
+  - gateway chat (/v1/chat/completions): 200 OK (1086.5 ms, content='2 + 2 = 4.')
   - SIGTERM stop (`emx stop nemochonk`): rc=0 in 2.02 s (< 60 s stop_timeout), all 4 /proc/driver/tenstorrent/{0..3}/pids empty, 0 allocator.cpp:110 warnings, 0 board resets
 
 Condition 3 — Publication Hygiene:
