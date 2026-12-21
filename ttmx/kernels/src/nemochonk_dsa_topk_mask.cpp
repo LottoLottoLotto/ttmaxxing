@@ -63,8 +63,8 @@ void kernel_main() {
         neg32[i] = neg_pair;
     }
 
-    uint16_t* coarse = reinterpret_cast<uint16_t*>(hist_base);
-    uint16_t* fine   = reinterpret_cast<uint16_t*>(hist_base + 16 * 256 * sizeof(uint16_t));
+    uint32_t* coarse = reinterpret_cast<uint32_t*>(hist_base);
+    uint32_t* fine   = reinterpret_cast<uint32_t*>(hist_base + 16 * 256 * sizeof(uint32_t));
 
     uint32_t valid_len[16];
     uint8_t  need_sel[16];
@@ -92,9 +92,8 @@ void kernel_main() {
         const uint32_t row_tile_base = tr * Wt;
 
         if (any_sel) {
-            // Zero coarse histogram (8 KB)
-            uint32_t* c32 = reinterpret_cast<uint32_t*>(coarse);
-            for (uint32_t i = 0; i < 2048; ++i) c32[i] = 0;
+            // Zero coarse histogram (16 KB)
+            for (uint32_t i = 0; i < 4096; ++i) coarse[i] = 0;
 
             // --- Pass 1: 8-bit coarse histogram ---
             for (uint32_t tc0 = 0; tc0 < active_wt; tc0 += 4) {
@@ -110,7 +109,7 @@ void kernel_main() {
                     for (uint32_t r = 0; r < 16; ++r) {
                         if (!need_sel[r]) continue;
                         const uint32_t vl = valid_len[r];
-                        uint16_t* hrow = coarse + r * 256;
+                        uint32_t* hrow = coarse + r * 256;
                         if (col0 + 32 <= vl) {
                             // Fast path: full 32 elements (Face A + Face B) via 32-bit loads
                             const uint32_t* f0 = reinterpret_cast<const uint32_t*>(half + r * 16);
@@ -144,7 +143,7 @@ void kernel_main() {
             // Find coarse target bucket per row
             for (uint32_t r = 0; r < 16; ++r) {
                 if (!need_sel[r]) continue;
-                const uint16_t* hrow = coarse + r * 256;
+                const uint32_t* hrow = coarse + r * 256;
                 uint32_t acc = 0;
                 for (int b = 255; b >= 0; --b) {
                     uint32_t cnt = hrow[b];
@@ -157,9 +156,8 @@ void kernel_main() {
                 }
             }
 
-            // Zero fine histogram (8 KB)
-            uint32_t* f32 = reinterpret_cast<uint32_t*>(fine);
-            for (uint32_t i = 0; i < 2048; ++i) f32[i] = 0;
+            // Zero fine histogram (16 KB)
+            for (uint32_t i = 0; i < 4096; ++i) fine[i] = 0;
 
             // --- Pass 2: 8-bit fine histogram within target_hi[r] ---
             for (uint32_t tc0 = 0; tc0 < active_wt; tc0 += 4) {
@@ -176,7 +174,7 @@ void kernel_main() {
                         if (!need_sel[r]) continue;
                         const uint32_t vl = valid_len[r];
                         const uint8_t thi = target_hi[r];
-                        uint16_t* frow = fine + r * 256;
+                        uint32_t* frow = fine + r * 256;
                         if (col0 + 32 <= vl) {
                             const uint32_t* f0 = reinterpret_cast<const uint32_t*>(half + r * 16);
                             const uint32_t* f1 = reinterpret_cast<const uint32_t*>(half + 256 + r * 16);
@@ -215,7 +213,7 @@ void kernel_main() {
             // Find exact 16-bit threshold tau[r] and tie_budget[r]
             for (uint32_t r = 0; r < 16; ++r) {
                 if (!need_sel[r]) continue;
-                const uint16_t* frow = fine + r * 256;
+                const uint32_t* frow = fine + r * 256;
                 uint32_t acc = 0;
                 const uint32_t rk = rem_k[r];
                 for (int lo = 255; lo >= 0; --lo) {

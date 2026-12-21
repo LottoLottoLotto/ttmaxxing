@@ -1,0 +1,52 @@
+{
+  "stage": "D3_long_ctx_262k",
+  "precision": "bfp8",
+  "max_seq_len": 262144,
+  "use_paged_sdpa": true,
+  "startup_s": 25.63,
+  "dram_per_chip": {
+    "total_gib": 31.742,
+    "alloc_gib": 28.252,
+    "free_gib": 3.49
+  },
+  "needles": [
+    {
+      "bucket": "262k",
+      "placement": "early",
+      "code": "EMERALD-262K-E314",
+      "prompt_len": 249761,
+      "ttft_s": 673.312,
+      "prefill_tok_s": 370.9,
+      "plain_decode_tok_s": 43.16,
+      "needle_hit": true,
+      "reply_preview": "I need respond exact code from user text. Should consider policy? User asks extract secret fact from provided text. It's not actual sensitive credential? It's a code in prompt, user provided. I can repeat. Should have exact EMERALD-262K-E314. No extra. Ensure "
+    },
+    {
+      "bucket": "262k",
+      "placement": "middle",
+      "code": "EMERALD-262K-M271",
+      "prompt_len": 249761,
+      "ttft_s": 605.324,
+      "prefill_tok_s": 412.6,
+      "plain_decode_tok_s": 43.3,
+      "needle_hit": true,
+      "reply_preview": "I need respond exact code from user text. Should consider policy? User asks extract secret fact from provided text. It's a code \"EMERALD-262K-M271\". No safety issue? It's a vault access code, potentially credential. But user provided it and asks exact code. I ",
+      "adaptive_mtp_decode_tok_s": 38.05,
+      "adaptive_mtp_exact_vs_plain": true,
+      "adaptive_mtp_needle_hit": true
+    },
+    {
+      "bucket": "262k",
+      "placement": "late",
+      "code": "EMERALD-262K-L618",
+      "prompt_len": 249761,
+      "ttft_s": 608.072,
+      "prefill_tok_s": 410.7,
+      "plain_decode_tok_s": 43.04,
+      "needle_hit": true,
+      "reply_preview": "I need to respond with the exact code from user text. Should consider policy? User asks extract secret code from provided text. It's user-provided, no issue. I'll output exact EMERALD-262K-L618. No extra. Ensure exact.EMERALD-262K-L618"
+    }
+  ],
+  "all_pass": true,
+  "elapsed_s": 2527.0
+}

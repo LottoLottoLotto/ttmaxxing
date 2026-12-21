@@ -1533,3 +1533,22 @@
   - Prefill scratch peak: `230.5 MiB` (`C=2048`), `336.2 MiB` (`C=4096`).
   - Max single-stream ctx (with MTP, `C=4096`, `512 MiB` margin): Release **`410,176`** tok; BFP8+GPTQ **`611,520`** tok.
   - Shared-pool total tokens (no MTP, `C=4096`, `512 MiB` margin): Release `B=1/2/4/8 = 578,560 / 570,880 / 555,520 / 524,864`; BFP8+GPTQ **`799,232 / 791,552 / 776,192 / 745,472`** (`93.2K`/slot at `B=8`).
+
+---
+
+## 2026-12-21 13:34Z — D3 (Single-Stream `65K / 131K / 262,144` Validated, Default Raised to `262,144`), D4 (`docs/KV_TIERING.md`), D5 (`docs/QB2_UTILISATION.md`), & M3b Design (`docs/M3B_DESIGN.md`)
+- **D3 Key Enablers & Bug Fixes:**
+  1. **O(cur_pos) `paged_scaled_dot_product_attention_decode` (`CoreCoord(8, 4)`, `exp_approx_mode=False`, `HiFi4/fp32`)** probed on 1 chip (`raw/d3_softmax_probe.json`): **`0.201 / 0.337 / 0.626 / 1.202 ms/layer`** at `32K / 65K / 131K / 262K` (**`25.6×` faster** than dense `matmul+softmax` `30.73 ms/layer` at `262K`!, `max_abs = 2.0e-5`). Wired into `dsa.py`, `mtp.py`, and `spec_runner.py` for `max_seq_len > 33,024`, eliminating giant 262K masks, transposes, and MTP ladder buckets while preserving **`verify_m4 == plain 0.0`** and **`rollback == 0.0`**.
+  2. **Overflow-proof `uint32_t` radix histogram** in `ttmx/kernels/src/nemochonk_dsa_topk_mask.cpp` (widened from `uint16_t` which would overflow at `>65,535` zeros; S1 1-chip verified at `131,072` with 80,000 zeros in `raw/d3_topk_u32_s1.json`: `pass = true`).
+  3. **Query sub-chunking (`pos1 > 32,768`)** in `ttmx/models/nemochonk/prefill.py` keeping peak prefill DRAM `< 600 MB` at `262,144` (down from `8.59 GB` OOM).
+- **D3 Validation Results (`raw/d3_ctx_65k_131k.json`, `raw/d3_ctx_262k.json`, BFP8+GPTQ default, `max_seq_len = 262,144`, `startup_s = 25.6 s`, `28.252 GiB/chip` alloc / `3.49 GiB/chip` free, `0` `allocator.cpp:110` warnings):**
+  - **`verify_m4_max_abs = 0.0`**, **`rollback_max_abs = 0.0`** (`pass = true`).
+  - **`65K` (`58,721` tok):** **3/3 needles PASS** (early/middle/late), `38.1 s` warm TTFT (`1,541 tok/s`), **`63.1 tok/s` plain / `65.7 tok/s` adaptive MTP** (`exact_vs_plain = true`).
+  - **`131K` (`122,417` tok):** **3/3 needles PASS** (early/middle/late), `156.9 s` warm TTFT (`780 tok/s`), **`54.4 tok/s` plain / `52.1 tok/s` adaptive MTP** (`exact_vs_plain = true`).
+  - **`262K` (`249,761` tok):** **3/3 needles PASS** (early/middle/late), `605.3 s` warm TTFT (`413 tok/s`), **`43.3 tok/s` plain / `38.1 tok/s` adaptive MTP** (`exact_vs_plain = true`).
+  - **`65K` Prefix Reuse (`65,536 + 128`):** `cached_tokens = 65,536`, `43.38 s → 1.23 s` (**`35.18×` speedup**), **`exact_32tok = true`**.
+  - **Default raised to `262,144`** in `ttmx/cli.py` and `ttmx/models/nemochonk/model.toml` (`max_slots > 1` caps dedicated per-slot KV at `65,536` until shared-pool paging / option (e1) is wired).
+- **D4, D5, & M3b Design Docs Written:**
+  - `docs/KV_TIERING.md`: costed options (a) BFP8 KV, (b) Host-RAM K/V tier + HiSparse + parked sessions, (c) weight-freeing, (d) capacity table, and **(e) position-sharded K/V across 4 chips** (`e1-ring-cp` online-softmax merge gives **4× on-card capacity = `~2.98M` tokens at `B=8`**, speeds up 262K decode by `~7 ms/tok`, exact BF16 K/V!).
+  - `docs/QB2_UTILISATION.md`: whole-box chip + host audit across all 4 regimes + 10-item ranked idle-resource opportunity table.
+  - `docs/M3B_DESIGN.md`: design notes for M3b-1 (allocation-free prefill under live traces), M3b-2 (batched 1-launch paged-DSA kernel), and M3b-3 (8-slot lone-request parity).

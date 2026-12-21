@@ -72,13 +72,15 @@ class NemoChonkSpecRunner:
                 model.mixers[mi].init_state() for _ in range(max(self.max_M - 1, 1))
             ]
 
-        # Pre-allocate M=1 buffers
-        self._short_kv_len: Optional[int] = 2048 if max_seq_len > 2048 else None
+        # Pre-allocate M=1 buffers (at max_seq_len > 33024 use O(cur_pos) paged SDPA -> zero 262K masks/ladders!)
+        self.use_paged_sdpa: bool = (max_seq_len > 33024)
+        self._short_kv_len: Optional[int] = (2048 if (max_seq_len > 2048 and not self.use_paged_sdpa) else None)
+        mask_alloc_len = 32 if self.use_paged_sdpa else max_seq_len
         self.tok_m1 = ttnn.from_torch(torch.zeros((1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.pos_m1 = ttnn.from_torch(torch.zeros((1,), dtype=torch.int32), device=self.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.pos_f_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
-        self._arange_m1 = ttnn.from_torch(torch.arange(max_seq_len, dtype=torch.float32).reshape(1, 1, 1, max_seq_len), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
-        self.mask_m1 = ttnn.from_torch(torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self._arange_m1 = ttnn.from_torch(torch.arange(mask_alloc_len, dtype=torch.float32).reshape(1, 1, 1, mask_alloc_len), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self.mask_m1 = ttnn.from_torch(torch.full((1, 1, 1, mask_alloc_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
         if self._short_kv_len is not None:
             sl = self._short_kv_len
             self._arange_m1_short = ttnn.from_torch(torch.arange(sl, dtype=torch.float32).reshape(1, 1, 1, sl), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
@@ -86,7 +88,7 @@ class NemoChonkSpecRunner:
         else:
             self._arange_m1_short = None
             self.mask_m1_short = None
-        self._mask_m1_pt = torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32)
+        self._mask_m1_pt = torch.full((1, 1, 1, mask_alloc_len), -1e9, dtype=torch.float32)
         self.streams_m1 = [
             ttnn.from_torch(
                 torch.zeros((1, 1, 1, 3072), dtype=torch.float32), device=self.md,
@@ -142,8 +144,8 @@ class NemoChonkSpecRunner:
         # Pre-allocate per-width verify buffers
         self.vbufs: Dict[int, dict] = {}
         for M in self.verify_widths:
-            ar_v = torch.empty((1, M, 1, max_seq_len), dtype=torch.float32)
-            base_ar = torch.arange(max_seq_len, dtype=torch.float32)
+            ar_v = torch.empty((1, M, 1, mask_alloc_len), dtype=torch.float32)
+            base_ar = torch.arange(mask_alloc_len, dtype=torch.float32)
             for r in range(M):
                 ar_v[0, r, 0, :] = base_ar - float(r)
             self.vbufs[M] = {
@@ -154,8 +156,8 @@ class NemoChonkSpecRunner:
                 ],
                 "pos_f": ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
                 "arange": ttnn.from_torch(ar_v, device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
-                "mask": ttnn.from_torch(torch.full((1, M, 1, max_seq_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
-                "mask_pt": torch.full((1, M, 1, max_seq_len), -1e9, dtype=torch.float32),
+                "mask": ttnn.from_torch(torch.full((1, M, 1, mask_alloc_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
+                "mask_pt": torch.full((1, M, 1, mask_alloc_len), -1e9, dtype=torch.float32),
                 "arange_short": ttnn.from_torch(ar_v[:, :, :, : self._short_kv_len].contiguous(), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep) if self._short_kv_len is not None else None,
                 "mask_short": ttnn.from_torch(torch.full((1, M, 1, self._short_kv_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep) if self._short_kv_len is not None else None,
                 "streams": [
@@ -178,10 +180,10 @@ class NemoChonkSpecRunner:
         self.mtp_tok = ttnn.from_torch(torch.zeros((1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.mtp_pos = ttnn.from_torch(torch.zeros((1,), dtype=torch.int32), device=self.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.mtp_pos_f = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
-        self.mtp_mask = ttnn.from_torch(torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
-        self._mtp_mask_pt = torch.full((1, 1, 1, max_seq_len), -1e9, dtype=torch.float32)
-        # Q4: Context-bucketed MTP ladder (2048, 8192) so draft attention never transposes/softmaxes full max_seq_len
-        self._mtp_buckets: List[int] = [b for b in (2048, 8192) if b < max_seq_len]
+        self.mtp_mask = ttnn.from_torch(torch.full((1, 1, 1, mask_alloc_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
+        self._mtp_mask_pt = torch.full((1, 1, 1, mask_alloc_len), -1e9, dtype=torch.float32)
+        # Q4: Context-bucketed MTP ladder (2048, 8192) for dense path; paged SDPA is O(cur_pos) natively!
+        self._mtp_buckets: List[int] = [] if self.use_paged_sdpa else [b for b in (2048, 8192) if b < max_seq_len]
         self._arange_mtp_b: Dict[int, ttnn.Tensor] = {}
         self._mtp_mask_b: Dict[int, ttnn.Tensor] = {}
         self._mtp_captured_buckets: List[int] = []
@@ -260,10 +262,11 @@ class NemoChonkSpecRunner:
         use_short = (kv_len_limit is not None and self._short_kv_len is not None)
         ar_buf = self._arange_m1_short if use_short else self._arange_m1
         mask_buf = self.mask_m1_short if use_short else self.mask_m1
-        # On-device causal mask: 0.0 for k <= pos_f_m1, -1e9 for k > pos_f_m1 (eliminates 1.1 ms host mask tilize!)
-        gt_m = ttnn.gt(ar_buf, self.pos_f_m1)
-        ttnn.mul(gt_m, -1e9, output_tensor=mask_buf)
-        gt_m.deallocate(True)
+        if not self.use_paged_sdpa:
+            # On-device causal mask: 0.0 for k <= pos_f_m1, -1e9 for k > pos_f_m1 (eliminates 1.1 ms host mask tilize!)
+            gt_m = ttnn.gt(ar_buf, self.pos_f_m1)
+            ttnn.mul(gt_m, -1e9, output_tensor=mask_buf)
+            gt_m.deallocate(True)
 
         emb_sh = ttnn.embedding(self.tok_m1, m.emb_w, layout=ttnn.TILE_LAYOUT)
         emb_4d = ttnn.reshape(emb_sh, (1, 1, 1, 768)); emb_sh.deallocate(False)
@@ -309,7 +312,7 @@ class NemoChonkSpecRunner:
                     else:
                         mixer_out = m.mixers[mi].forward_step_inplace(in0, self.states[mi])
                 else:
-                    mixer_out = m.mixers[mi].forward_decode_inplace(in0, self.states[mi], self.pos_m1, mask_buf, kv_len_limit=kv_len_limit)
+                    mixer_out = m.mixers[mi].forward_decode_inplace(in0, self.states[mi], self.pos_m1, mask_buf, kv_len_limit=kv_len_limit, use_paged_sdpa=self.use_paged_sdpa)
 
                 if blk.ffn_idx is not None:
                     fi = blk.ffn_idx
@@ -398,10 +401,11 @@ class NemoChonkSpecRunner:
         use_short = (kv_len_limit is not None and self._short_kv_len is not None)
         ar_buf = vb["arange_short"] if use_short else vb["arange"]
         mask_buf = vb["mask_short"] if use_short else vb["mask"]
-        # On-device causal mask for all M rows (eliminates 1.1 ms host mask tilize!)
-        gt_v = ttnn.gt(ar_buf, vb["pos_f"])
-        ttnn.mul(gt_v, -1e9, output_tensor=mask_buf)
-        gt_v.deallocate(True)
+        if not self.use_paged_sdpa:
+            # On-device causal mask for all M rows (eliminates 1.1 ms host mask tilize!)
+            gt_v = ttnn.gt(ar_buf, vb["pos_f"])
+            ttnn.mul(gt_v, -1e9, output_tensor=mask_buf)
+            gt_v.deallocate(True)
 
         emb_sh = ttnn.embedding(vb["toks"], m.emb_w, layout=ttnn.TILE_LAYOUT)
         emb_4d = ttnn.reshape(emb_sh, (1, 1, M, 768)); emb_sh.deallocate(False)
@@ -453,7 +457,7 @@ class NemoChonkSpecRunner:
                     else:
                         mixer_out = m.mixers[mi].forward_verify_M_inplace(in0, self.states[mi], M, self.gdp_snaps[mi])
                 else:
-                    mixer_out = m.mixers[mi].forward_verify_M_inplace(in0, self.states[mi], M, vb["pos_list"], mask_buf, kv_len_limit=kv_len_limit)
+                    mixer_out = m.mixers[mi].forward_verify_M_inplace(in0, self.states[mi], M, vb["pos_list"], mask_buf, kv_len_limit=kv_len_limit, use_paged_sdpa=self.use_paged_sdpa)
 
                 if blk.ffn_idx is not None:
                     fi = blk.ffn_idx
@@ -542,13 +546,14 @@ class NemoChonkSpecRunner:
     def _run_mtp_graph(self, kv_len_limit: Optional[int] = None):
         arange_t = self._arange_mtp_b[kv_len_limit] if kv_len_limit is not None else self._arange_m1
         mask_t = self._mtp_mask_b[kv_len_limit] if kv_len_limit is not None else self.mtp_mask
-        gt_mtp = ttnn.gt(arange_t, self.mtp_pos_f)
-        ttnn.mul(gt_mtp, -1e9, output_tensor=mask_t)
-        gt_mtp.deallocate(True)
+        if not self.use_paged_sdpa:
+            gt_mtp = ttnn.gt(arange_t, self.mtp_pos_f)
+            ttnn.mul(gt_mtp, -1e9, output_tensor=mask_t)
+            gt_mtp.deallocate(True)
         self.mtp.forward_step_inplace(
             self.mtp_tok, self.mtp_h_in, self.mtp_pos, mask_t, self.mtp_k1_bufs,
             self.mtp_h_out, self.mtp_logits, self.mtp_am_idx, self.mtp_am_val,
-            kv_len_limit=kv_len_limit,
+            kv_len_limit=kv_len_limit, use_paged_sdpa=self.use_paged_sdpa,
         )
         # Chain mtp_h_out -> mtp_h_in on device (eliminates host D2H+tilize+H2D round-trip!)
         ttnn.copy(self.mtp_h_out, self.mtp_h_in)

@@ -1,0 +1,30 @@
+{
+  "32768": {
+    "K": 32768,
+    "paged_sdpa_ms": 0.201,
+    "paged_sdpa_max_abs": 2.1e-05,
+    "dense_ms": 3.903,
+    "dense_max_abs": 1e-06
+  },
+  "65536": {
+    "K": 65536,
+    "paged_sdpa_ms": 0.337,
+    "paged_sdpa_max_abs": 2.6e-05,
+    "dense_ms": 7.722,
+    "dense_max_abs": 1e-06
+  },
+  "131072": {
+    "K": 131072,
+    "paged_sdpa_ms": 0.626,
+    "paged_sdpa_max_abs": 2.3e-05,
+    "dense_ms": 15.391,
+    "dense_max_abs": 0.0
+  },
+  "262144": {
+    "K": 262144,
+    "paged_sdpa_ms": 1.202,
+    "paged_sdpa_max_abs": 2e-05,
+    "dense_ms": 30.733,
+    "dense_max_abs": 0.0
+  }
+}

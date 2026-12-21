@@ -271,6 +271,7 @@ def _dsa_chunk_prefill(
 
         use_causal_fast = (pos0 == 0) and (pos1 <= dsa_layer.topk)
         mask_tt = None
+        o4 = None
         if use_causal_fast:
             mask_h = None
         elif pos1 <= dsa_layer.topk:
@@ -300,7 +301,65 @@ def _dsa_chunk_prefill(
             ik_bf.deallocate(True)
 
             hd_idx = dsa_layer.idx_head_dim
-            if use_dev_topk:
+            if use_dev_topk and pos1 > 32768:
+                # Sub-chunk queries & indexer heads so peak DRAM stays < 600 MB even at 131K/262K!
+                from ttmx.kernels.dsa_topk_mask import run_dsa_topk_mask
+                q_sub = 512 if pos1 > 65536 else 1024
+                sdpa_cfg = ttnn.WormholeComputeKernelConfig(
+                    math_fidelity=ttnn.MathFidelity.HiFi2,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=False,
+                    packer_l1_acc=True,
+                )
+                o4_parts = []
+                for q0 in range(0, C, q_sub):
+                    q1 = min(C, q0 + q_sub)
+                    cq = q1 - q0
+                    iq_sub = ttnn.slice(iq_tt, [0, 0, q0, 0], [1, 1, q1, 4 * hd_idx])
+                    qn_sub = ttnn.slice(qn_tt, [0, 0, q0, 0], [1, 1, q1, 32])
+                    tot_sc_sub = None
+                    for h_i in range(4):
+                        iq_h = ttnn.slice(iq_sub, [0, 0, 0, h_i * hd_idx], [1, 1, cq, (h_i + 1) * hd_idx])
+                        sc_raw = ttnn.matmul(iq_h, ikT, dtype=ttnn.bfloat16, compute_kernel_config=cfg_pf)
+                        iq_h.deallocate(True)
+                        sc_r = ttnn.relu(sc_raw); sc_raw.deallocate(True)
+                        iw_h = ttnn.slice(qn_sub, [0, 0, 0, h_i], [1, 1, cq, h_i + 1])
+                        sc_w = ttnn.multiply(sc_r, iw_h)
+                        sc_r.deallocate(True); iw_h.deallocate(True)
+                        if tot_sc_sub is None:
+                            tot_sc_sub = sc_w
+                        else:
+                            nxt = ttnn.add(tot_sc_sub, sc_w)
+                            tot_sc_sub.deallocate(True); sc_w.deallocate(True)
+                            tot_sc_sub = nxt
+                    iq_sub.deallocate(True); qn_sub.deallocate(True)
+                    mask_sub = ttnn.empty(
+                        [1, 1, cq, pos1], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                        device=dsa_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    run_dsa_topk_mask(tot_sc_sub, mask_sub, pos0=pos0 + q0, K=dsa_layer.topk)
+                    tot_sc_sub.deallocate(True)
+                    q4_sub = ttnn.slice(q4, [0, 0, q0, 0], [1, 4, q1, 256])
+                    sdpa_pc_sub = ttnn.SDPAProgramConfig(
+                        compute_with_storage_grid_size=dsa_layer.md.compute_with_storage_grid_size(),
+                        q_chunk_size=min(128, cq),
+                        k_chunk_size=128,
+                        exp_approx_mode=False,
+                    )
+                    o4_sub = ttnn.transformer.scaled_dot_product_attention(
+                        q4_sub, k_all, v_all, attn_mask=mask_sub, is_causal=False, scale=dsa_layer.scale,
+                        program_config=sdpa_pc_sub, compute_kernel_config=sdpa_cfg,
+                    )
+                    q4_sub.deallocate(True); mask_sub.deallocate(True)
+                    o4_parts.append(o4_sub)
+                iq_tt.deallocate(True); qn_tt.deallocate(True); ikT.deallocate(True)
+                o4 = o4_parts[0] if len(o4_parts) == 1 else ttnn.concat(o4_parts, dim=2)
+                if len(o4_parts) > 1:
+                    for p_t in o4_parts:
+                        p_t.deallocate(True)
+                mask_h = None
+
+            elif use_dev_topk:
                 from ttmx.kernels.dsa_topk_mask import run_dsa_topk_mask
                 iq_r = safe_reshape_tile(iq_tt, (1, C, 4, hd_idx))
                 iq_tt.deallocate(False)
@@ -388,7 +447,9 @@ def _dsa_chunk_prefill(
             k_chunk_size=128,
             exp_approx_mode=False,
         )
-        if use_causal_fast:
+        if o4 is not None:
+            pass
+        elif use_causal_fast:
             o4 = ttnn.transformer.scaled_dot_product_attention(
                 q4, k_all, v_all, is_causal=True, scale=dsa_layer.scale,
                 program_config=sdpa_pc, compute_kernel_config=sdpa_cfg,

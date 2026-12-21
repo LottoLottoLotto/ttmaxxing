@@ -15,13 +15,13 @@ default_model_dir = "/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview"
 recurrent_state = true
 spec_decode = true
 vision = false
-max_ctx = 131072
+max_ctx = 262144
 kv_block_size = 64
 
 [memory_plan]
-weights_gib_total = 99.6
-state_mib_per_slot_per_chip = 49.5
-kv_kib_per_block_per_chip = 288
+weights_gib_total = 102.4
+state_mib_per_slot_per_chip = 60.03
+kv_kib_per_block_per_chip = 512
 trace_region_mib = 128
 
 [prefill]

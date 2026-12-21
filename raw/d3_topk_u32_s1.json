@@ -1,0 +1,12 @@
+{
+  "stage": "S1_1chip_topk_u32_131k",
+  "C": 32,
+  "S": 131072,
+  "K": 2048,
+  "min_selected": 2048,
+  "max_selected": 2048,
+  "min_pos_hits": 1000,
+  "max_neg_hits": 0,
+  "elapsed_s": 1.474,
+  "pass": true
+}

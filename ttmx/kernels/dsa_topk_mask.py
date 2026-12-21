@@ -67,7 +67,7 @@ def run_dsa_topk_mask(
             format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=base_cb + 1, data_format=ttnn.bfloat16, page_size=1024)],
         ))
         cbs.append(ttnn.CBDescriptor(
-            total_size=16 * 1024, core_ranges=core_set,
+            total_size=32 * 1024, core_ranges=core_set,
             format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=base_cb + 2, data_format=ttnn.bfloat16, page_size=1024)],
         ))
         cbs.append(ttnn.CBDescriptor(

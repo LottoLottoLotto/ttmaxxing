@@ -97,6 +97,12 @@ class DSALayerTT:
             k_chunk_size=64,
             exp_approx_mode=False,
         )
+        self.sdpa_pc_8x4 = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(8, 4),
+            q_chunk_size=32,
+            k_chunk_size=64,
+            exp_approx_mode=False,
+        )
 
         ip = f"{p}.indexer"
         self.idx_wk = to_weight_tile(mesh_device, store.get(f"{ip}.wk.weight"), shard="rep", dtype=dt_dsa)
@@ -284,10 +290,10 @@ class DSALayerTT:
         y = all_reduce_tp(y_partial, consume_input=True)
         return (y, dbg) if return_debug else y
 
-    def forward_decode_inplace(self, x_bf16, state: DSAStateTT, pos_buf, mask_buf, kv_len_limit: Optional[int] = None):
-        """Trace-safe exact FP32 MQA decode (cur_len <= 2048): paged_update_cache + FP32 matmul/softmax (PCC 0.999997!)."""
+    def forward_decode_inplace(self, x_bf16, state: DSAStateTT, pos_buf, mask_buf, kv_len_limit: Optional[int] = None, use_paged_sdpa: bool = False):
+        """Trace-safe exact MQA decode: paged_update_cache + FP32 matmul/softmax (<=32K) or paged SDPA (65K-262K)."""
         cfg = self.cfgs["hifi4_fp32"]
-        q_flat = ttnn.linear(x_bf16, self.wq, dtype=ttnn.float32, program_config=self.pc_wq, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=cfg)
+        q_flat = ttnn.linear(x_bf16, self.wq, dtype=ttnn.bfloat16 if use_paged_sdpa else ttnn.float32, program_config=self.pc_wq, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=cfg)
         k_tok = ttnn.linear(x_bf16, self.wk, dtype=ttnn.bfloat16, program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         v_tok = ttnn.linear(x_bf16, self.wv, dtype=ttnn.bfloat16, program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         k_sh = ttnn.to_memory_config(k_tok, self.kv_sh_mem)
@@ -299,6 +305,18 @@ class DSALayerTT:
 
         q_4h = ttnn.reshape(q_flat, (1, 1, self.n_heads, self.head_dim))
         q_flat.deallocate(True)
+        if use_paged_sdpa:
+            o_4h = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+                q_4h, state.k_cache_paged, state.v_cache_paged,
+                cur_pos_tensor=pos_buf, page_table_tensor=state.page_table,
+                scale=self.scale, program_config=self.sdpa_pc_8x4, compute_kernel_config=cfg,
+            )
+            q_4h.deallocate(True)
+            o_flat = ttnn.reshape(o_4h, (1, 1, 1, self.n_heads * self.head_dim))
+            o_4h.deallocate(True)
+            y_partial = ttnn.linear(o_flat, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            o_flat.deallocate(True)
+            return all_reduce_tp(y_partial, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
         max_len = state.k_cache_paged.shape[0] * state.block_size
         k2 = ttnn.reshape(state.k_cache_paged, (1, 1, max_len, self.head_dim))
         v2 = ttnn.reshape(state.v_cache_paged, (1, 1, max_len, self.head_dim))
@@ -406,10 +424,10 @@ class DSALayerTT:
         o_flat.deallocate(True)
         return all_reduce_tp(y_partial, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
-    def forward_verify_M_inplace(self, x_bf16, state: DSAStateTT, M: int, pos_bufs: list, mask_M_buf, kv_len_limit: Optional[int] = None):
-        """Trace-safe M-row exact FP32 MQA verify (M in {2, 4}, cur_len <= 2048): bit-consistent with M=1."""
+    def forward_verify_M_inplace(self, x_bf16, state: DSAStateTT, M: int, pos_bufs: list, mask_M_buf, kv_len_limit: Optional[int] = None, use_paged_sdpa: bool = False):
+        """Trace-safe M-row exact MQA verify (M in {2, 4}): bit-identical with M=1."""
         cfg = self.cfgs["hifi4_fp32"]
-        q_flat = ttnn.linear(x_bf16, self.wq, dtype=ttnn.float32, program_config=self.pc_wq, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=cfg)
+        q_flat = ttnn.linear(x_bf16, self.wq, dtype=ttnn.bfloat16 if use_paged_sdpa else ttnn.float32, program_config=self.pc_wq, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=cfg)
         k_tok = ttnn.linear(x_bf16, self.wk, dtype=ttnn.bfloat16, program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
         v_tok = ttnn.linear(x_bf16, self.wv, dtype=ttnn.bfloat16, program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
 
@@ -423,6 +441,27 @@ class DSALayerTT:
             ttnn.experimental.paged_update_cache(state.v_cache_paged, v_sh, update_idxs_tensor=pos_bufs[r], page_table=state.page_table)
             k_sh.deallocate(True); v_sh.deallocate(True)
         k_tok.deallocate(True); v_tok.deallocate(True)
+
+        if use_paged_sdpa:
+            o_rows = []
+            for r in range(M):
+                qr = ttnn.slice(q_flat, [0, 0, r, 0], [1, 1, r + 1, self.n_heads * self.head_dim], memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                q_4h = ttnn.reshape(qr, (1, 1, self.n_heads, self.head_dim)); qr.deallocate(True)
+                o_4h = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+                    q_4h, state.k_cache_paged, state.v_cache_paged,
+                    cur_pos_tensor=pos_bufs[r], page_table_tensor=state.page_table,
+                    scale=self.scale, program_config=self.sdpa_pc_8x4, compute_kernel_config=cfg,
+                )
+                q_4h.deallocate(True)
+                o_1 = ttnn.reshape(o_4h, (1, 1, 1, self.n_heads * self.head_dim)); o_4h.deallocate(True)
+                o_rows.append(o_1)
+            q_flat.deallocate(True)
+            o_flat = ttnn.concat(o_rows, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            for o_1 in o_rows:
+                o_1.deallocate(True)
+            y_partial = ttnn.linear(o_flat, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+            o_flat.deallocate(True)
+            return all_reduce_tp(y_partial, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
         q_4h = ttnn.reshape(q_flat, (1, M, self.n_heads, self.head_dim))
         q_flat.deallocate(True)
