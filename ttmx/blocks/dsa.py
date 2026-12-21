@@ -26,6 +26,30 @@ from ttmx.blocks.ops import (
     to_norm_weight_fp32,
     to_weight_tile,
 )
+from ttmx.kernels.dsa_topk_indices import (
+    run_dsa_iw_pack,
+    run_dsa_topk_pipeline,
+    workers_per_lane_for_B,
+)
+from ttmx.kernels.sparse_kv_gather import run_sparse_kv_gather
+
+
+def alloc_lc1_scratch_bufs(mesh_device, B: int, K: int = 2048) -> dict:
+    """Pre-allocate trace-safe LC1 sparse-decode scratch buffers (shared across all 8 DSA layers)."""
+    rep = rep_mapper(mesh_device)
+    n_w = workers_per_lane_for_B(B)
+    return {
+        "w_iw": ttnn.from_torch(torch.zeros((1, 1, B, B * 4), dtype=torch.float32), device=mesh_device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
+        "coarse_hist": ttnn.from_torch(torch.zeros((B * n_w, 1024), dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep),
+        "meta": ttnn.from_torch(torch.zeros((B, 16), dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep),
+        "cand": ttnn.from_torch(torch.zeros((B * n_w, 2048 * 2), dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep),
+        "counts": ttnn.from_torch(torch.zeros((B * n_w, 16), dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep),
+        "out_idx": ttnn.from_torch(torch.zeros((B, K), dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep),
+        "out_len": ttnn.from_torch(torch.zeros((B, 16), dtype=torch.int32), device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep),
+        "k_sel": ttnn.from_torch(torch.zeros((1, B, K, 256), dtype=torch.bfloat16), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
+        "v_sel": ttnn.from_torch(torch.zeros((1, B, K, 256), dtype=torch.bfloat16), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
+        "mask_sel": ttnn.from_torch(torch.zeros((1, B, 1, K), dtype=torch.float32), device=mesh_device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
+    }
 
 
 def _pad_cols_rep(w_2d: torch.Tensor, pad_to: int = 32) -> torch.Tensor:
@@ -38,10 +62,11 @@ def _pad_cols_rep(w_2d: torch.Tensor, pad_to: int = 32) -> torch.Tensor:
 
 @dataclass
 class DSAStateTT:
-    # Paged BF16 KV cache for paged_update_cache + paged_sdpa_decode (cur_len <= 2048)
+    # Paged BF16 KV cache for paged_update_cache + LC1 sparse gather
     k_cache_paged: object     # [num_blocks, 1, block_size, 256] BF16 TILE
     v_cache_paged: object     # [num_blocks, 1, block_size, 256] BF16 TILE
     page_table: object        # [1, num_blocks] int32 ROW_MAJOR
+    idx_k_cache_paged: Optional[object] = None  # [num_blocks, 1, block_size, 64] BF16 TILE (LC1 on-device indexer K)
     # Flat host-mirrored or device caches for indexer & >2048 gather
     k_flat_host: Optional[torch.Tensor] = None      # [max_seq, 256] BF16 (CPU mirror for fast gather/prefill)
     v_flat_host: Optional[torch.Tensor] = None      # [max_seq, 256] BF16
@@ -53,6 +78,8 @@ class DSAStateTT:
         self.k_cache_paged.deallocate(True)
         self.v_cache_paged.deallocate(True)
         self.page_table.deallocate(True)
+        if self.idx_k_cache_paged is not None:
+            self.idx_k_cache_paged.deallocate(True)
 
 
 class DSALayerTT:
@@ -82,9 +109,17 @@ class DSALayerTT:
         self.wo = to_weight_tile(mesh_device, store.get(f"{p}.wo.weight"), shard="row", dtype=dt_dsa)
         self.pc_wq = make_1d_mcast_cfg(3072, 1024, in0_block_w=12)
         self.pc_wkv = make_1d_mcast_cfg(3072, 256, in0_block_w=12)
+        self.pc_idx_wk = make_1d_mcast_cfg(3072, 64, in0_block_w=12)
         self.pc_wo = make_1d_mcast_cfg(1024, 3072)
         self.kv_sh_mem = ttnn.create_sharded_memory_config(
             shape=(32, self.head_dim),
+            core_grid=ttnn.CoreGrid(x=1, y=1),
+            strategy=ttnn.ShardStrategy.HEIGHT,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+        self.idx_kv_sh_mem = ttnn.create_sharded_memory_config(
+            shape=(32, self.idx_head_dim),
             core_grid=ttnn.CoreGrid(x=1, y=1),
             strategy=ttnn.ShardStrategy.HEIGHT,
             orientation=ttnn.ShardOrientation.ROW_MAJOR,
@@ -142,6 +177,13 @@ class DSALayerTT:
             layout=ttnn.TILE_LAYOUT,
             mesh_mapper=rep,
         )
+        idx_k_paged = ttnn.from_torch(
+            torch.zeros((num_blocks, 1, block_size, self.idx_head_dim), dtype=torch.bfloat16),
+            device=self.md,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=rep,
+        )
         pt = ttnn.from_torch(
             torch.arange(num_blocks, dtype=torch.int32).reshape(1, num_blocks),
             device=self.md,
@@ -153,12 +195,29 @@ class DSALayerTT:
             k_cache_paged=k_paged,
             v_cache_paged=v_paged,
             page_table=pt,
+            idx_k_cache_paged=idx_k_paged,
             k_flat_host=torch.zeros((max_seq_len, self.head_dim), dtype=torch.bfloat16),
             v_flat_host=torch.zeros((max_seq_len, self.head_dim), dtype=torch.bfloat16),
             idx_k_cache=torch.zeros((max_seq_len, self.idx_head_dim), dtype=torch.float32),
             cur_len=0,
             block_size=block_size,
         )
+
+    def compute_indexer_k_decode(self, x_bf16):
+        """Fast 1-op L1 LayerNorm indexer key [1, 1, B, 64] BF16 for decode (saves ~1 ms / 8L)."""
+        cfg = self.cfgs["hifi4_fp32"]
+        ik = ttnn.linear(
+            x_bf16, self.idx_wk, dtype=ttnn.float32,
+            program_config=self.pc_idx_wk, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+        )
+        ik_n = ttnn.layer_norm(
+            ik, weight=self.idx_k_norm_w, bias=self.idx_k_norm_b, epsilon=self.idx_norm_eps,
+            memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+        )
+        ik.deallocate(True)
+        ik_bf16 = ttnn.typecast(ik_n, ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG)
+        ik_n.deallocate(True)
+        return ik_bf16
 
     def compute_indexer_k(self, x_bf16):
         """Compute normalized indexer keys [1, 1, T, 64] FP32 on device."""
@@ -573,6 +632,276 @@ class DSALayerTT:
         o_flat = ttnn.reshape(o_4h, (1, 1, M, self.n_heads * self.head_dim))
         o_4h.deallocate(True)
         y_partial = ttnn.linear(o_flat, self.wo, dtype=ttnn.float32, program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg)
+        o_flat.deallocate(True)
+        return all_reduce_tp(y_partial, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
+
+    def forward_sparse_decode_inplace(
+        self,
+        x_bf16,
+        k_pool,
+        v_pool,
+        idx_k_pool,
+        B: int,
+        pos_bufs: list,
+        pt_rows: list,
+        pos_B_buf,
+        pt_B_buf,
+        lc1_bufs: dict,
+        kv_len_limit: Optional[int] = None,
+    ):
+        """LC1 Unified On-Device Sparse Top-2048 Exact FP32 MQA Decode for ALL callers
+        (B=1 plain, M=2/4 verify, and B=2/4/8 batched lanes) and ALL context lengths (0..262K).
+
+        - At cur_len <= 2048: attends 0..cur_len-1 identically (0.0 vs dense FP32 MQA).
+        - At cur_len > 2048: scores idx_k_pool on-device, selects top-2048 in strictly ascending
+          order, gathers K/V from fragmented paged pools, and runs exact FP32 MQA in O(2048).
+        - 0.0 bit-identical across B=1, verify M=2/4, and B=2/4/8!
+        """
+        cfg = self.cfgs["hifi4_fp32"]
+        q_flat = ttnn.linear(
+            x_bf16, self.wq, dtype=ttnn.float32,
+            program_config=self.pc_wq, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=cfg,
+        )
+        k_tok = ttnn.linear(
+            x_bf16, self.wk, dtype=ttnn.bfloat16,
+            program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+        )
+        v_tok = ttnn.linear(
+            x_bf16, self.wv, dtype=ttnn.bfloat16,
+            program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+        )
+        ik_tok = self.compute_indexer_k_decode(x_bf16)
+
+        if B == 1:
+            k_sh = ttnn.to_memory_config(k_tok, self.kv_sh_mem)
+            v_sh = ttnn.to_memory_config(v_tok, self.kv_sh_mem)
+            ik_sh = ttnn.to_memory_config(ik_tok, self.idx_kv_sh_mem)
+            k_tok.deallocate(True); v_tok.deallocate(True); ik_tok.deallocate(True)
+            ttnn.experimental.paged_update_cache(k_pool, k_sh, update_idxs_tensor=pos_bufs[0], page_table=pt_rows[0])
+            ttnn.experimental.paged_update_cache(v_pool, v_sh, update_idxs_tensor=pos_bufs[0], page_table=pt_rows[0])
+            ttnn.experimental.paged_update_cache(idx_k_pool, ik_sh, update_idxs_tensor=pos_bufs[0], page_table=pt_rows[0])
+            k_sh.deallocate(True); v_sh.deallocate(True); ik_sh.deallocate(True)
+        else:
+            for b in range(B):
+                kb = ttnn.slice(k_tok, [0, 0, b, 0], [1, 1, b + 1, self.head_dim], memory_config=ttnn.L1_MEMORY_CONFIG)
+                vb = ttnn.slice(v_tok, [0, 0, b, 0], [1, 1, b + 1, self.head_dim], memory_config=ttnn.L1_MEMORY_CONFIG)
+                ikb = ttnn.slice(ik_tok, [0, 0, b, 0], [1, 1, b + 1, self.idx_head_dim], memory_config=ttnn.L1_MEMORY_CONFIG)
+                k_sh = ttnn.to_memory_config(kb, self.kv_sh_mem)
+                v_sh = ttnn.to_memory_config(vb, self.kv_sh_mem)
+                ik_sh = ttnn.to_memory_config(ikb, self.idx_kv_sh_mem)
+                kb.deallocate(True); vb.deallocate(True); ikb.deallocate(True)
+                ttnn.experimental.paged_update_cache(k_pool, k_sh, update_idxs_tensor=pos_bufs[b], page_table=pt_rows[b])
+                ttnn.experimental.paged_update_cache(v_pool, v_sh, update_idxs_tensor=pos_bufs[b], page_table=pt_rows[b])
+                ttnn.experimental.paged_update_cache(idx_k_pool, ik_sh, update_idxs_tensor=pos_bufs[b], page_table=pt_rows[b])
+                k_sh.deallocate(True); v_sh.deallocate(True); ik_sh.deallocate(True)
+            k_tok.deallocate(True); v_tok.deallocate(True); ik_tok.deallocate(True)
+
+        num_blocks = int(idx_k_pool.shape[0])
+        block_size = int(idx_k_pool.shape[2])
+        pool_len = num_blocks * block_size
+        skip_sparse = (kv_len_limit is not None and kv_len_limit <= self.topk)
+
+        if not skip_sparse:
+            qn = exact_layernorm(x_bf16, self.idx_q_norm_w, self.idx_q_norm_b, self.idx_norm_eps, out_dtype=ttnn.bfloat16)
+            iq_flat = ttnn.linear(qn, self.idx_wq_b, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+            qn.deallocate(True)
+            if B == 1:
+                iq = ttnn.reshape(iq_flat, (1, 1, self.idx_n_heads, self.idx_head_dim))
+                iq_flat.deallocate(True)
+            else:
+                iq_rm = ttnn.to_layout(iq_flat, ttnn.ROW_MAJOR_LAYOUT)
+                iq_flat.deallocate(True)
+                iq_rm_r = ttnn.reshape(iq_rm, (1, 1, B * self.idx_n_heads, self.idx_head_dim))
+                iq_rm.deallocate(False)
+                iq = ttnn.to_layout(iq_rm_r, ttnn.TILE_LAYOUT)
+                iq_rm_r.deallocate(True)
+
+            iw_pad = ttnn.linear(x_bf16, self.idx_w_proj, dtype=ttnn.float32, compute_kernel_config=cfg)
+            run_dsa_iw_pack(iw_pad, lc1_bufs["w_iw"], B=B)
+            iw_pad.deallocate(True)
+
+            ik_2d = ttnn.reshape(idx_k_pool, (1, 1, pool_len, self.idx_head_dim))
+            own_ik = False
+            if kv_len_limit is not None and kv_len_limit < pool_len:
+                ik_use = ttnn.slice(ik_2d, [0, 0, 0, 0], [1, 1, kv_len_limit, self.idx_head_dim])
+                own_ik = True
+            else:
+                ik_use = ik_2d
+            ik_t = ttnn.transpose(ik_use, -2, -1)
+            if own_ik:
+                ik_use.deallocate(True)
+            ik_2d.deallocate(False)
+
+            rel_sc = ttnn.matmul(iq, ik_t, dtype=ttnn.float32, activation="relu", compute_kernel_config=cfg)
+            iq.deallocate(True); ik_t.deallocate(True)
+            tot_sc = ttnn.matmul(lc1_bufs["w_iw"], rel_sc, dtype=ttnn.float32, compute_kernel_config=cfg)
+            rel_sc.deallocate(True)
+
+            run_dsa_topk_pipeline(
+                tot_sc, pos_B_buf, pt_B_buf,
+                lc1_bufs["coarse_hist"], lc1_bufs["meta"], lc1_bufs["cand"], lc1_bufs["counts"],
+                lc1_bufs["out_idx"], lc1_bufs["out_len"],
+                B=B, K=self.topk, max_blocks=num_blocks, max_seq_len=pool_len,
+                skip_sparse_stages=False,
+            )
+            tot_sc.deallocate(True)
+            run_sparse_kv_gather(
+                k_pool, v_pool, lc1_bufs["out_idx"], lc1_bufs["out_len"], pt_B_buf,
+                lc1_bufs["k_sel"], lc1_bufs["v_sel"], lc1_bufs["mask_sel"],
+                B=B, K=self.topk, direct_pos=False,
+            )
+        else:
+            run_sparse_kv_gather(
+                k_pool, v_pool, lc1_bufs["out_idx"], pos_B_buf, pt_B_buf,
+                lc1_bufs["k_sel"], lc1_bufs["v_sel"], lc1_bufs["mask_sel"],
+                B=B, K=self.topk, direct_pos=True,
+            )
+
+        q_4h = ttnn.reshape(q_flat, (1, B, self.n_heads, self.head_dim))
+        q_flat.deallocate(True)
+        kt = ttnn.transpose(lc1_bufs["k_sel"], -2, -1)
+        sc = ttnn.matmul(q_4h, kt, dtype=ttnn.float32, compute_kernel_config=cfg)
+        q_4h.deallocate(True); kt.deallocate(True)
+        scs = ttnn.mul(sc, self.scale); sc.deallocate(True)
+        scm = ttnn.add(scs, lc1_bufs["mask_sel"]); scs.deallocate(True)
+        pr = ttnn.softmax(scm, dim=-1, numeric_stable=True, compute_kernel_config=cfg); scm.deallocate(True)
+        o_4h_f = ttnn.matmul(pr, lc1_bufs["v_sel"], dtype=ttnn.float32, compute_kernel_config=cfg); pr.deallocate(True)
+        o_4h = ttnn.typecast(o_4h_f, ttnn.bfloat16); o_4h_f.deallocate(True)
+        o_flat = ttnn.reshape(o_4h, (1, 1, B, self.n_heads * self.head_dim))
+        o_4h.deallocate(True)
+        y_partial = ttnn.linear(
+            o_flat, self.wo, dtype=ttnn.float32,
+            program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+        )
+        o_flat.deallocate(True)
+        return all_reduce_tp(y_partial, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
+
+    def forward_batched_sparse_decode_inplace(
+        self,
+        x_bf16,
+        slot_states: list,
+        B: int,
+        pos_bufs: list,
+        lc1_b1_bufs: dict,
+        kv_len_limit: Optional[int] = None,
+    ):
+        """LC1 Unified Sparse Top-2048 Exact FP32 MQA for per-slot batched decode (B in {2, 4, 8}).
+        Uses batched wq/wk/wv/idx_k/idx_q/idx_w/wo + exact B=1 LC1 sparse topk/gather/MQA per lane
+        so every lane is 0.0 bit-identical to solo B=1 at ALL context lengths (0..262K) with zero
+        KV memory doubling!"""
+        cfg = self.cfgs["hifi4_fp32"]
+        q_flat = ttnn.linear(
+            x_bf16, self.wq, dtype=ttnn.float32,
+            program_config=self.pc_wq, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=cfg,
+        )
+        k_tok = ttnn.linear(
+            x_bf16, self.wk, dtype=ttnn.bfloat16,
+            program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+        )
+        v_tok = ttnn.linear(
+            x_bf16, self.wv, dtype=ttnn.bfloat16,
+            program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+        )
+        ik_tok = self.compute_indexer_k_decode(x_bf16)
+
+        skip_sparse = (kv_len_limit is not None and kv_len_limit <= self.topk)
+        iq_flat_all = None
+        iw_pad_all = None
+        if not skip_sparse:
+            qn = exact_layernorm(x_bf16, self.idx_q_norm_w, self.idx_q_norm_b, self.idx_norm_eps, out_dtype=ttnn.bfloat16)
+            iq_flat_all = ttnn.linear(qn, self.idx_wq_b, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+            qn.deallocate(True)
+            iw_pad_all = ttnn.linear(x_bf16, self.idx_w_proj, dtype=ttnn.float32, compute_kernel_config=cfg)
+
+        o_rows = []
+        for b in range(B):
+            st = slot_states[b]
+            kb = ttnn.slice(k_tok, [0, 0, b, 0], [1, 1, b + 1, self.head_dim], memory_config=ttnn.L1_MEMORY_CONFIG)
+            vb = ttnn.slice(v_tok, [0, 0, b, 0], [1, 1, b + 1, self.head_dim], memory_config=ttnn.L1_MEMORY_CONFIG)
+            ikb = ttnn.slice(ik_tok, [0, 0, b, 0], [1, 1, b + 1, self.idx_head_dim], memory_config=ttnn.L1_MEMORY_CONFIG)
+            k_sh = ttnn.to_memory_config(kb, self.kv_sh_mem)
+            v_sh = ttnn.to_memory_config(vb, self.kv_sh_mem)
+            ik_sh = ttnn.to_memory_config(ikb, self.idx_kv_sh_mem)
+            kb.deallocate(True); vb.deallocate(True); ikb.deallocate(True)
+            ttnn.experimental.paged_update_cache(st.k_cache_paged, k_sh, update_idxs_tensor=pos_bufs[b], page_table=st.page_table)
+            ttnn.experimental.paged_update_cache(st.v_cache_paged, v_sh, update_idxs_tensor=pos_bufs[b], page_table=st.page_table)
+            ttnn.experimental.paged_update_cache(st.idx_k_cache_paged, ik_sh, update_idxs_tensor=pos_bufs[b], page_table=st.page_table)
+            k_sh.deallocate(True); v_sh.deallocate(True); ik_sh.deallocate(True)
+
+            num_blocks = int(st.idx_k_cache_paged.shape[0])
+            block_size = int(st.idx_k_cache_paged.shape[2])
+            pool_len = num_blocks * block_size
+
+            if not skip_sparse:
+                iq_row = ttnn.slice(iq_flat_all, [0, 0, b, 0], [1, 1, b + 1, self.idx_n_heads * self.idx_head_dim])
+                iq_b = ttnn.reshape(iq_row, (1, 1, self.idx_n_heads, self.idx_head_dim))
+                iq_row.deallocate(True)
+                iw_row = ttnn.slice(iw_pad_all, [0, 0, b, 0], [1, 1, b + 1, 32])
+                run_dsa_iw_pack(iw_row, lc1_b1_bufs["w_iw"], B=1)
+                iw_row.deallocate(True)
+
+                ik_2d = ttnn.reshape(st.idx_k_cache_paged, (1, 1, pool_len, self.idx_head_dim))
+                own_ik = False
+                if kv_len_limit is not None and kv_len_limit < pool_len:
+                    ik_use = ttnn.slice(ik_2d, [0, 0, 0, 0], [1, 1, kv_len_limit, self.idx_head_dim])
+                    own_ik = True
+                else:
+                    ik_use = ik_2d
+                ik_t = ttnn.transpose(ik_use, -2, -1)
+                if own_ik:
+                    ik_use.deallocate(True)
+                ik_2d.deallocate(False)
+
+                rel_sc = ttnn.matmul(iq_b, ik_t, dtype=ttnn.float32, activation="relu", compute_kernel_config=cfg)
+                iq_b.deallocate(True); ik_t.deallocate(True)
+                tot_sc = ttnn.matmul(lc1_b1_bufs["w_iw"], rel_sc, dtype=ttnn.float32, compute_kernel_config=cfg)
+                rel_sc.deallocate(True)
+                run_dsa_topk_pipeline(
+                    tot_sc, pos_bufs[b], st.page_table,
+                    lc1_b1_bufs["coarse_hist"], lc1_b1_bufs["meta"], lc1_b1_bufs["cand"], lc1_b1_bufs["counts"],
+                    lc1_b1_bufs["out_idx"], lc1_b1_bufs["out_len"],
+                    B=1, K=self.topk, max_blocks=num_blocks, max_seq_len=pool_len, skip_sparse_stages=False,
+                )
+                tot_sc.deallocate(True)
+                run_sparse_kv_gather(
+                    st.k_cache_paged, st.v_cache_paged, lc1_b1_bufs["out_idx"], lc1_b1_bufs["out_len"], st.page_table,
+                    lc1_b1_bufs["k_sel"], lc1_b1_bufs["v_sel"], lc1_b1_bufs["mask_sel"],
+                    B=1, K=self.topk, direct_pos=False,
+                )
+            else:
+                run_sparse_kv_gather(
+                    st.k_cache_paged, st.v_cache_paged, lc1_b1_bufs["out_idx"], pos_bufs[b], st.page_table,
+                    lc1_b1_bufs["k_sel"], lc1_b1_bufs["v_sel"], lc1_b1_bufs["mask_sel"],
+                    B=1, K=self.topk, direct_pos=True,
+                )
+
+            qb = ttnn.slice(q_flat, [0, 0, b, 0], [1, 1, b + 1, self.n_heads * self.head_dim])
+            q_4h = ttnn.reshape(qb, (1, 1, self.n_heads, self.head_dim))
+            qb.deallocate(True)
+            kt = ttnn.transpose(lc1_b1_bufs["k_sel"], -2, -1)
+            sc = ttnn.matmul(q_4h, kt, dtype=ttnn.float32, compute_kernel_config=cfg)
+            q_4h.deallocate(True); kt.deallocate(True)
+            scs = ttnn.mul(sc, self.scale); sc.deallocate(True)
+            scm = ttnn.add(scs, lc1_b1_bufs["mask_sel"]); scs.deallocate(True)
+            pr = ttnn.softmax(scm, dim=-1, numeric_stable=True, compute_kernel_config=cfg); scm.deallocate(True)
+            o_4h_f = ttnn.matmul(pr, lc1_b1_bufs["v_sel"], dtype=ttnn.float32, compute_kernel_config=cfg); pr.deallocate(True)
+            o_4h = ttnn.typecast(o_4h_f, ttnn.bfloat16); o_4h_f.deallocate(True)
+            o_1 = ttnn.reshape(o_4h, (1, 1, 1, self.n_heads * self.head_dim))
+            o_4h.deallocate(True)
+            o_rows.append(o_1)
+
+        if iq_flat_all is not None:
+            iq_flat_all.deallocate(True)
+        if iw_pad_all is not None:
+            iw_pad_all.deallocate(True)
+        q_flat.deallocate(True); k_tok.deallocate(True); v_tok.deallocate(True); ik_tok.deallocate(True)
+        o_flat = ttnn.concat(o_rows, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for o_1 in o_rows:
+            o_1.deallocate(True)
+        y_partial = ttnn.linear(
+            o_flat, self.wo, dtype=ttnn.float32,
+            program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+        )
         o_flat.deallocate(True)
         return all_reduce_tp(y_partial, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 

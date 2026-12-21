@@ -1,0 +1,19 @@
+{
+  "stage": "LC1_S1_1chip_sparse_kv_gather_and_mqa",
+  "B": 8,
+  "K": 2048,
+  "max_k_err": 0.0,
+  "max_v_err": 0.0,
+  "max_m_err": 0.0,
+  "batched_mqa_vs_solo_max_abs": {
+    "lane_0_L17": 0.0,
+    "lane_3_L2048": 0.0,
+    "lane_4_L513": 0.0,
+    "lane_7_L1024": 0.0
+  },
+  "gather_b8_1layer_ms": 0.8791,
+  "mqa_b8_1layer_ms": 0.3052,
+  "total_b8_8layers_ms": 9.474,
+  "elapsed_s": 1.553,
+  "pass": true
+}

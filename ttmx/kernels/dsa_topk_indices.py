@@ -1,0 +1,193 @@
+# SPDX-FileCopyrightText: © 2026 Lottolabs
+# SPDX-License-Identifier: Apache-2.0
+"""Python wrappers for LC1 zero-soft-float, 12-bit-radix multi-core Top-K ascending index selector."""
+from __future__ import annotations
+
+from pathlib import Path
+import ttnn
+
+_SRC_DIR = Path(__file__).resolve().parent / "src"
+_IW_PACK_KERNEL = str(_SRC_DIR / "nemochonk_dsa_iw_pack.cpp")
+_WORKERS_KERNEL = str(_SRC_DIR / "nemochonk_dsa_topk_workers.cpp")
+_COORD_KERNEL = str(_SRC_DIR / "nemochonk_dsa_topk_indices.cpp")
+_COARSE_BINS = 1024
+_MAX_WORKER_CAND = 2048
+_MAX_TOTAL_CAND = 32768
+
+
+def workers_per_lane_for_B(B: int) -> int:
+    """Bit-exact worker count per lane (16 for B<=4, 12 for B=8 -> fast Stage 2 & high parallelism)."""
+    if B <= 4:
+        return 16
+    return 12
+
+
+def _is_dram(t: ttnn.Tensor) -> int:
+    return 1 if t.memory_config().buffer_type == ttnn.BufferType.DRAM else 0
+
+
+def run_dsa_iw_pack(iw_pad: ttnn.Tensor, w_iw_out: ttnn.Tensor, *, B: int) -> None:
+    """Pack [1, 1, B, 32] FP32 TILE iw_pad into block-diagonal [1, 1, 32, 32] FP32 TILE w_iw_out (~2 us)."""
+    assert 1 <= B <= 8
+    c = ttnn.CoreCoord(0, 0)
+    cs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c)])
+    ct_args = [_is_dram(iw_pad), _is_dram(w_iw_out)]
+    rt_args = [(c, [iw_pad.buffer_address(), w_iw_out.buffer_address(), int(B)])]
+    cbs = [
+        ttnn.CBDescriptor(total_size=4096, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.float32, 4096)]),
+        ttnn.CBDescriptor(total_size=4096, core_ranges=cs, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.float32, 4096)]),
+    ]
+    k = ttnn.KernelDescriptor(
+        kernel_source=_IW_PACK_KERNEL,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=cs,
+        compile_time_args=ct_args,
+        runtime_args=rt_args,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    ttnn.generic_op([iw_pad, w_iw_out], ttnn.ProgramDescriptor(kernels=[k], cbs=cbs))
+
+
+def _worker_core_grid(B: int, n_w: int):
+    cores = []
+    for b in range(B):
+        for w in range(n_w):
+            idx = b * n_w + w
+            cores.append((b, w, ttnn.CoreCoord(idx % 11, idx // 11)))
+    return cores
+
+
+def run_dsa_topk_pipeline(
+    tot_sc: ttnn.Tensor,
+    cur_pos: ttnn.Tensor,
+    page_table: ttnn.Tensor,
+    coarse_hist: ttnn.Tensor,
+    meta_buf: ttnn.Tensor,
+    cand_buf: ttnn.Tensor,
+    counts_buf: ttnn.Tensor,
+    out_idx: ttnn.Tensor,
+    out_len: ttnn.Tensor,
+    *,
+    B: int,
+    K: int = 2048,
+    max_blocks: int,
+    max_seq_len: int,
+    skip_sparse_stages: bool = False,
+) -> None:
+    """Run 4-stage zero-soft-float, 12-bit-radix multi-core Top-K ascending index selection."""
+    assert 1 <= B <= 8, f"B must be in 1..8, got {B}"
+    n_w = workers_per_lane_for_B(B)
+    pt_stride = int(page_table.shape[1])
+    pool_wt = int(tot_sc.shape[3]) // 32
+
+    if not skip_sparse_stages:
+        w_entries = _worker_core_grid(B, n_w)
+        w_cs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for _, _, c in w_entries])
+        pt_bytes = max(64, ((pt_stride * 4 + 63) // 64) * 64)
+
+        # Stage 1: N_w cores/lane 12-bit coarse histogram (4096 bins = 16 KB L1)
+        ct1 = [
+            1, int(K), int(max_blocks), int(pt_stride), int(max_seq_len), int(n_w),
+            _is_dram(tot_sc), _is_dram(cur_pos), _is_dram(page_table),
+            _is_dram(coarse_hist), 1, 1,
+        ]
+        rt1 = [
+            (c, [
+                tot_sc.buffer_address(), cur_pos.buffer_address(), page_table.buffer_address(),
+                coarse_hist.buffer_address(), 0, 0,
+                b, w, int(B), pool_wt,
+            ])
+            for b, w, c in w_entries
+        ]
+        cbs1 = [
+            ttnn.CBDescriptor(total_size=16 * 128, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, 2048)]),
+            ttnn.CBDescriptor(total_size=_COARSE_BINS * 4, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint32, _COARSE_BINS * 4)]),
+            ttnn.CBDescriptor(total_size=pt_bytes, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(2, ttnn.uint32, pt_bytes)]),
+            ttnn.CBDescriptor(total_size=256, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(3, ttnn.uint32, 256)]),
+        ]
+        k1 = ttnn.KernelDescriptor(
+            kernel_source=_WORKERS_KERNEL, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=w_cs, compile_time_args=ct1, runtime_args=rt1, config=ttnn.WriterConfigDescriptor(),
+        )
+        ttnn.generic_op([tot_sc, cur_pos, page_table, coarse_hist], ttnn.ProgramDescriptor(kernels=[k1], cbs=cbs1))
+
+        # Stage 2: 1 core/lane sum N_w 4096-bin histograms -> target_hi
+        c_cores = [ttnn.CoreCoord(b, 0) for b in range(B)]
+        c_cs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in c_cores])
+        ct2 = [
+            2, int(K), int(max_seq_len), int(n_w),
+            _is_dram(cur_pos), _is_dram(coarse_hist), _is_dram(meta_buf), 1, 1, 1,
+        ]
+        rt2 = [
+            (c_cores[b], [
+                cur_pos.buffer_address(), coarse_hist.buffer_address(), meta_buf.buffer_address(),
+                0, 0, 0, b, int(K), int(B),
+            ])
+            for b in range(B)
+        ]
+        cbs2 = [
+            ttnn.CBDescriptor(total_size=512, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, 512)]),
+            ttnn.CBDescriptor(total_size=2 * _COARSE_BINS * 4, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint32, 2 * _COARSE_BINS * 4)]),
+        ]
+        k2 = ttnn.KernelDescriptor(
+            kernel_source=_COORD_KERNEL, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=c_cs, compile_time_args=ct2, runtime_args=rt2, config=ttnn.WriterConfigDescriptor(),
+        )
+        ttnn.generic_op([cur_pos, coarse_hist, meta_buf], ttnn.ProgramDescriptor(kernels=[k2], cbs=cbs2))
+
+        # Stage 3: N_w cores/lane collect compact candidate pairs ((ord >> 20) >= target_hi)
+        ct3 = [
+            3, int(K), int(max_blocks), int(pt_stride), int(max_seq_len), int(n_w),
+            _is_dram(tot_sc), _is_dram(cur_pos), _is_dram(page_table),
+            _is_dram(meta_buf), _is_dram(cand_buf), _is_dram(counts_buf),
+        ]
+        rt3 = [
+            (c, [
+                tot_sc.buffer_address(), cur_pos.buffer_address(), page_table.buffer_address(),
+                meta_buf.buffer_address(), cand_buf.buffer_address(), counts_buf.buffer_address(),
+                b, w, int(B), pool_wt,
+            ])
+            for b, w, c in w_entries
+        ]
+        cbs3 = [
+            ttnn.CBDescriptor(total_size=16 * 128, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, 2048)]),
+            ttnn.CBDescriptor(total_size=_MAX_WORKER_CAND * 8, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint32, _MAX_WORKER_CAND * 8)]),
+            ttnn.CBDescriptor(total_size=pt_bytes, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(2, ttnn.uint32, pt_bytes)]),
+            ttnn.CBDescriptor(total_size=256, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(3, ttnn.uint32, 256)]),
+        ]
+        k3 = ttnn.KernelDescriptor(
+            kernel_source=_WORKERS_KERNEL, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=w_cs, compile_time_args=ct3, runtime_args=rt3, config=ttnn.WriterConfigDescriptor(),
+        )
+        ttnn.generic_op([tot_sc, cur_pos, page_table, meta_buf, cand_buf, counts_buf], ttnn.ProgramDescriptor(kernels=[k3], cbs=cbs3))
+
+    # Stage 4: 1 core/lane merge & emit strictly ascending top-K (or fast [0..cur_len-1] if <= K)
+    c_cores = [ttnn.CoreCoord(b, 0) for b in range(B)]
+    c_cs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in c_cores])
+    meta_bytes = 192 + n_w * 64
+    meta_bytes = ((meta_bytes + 63) // 64) * 64
+    ct4 = [
+        4, int(K), int(max_seq_len), int(n_w),
+        _is_dram(cur_pos), _is_dram(meta_buf), _is_dram(cand_buf), _is_dram(counts_buf),
+        _is_dram(out_idx), _is_dram(out_len),
+    ]
+    rt4 = [
+        (c_cores[b], [
+            cur_pos.buffer_address(), meta_buf.buffer_address(), cand_buf.buffer_address(),
+            counts_buf.buffer_address(), out_idx.buffer_address(), out_len.buffer_address(),
+            b, int(K), int(B),
+        ])
+        for b in range(B)
+    ]
+    cbs4 = [
+        ttnn.CBDescriptor(total_size=meta_bytes, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, meta_bytes)]),
+        ttnn.CBDescriptor(total_size=int(K) * 4, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint32, int(K) * 4)]),
+        ttnn.CBDescriptor(total_size=_MAX_TOTAL_CAND * 8, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(2, ttnn.uint32, _MAX_TOTAL_CAND * 8)]),
+        ttnn.CBDescriptor(total_size=_MAX_WORKER_CAND * 8, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(3, ttnn.uint32, _MAX_WORKER_CAND * 8)]),
+        ttnn.CBDescriptor(total_size=512 * 4, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(4, ttnn.uint32, 2048)]),
+    ]
+    k4 = ttnn.KernelDescriptor(
+        kernel_source=_COORD_KERNEL, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=c_cs, compile_time_args=ct4, runtime_args=rt4, config=ttnn.WriterConfigDescriptor(),
+    )
+    ttnn.generic_op([cur_pos, meta_buf, cand_buf, counts_buf, out_idx, out_len], ttnn.ProgramDescriptor(kernels=[k4], cbs=cbs4))

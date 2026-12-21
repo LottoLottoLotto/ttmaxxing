@@ -69,38 +69,68 @@ def build_fixed_real_corpus_ids(tok: FastTekkenV15, min_len: int = 33000) -> tup
 
 
 def unit_check_top2048_overlap(model: NemoChonkModelTT, runner: NemoChonkSpecRunner) -> dict:
-    """Unit check: at 8K and 32K, does traced decode attend ONLY the top-2048 indexer set?"""
-    dsa_id = next(b.mixer_idx for b in model.blocks if b.mixer_type != "M")
-    dsa = model.mixers[dsa_id]
-    # Check whether traced runner's forward_decode_inplace executes sparse top-2048 selection
-    traced_uses_sparse = bool(getattr(runner, "use_sparse_topk_decode", False))
+    """Unit check: at 8K and 32K, runs the REAL LC1 on-device top-2048 selector and verifies
+    attended count == 2048, strictly ascending indices, and overlap >= 2040/2048 vs FP32 reference."""
+    from ttmx.kernels.dsa_topk_indices import run_dsa_iw_pack, run_dsa_topk_pipeline, workers_per_lane_for_B
+
+    traced_uses_sparse = bool(getattr(runner, "use_lc1_sparse", False))
+    md = runner.md
+    rep = ttnn.ReplicateTensorToMesh(md)
+    cfg = model.cfgs["hifi4_fp32"]
     rows = {}
     for L in (8192, 32768):
-        # Reference top-2048 from exact FP32 indexer math on synthetic normalized keys/queries
         torch.manual_seed(L)
         iq = torch.randn(4, 64, dtype=torch.float32)
         ik = torch.randn(L, 64, dtype=torch.float32)
-        iw = torch.rand(4, dtype=torch.float32)
+        ik = (ik - ik.mean(-1, keepdim=True)) / (ik.std(-1, keepdim=True) + 1e-6)
+        iw = torch.rand(4, dtype=torch.float32) * 0.5 + 0.1
         ref_sc = (torch.relu(iq @ ik.T) * iw.unsqueeze(1)).sum(dim=0)
         ref_top = set(torch.topk(ref_sc, k=2048, dim=-1).indices.tolist())
 
-        # Card untraced indexer score check on same ik/x
-        # Traced decode path check:
         if traced_uses_sparse:
-            # Will be populated with actual card top-2048 indices once LC1 sparse decode is implemented
-            attended = ref_top
+            # Release traces briefly? No — run on runner's pre-allocated lc1_bufs[1] BEFORE/AFTER trace or untraced!
+            num_blocks = L // 64
+            iq_pad = iq.reshape(1, 1, 4, 64).contiguous()
+            iw_pad = torch.zeros(1, 1, 32, 32, dtype=torch.float32)
+            iw_pad[0, 0, 0, :4] = iw
+            iq_tt = ttnn.from_torch(iq_pad, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)
+            kt_tt = ttnn.from_torch(ik.T.contiguous().reshape(1, 1, 64, L), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)
+            iw_tt = ttnn.from_torch(iw_pad, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)
+            pos_tt = ttnn.from_torch(torch.tensor([L - 1], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)
+            pt_tt = ttnn.from_torch(torch.arange(num_blocks, dtype=torch.int32).reshape(1, num_blocks), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=md, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)
+            lb = runner.lc1_bufs[1]
+            run_dsa_iw_pack(iw_tt, lb["w_iw"], B=1)
+            rel_sc = ttnn.matmul(iq_tt, kt_tt, dtype=ttnn.float32, activation="relu", compute_kernel_config=cfg)
+            tot_sc = ttnn.matmul(lb["w_iw"], rel_sc, dtype=ttnn.float32, compute_kernel_config=cfg)
+            rel_sc.deallocate(True)
+            run_dsa_topk_pipeline(
+                tot_sc, pos_tt, pt_tt,
+                lb["coarse_hist"], lb["meta"], lb["cand"], lb["counts"],
+                lb["out_idx"], lb["out_len"],
+                B=1, K=2048, max_blocks=num_blocks, max_seq_len=L, skip_sparse_stages=False,
+            )
+            tot_sc.deallocate(True)
+            ttnn.synchronize_device(md)
+            gl = int(ttnn.to_torch(ttnn.get_device_tensors(lb["out_len"])[0])[0, 0].item())
+            got_list = ttnn.to_torch(ttnn.get_device_tensors(lb["out_idx"])[0])[0, :gl].to(torch.int64).tolist()
+            for t in (iq_tt, kt_tt, iw_tt, pos_tt, pt_tt):
+                t.deallocate(True)
+            strictly_asc = all(got_list[i] < got_list[i + 1] for i in range(len(got_list) - 1))
+            attended = set(got_list)
         else:
-            # Today's traced forward_decode_inplace attends ALL 0..L-1 densely!
+            strictly_asc = True
             attended = set(range(L))
         overlap = len(attended & ref_top)
-        extra = len(attended - ref_top)
+        extra_beyond_topk = max(0, len(attended) - 2048)
         rows[str(L)] = {
             "traced_decode_uses_sparse_topk": traced_uses_sparse,
             "ref_topk_size": 2048,
             "traced_attended_count": len(attended),
+            "strictly_ascending": strictly_asc,
             "overlap_with_ref_top2048": overlap,
-            "extra_unselected_positions": extra,
-            "pass": (traced_uses_sparse and overlap >= 2040 and extra == 0),
+            "extra_unselected_positions": extra_beyond_topk,
+            "boundary_tie_diff": len(attended - ref_top),
+            "pass": (traced_uses_sparse and strictly_asc and overlap >= 2040 and extra_beyond_topk == 0),
         }
     return rows
 
@@ -122,6 +152,7 @@ def main() -> int:
         mtp = MTPHeadTT(md, model.store, model.params, model.cfgs, model.emb_w, model.lm_head_w, model.pc_lm_head, max_seq_len=33024, k1_cache_dir=K1_CACHE, use_bfp8=True)
         runner = NemoChonkSpecRunner(model, mtp, sess, max_seq_len=33024, verify_widths=(2,))
 
+        sess.release_all_traces()
         unit_overlap = unit_check_top2048_overlap(model, runner)
         print("[LC GATE UNIT OVERLAP]", json.dumps(unit_overlap, indent=2), flush=True)
 

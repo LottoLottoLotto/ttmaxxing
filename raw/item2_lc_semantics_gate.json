@@ -1,32 +1,36 @@
 {
   "stage": "Item2_Long_Context_Semantics_Gate",
-  "corpus_sha256_16": "c7123a28a0a5a289",
+  "corpus_sha256_16": "2f6556e60a2a1a57",
   "max_seq_len": 33024,
   "precision": "bfp8",
   "use_paged_sdpa": false,
   "unit_top2048_overlap": {
     "8192": {
-      "traced_decode_uses_sparse_topk": false,
+      "traced_decode_uses_sparse_topk": true,
       "ref_topk_size": 2048,
-      "traced_attended_count": 8192,
-      "overlap_with_ref_top2048": 2048,
-      "extra_unselected_positions": 6144,
-      "pass": false
+      "traced_attended_count": 2048,
+      "strictly_ascending": true,
+      "overlap_with_ref_top2048": 2045,
+      "extra_unselected_positions": 0,
+      "boundary_tie_diff": 3,
+      "pass": true
     },
     "32768": {
-      "traced_decode_uses_sparse_topk": false,
+      "traced_decode_uses_sparse_topk": true,
       "ref_topk_size": 2048,
-      "traced_attended_count": 32768,
-      "overlap_with_ref_top2048": 2048,
-      "extra_unselected_positions": 30720,
-      "pass": false
+      "traced_attended_count": 2048,
+      "strictly_ascending": true,
+      "overlap_with_ref_top2048": 2041,
+      "extra_unselected_positions": 0,
+      "boundary_tie_diff": 7,
+      "pass": true
     }
   },
   "decode_vs_prefill_lengths": [
     {
       "L": 3072,
-      "decode_vs_prefill_last_pcc": 0.999056,
-      "decode_vs_prefill_last_max_abs": 0.7992,
+      "decode_vs_prefill_last_pcc": 0.999154,
+      "decode_vs_prefill_last_max_abs": 0.7219,
       "top1_decode": 1048,
       "top1_prefill": 1048,
       "top1_match": true,
@@ -34,34 +38,34 @@
     },
     {
       "L": 8192,
-      "decode_vs_prefill_last_pcc": 0.997353,
-      "decode_vs_prefill_last_max_abs": 0.955,
-      "top1_decode": 1354,
-      "top1_prefill": 1354,
+      "decode_vs_prefill_last_pcc": 0.997335,
+      "decode_vs_prefill_last_max_abs": 0.8332,
+      "top1_decode": 1010,
+      "top1_prefill": 1010,
       "top1_match": true,
       "pcc_ge_0995": true
     },
     {
       "L": 16384,
-      "decode_vs_prefill_last_pcc": 0.859608,
-      "decode_vs_prefill_last_max_abs": 6.154,
-      "top1_decode": 2442,
-      "top1_prefill": 2442,
+      "decode_vs_prefill_last_pcc": 0.997663,
+      "decode_vs_prefill_last_max_abs": 0.8399,
+      "top1_decode": 1483,
+      "top1_prefill": 1483,
       "top1_match": true,
-      "pcc_ge_0995": false
+      "pcc_ge_0995": true
     },
     {
       "L": 32768,
-      "decode_vs_prefill_last_pcc": 0.996142,
-      "decode_vs_prefill_last_max_abs": 1.1132,
-      "top1_decode": 1107,
-      "top1_prefill": 1107,
+      "decode_vs_prefill_last_pcc": 0.997727,
+      "decode_vs_prefill_last_max_abs": 1.0495,
+      "top1_decode": 21951,
+      "top1_prefill": 21951,
       "top1_match": true,
       "pcc_ge_0995": true
     }
   ],
-  "unit_pass": false,
-  "pcc_pass": false,
-  "all_pass": false,
-  "elapsed_s": 92.5
+  "unit_pass": true,
+  "pcc_pass": true,
+  "all_pass": true,
+  "elapsed_s": 87.4
 }

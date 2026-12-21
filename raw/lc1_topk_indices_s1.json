@@ -1,0 +1,92 @@
+{
+  "stage": "LC1_S1_1chip_score_reduce_and_topk",
+  "S": 32768,
+  "B": 8,
+  "K": 2048,
+  "ms_b8_32k_reduce_plus_topk": 2.7355,
+  "solo_b1_eq_b8_lane5": true,
+  "lanes": [
+    {
+      "lane": 0,
+      "pos": 17,
+      "exp_len": 18,
+      "got_len": 18,
+      "strictly_ascending": true,
+      "in_bounds": true,
+      "overlap_vs_fp32_topk": 18,
+      "pass": true
+    },
+    {
+      "lane": 1,
+      "pos": 2047,
+      "exp_len": 2048,
+      "got_len": 2048,
+      "strictly_ascending": true,
+      "in_bounds": true,
+      "overlap_vs_fp32_topk": 2048,
+      "pass": true
+    },
+    {
+      "lane": 2,
+      "pos": 2048,
+      "exp_len": 2048,
+      "got_len": 2048,
+      "strictly_ascending": true,
+      "in_bounds": true,
+      "overlap_vs_fp32_topk": 2047,
+      "pass": true
+    },
+    {
+      "lane": 3,
+      "pos": 8191,
+      "exp_len": 2048,
+      "got_len": 2048,
+      "strictly_ascending": true,
+      "in_bounds": true,
+      "overlap_vs_fp32_topk": 2045,
+      "pass": true
+    },
+    {
+      "lane": 4,
+      "pos": 16383,
+      "exp_len": 2048,
+      "got_len": 2048,
+      "strictly_ascending": true,
+      "in_bounds": true,
+      "overlap_vs_fp32_topk": 2041,
+      "pass": true
+    },
+    {
+      "lane": 5,
+      "pos": 32767,
+      "exp_len": 2048,
+      "got_len": 2048,
+      "strictly_ascending": true,
+      "in_bounds": true,
+      "overlap_vs_fp32_topk": 2042,
+      "pass": true
+    },
+    {
+      "lane": 6,
+      "pos": -1,
+      "exp_len": 0,
+      "got_len": 0,
+      "strictly_ascending": true,
+      "in_bounds": true,
+      "overlap_vs_fp32_topk": 0,
+      "pass": true
+    },
+    {
+      "lane": 7,
+      "pos": 30000,
+      "exp_len": 2048,
+      "got_len": 2048,
+      "strictly_ascending": true,
+      "in_bounds": true,
+      "overlap_vs_fp32_topk": 2043,
+      "pass": true
+    }
+  ],
+  "elapsed_s": 1.548,
+  "pass": true
+}

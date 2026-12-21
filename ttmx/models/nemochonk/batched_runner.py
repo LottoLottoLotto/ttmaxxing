@@ -21,6 +21,7 @@ import torch
 import ttnn
 
 from ttmx.backend.ttnn.lifecycle import DeviceSession
+from ttmx.blocks.dsa import alloc_lc1_scratch_bufs
 from ttmx.blocks.moe import ShortcutMoETT
 from ttmx.blocks.ops import all_gather_tp, rep_mapper
 from ttmx.kernels.d2_wide import NemoChonkWideRMSNorm
@@ -50,6 +51,8 @@ class NemoChonkBatchedRunner:
         self.max_slots = int(max_slots)
         self.slot_ctx_len = int(slot_ctx_len)
         self.use_batched_paged_sdpa = bool(use_batched_paged_sdpa)
+        self.use_lc1_sparse = not self.use_batched_paged_sdpa
+        self.lc1_b1_bufs = alloc_lc1_scratch_bufs(self.md, 1, K=2048) if self.use_lc1_sparse else None
         if self.use_batched_paged_sdpa:
             self.kv_tiers = (self.slot_ctx_len,)
         else:
@@ -265,6 +268,8 @@ class NemoChonkBatchedRunner:
         first_gdp = next(b.mixer_idx for b in model.blocks if b.mixer_type == "M")
         if not self.use_batched_paged_sdpa:
             ttnn.mul(self.dsa_states[0][first_dsa].k_cache_paged, 0.0, output_tensor=self.dsa_states[0][first_dsa].k_cache_paged)
+            if getattr(self.dsa_states[0][first_dsa], "idx_k_cache_paged", None) is not None:
+                ttnn.mul(self.dsa_states[0][first_dsa].idx_k_cache_paged, 0.0, output_tensor=self.dsa_states[0][first_dsa].idx_k_cache_paged)
         run_pool_slot_op(self.md, mode=0, src=self.gdp_S_pool[first_gdp], dst=self.gdp_S_pool[first_gdp], dst_tile_offset=0, num_tiles=48, max_tiles=64)
         run_pool_slot_op(self.md, mode=1, src=self._warm_S_src, dst=self.gdp_S_pool[first_gdp], dst_tile_offset=0, num_tiles=48, max_tiles=64)
         run_pool_slot_op(self.md, mode=0, src=self.gdp_conv_pool[first_gdp], dst=self.gdp_conv_pool[first_gdp], dst_tile_offset=0, num_tiles=18, max_tiles=64)
@@ -279,7 +284,7 @@ class NemoChonkBatchedRunner:
         kv_lim = self.fast_kv_len if kv_len_limit is None else int(kv_len_limit)
         arange_t = vb["arange_by_k"][kv_lim]
         mask_list = vb["mask_list_by_k"][kv_lim]
-        if not self.use_batched_paged_sdpa:
+        if not self.use_batched_paged_sdpa and not self.use_lc1_sparse:
             for b in range(B):
                 gt_v = ttnn.gt(arange_t, vb["pos_f_list"][b])
                 ttnn.mul(gt_v, -1e9, output_tensor=mask_list[b])
@@ -331,6 +336,11 @@ class NemoChonkBatchedRunner:
                     mixer_out = m.mixers[mi].forward_batched_paged_sdpa_inplace(
                         in0, self.dsa_k_pool[mi], self.dsa_v_pool[mi], B,
                         vb["pos_list"], self.dsa_pt_rows[:B], vb["pos_B"], vb["pt_B"],
+                    )
+                elif self.use_lc1_sparse:
+                    slot_states = [self.dsa_states[b][mi] for b in range(B)]
+                    mixer_out = m.mixers[mi].forward_batched_sparse_decode_inplace(
+                        in0, slot_states, B, vb["pos_list"], self.lc1_b1_bufs, kv_len_limit=kv_lim,
                     )
                 else:
                     slot_states = [self.dsa_states[b][mi] for b in range(B)]
@@ -436,6 +446,8 @@ class NemoChonkBatchedRunner:
                 if st is not dst:
                     ttnn.copy(st.k_cache_paged, dst.k_cache_paged)
                     ttnn.copy(st.v_cache_paged, dst.v_cache_paged)
+                    if getattr(st, "idx_k_cache_paged", None) is not None and getattr(dst, "idx_k_cache_paged", None) is not None:
+                        ttnn.copy(st.idx_k_cache_paged, dst.idx_k_cache_paged)
                     dst.cur_len = st.cur_len
         ttnn.synchronize_device(self.md)
 
@@ -453,6 +465,8 @@ class NemoChonkBatchedRunner:
                 dst = self.dsa_states[slot][mi]
                 ttnn.mul(dst.k_cache_paged, 0.0, output_tensor=dst.k_cache_paged)
                 ttnn.mul(dst.v_cache_paged, 0.0, output_tensor=dst.v_cache_paged)
+                if getattr(dst, "idx_k_cache_paged", None) is not None:
+                    ttnn.mul(dst.idx_k_cache_paged, 0.0, output_tensor=dst.idx_k_cache_paged)
                 dst.cur_len = 0
         ttnn.synchronize_device(self.md)
 

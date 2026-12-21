@@ -1,14 +1,15 @@
 {
-  "plain_m1_ms": 23.538,
+  "build": "q4h_bfp8_nonexpert",
+  "plain_m1_ms": 23.926,
   "verify_M2": {
-    "ms": 27.704,
+    "ms": 28.195,
     "logits_max_abs": 0.0,
     "rollback_max_abs": 0.0,
     "tokens_exact": true,
     "pass": true
   },
   "verify_M4": {
-    "ms": 34.864,
+    "ms": 35.696,
     "logits_max_abs": 0.0,
     "rollback_max_abs": 0.0,
     "tokens_exact": true,

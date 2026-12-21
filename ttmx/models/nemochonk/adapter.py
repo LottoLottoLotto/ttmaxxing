@@ -526,7 +526,10 @@ class NemoChonkAdapter(TTModelAdapter):
         sampled = sampling.temperature > 0.0
 
         t0 = time.perf_counter()
-        if st.cur_k == 0 or cmd.mode == "plain":
+        # LC1 MTP crossover guard: at long context (>= 16K) dense MTP draft + M=4 sparse verify
+        # can become slower than plain M=1, so adaptive mode automatically falls back to plain (0 logit change).
+        mtp_crossover_plain = st.adaptive_k and (cur_pos >= 16384)
+        if st.cur_k == 0 or cmd.mode == "plain" or mtp_crossover_plain:
             use_fast_minp_m1 = (
                 sampled
                 and (sampling.min_p > 0.0)
