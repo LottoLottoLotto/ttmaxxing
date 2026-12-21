@@ -26,7 +26,7 @@
 - **The core device work (`B=2..4` batched GDP/DSA/MoE/MTP decode kernels + per-slot `S`/`conv`/KV pool) is 100% identical under both routes — build and gate that inside `NemoChonkModelTT` first.**
 - **For the serving layer:**
   - **Choose Route A (Lotto's P150 forks)** if Lotto wants NemoChonk packaged as a standard Lottolabs `tt-model` bundle behind `emx` with full OpenAI API, tool calling, structured outputs, Prometheus `/metrics`, and `PrefixResume` parity (~3–5 days integration on top of the forks; `~5–11%` host-loop tax at NemoChonk's `16.8–38 ms` step time).
-  - **Choose Route B (extend `server/app.py`)** only if Lotto prioritizes minimum time to first batched benchmark (~2–3 days, zero `vllm` wheel rebuild / Tekken v15 shim) or maximum single-stream decode speed (`~0.2 ms` vs `~2.2 ms` host loop, keeping adaptive K).
+  - **Choose Route B (native engine / `ttmx`)** for multi-chip models, native recurrent state and adaptive speculation without upstream forks, CPU/NVMe tiers, and direct session/snapshot control (note: P150 Qwen4 r7.2 later measured single-client vLLM host-loop overhead at `0.45–0.49 ms/cycle` (`~3%`), not the earlier `~2.0–2.2 ms` estimate, so host-loop latency is not a primary differentiator).
 
 ---
 
@@ -136,13 +136,9 @@
 
 ### 5.2 Measured vLLM Host-Loop Overhead & Impact on NemoChonk
 
-- **Source measurements:** `ref/native_engine__NATIVE_ENGINE_DESIGN.md:17, 44` and `P150_OPTIMIZATION_KNOWLEDGE.md:199` report vLLM's per-step host loop (`AsyncLLM` + IPC + `OutputProcessor` + SSE) at **`~2.2–2.3 ms/step`** vs **`~0.2 ms/step`** for a thin Python loop (`+2.0 ms/step` overhead) `[reported]`.
-- **Quantitative impact on NemoChonk (`[INFERRED]` from our measured step times):**
-  - **Single-stream plain decode (`19.5 ms` release / `16.8 ms` `Q4(h)`):** `+2.0 ms/step` = **`10.2%` tax (release: `51.2 -> ~46.5 tok/s`)** / **`11.9%` tax (`Q4(h)`: `59.6 -> ~53.2 tok/s`)**. (Note: `AsyncScheduler` decode overlap hides part of the scheduling half on plain decode, `docs/SCHEDULING.md:107-120`.)
-  - **Single-stream MTP-3 decode (`37.8 ms/cycle` release, `~2.45 tok/cycle`):** `+2.0 ms/cycle` = **`5.3%` tax** (`64.8 -> ~61.6 tok/s`, amortized over `~2.45` tokens/cycle).
-  - **Batched decode (`B = 2..4`, est. `~22–30 ms/step` across 2–4 concurrent streams):** `+2.0 ms/step` = **`6.7%–9.1%`** of step time, amortized across `B` users (`~0.5–1.0 ms/user-token`).
-  - **Prefill (`4.02s` 8K / `17.33s` 32K):** `< 0.1%` (negligible).
-- **Takeaway:** Unlike a 5 ms multi-chip Qwen4 step where `2.2 ms` is >40% (`P150_OPTIMIZATION_KNOWLEDGE.md:199`), at NemoChonk's `16.8–38 ms` step time the vLLM host loop is a **5%–11% tax** — noticeable on single-stream plain decode, small on MTP-3 and batched decode.
+- **Measured overhead (corrected 2026-12-21):** P150 measurements on published Qwen4 r7.2 (one client) put vLLM's per-cycle overhead at **`0.45–0.49 ms/cycle` (`~3%`)**, superseding the earlier `~2.0–2.2 ms/step` estimate in `NATIVE_ENGINE_DESIGN.md` / `P150_OPTIMIZATION_KNOWLEDGE.md`.
+- **Impact on NemoChonk:** at NemoChonk's `15–38 ms` step/cycle time, `~0.47 ms` is only **`1.2%–3.1%`** — not a meaningful reason to avoid vLLM.
+- **Takeaway:** Host-loop overhead does **not** decide vLLM vs `ttmx`. The reasons for `ttmx` that stand are **multi-chip control, native recurrent state and adaptive speculation without upstream forks, CPU/NVMe tiering, and direct session/snapshot control**.
 
 ### 5.3 Revised Effort Estimate & Decision Matrix `[INFERRED]`
 
@@ -150,5 +146,5 @@
 |---|---|---|
 | **Shared device work (required either way)** | `B=2..4` batched decode kernels/traces + per-slot `S`/`conv`/KV pool inside `NemoChonkModelTT`. | **Identical** (100% reusable if we later switch from B to A). |
 | **Serving / integration effort** | **~3–5 days** (down from 1–2 weeks on stock plugin): write `TTNemoChonkForCausalLM` adapter (`initialize_vllm_model`, `prefill_forward`, `decode_forward`, `mtp_step`, `allocate_kv_cache_per_layer`), generalize ~100 LOC of Qwen-specific allowlists/imports in `platform.py`/`model_runner.py`/`scheduler.py`, add HF `config.json` + Tekken v15 shim, build/install the 4-file `LottoLottoLotto/vllm` wheel overlay. | **~2–3 days**: ~200 LOC continuous-batching scheduler (same prefill-or-decode turn policy) + multi-slot `PrefixResume` + `[TOOL_CALLS]` parser + Prometheus `/metrics`. |
-| **Risk** | **Medium:** vLLM wheel + `transformers 4.57.1` / Tekken v15 integration friction; fixed `K=3` (no adaptive K out of the box); `~5–11%` host-loop tax. | **Low:** Zero wheel/tokenizer friction; preserves adaptive K and `~0.2 ms` host loop; **but** diverges from Lottolabs' `tt-model` bundle + `emx` vLLM stack (must maintain custom OpenAI/tool/metrics/structured-output parity). |
+| **Risk** | **Medium:** vLLM wheel + `transformers 4.57.1` / Tekken v15 integration friction; fixed `K=3` (no adaptive K out of the box); requires upstream forks for multi-chip recurrent state + speculation. | **Low:** Multi-chip control, native recurrent state & adaptive speculation without forks, CPU/NVMe tiers, and direct session control; **but** must maintain OpenAI/Anthropic/metrics/contract parity directly in `ttmx`. |
 | **Ecosystem / `emx` value** | **High:** Drop-in `tt-model` bundle format (`kind: vllm-plugin`), full OpenAI API, xgrammar structured outputs, Prometheus `/metrics`, proven `PrefixResume` with block-epoch safety, and `emx` compatibility. | **Moderate:** Fast, self-contained OpenAI `/v1/chat/completions` + `/metrics`, and a direct stepping stone toward `NATIVE_ENGINE_DESIGN.md` (`ttmx`) if Lotto later retires vLLM across all models. |

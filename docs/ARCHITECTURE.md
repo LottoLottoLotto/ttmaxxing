@@ -4,7 +4,7 @@
 TTMaxxing (`ttmx`) is a Tenstorrent-native, Apache-2.0 inference engine designed for large multi-chip Blackhole models (starting with **NemoChonk-Nano-95B**, with **DeepSeek-V4.1-Flash-1214** parked until NemoChonk M3 is complete) and managed by **`LottoLottoLotto/endpointmaxxing` (`emx`)**.
 
 Core invariants:
-- **Zero vLLM runtime dependency:** thin host loop (`13–19 µs/cycle` `[measured]` on 4-chip NemoChonk vs `~2.2 ms/step` `[reported]` in vLLM).
+- **Purpose-built Tenstorrent engine (no vLLM fork required):** multi-chip TP=4/N-chip control, native recurrent state (GDP/conv) and adaptive MTP speculation without upstream forks, CPU/NVMe tiering, and direct session/snapshot control (host-loop overhead is `13–19 µs/cycle` `[measured]` vs `0.45–0.49 ms/cycle` / `~3%` `[measured on P150 Qwen4 r7.2]` in vLLM — the motivation for `ttmx` is architectural control, not host-loop overhead).
 - **Strict one-way package boundaries** (mechanically enforced by `ttmx/tests/test_import_lint.py`).
 - **Five frozen `N`-chip interfaces (`INTERFACE_VERSION = 1`)** in `ttmx/core/interfaces.py`.
 - **Single source of truth per model:** model plugins declare capabilities in `ttmx/models/<name>/model.toml`.
