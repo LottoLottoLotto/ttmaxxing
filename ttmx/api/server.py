@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import secrets
 import signal
 import subprocess
 import sys
@@ -20,13 +21,14 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Iterator, List, Optional, Protocol, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
 
 from ttmx import __version__
 from ttmx.core.interfaces import SamplingConfig, StateSnapshot, StepCmd, TTModelAdapter
 from ttmx.core.kv_pool import KVBlockPool
 from ttmx.core.scheduler import HybridScheduler, ScheduledRequest, select_prepared_chunk_size
 from ttmx.core.snapshots import SnapshotStore, make_compat_hash
+from ttmx.core.stop import StopMatcher, normalize_stop_strings
 
 
 _SUPPORTED_CHAT_KEYS = frozenset({
@@ -46,8 +48,54 @@ _SUPPORTED_MESSAGES_KEYS = frozenset({
 _SUPPORTED_RESPONSES_KEYS = frozenset({
     "model", "instructions", "input", "max_output_tokens", "max_tokens", "temperature",
     "top_p", "min_p", "seed", "spec_k", "prefix_reuse", "reasoning_effort", "stream",
-    "user",
+    "stop", "user",
 })
+
+_VISION_PART_TYPES = frozenset({
+    "image", "image_url", "input_image", "video", "video_url", "input_video",
+})
+
+
+def _resolve_seed(req: Dict[str, Any], temperature: float) -> int:
+    """Return explicit integer seed if given, else a fresh random 63-bit seed when sampling."""
+    raw = req.get("seed")
+    if raw is not None:
+        return int(raw)
+    if temperature > 0.0:
+        return secrets.randbits(63)
+    return 42
+
+
+def _check_multimodal_parts(req: Dict[str, Any], has_vision: bool) -> Optional[str]:
+    """Reject image/video content parts with 400 when the loaded model does not support vision."""
+    if has_vision:
+        return None
+
+    def _scan_content(content: Any) -> Optional[str]:
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict):
+                    ptype = str(part.get("type", "")).lower()
+                    if ptype in _VISION_PART_TYPES or "image_url" in part or "video_url" in part:
+                        return f"model does not support vision/video inputs (rejected content part type={ptype or 'media'!r})"
+        return None
+
+    for key in ("messages", "input"):
+        val = req.get(key)
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, dict):
+                    err = _scan_content(item.get("content"))
+                    if err:
+                        return err
+                    # Also handle direct part lists in OpenAI Responses `input`
+                    ptype = str(item.get("type", "")).lower()
+                    if ptype in _VISION_PART_TYPES:
+                        return f"model does not support vision/video inputs (rejected input type={ptype!r})"
+    err = _scan_content(req.get("system"))
+    if err:
+        return err
+    return None
 
 
 def _validate_request_params(req: Dict[str, Any], allowed: frozenset[str]) -> Optional[str]:
@@ -129,6 +177,47 @@ class InProcessEngine:
             )
             self._worker = threading.Thread(target=self._batched_worker_loop, name="ttmx-batched-sched", daemon=True)
             self._worker.start()
+
+    def _assert_batched_prefill_blocks(self, req: ScheduledRequest, start_pos: int, n_tokens: int) -> None:
+        assert self._sched is not None
+        bs = self.info.kv_block_size
+        with self._sched_cond:
+            req_blocks = {
+                r.req_id: (r.tenant_id, r.block_ids, len(r.block_ids))
+                for r in self._sched.active.values()
+                if not r.cancelled and not r.finished and r.block_ids
+            }
+        self._kv_pool.assert_valid_step(req_blocks)
+        if n_tokens > 0:
+            b0 = start_pos // bs
+            b1 = (start_pos + n_tokens - 1) // bs
+            for bi in range(b0, b1 + 1):
+                if bi >= len(req.block_ids):
+                    raise AssertionError(f"KV write out-of-range: req={req.req_id} block_idx={bi} >= len={len(req.block_ids)}")
+                self._kv_pool.assert_can_write(req.block_ids[bi], req.tenant_id, req.req_id)
+
+    def _assert_batched_decode_blocks(self, live: Sequence[ScheduledRequest], *, spec_mode: bool) -> None:
+        assert self._sched is not None
+        bs = self.info.kv_block_size
+        with self._sched_cond:
+            req_blocks = {
+                r.req_id: (r.tenant_id, r.block_ids, len(r.block_ids))
+                for r in self._sched.active.values()
+                if not r.cancelled and not r.finished and r.block_ids
+            }
+        self._kv_pool.assert_valid_step(req_blocks)
+        max_verify = (1 + max(0, int(self.info.max_draft_k))) if spec_mode else 1
+        for r in live:
+            if r.is_prefilling:
+                p0, p1 = r.prefill_pos, r.prefill_pos
+            else:
+                rem_new = max(1, r.max_new_tokens - len(r.generated_ids))
+                span = min(max_verify, rem_new) if spec_mode else 1
+                p0, p1 = r.decode_pos, r.decode_pos + span - 1
+            for bi in range(p0 // bs, p1 // bs + 1):
+                if bi >= len(r.block_ids):
+                    raise AssertionError(f"KV write out-of-range: req={r.req_id} block_idx={bi} >= len={len(r.block_ids)}")
+                self._kv_pool.assert_can_write(r.block_ids[bi], r.tenant_id, r.req_id)
 
     def _finish_batched_req(self, req: ScheduledRequest, reason: str) -> None:
         meta = self._req_meta.pop(req.req_id, None)
@@ -217,6 +306,7 @@ class InProcessEngine:
                         meta["t_pre0"] = time.perf_counter()
                         self.queue_wait_s_total += meta["t_pre0"] - meta["t_sub"]
                     try:
+                        self._assert_batched_prefill_blocks(req, 0, len(req.prompt_ids))
                         first_tok, _ = self.adapter.prefill_chunk(
                             0,
                             req.prompt_ids,
@@ -317,6 +407,7 @@ class InProcessEngine:
                         for r in self._sched.active.values()
                     )
                 try:
+                    self._assert_batched_prefill_blocks(req, req.prefill_pos, len(chunk))
                     first_tok, _ = self.adapter.prefill_chunk(
                         req.slot,
                         chunk,
@@ -405,6 +496,7 @@ class InProcessEngine:
             max_new_remaining=tuple(rem_in),
         )
         try:
+            self._assert_batched_decode_blocks(live, spec_mode=solo_spec_mode)
             res = self.adapter.decode_step(cmd)
         except Exception as exc:
             with self._sched_cond:
@@ -1007,6 +1099,15 @@ class _Handler(BaseHTTPRequestHandler):
         if err:
             self._send_json(400, {"error": {"message": err}})
             return
+        mm_err = _check_multimodal_parts(req, srv.engine.has_vision)
+        if mm_err:
+            self._send_json(400, {"error": {"message": mm_err}})
+            return
+        try:
+            stops = normalize_stop_strings(req.get("stop"))
+        except ValueError as exc:
+            self._send_json(400, {"error": {"message": str(exc)}})
+            return
 
         t_req0 = time.perf_counter()
         if req.get("prompt_token_ids") is not None:
@@ -1022,7 +1123,7 @@ class _Handler(BaseHTTPRequestHandler):
             prompt_ids = srv.tok.format_chat(msgs, reasoning_effort=req.get("reasoning_effort", "medium"))
         t_tok_ms = (time.perf_counter() - t_req0) * 1000.0
 
-        max_tokens = int(req.get("max_tokens", 512))
+        max_tokens = int(req.get("max_completion_tokens", req.get("max_tokens", 512)))
         if len(prompt_ids) < 2 or len(prompt_ids) + max_tokens > srv.engine.max_ctx:
             self._send_json(
                 400,
@@ -1033,7 +1134,7 @@ class _Handler(BaseHTTPRequestHandler):
         temperature = float(req.get("temperature", 0.0))
         top_p = float(req.get("top_p", 1.0))
         min_p = float(req.get("min_p", 0.005))
-        seed = int(req.get("seed", 42))
+        seed = _resolve_seed(req, temperature)
         spec_k = -1 if req.get("spec_k") is None else int(req["spec_k"])
         prefix_reuse = bool(req.get("prefix_reuse", True))
         stream = bool(req.get("stream", False))
@@ -1042,7 +1143,7 @@ class _Handler(BaseHTTPRequestHandler):
 
         if stream:
             self._handle_stream(
-                srv, req_id, prompt_ids, max_tokens, temperature, top_p, min_p, seed, spec_k, prefix_reuse, tenant_id
+                srv, req_id, prompt_ids, max_tokens, temperature, top_p, min_p, seed, spec_k, prefix_reuse, tenant_id, stops=stops
             )
             return
 
@@ -1050,22 +1151,31 @@ class _Handler(BaseHTTPRequestHandler):
         done_meta: Dict[str, Any] = {}
         ttft_ms = 0.0
         t_first_tok = 0.0
+        matcher = StopMatcher(stops)
+        gen_iter = srv.engine.generate(
+            prompt_ids, max_tokens,
+            temperature=temperature, top_p=top_p, min_p=min_p,
+            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
+        )
         try:
-            for kind, val in srv.engine.generate(
-                prompt_ids, max_tokens,
-                temperature=temperature, top_p=top_p, min_p=min_p,
-                seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
-            ):
+            for kind, val in gen_iter:
                 if kind == "tok":
                     if not generated:
                         t_first_tok = time.perf_counter()
                         ttft_ms = (t_first_tok - t_req0) * 1000.0
                     generated.append(int(val))
+                    if stops:
+                        full_so_far = srv.tok.decode(generated, skip_special_tokens=True)
+                        _, hit_stop = matcher.feed(full_so_far)
+                        if hit_stop:
+                            break
                 elif kind == "done":
                     done_meta = val
         except Exception as exc:
             self._send_json(500, {"error": {"message": str(exc)}})
             return
+        finally:
+            gen_iter.close()
 
         t_end = time.perf_counter()
         wall_decode_ms = (t_end - t_first_tok) * 1000.0 if t_first_tok > 0 else 0.0
@@ -1073,6 +1183,15 @@ class _Handler(BaseHTTPRequestHandler):
         content_full = srv.tok.decode(generated, skip_special_tokens=True)
         reasoning_text = srv.tok.decode(think_ids, skip_special_tokens=True)
         final_text = srv.tok.decode(final_ids, skip_special_tokens=True)
+        if matcher.stopped:
+            content_full = matcher.trimmed_text
+            if final_ids:
+                m_fin = StopMatcher(stops)
+                m_fin.feed(final_text)
+                final_text = m_fin.trimmed_text if m_fin.stopped else final_text
+            finish_reason = "stop"
+        else:
+            finish_reason = done_meta.get("finish_reason", "length")
 
         n_gen = len(generated)
         n_dec = max(n_gen - 1, 0)
@@ -1082,7 +1201,7 @@ class _Handler(BaseHTTPRequestHandler):
         reused = int(done_meta.get("reused", 0))
 
         choice = (
-            {"index": 0, "text": content_full, "finish_reason": done_meta.get("finish_reason", "length")}
+            {"index": 0, "text": content_full, "finish_reason": finish_reason}
             if path == "/v1/completions"
             else {
                 "index": 0,
@@ -1091,7 +1210,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "content": final_text if final_ids else content_full,
                     "reasoning_content": reasoning_text,
                 },
-                "finish_reason": done_meta.get("finish_reason", "length"),
+                "finish_reason": finish_reason,
             }
         )
         self._send_json(
@@ -1140,6 +1259,8 @@ class _Handler(BaseHTTPRequestHandler):
         spec_k: int,
         prefix_reuse: bool,
         tenant_id: str,
+        *,
+        stops: Tuple[str, ...] = (),
     ) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -1153,7 +1274,8 @@ class _Handler(BaseHTTPRequestHandler):
 
         generated: List[int] = []
         done_meta: Dict[str, Any] = {}
-        prev_text = ""
+        matcher = StopMatcher(stops)
+        full_text = ""
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens,
             temperature=temperature, top_p=top_p, min_p=min_p,
@@ -1164,8 +1286,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if kind == "tok":
                     generated.append(int(val))
                     full_text = srv.tok.decode(generated, skip_special_tokens=True)
-                    delta = full_text[len(prev_text) :]
-                    prev_text = full_text
+                    delta, hit_stop = matcher.feed(full_text)
                     if delta:
                         _sse(
                             {
@@ -1176,17 +1297,33 @@ class _Handler(BaseHTTPRequestHandler):
                                 "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
                             }
                         )
+                    if hit_stop:
+                        break
                 elif kind == "done":
                     done_meta = val
 
+            if not matcher.stopped:
+                tail_delta = matcher.flush(full_text)
+                if tail_delta:
+                    _sse(
+                        {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": int(time.time()),
+                            "model": srv.model_name,
+                            "choices": [{"index": 0, "delta": {"content": tail_delta}, "finish_reason": None}],
+                        }
+                    )
+
             reused = int(done_meta.get("reused", 0))
+            finish_reason = "stop" if matcher.stopped else done_meta.get("finish_reason", "length")
             _sse(
                 {
                     "id": req_id,
                     "object": "chat.completion.chunk",
                     "created": int(time.time()),
                     "model": srv.model_name,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": done_meta.get("finish_reason", "length")}],
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                     "usage": {
                         "prompt_tokens": len(prompt_ids),
                         "completion_tokens": len(generated),
@@ -1220,6 +1357,15 @@ class _Handler(BaseHTTPRequestHandler):
         return msgs
 
     def _handle_anthropic_messages(self, srv: TTMXHTTPServer, req: Dict[str, Any]) -> None:
+        mm_err = _check_multimodal_parts(req, srv.engine.has_vision)
+        if mm_err:
+            self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": mm_err}})
+            return
+        try:
+            stops = normalize_stop_strings(req.get("stop_sequences"))
+        except ValueError as exc:
+            self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}})
+            return
         msgs = self._normalize_anthropic_messages(req)
         if not msgs:
             self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "messages required"}})
@@ -1232,12 +1378,13 @@ class _Handler(BaseHTTPRequestHandler):
         temperature = float(req.get("temperature", 0.0))
         top_p = float(req.get("top_p", 1.0))
         min_p = float(req.get("min_p", 0.005))
-        seed = int(req.get("seed", 42))
+        seed = _resolve_seed(req, temperature)
         spec_k = -1 if req.get("spec_k") is None else int(req["spec_k"])
         prefix_reuse = bool(req.get("prefix_reuse", True))
         stream = bool(req.get("stream", False))
         tenant_id = self.headers.get("X-EMX-Tenant", "default").strip() or "default"
         msg_id = f"msg_{uuid.uuid4().hex[:16]}"
+        matcher = StopMatcher(stops)
 
         if stream:
             self.send_response(200)
@@ -1261,7 +1408,7 @@ class _Handler(BaseHTTPRequestHandler):
             _ev("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
             generated: List[int] = []
             done_meta: Dict[str, Any] = {}
-            prev_text = ""
+            full_text = ""
             gen_iter = srv.engine.generate(
                 prompt_ids, max_tokens, temperature=temperature, top_p=top_p, min_p=min_p,
                 seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
@@ -1271,17 +1418,27 @@ class _Handler(BaseHTTPRequestHandler):
                     if kind == "tok":
                         generated.append(int(val))
                         full_text = srv.tok.decode(generated, skip_special_tokens=True)
-                        delta = full_text[len(prev_text):]
-                        prev_text = full_text
+                        delta, hit_stop = matcher.feed(full_text)
                         if delta:
                             _ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": delta}})
+                        if hit_stop:
+                            break
                     elif kind == "done":
                         done_meta = val
+                if not matcher.stopped:
+                    tail_delta = matcher.flush(full_text)
+                    if tail_delta:
+                        _ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": tail_delta}})
                 _ev("content_block_stop", {"type": "content_block_stop", "index": 0})
-                stop_reason = "end_turn" if done_meta.get("finish_reason") == "stop" else "max_tokens"
+                if matcher.stopped:
+                    stop_reason = "stop_sequence"
+                    stop_seq = matcher.matched_stop
+                else:
+                    stop_reason = "end_turn" if done_meta.get("finish_reason") == "stop" else "max_tokens"
+                    stop_seq = None
                 _ev("message_delta", {
                     "type": "message_delta",
-                    "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                    "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq},
                     "usage": {
                         "input_tokens": len(prompt_ids),
                         "output_tokens": len(generated),
@@ -1297,21 +1454,40 @@ class _Handler(BaseHTTPRequestHandler):
 
         generated = []
         done_meta = {}
-        for kind, val in srv.engine.generate(
+        gen_iter = srv.engine.generate(
             prompt_ids, max_tokens, temperature=temperature, top_p=top_p, min_p=min_p,
             seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
-        ):
-            if kind == "tok":
-                generated.append(int(val))
-            elif kind == "done":
-                done_meta = val
+        )
+        try:
+            for kind, val in gen_iter:
+                if kind == "tok":
+                    generated.append(int(val))
+                    if stops:
+                        _, hit_stop = matcher.feed(srv.tok.decode(generated, skip_special_tokens=True))
+                        if hit_stop:
+                            break
+                elif kind == "done":
+                    done_meta = val
+        finally:
+            gen_iter.close()
         think_ids, final_ids = srv.tok.split_thinking_and_final(generated)
         content_blocks: List[Dict[str, Any]] = []
         if think_ids:
             content_blocks.append({"type": "thinking", "thinking": srv.tok.decode(think_ids, skip_special_tokens=True)})
         final_text = srv.tok.decode(final_ids if final_ids else generated, skip_special_tokens=True)
+        if matcher.stopped:
+            if final_ids:
+                m_fin = StopMatcher(stops)
+                m_fin.feed(final_text)
+                final_text = m_fin.trimmed_text if m_fin.stopped else matcher.trimmed_text
+            else:
+                final_text = matcher.trimmed_text
+            stop_reason = "stop_sequence"
+            stop_seq = matcher.matched_stop
+        else:
+            stop_reason = "end_turn" if done_meta.get("finish_reason") == "stop" else "max_tokens"
+            stop_seq = None
         content_blocks.append({"type": "text", "text": final_text})
-        stop_reason = "end_turn" if done_meta.get("finish_reason") == "stop" else "max_tokens"
         self._send_json(200, {
             "id": msg_id,
             "type": "message",
@@ -1319,7 +1495,7 @@ class _Handler(BaseHTTPRequestHandler):
             "model": srv.model_name,
             "content": content_blocks,
             "stop_reason": stop_reason,
-            "stop_sequence": None,
+            "stop_sequence": stop_seq,
             "usage": {
                 "input_tokens": len(prompt_ids),
                 "output_tokens": len(generated),
@@ -1328,6 +1504,15 @@ class _Handler(BaseHTTPRequestHandler):
         })
 
     def _handle_openai_responses(self, srv: TTMXHTTPServer, req: Dict[str, Any]) -> None:
+        mm_err = _check_multimodal_parts(req, srv.engine.has_vision)
+        if mm_err:
+            self._send_json(400, {"error": {"message": mm_err}})
+            return
+        try:
+            stops = normalize_stop_strings(req.get("stop"))
+        except ValueError as exc:
+            self._send_json(400, {"error": {"message": str(exc)}})
+            return
         msgs: List[Dict[str, str]] = []
         if req.get("instructions"):
             msgs.append({"role": "system", "content": str(req["instructions"])})
@@ -1353,24 +1538,40 @@ class _Handler(BaseHTTPRequestHandler):
         temperature = float(req.get("temperature", 0.0))
         top_p = float(req.get("top_p", 1.0))
         min_p = float(req.get("min_p", 0.005))
-        seed = int(req.get("seed", 42))
+        seed = _resolve_seed(req, temperature)
         spec_k = -1 if req.get("spec_k") is None else int(req["spec_k"])
         prefix_reuse = bool(req.get("prefix_reuse", True))
         tenant_id = self.headers.get("X-EMX-Tenant", "default").strip() or "default"
         resp_id = f"resp_{uuid.uuid4().hex[:16]}"
+        matcher = StopMatcher(stops)
 
         generated: List[int] = []
         done_meta: Dict[str, Any] = {}
-        for kind, val in srv.engine.generate(
+        gen_iter = srv.engine.generate(
             prompt_ids, max_tokens, temperature=temperature, top_p=top_p, min_p=min_p,
             seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
-        ):
-            if kind == "tok":
-                generated.append(int(val))
-            elif kind == "done":
-                done_meta = val
+        )
+        try:
+            for kind, val in gen_iter:
+                if kind == "tok":
+                    generated.append(int(val))
+                    if stops:
+                        _, hit_stop = matcher.feed(srv.tok.decode(generated, skip_special_tokens=True))
+                        if hit_stop:
+                            break
+                elif kind == "done":
+                    done_meta = val
+        finally:
+            gen_iter.close()
         think_ids, final_ids = srv.tok.split_thinking_and_final(generated)
         out_text = srv.tok.decode(final_ids if final_ids else generated, skip_special_tokens=True)
+        if matcher.stopped:
+            if final_ids:
+                m_fin = StopMatcher(stops)
+                m_fin.feed(out_text)
+                out_text = m_fin.trimmed_text if m_fin.stopped else matcher.trimmed_text
+            else:
+                out_text = matcher.trimmed_text
         reused = int(done_meta.get("reused", 0))
         self._send_json(200, {
             "id": resp_id,
