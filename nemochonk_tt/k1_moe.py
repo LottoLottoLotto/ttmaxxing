@@ -15,8 +15,9 @@ from typing import Optional, Tuple
 
 import torch
 import ttnn
+from nemochonk_tt.ops import ttmx_v86_defines
 
-from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
+from nemochonk_tt.unified_kernel_descriptor import (
     PerCoreRuntimeArgsDescriptor,
     UnifiedKernelDescriptor,
 )
@@ -411,6 +412,7 @@ class NemoChonkFusedRouter:
             kernel_source=str(_ROUTING_FUSED_COMPUTE),
             core_ranges=cs,
             compile_time_args=[gt, lt],
+            defines=ttmx_v86_defines(),
             runtime_args=[],
             config=comp_cfg,
         )

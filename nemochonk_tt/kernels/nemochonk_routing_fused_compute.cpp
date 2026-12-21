@@ -11,6 +11,7 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/pack.h"
+#include "tt_compute_compat.h"
 
 void kernel_main() {
     constexpr uint32_t kGateTilesPerCore = get_compile_time_arg_val(0);  // 2
@@ -23,7 +24,7 @@ void kernel_main() {
     constexpr uint32_t cb_keys = 17;
     constexpr uint32_t cb_lat_bf16 = 18;
 
-    init_sfpu(cb_gd_gate, cb_scores);
+    ttmx_compute_hw_startup(cb_gd_gate, cb_scores);
 
     // 1. Gate sigmoid + bias -> FP32 scores & keys
     cb_wait_front(cb_gd_gate, kGateTilesPerCore);
@@ -32,11 +33,11 @@ void kernel_main() {
     cb_reserve_back(cb_keys, kGateTilesPerCore);
     for (uint32_t i = 0; i < kGateTilesPerCore; ++i) {
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(cb_gd_gate);
+        ttmx_copy_init(cb_gd_gate);
         copy_tile(cb_gd_gate, i, 0);
         sigmoid_tile_init();
         sigmoid_tile(0);
-        copy_tile_to_dst_init_short(cb_bias);
+        ttmx_copy_init(cb_bias);
         copy_tile(cb_bias, i, 1);
         add_binary_tile_init();
         add_binary_tile(0, 1, 1);  // reg 0 = scores, reg 1 = keys
@@ -57,7 +58,7 @@ void kernel_main() {
     pack_reconfig_data_format(cb_scores, cb_lat_bf16);
     for (uint32_t j = 0; j < kLatTilesPerCore; ++j) {
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(cb_gd_lat);
+        ttmx_copy_init(cb_gd_lat);
         copy_tile(cb_gd_lat, j, 0);
         typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
         typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(0);

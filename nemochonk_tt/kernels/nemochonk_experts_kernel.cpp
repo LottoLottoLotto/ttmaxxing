@@ -7,14 +7,19 @@
 //     where clamped_relu2(x) = relu(16 * tanh(x / 16))^2 = relu(32 * sigmoid(x / 8) - 16)^2
 //     using Blackhole's exact non-approx FP32 _sfpu_sigmoid_<true>.
 //   - Stage 2 (fused=0): w2 [inter_local, latent] + fused sum over all selected experts in FP32 DEST.
-#include "models/demos/deepseek_v3_b1/unified_kernels/kernel_op_api.hpp"
+#include "vendor/llk_helpers/kernel_op_api.hpp"
 
 #if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
 #include "api/dataflow/dataflow_api.h"
 #elif defined(COMPILE_FOR_TRISC)
 #include <cstdint>
-#include "models/demos/deepseek_v3_b1/kernel_includes/tt_metal/include/compute_kernel_api/deepseek_compute_kernel_hw_startup.h"
-#include "models/demos/deepseek_v3_b1/kernel_includes/tt_metal/include/compute_kernel_api/custom_mm.h"
+#if defined(__has_include) && __has_include("api/compute/experimental/custom_mm.h")
+#define TTMX_PUBLIC_CUSTOM_MM 1
+#include "api/compute/experimental/custom_mm.h"
+#else
+#include "vendor/llk_helpers/deepseek_compute_kernel_hw_startup.h"
+#include "vendor/llk_helpers/custom_mm.h"
+#endif
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/pack.h"
@@ -264,7 +269,11 @@ void kernel_main() {
 #elif defined(COMPILE_FOR_TRISC)
     static_assert(DST_ACCUM_MODE, "K1 batched experts require FP32 destination accumulation");
     const uint32_t part = get_arg_val<uint32_t>(0);
+#if defined(TTMX_PUBLIC_CUSTOM_MM)
+    custom_mm_block_init<false, CustomMmDestLayout::DefaultSplitAcc, true, true>(cb_x, cb_w, cb_out, cols);
+#else
     custom_mm_block_init<false, true, false, true>(cb_x, cb_w, cb_out, cols);
+#endif
 
     cb_wait_front(cb_index, 1);
     const uint32_t count = read_tile_value(cb_index, 0, (width - 1) / 2) >> 16;
@@ -283,7 +292,11 @@ void kernel_main() {
                 }
                 cb_reserve_back(cb_out, cols);
                 tile_regs_acquire();
+#if defined(TTMX_PUBLIC_CUSTOM_MM)
+                custom_mm_block<CustomMmDestLayout::DefaultSplitAcc, true, transposed>(cb_x, cb_w, g * kt, 0, 0, kt, cols);
+#else
                 custom_mm_block<true, transposed>(cb_x, cb_w, g * kt, 0, 0, kt, cols);
+#endif
                 tile_regs_commit();
                 PACK(TTI_SEMWAIT(
                     p_stall::STALL_TDMA | p_stall::STALL_CFG,
@@ -312,9 +325,17 @@ void kernel_main() {
             cb_wait_front(cb_w, kt * cols);
             for (uint32_t g = 0; g < groups; ++g) {
                 if (s + 1 == count) {
+#if defined(TTMX_PUBLIC_CUSTOM_MM)
+                    custom_mm_block<CustomMmDestLayout::DefaultSplitAcc, true, transposed>(cb_x, cb_w, g * kt, 0, g * cols, kt, cols);
+#else
                     custom_mm_block<true, transposed>(cb_x, cb_w, g * kt, 0, g * cols, kt, cols);
+#endif
                 } else {
+#if defined(TTMX_PUBLIC_CUSTOM_MM)
+                    custom_mm_block<CustomMmDestLayout::DefaultSplitAcc, false, transposed>(cb_x, cb_w, g * kt, 0, g * cols, kt, cols);
+#else
                     custom_mm_block<false, transposed>(cb_x, cb_w, g * kt, 0, g * cols, kt, cols);
+#endif
                 }
             }
             cb_pop_front(cb_x, groups * kt);
@@ -331,6 +352,10 @@ void kernel_main() {
         tile_regs_release();
         cb_push_back(cb_out, cols * groups);
     }
+#if defined(TTMX_PUBLIC_CUSTOM_MM)
+    custom_mm_block_uninit<CustomMmDestLayout::DefaultSplitAcc>(cb_out);
+#else
     custom_mm_block_uninit<false>();
+#endif
 #endif
 }
