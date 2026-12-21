@@ -169,16 +169,23 @@ def main() -> int:
 
         # --- Launch BatchedDecodeRunner ---
         br = NemoChonkBatchedRunner(m, sess, max_slots=8, slot_ctx_len=2048, batch_buckets=(2, 4, 8))
+        bps = br._blocks_per_slot
+        slot_bts: Dict[int, Tuple[int, ...]] = {
+            s: tuple(range(1 + s * bps, 1 + (s + 1) * bps)) for s in range(8)
+        }
 
-        def prefill_slot_exact(slot: int, seq: list[int], sampled: bool = False) -> int:
+        def prefill_slot_exact(slot: int, seq: list[int], sampled: bool = False, bt: Optional[Tuple[int, ...]] = None) -> int:
             br.zero_slot(slot)
+            use_bt = bt if bt is not None else slot_bts[slot]
+            br.prepare_blocks(use_bt)
             sids = [-1] * 8; sids[slot] = slot
+            bts8 = [() for _ in range(8)]; bts8[slot] = use_bt
             last_t = -1
             for pos, tid in enumerate(seq):
                 is_last = (pos == len(seq) - 1)
                 t_in = [0] * 8; p_in = [0] * 8
                 t_in[slot] = tid; p_in[slot] = pos
-                out_t, lg_b = br.step_batched(8, sids, t_in, p_in, return_logits=(sampled and is_last))
+                out_t, lg_b = br.step_batched(8, sids, t_in, p_in, block_tables=bts8, return_logits=(sampled and is_last))
                 last_t = _sample_pos_keyed(lg_b[slot], pos, seed=2026) if (sampled and is_last) else out_t[slot]
             return last_t
 
@@ -189,7 +196,7 @@ def main() -> int:
         for s in range(n_long):
             need = s in ckpt_steps
             poss = [len(pids[b]) + s for b in range(4)]
-            nxt4, lgs = br.step_batched(4, [0, 1, 2, 3], cur4, poss, return_logits=need)
+            nxt4, lgs = br.step_batched(4, [0, 1, 2, 3], cur4, poss, block_tables=[slot_bts[b] for b in range(4)], return_logits=need)
             for b in range(4):
                 b4_256_toks[b].append(nxt4[b])
                 if need:
@@ -217,7 +224,8 @@ def main() -> int:
         pad5_toks = [cur8[7]]
         for step in range(8):
             poss = [len(slot_prompt[s]) + step if s in active5 else 0 for s in range(8)]
-            nxt8, lgs8 = br.step_batched(8, sids5, cur8, poss, return_logits=(step == 0))
+            bts5 = [slot_bts[s] if s in active5 else () for s in range(8)]
+            nxt8, lgs8 = br.step_batched(8, sids5, cur8, poss, block_tables=bts5, return_logits=(step == 0))
             if step == 0:
                 pad5_lane7_diff = float((lgs8[7] - solo_256_ckpts[0][0]).abs().max().item())
             pad5_toks.append(nxt8[7])
@@ -246,7 +254,8 @@ def main() -> int:
                 0,
             ]
             need_lg = (step == 0) or (step == 4)
-            nxt4, lgs4 = br.step_batched(4, sids4j, cur4j, poss, return_logits=need_lg)
+            bts4j = [slot_bts[0], slot_bts[1], slot_bts[2], ()]
+            nxt4, lgs4 = br.step_batched(4, sids4j, cur4j, poss, block_tables=bts4j, return_logits=need_lg)
             if step == 0:
                 j_p0_diff = max(j_p0_diff, float((lgs4[0] - solo_256_ckpts[0][0]).abs().max().item()))
             if step == 4:
@@ -287,75 +296,66 @@ def main() -> int:
         except (PermissionError, AssertionError):
             cross_tenant_blocked = True
         pool.release_blocks(b_a1, "req_a1"); pool.release_blocks(b_a2, "req_a2"); pool.release_blocks(b_a3, "req_a3")
-        br.zero_slot(1)
         first_dsa = next(b.mixer_idx for b in m.blocks if b.mixer_type != "M")
-        st1 = br.dsa_states[1][first_dsa]
-        k_t = ttnn.to_torch(ttnn.get_device_tensors(st1.k_cache_paged)[0]).float()
-        if getattr(st1, "slot_row_offset", 0) > 0:
-            b0 = st1.slot_row_offset // st1.block_size
-            bps = br._blocks_per_slot
-            k_t = k_t[b0 : b0 + bps]
-        freed_k_max = float(k_t.abs().max().item())
+        br.prepare_blocks(slot_bts[1])
+        k_t = ttnn.to_torch(ttnn.get_device_tensors(br.dsa_k_pool[first_dsa])[0]).float()
+        freed_k_max = max(float(k_t[bid].abs().max().item()) for bid in slot_bts[1])
         ok_blk = (non_contig and cross_tenant_blocked and freed_k_max == 0.0 and len(pool._free) == 15)
         res["cases"]["fragmented_blocks_host_pool_only"] = {
             "non_contiguous_blocks": non_contig,
             "cross_tenant_write_blocked": cross_tenant_blocked,
-            "freed_slot_dram_max_abs": freed_k_max,
+            "prepared_blocks_dram_max_abs": freed_k_max,
             "pass": ok_blk,
         }
         all_pass = all_pass and ok_blk
 
-        # --- Check 3b (Step B-1): Real DEVICE page-table fragmented blocks + allocation-free prepare_blocks ---
-        # Interleave non-contiguous physical blocks for lane 0 & lane 1 across the pool,
-        # prefill + decode 16 steps through real device pt_B, and require 0.0 bit-exact vs solo contiguous!
-        frag_bt0 = [10, 2, 14, 6, 18, 4, 22, 8]
-        frag_bt1 = [11, 3, 15, 7, 19, 5, 23, 9]
+        # --- Check 3b (Step B-1): Real DEVICE page-table fragmented blocks + staggered 200+ token finish ---
+        # Interleave non-contiguous physical blocks for lane 0 & lane 1 across the pool (using lowest-first
+        # blocks in slot 0's old range!), finish lane 1 at step 8 (calling zero_slot(1)), and continue
+        # lane 0 for 208 tokens -> require 0.0 bit-exact vs solo AND prepare_blocks readback == 0.0!
+        frag_bt0 = (10, 2, 14, 6, 18, 4, 22, 8)
+        frag_bt1 = (11, 3, 15, 7, 19, 5, 23, 9)
         br.prepare_blocks(frag_bt0 + frag_bt1)
-        # Verify prepare_blocks zeroed physical blocks on device
         k_pool_chk = ttnn.to_torch(ttnn.get_device_tensors(br.dsa_k_pool[first_dsa])[0]).float()
         prep_zero_max = max(float(k_pool_chk[bid].abs().max().item()) for bid in frag_bt0 + frag_bt1)
-        br.zero_slot(0, zero_dsa_kv=False)
-        br.zero_slot(1, zero_dsa_kv=False)
-        # Prefill two >128-token prompts (spanning multiple fragmented blocks) via real page tables
-        f_seq0 = pids[0]
-        f_seq1 = pids[1]
-        cur_f = [0, 0]
-        for lane_i, (seq_i, bt_i) in enumerate(((f_seq0, frag_bt0), (f_seq1, frag_bt1))):
-            for mi in br.dsa_ids:
-                br.dsa_states[lane_i][mi].block_table = tuple(bt_i)
-                br.dsa_states[lane_i][mi].cur_len = 0
-            for i_t, tid in enumerate(seq_i):
-                sids_f = [-1, -1]; sids_f[lane_i] = lane_i
-                tids_f = [0, 0]; tids_f[lane_i] = tid
-                pos_f = [0, 0]; pos_f[lane_i] = i_t
-                bts_f = [(), ()]; bts_f[lane_i] = tuple(bt_i)
-                out_f, _ = br.step_batched(2, sids_f, tids_f, pos_f, block_tables=bts_f)
-                cur_f[lane_i] = out_f[lane_i]
+        cur_f = [
+            prefill_slot_exact(0, pids[0], bt=frag_bt0),
+            prefill_slot_exact(1, pids[1], bt=frag_bt1),
+        ]
+        frag_toks0 = [cur_f[0]]
         frag_max_diff = 0.0
-        for step_f in range(16):
-            _, lg_f = br.step_batched(
-                2, [0, 1], cur_f, [len(f_seq0) + step_f, len(f_seq1) + step_f],
-                block_tables=[tuple(frag_bt0), tuple(frag_bt1)], return_logits=True,
+        for step_f in range(208):
+            if step_f == 8:
+                # Lane 1 finishes early and calls zero_slot(1) — MUST NOT corrupt lane 0's lowest-first blocks!
+                br.zero_slot(1)
+            sids_step = [0, 1] if step_f < 8 else [0, -1]
+            bts_step = [frag_bt0, frag_bt1] if step_f < 8 else [frag_bt0, ()]
+            need_lg = step_f in ckpt_steps
+            nxt_f, lg_f = br.step_batched(
+                2, sids_step, cur_f, [len(pids[0]) + step_f, len(pids[1]) + step_f],
+                block_tables=bts_step, return_logits=need_lg,
             )
-            frag_max_diff = max(
-                frag_max_diff,
-                float((lg_f[0] - solo_ref[0]["logits"][step_f]).abs().max().item()),
-                float((lg_f[1] - solo_ref[1]["logits"][step_f]).abs().max().item()),
-            )
-            cur_f = [int(lg_f[0].argmax().item()), int(lg_f[1].argmax().item())]
-        for lane_i in (0, 1):
-            for mi in br.dsa_ids:
-                br.dsa_states[lane_i][mi].block_table = None
-        ok_dev_frag = (prep_zero_max == 0.0 and frag_max_diff == 0.0)
+            frag_toks0.append(nxt_f[0])
+            if need_lg:
+                frag_max_diff = max(frag_max_diff, float((lg_f[0] - solo_256_ckpts[0][step_f]).abs().max().item()))
+            cur_f[0] = nxt_f[0]
+            if step_f < 8:
+                cur_f[1] = nxt_f[1]
+        ok_dev_frag = (
+            prep_zero_max == 0.0
+            and frag_max_diff == 0.0
+            and frag_toks0 == solo_256_toks[0][:209]
+        )
         res["cases"]["fragmented_blocks_device_page_table"] = {
-            "frag_bt0": frag_bt0,
-            "frag_bt1": frag_bt1,
+            "frag_bt0": list(frag_bt0),
+            "frag_bt1": list(frag_bt1),
             "prepare_blocks_zero_max_abs": prep_zero_max,
-            "decode_16step_vs_solo_max_abs": frag_max_diff,
+            "staggered_208tok_vs_solo_max_abs": frag_max_diff,
+            "staggered_208tok_exact": (frag_toks0 == solo_256_toks[0][:209]),
             "pass": ok_dev_frag,
         }
         all_pass = all_pass and ok_dev_frag
-        print(f"[Check 3b device fragmented pt] zero={prep_zero_max} diff={frag_max_diff} pass={ok_dev_frag}", flush=True)
+        print(f"[Check 3b device fragmented pt + 208tok staggered] zero={prep_zero_max} diff={frag_max_diff} pass={ok_dev_frag}", flush=True)
 
         # --- Check 4: Sampled B-invariance + 5-arrival-schedule replay ON CARDS (T=0.7, min_p=0.05, seed=2026) ---
         def run_card_sampled_schedule(B: int, target_lane: int, active_lanes: list[int], drop_at: int = -1) -> list[int]:
@@ -375,7 +375,8 @@ def main() -> int:
                             break
                 sids = [l if l in live else -1 for l in range(B)]
                 poss = [lens[l] + s if l in live else 0 for l in range(B)]
-                nxt, lgs = br.step_batched(B, sids, cur_s, poss, return_logits=True)
+                bts_s = [slot_bts[l] if l in active_lanes else () for l in range(B)]
+                nxt, lgs = br.step_batched(B, sids, cur_s, poss, block_tables=bts_s, return_logits=True)
                 tok_t = _sample_pos_keyed(lgs[target_lane], lens[target_lane] + s, seed=2026)
                 out.append(tok_t)
                 for l in live:
@@ -453,7 +454,7 @@ def main() -> int:
         lc_toks = [[cur2[0]], [cur2[1]]]
         for s in range(n_lc_steps):
             poss = [len(p_2500) + s, len(p_9000) + s]
-            nxt2, lgs2 = br.step_batched(2, [0, 1], cur2, poss, return_logits=True)
+            nxt2, lgs2 = br.step_batched(2, [0, 1], cur2, poss, block_tables=[slot_bts[0], slot_bts[1]], return_logits=True)
             for b in (0, 1):
                 lc_max_diff[b] = max(lc_max_diff[b], float((lgs2[b] - solo_lc_lg0[b][s]).abs().max().item()))
                 lc_toks[b].append(nxt2[b])

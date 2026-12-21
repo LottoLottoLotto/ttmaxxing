@@ -77,15 +77,43 @@ class FakeTokenizer:
 class FakeModelAdapter(TTModelAdapter):
     """Deterministic hash-of-history oracle + per-KV-slot chained-hash canary + hold/release gate."""
 
-    def __init__(self, max_seq_len: int = 8192, model_id: str = "Fake-TTMX-Model", **_kwargs: Any) -> None:
+    def __init__(
+        self,
+        max_seq_len: int = 8192,
+        model_id: str = "Fake-TTMX-Model",
+        *,
+        supports_solo_spec: bool = False,
+        **_kwargs: Any,
+    ) -> None:
         self.max_seq_len = int(max_seq_len)
         self.model_id = model_id
         self.startup_s = 0.01
+        self.supports_solo_spec = bool(supports_solo_spec)
+        self._solo_active = False
         self._slot_history: Dict[int, List[int]] = {}
         self._slot_canary: Dict[int, int] = {}
         self._kv_slot_canary: Dict[int, int] = {}  # block_id -> chained canary word
+        # Real block-indexed KV storage: (phys_block_id, offset_in_block) -> token_id
+        self._kv_mem: Dict[Tuple[int, int], int] = {}
         self._hold_event = threading.Event()
         self._hold_event.set()  # open by default; call hold() to pause steps for race tests
+
+    def is_solo_spec_active(self) -> bool:
+        return self._solo_active
+
+    def demote_solo_spec_to_batched(self) -> None:
+        self._solo_active = False
+
+    def prepare_blocks(self, block_ids: Sequence[int]) -> None:
+        """Zero physical KV blocks on allocation (never called on slot release)."""
+        bs = 64
+        for raw_bid in block_ids:
+            bid = int(raw_bid)
+            if bid <= 0:
+                continue
+            self._kv_slot_canary.pop(bid, None)
+            for off in range(bs):
+                self._kv_mem[(bid, off)] = 0
 
     def hold(self) -> None:
         """Pause subsequent prefill/decode steps until release() is called (for concurrency race tests)."""
@@ -143,30 +171,50 @@ class FakeModelAdapter(TTModelAdapter):
         sampling: SamplingConfig,
         *,
         is_final: bool = True,
+        finalize_to_decode: bool = False,
+        use_solo_spec: bool = False,
+        block_yield_cb: Optional[Callable[[], None]] = None,
+        block_yield_budget_s: float = 0.045,
         full_prompt_ids: Optional[Sequence[int]] = None,
         snapshot_cb: Optional[Callable[[int, StateSnapshot], None]] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         self._hold_event.wait(timeout=10.0)
-        prompt = list(full_prompt_ids) if full_prompt_ids is not None else list(token_ids)
-        if start_pos > 0:
-            prev = self._slot_history.get(slot, [])
-            assert prev == prompt[:start_pos], f"FakeModelAdapter slot {slot} prefix mismatch at start_pos={start_pos}"
-        self._slot_history[slot] = list(prompt)
-        h = _history_hash(prompt)
+        if use_solo_spec and self.supports_solo_spec:
+            self._solo_active = True
+        bs = 64
+        chunk = [int(t) for t in token_ids]
+        end_pos = start_pos + len(chunk)
+        has_bt = bool(block_table) and any(int(b) > 0 for b in block_table)
+        if has_bt:
+            for i, tid in enumerate(chunk):
+                p = start_pos + i
+                bid = int(block_table[p // bs])
+                assert bid > 0, f"FakeModelAdapter prefill wrote sentinel block 0 at pos={p}"
+                self._kv_mem[(bid, p % bs)] = tid
+            hist = [self._kv_mem.get((int(block_table[p // bs]), p % bs), -1) for p in range(end_pos)]
+        else:
+            prompt = list(full_prompt_ids) if full_prompt_ids is not None else list(chunk)
+            if start_pos > 0:
+                prev = self._slot_history.get(slot, [])
+                assert prev == prompt[:start_pos], f"FakeModelAdapter slot {slot} prefix mismatch at start_pos={start_pos}"
+            hist = list(prompt[:end_pos])
+        self._slot_history[slot] = list(hist)
+        h = _history_hash(hist)
         self._slot_canary[slot] = h
         self._stamp_blocks(block_table, h)
 
-        if snapshot_cb is not None and len(prompt) >= 2:
+        if snapshot_cb is not None and len(hist) >= 2:
             snapshot_cb(
-                len(prompt),
-                StateSnapshot(length=len(prompt), owner_tokens=tuple(prompt), payload={"history_hash": h}),
+                len(hist),
+                StateSnapshot(length=len(hist), owner_tokens=tuple(hist), payload={"history_hash": h}),
             )
-        first = _oracle_token(h, len(prompt) - 1, sampling)
+        first = _oracle_token(h, end_pos - 1, sampling) if is_final else -1
         return first, {"prefill_path": "fake", "prefill_ms": 0.2, "chunked_prefill_ms": 0.2, "trace_recapture_ms": 0.0}
 
     def decode_step(self, cmd: StepCmd) -> StepResult:
         self._hold_event.wait(timeout=10.0)
         t0 = time.perf_counter()
+        bs = 64
         emitted: List[Tuple[int, ...]] = []
         drafted: List[int] = []
         accepted: List[int] = []
@@ -175,19 +223,29 @@ class FakeModelAdapter(TTModelAdapter):
             cur_tok = int(cmd.token_ids[i])
             cur_pos = int(cmd.logical_pos[i])
             sampling = cmd.sampling[i] if i < len(cmd.sampling) else SamplingConfig()
+            bt = cmd.block_tables[i] if i < len(cmd.block_tables) else ()
+            has_bt = bool(bt) and any(int(b) > 0 for b in bt)
             if cur_pos == 0:
-                hist = []
-                self._slot_history[slot] = hist
+                self._slot_history[slot] = []
+            elif has_bt:
+                hist_prev = self._slot_history.setdefault(slot, [])
+                expected_canary = self._slot_canary.get(slot, _history_hash(hist_prev))
+                self._verify_blocks(bt, expected_canary)
+            if has_bt:
+                bid = int(bt[cur_pos // bs])
+                assert bid > 0, f"FakeModelAdapter decode wrote sentinel block 0 at pos={cur_pos}"
+                self._kv_mem[(bid, cur_pos % bs)] = cur_tok
+                # Next token strictly depends on real block-indexed KV storage!
+                kv_hist = [self._kv_mem.get((int(bt[p // bs]), p % bs), -1) for p in range(cur_pos + 1)]
+                self._slot_history[slot] = kv_hist
+                h = _history_hash(kv_hist)
             else:
                 hist = self._slot_history.setdefault(slot, [])
-                expected_canary = self._slot_canary.get(slot, _history_hash(hist))
-                if i < len(cmd.block_tables):
-                    self._verify_blocks(cmd.block_tables[i], expected_canary)
-            hist.append(cur_tok)
-            h = _history_hash(hist)
+                hist.append(cur_tok)
+                h = _history_hash(hist)
             self._slot_canary[slot] = h
-            if i < len(cmd.block_tables):
-                self._stamp_blocks(cmd.block_tables[i], h)
+            if has_bt:
+                self._stamp_blocks(bt, h)
             nxt = _oracle_token(h, cur_pos, sampling)
             emitted.append((nxt,))
             drafted.append(0)

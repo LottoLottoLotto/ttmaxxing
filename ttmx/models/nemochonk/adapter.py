@@ -468,6 +468,8 @@ class NemoChonkAdapter(TTModelAdapter):
                 self._batched.release_all_traces()
                 self.runner.reset_states()
                 self._solo_active = True
+            if block_table:
+                self.runner.set_block_table(block_table)
         elif self._batched is not None:
             if self._solo_active:
                 self.demote_solo_spec_to_batched()
@@ -481,13 +483,11 @@ class NemoChonkAdapter(TTModelAdapter):
                 B_pre = select_batch_bucket(max(2, slot + 1), self._batched.batch_buckets)
                 recap_ms = self._batched.ensure_trace(B_pre) * 1000.0
                 if start_pos == 0:
-                    self._batched.zero_slot(slot, zero_dsa_kv=not bool(block_table))
+                    self._batched.zero_slot(slot)
                 cur_tok = -1
                 last_lg = None
-                bt_rows: Optional[List[Tuple[int, ...]]] = None
-                if block_table:
-                    bt_rows = [() for _ in range(B_pre)]
-                    bt_rows[slot] = tuple(int(x) for x in block_table)
+                bt_rows: List[Tuple[int, ...]] = [() for _ in range(B_pre)]
+                bt_rows[slot] = tuple(int(x) for x in block_table)
                 for i, tid in enumerate(toks_chunk):
                     pos_i = start_pos + i
                     is_last = is_final and (i == len(toks_chunk) - 1)
@@ -514,7 +514,7 @@ class NemoChonkAdapter(TTModelAdapter):
             t_cp0 = time.perf_counter()
             if start_pos == 0 or slot not in self._slot_prefill_states:
                 self._slot_prefill_states.pop(slot, None)
-                self._batched.zero_slot(slot, zero_dsa_kv=not bool(block_table))
+                self._batched.zero_slot(slot)
                 # Reuse pre-allocated GDP pool + slot's persistent DSA KV cache directly in-place!
                 reuse_pool = (len(self._slot_prefill_states) == 0 and bool(self._pf_gdp_pool))
                 if reuse_pool:
@@ -702,6 +702,8 @@ class NemoChonkAdapter(TTModelAdapter):
             raise NotImplementedError("Single-slot NemoChonkAdapter supports slot 0 only")
 
         slot = cmd.slot_ids[0]
+        if self._batched is not None and cmd.block_tables and cmd.block_tables[0]:
+            self.runner.set_block_table(cmd.block_tables[0])
         cur_tok = int(cmd.token_ids[0])
         cur_pos = int(cmd.logical_pos[0])
         st = self._slot_state[slot]

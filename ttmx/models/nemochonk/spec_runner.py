@@ -166,7 +166,18 @@ class NemoChonkSpecRunner:
         # Pre-allocate per-width verify buffers
         self.vbufs: Dict[int, dict] = {}
         first_dsa_st = self.states[self.dsa_ids[0]]
-        num_kv_blocks = int(first_dsa_st.page_table.shape[1]) if getattr(first_dsa_st, "page_table", None) is not None else int(first_dsa_st.k_cache_paged.shape[0])
+        if getattr(first_dsa_st, "page_table", None) is not None:
+            num_kv_blocks = int(first_dsa_st.page_table.shape[1])
+        else:
+            num_kv_blocks = max(1, (self.max_seq_len + 63) // 64)
+        self._num_kv_blocks = num_kv_blocks
+        # Finding 3 fix: real mutable page table buffers for M=1 and verify widths M,
+        # populated from KVBlockPool block_tables via set_block_table()!
+        init_pt_1 = torch.arange(num_kv_blocks, dtype=torch.int32).reshape(1, num_kv_blocks)
+        self._pt_m1 = ttnn.from_torch(
+            init_pt_1, device=self.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep,
+        )
+        self._last_block_table: Optional[Tuple[int, ...]] = None
         for M in self.verify_widths:
             ar_v = torch.empty((1, M, 1, mask_alloc_len), dtype=torch.float32)
             base_ar = torch.arange(mask_alloc_len, dtype=torch.float32)
@@ -186,8 +197,12 @@ class NemoChonkSpecRunner:
                     for _ in range(M)
                 ],
                 "pos_B": ttnn.from_torch(torch.zeros((M,), dtype=torch.int32), device=self.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep),
+                "pt_row": ttnn.from_torch(
+                    init_pt_1.clone(),
+                    device=self.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep,
+                ),
                 "pt_B": ttnn.from_torch(
-                    torch.arange(num_kv_blocks, dtype=torch.int32).unsqueeze(0).repeat(M, 1),
+                    init_pt_1.repeat(M, 1),
                     device=self.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep,
                 ),
                 "pos_f": ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
@@ -362,7 +377,7 @@ class NemoChonkSpecRunner:
                         st = self.states[mi]
                         mixer_out = m.mixers[mi].forward_sparse_decode_inplace(
                             in0, st.k_cache_paged, st.v_cache_paged, st.idx_k_cache_paged,
-                            1, [self.pos_m1], [st.page_table], self.pos_m1, st.page_table,
+                            1, [self.pos_m1], [self._pt_m1], self.pos_m1, self._pt_m1,
                             self.lc1_bufs[1], kv_len_limit=kv_len_limit, layer_key=mi,
                             direct_mask_buf=(mask_buf if use_short else None),
                         )
@@ -516,7 +531,7 @@ class NemoChonkSpecRunner:
                         st = self.states[mi]
                         mixer_out = m.mixers[mi].forward_sparse_decode_inplace(
                             in0, st.k_cache_paged, st.v_cache_paged, st.idx_k_cache_paged,
-                            M, vb["pos_list"], [st.page_table] * M, vb["pos_B"], vb["pt_B"],
+                            M, vb["pos_list"], [vb["pt_row"]] * M, vb["pos_B"], vb["pt_B"],
                             self.lc1_bufs[M], kv_len_limit=kv_len_limit, layer_key=mi,
                             direct_mask_buf=(mask_buf if use_short else None),
                         )
@@ -745,6 +760,28 @@ class NemoChonkSpecRunner:
         self.reset_states()
         self.capture_s = round(time.perf_counter() - t0, 2)
         print(f"NemoChonkSpecRunner: captured M=1, verify={self.verify_widths}, mtp, rollback in {self.capture_s}s.", flush=True)
+
+    def set_block_table(self, block_table: Sequence[int]) -> None:
+        """Bind a real physical block_table from KVBlockPool into solo M=1, verify M, and prefill states.
+
+        Allocation-free H2D into pre-allocated _pt_m1 / vbufs[M][pt_row, pt_B] buffers so solo
+        speculation works with any non-empty pool and hands off seamlessly on demotion to batched.
+        """
+        bt_key = tuple(int(x) for x in block_table[: self._num_kv_blocks])
+        for mi in self.dsa_ids:
+            self.states[mi].block_table = bt_key
+        if self._last_block_table == bt_key:
+            return
+        row = torch.zeros((1, self._num_kv_blocks), dtype=torch.int32)
+        if bt_key:
+            row[0, : len(bt_key)] = torch.tensor(bt_key, dtype=torch.int32)
+        rh = ttnn.from_torch(row, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+        ttnn.copy_host_to_device_tensor(rh, self._pt_m1)
+        for M, vb in self.vbufs.items():
+            ttnn.copy_host_to_device_tensor(rh, vb["pt_row"])
+            rb = ttnn.from_torch(row.repeat(M, 1), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+            ttnn.copy_host_to_device_tensor(rb, vb["pt_B"])
+        self._last_block_table = bt_key
 
     def reset_states(self):
         for mi in self.gdp_ids:

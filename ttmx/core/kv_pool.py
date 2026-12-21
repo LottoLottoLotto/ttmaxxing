@@ -16,12 +16,13 @@ def coalesce_block_runs(block_ids: Sequence[int]) -> List[Tuple[int, int]]:
     """Coalesce a sequence of physical block IDs into maximal contiguous runs (start_block, count).
 
     Preserves logical order so callers can map logical slices to physical runs without reordering.
+    Raises ValueError on sentinel/invalid block IDs (<= 0) so logical blocks can never silently shift.
     """
     runs: List[Tuple[int, int]] = []
     for raw in block_ids:
         bid = int(raw)
         if bid <= 0:
-            continue
+            raise ValueError(f"invalid/sentinel block_id={bid} in coalesce_block_runs")
         if runs and runs[-1][0] + runs[-1][1] == bid:
             runs[-1] = (runs[-1][0], runs[-1][1] + 1)
         else:

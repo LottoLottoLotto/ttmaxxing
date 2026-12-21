@@ -1,14 +1,29 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""Step B-1 CPU unit tests (page tables, contiguous-run preference, coalesce_block_runs, prepare_blocks hook)."""
+"""Step B-1 Page-Table & Block-Indexed KV Tests (CPU + Lint):
+  1. Lint: ZERO slot-derived physical blocks in batched_runner.py, prefill.py, adapter.py, spec_runner.py.
+  2. coalesce_block_runs: raises ValueError on sentinel/invalid block_id <= 0 (never silently shifts).
+  3. KVBlockPool contiguous-run preference & fragmented fallback.
+  4. Real block-indexed FakeModelAdapter KV storage tests driven through InProcessEngine:
+     a. 8 concurrent clients with STAGGERED finishes (short clients finish & call reset_slot
+        while long clients continue 80+ tokens across block boundaries) -> all 8 == solo exact!
+     b. Unaligned tails (prompts of length 67, 133, 199 across 4 concurrent clients) -> all == solo exact!
+     c. Solo -> demotion with a NON-EMPTY pool (blocks 1..4 occupied, solo gets 5.., second client
+        joins and demotes solo -> batched) -> both == solo exact!
+     d. Cancelled client mid-stream -> remaining clients finish == solo exact, zero leaked blocks!
+"""
 from __future__ import annotations
 
+import re
 import sys
+import threading
+import time
 from pathlib import Path
-from typing import List, Sequence, Tuple
+from typing import Dict, List, Sequence, Tuple
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 
 from ttmx.api.server import InProcessEngine
 from ttmx.backend.fake.adapter import FakeModelAdapter
@@ -16,31 +31,60 @@ from ttmx.core.interfaces import StepCmd, StepResult
 from ttmx.core.kv_pool import KVBlockPool, coalesce_block_runs
 
 
-def test_coalesce_block_runs() -> None:
+def test_lint_no_slot_derived_physical_blocks() -> None:
+    """Lint: NO code in NemoChonk runners/prefill/adapter may derive a physical block from a slot number."""
+    forbidden_patterns = [
+        r"\bdsa_pt_rows\b",
+        r"\bslot_row_offset\b",
+        r"slot\s*\*\s*self\._blocks_per_slot",
+        r"slot\s*\*\s*self\._aligned_slot_len",
+        r"\bes\s*\*\s*bps\b",
+        r"\bb\s*\*\s*self\._blocks_per_slot\b",
+    ]
+    targets = [
+        ROOT / "ttmx/models/nemochonk/batched_runner.py",
+        ROOT / "ttmx/models/nemochonk/prefill.py",
+        ROOT / "ttmx/models/nemochonk/adapter.py",
+        ROOT / "ttmx/models/nemochonk/spec_runner.py",
+    ]
+    hits: List[str] = []
+    for path in targets:
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            code = line.split("#", 1)[0]
+            for pat in forbidden_patterns:
+                if re.search(pat, code):
+                    hits.append(f"{path.name}:{lineno}: matches /{pat}/ -> {line.strip()}")
+    assert not hits, "Forbidden slot-derived physical block addressing found:\n" + "\n".join(hits)
+
+
+def test_coalesce_block_runs_strict() -> None:
     assert coalesce_block_runs([]) == []
-    assert coalesce_block_runs([0, 0]) == []
     assert coalesce_block_runs([5]) == [(5, 1)]
     assert coalesce_block_runs([3, 4, 5, 6]) == [(3, 4)]
-    assert coalesce_block_runs([10, 11, 2, 3, 4, 9, 0, 15]) == [(10, 2), (2, 3), (9, 1), (15, 1)]
-    # Non-monotonic descending order stays separate runs (logical order preserved!)
+    assert coalesce_block_runs([10, 11, 2, 3, 4, 9, 15]) == [(10, 2), (2, 3), (9, 1), (15, 1)]
     assert coalesce_block_runs([5, 4, 3]) == [(5, 1), (4, 1), (3, 1)]
+    # Finding 5: sentinel 0 or negative block_id MUST raise ValueError (never silently shift!)
+    for bad in ([0], [1, 0, 2], [-1, 3]):
+        try:
+            coalesce_block_runs(bad)
+            raise RuntimeError(f"Expected ValueError for {bad}")
+        except ValueError:
+            pass
 
 
 def test_contiguous_run_preference_and_fragmented_fallback() -> None:
     pool = KVBlockPool(num_blocks=16, block_size=64, assert_ownership=True)
-    b1 = pool.alloc_blocks(4, "ta", "r1")  # [1, 2, 3, 4]
-    b2 = pool.alloc_blocks(4, "tb", "r2")  # [5, 6, 7, 8]
-    b3 = pool.alloc_blocks(4, "ta", "r3")  # [9, 10, 11, 12]
+    b1 = pool.alloc_blocks(4, "ta", "r1")
+    b2 = pool.alloc_blocks(4, "tb", "r2")
+    b3 = pool.alloc_blocks(4, "ta", "r3")
     assert b1 == [1, 2, 3, 4] and b2 == [5, 6, 7, 8] and b3 == [9, 10, 11, 12]
 
-    # Release b2 ([5..8]) -> free list has [5..8] (len 4) and [13..15] (len 3)
     pool.release_blocks(b2, "r2")
-    # Requesting 3 blocks MUST pick a contiguous run ([5, 6, 7] — lowest contiguous fit!)
     b4 = pool.alloc_blocks(3, "tc", "r4")
     assert b4 == [5, 6, 7], f"Expected contiguous run [5,6,7], got {b4}"
     pool.release_blocks(b4, "r4")
 
-    # Requesting 6 blocks has no contiguous run of 6 -> falls back cleanly to [5,6,7,8,13,14]
     b5 = pool.alloc_blocks(6, "td", "r5")
     assert b5 == [5, 6, 7, 8, 13, 14], f"Expected fragmented fallback [5,6,7,8,13,14], got {b5}"
     assert coalesce_block_runs(b5) == [(5, 4), (13, 2)]
@@ -51,49 +95,205 @@ def test_contiguous_run_preference_and_fragmented_fallback() -> None:
     assert pool.num_free_blocks == 15
 
 
-def test_engine_calls_prepare_blocks_and_passes_real_block_tables() -> None:
-    class _SpyAdapter(FakeModelAdapter):
-        def __init__(self) -> None:
-            super().__init__(max_seq_len=512)
-            self.prepared: List[Tuple[int, ...]] = []
-            self.seen_decode_bts: List[Tuple[Tuple[int, ...], ...]] = []
+def _solo_reference(prompt: Sequence[int], max_new: int) -> List[int]:
+    ad = FakeModelAdapter(max_seq_len=1024)
+    eng = InProcessEngine(ad, total_slots=1)
+    try:
+        return [int(v) for k, v in eng.generate(list(prompt), max_new, temperature=0.0, prefix_reuse=False) if k == "tok"]
+    finally:
+        eng.close()
 
-        def prepare_blocks(self, block_ids: Sequence[int]) -> None:
-            self.prepared.append(tuple(int(x) for x in block_ids))
+
+def test_block_indexed_8client_staggered_tails_demotion_and_cancel() -> None:
+    # --- 4a. 8 clients with STAGGERED finishes (short clients finish & call reset_slot while long clients continue 80+ tokens) ---
+    prompts_8 = [[10 + i, 20 + i, 30 + i, 40 + i] + [50 + (j % 7) for j in range(60 + i * 3)] for i in range(8)]
+    lens_8 = [4, 80, 6, 84, 5, 88, 7, 92]  # odd clients cross multiple block boundaries while even clients finish & reset_slot!
+    refs_8 = [_solo_reference(p, n) for p, n in zip(prompts_8, lens_8)]
+
+    ad8 = FakeModelAdapter(max_seq_len=1024)
+    eng8 = InProcessEngine(ad8, total_slots=8)
+    free0 = eng8._kv_pool.num_free_blocks
+    try:
+        got_8: Dict[int, List[int]] = {}
+        errs_8: List[Exception] = []
+
+        def _run_c(idx: int):
+            try:
+                got_8[idx] = [
+                    int(v)
+                    for k, v in eng8.generate(prompts_8[idx], lens_8[idx], temperature=0.0, tenant_id=f"t{idx}", prefix_reuse=False)
+                    if k == "tok"
+                ]
+            except Exception as e:
+                errs_8.append(e)
+
+        threads = [threading.Thread(target=_run_c, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+        assert not errs_8, f"8-client staggered errors: {errs_8}"
+        for i in range(8):
+            assert got_8[i] == refs_8[i], f"Client {i} (len={lens_8[i]}) diverged from solo!"
+        time.sleep(0.05)
+        assert eng8._kv_pool.num_free_blocks == free0, "KV block leak after 8-client staggered finishes!"
+    finally:
+        eng8.close()
+
+    # --- 4b. Unaligned tails (67, 133, 199, 71 tokens — non-multiples of 32 and 64) ---
+    tail_prompts = [
+        [100 + (j % 19) for j in range(67)],
+        [200 + (j % 23) for j in range(133)],
+        [300 + (j % 29) for j in range(199)],
+        [400 + (j % 31) for j in range(71)],
+    ]
+    tail_refs = [_solo_reference(p, 24) for p in tail_prompts]
+    ad_t = FakeModelAdapter(max_seq_len=1024)
+    eng_t = InProcessEngine(ad_t, total_slots=4)
+    free_t0 = eng_t._kv_pool.num_free_blocks
+    try:
+        got_t: Dict[int, List[int]] = {}
+        errs_t: List[Exception] = []
+
+        def _run_t(idx: int):
+            try:
+                got_t[idx] = [
+                    int(v)
+                    for k, v in eng_t.generate(tail_prompts[idx], 24, temperature=0.0, tenant_id=f"tail_{idx}", prefix_reuse=False)
+                    if k == "tok"
+                ]
+            except Exception as e:
+                errs_t.append(e)
+
+        threads = [threading.Thread(target=_run_t, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+        assert not errs_t, f"Unaligned tail errors: {errs_t}"
+        for i in range(4):
+            assert got_t[i] == tail_refs[i], f"Unaligned tail client {i} (len={len(tail_prompts[i])}) diverged from solo!"
+        time.sleep(0.05)
+        assert eng_t._kv_pool.num_free_blocks == free_t0, "KV block leak after unaligned tail test!"
+    finally:
+        eng_t.close()
+
+    # --- 4c. Solo -> demotion with a NON-EMPTY pool (blocks 1..4 occupied, solo gets 5.., second client joins!) ---
+    p_solo = [500 + (j % 17) for j in range(70)]
+    p_join = [600 + (j % 13) for j in range(70)]
+    ref_solo = _solo_reference(p_solo, 32)
+    ref_join = _solo_reference(p_join, 32)
+
+    class _SlowSoloAdapter(FakeModelAdapter):
+        def __init__(self) -> None:
+            super().__init__(max_seq_len=1024, supports_solo_spec=True)
+            self.saw_solo = False
+            self.saw_demote = False
+            self.solo_bt: Tuple[int, ...] = ()
+
+        def prefill_chunk(self, slot, token_ids, start_pos, block_table, sampling, **kwargs):
+            if kwargs.get("use_solo_spec"):
+                self.saw_solo = True
+                self.solo_bt = tuple(int(x) for x in block_table)
+            return super().prefill_chunk(slot, token_ids, start_pos, block_table, sampling, **kwargs)
+
+        def demote_solo_spec_to_batched(self) -> None:
+            self.saw_demote = True
+            super().demote_solo_spec_to_batched()
 
         def decode_step(self, cmd: StepCmd) -> StepResult:
-            self.seen_decode_bts.append(cmd.block_tables)
+            time.sleep(0.002)
             return super().decode_step(cmd)
 
-    # Single-slot path
-    ad1 = _SpyAdapter()
-    eng1 = InProcessEngine(ad1, total_slots=1)
+    ad_d = _SlowSoloAdapter()
+    eng_d = InProcessEngine(ad_d, total_slots=4)
+    # Occupy blocks 1..4 (simulating pinned cached snapshot blocks!) so solo client MUST get blocks >= 5!
+    pinned_dummy = eng_d._kv_pool.alloc_blocks(4, "cached_tenant", "cached_snap")
+    assert pinned_dummy == [1, 2, 3, 4]
+    free_d0 = eng_d._kv_pool.num_free_blocks
     try:
-        toks = [v for k, v in eng1.generate([1, 2, 3, 4], 4, temperature=0.0) if k == "tok"]
-        assert len(toks) == 4
-        assert len(ad1.prepared) == 1 and len(ad1.prepared[0]) >= 1 and 0 not in ad1.prepared[0], (
-            f"Single-slot engine did not call prepare_blocks! prepared={ad1.prepared}"
-        )
-        assert ad1.seen_decode_bts and all(bt[0][0] == ad1.prepared[0][0] for bt in ad1.seen_decode_bts)
-    finally:
-        eng1.close()
+        out_solo: List[int] = []
+        out_join: List[int] = []
+        errs_d: List[Exception] = []
 
-    # Batched multi-slot path
-    ad2 = _SpyAdapter()
-    eng2 = InProcessEngine(ad2, total_slots=4)
-    try:
-        toks2 = [v for k, v in eng2.generate([1, 2, 3, 4], 4, temperature=0.0) if k == "tok"]
-        assert len(toks2) == 4
-        assert len(ad2.prepared) == 1 and len(ad2.prepared[0]) >= 1 and 0 not in ad2.prepared[0], (
-            f"Batched engine did not call prepare_blocks! prepared={ad2.prepared}"
-        )
-        assert ad2.seen_decode_bts and all(bt[0][0] == ad2.prepared[0][0] for bt in ad2.seen_decode_bts)
+        def _r1():
+            try:
+                for k, v in eng_d.generate(p_solo, 32, temperature=0.0, tenant_id="t_solo", prefix_reuse=False):
+                    if k == "tok":
+                        out_solo.append(int(v))
+            except Exception as e:
+                errs_d.append(e)
+
+        def _r2():
+            time.sleep(0.01)  # arrive while solo is mid-decode -> triggers demotion!
+            try:
+                for k, v in eng_d.generate(p_join, 32, temperature=0.0, tenant_id="t_join", prefix_reuse=False):
+                    if k == "tok":
+                        out_join.append(int(v))
+            except Exception as e:
+                errs_d.append(e)
+
+        t1 = threading.Thread(target=_r1)
+        t2 = threading.Thread(target=_r2)
+        t1.start(); t2.start()
+        t1.join(timeout=15); t2.join(timeout=15)
+        assert not errs_d, f"Solo->demotion errors: {errs_d}"
+        assert ad_d.saw_solo and ad_d.saw_demote, f"Expected solo+demote, got solo={ad_d.saw_solo} demote={ad_d.saw_demote}"
+        assert min(ad_d.solo_bt) >= 5, f"Expected solo blocks >= 5 with non-empty pool, got {ad_d.solo_bt}"
+        assert out_solo == ref_solo, "Solo client diverged after demotion with non-empty pool!"
+        assert out_join == ref_join, "Joining client diverged after demotion!"
+        time.sleep(0.05)
+        assert eng_d._kv_pool.num_free_blocks == free_d0, "KV block leak after solo->demotion!"
     finally:
-        eng2.close()
+        eng_d._kv_pool.release_blocks(pinned_dummy, "cached_snap")
+        eng_d.close()
+
+    # --- 4d. Cancelled client mid-stream -> remaining clients finish exact, zero leaked blocks ---
+    p_keep = [700 + (j % 11) for j in range(68)]
+    p_drop = [800 + (j % 11) for j in range(68)]
+    ref_keep = _solo_reference(p_keep, 32)
+    ad_c = FakeModelAdapter(max_seq_len=1024)
+    eng_c = InProcessEngine(ad_c, total_slots=4)
+    free_c0 = eng_c._kv_pool.num_free_blocks
+    try:
+        out_keep: List[int] = []
+        errs_c: List[Exception] = []
+
+        def _keep():
+            try:
+                for k, v in eng_c.generate(p_keep, 32, temperature=0.0, tenant_id="t_keep", prefix_reuse=False):
+                    if k == "tok":
+                        out_keep.append(int(v))
+            except Exception as e:
+                errs_c.append(e)
+
+        def _cancel():
+            gen = eng_c.generate(p_drop, 32, temperature=0.0, tenant_id="t_cancel", prefix_reuse=False)
+            try:
+                seen = 0
+                for k, _ in gen:
+                    if k == "tok":
+                        seen += 1
+                        if seen >= 3:
+                            break
+            finally:
+                gen.close()
+
+        tk = threading.Thread(target=_keep)
+        tc = threading.Thread(target=_cancel)
+        tk.start(); tc.start()
+        tk.join(timeout=15); tc.join(timeout=15)
+        assert not errs_c, f"Keep client error on sibling cancel: {errs_c}"
+        assert out_keep == ref_keep, "Keep client diverged when sibling cancelled mid-stream!"
+        time.sleep(0.05)
+        assert eng_c._kv_pool.num_free_blocks == free_c0, "KV block leak after mid-stream cancel!"
+    finally:
+        eng_c.close()
 
 
 if __name__ == "__main__":
-    test_coalesce_block_runs()
+    test_lint_no_slot_derived_physical_blocks()
+    test_coalesce_block_runs_strict()
     test_contiguous_run_preference_and_fragmented_fallback()
-    test_engine_calls_prepare_blocks_and_passes_real_block_tables()
-    print("ALL STEP B-1 PAGE-TABLE CPU TESTS PASSED")
+    test_block_indexed_8client_staggered_tails_demotion_and_cancel()
+    print("ALL STEP B-1 PAGE-TABLE + BLOCK-INDEXED KV + LINT TESTS PASSED")

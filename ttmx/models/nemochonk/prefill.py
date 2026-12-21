@@ -202,7 +202,6 @@ def _dsa_chunk_prefill(
     bs = int(state_tt.block_size)
     if (not use_dev_dsa) and pos0 > 0 and getattr(state_tt, "_host_synced_len", 0) < pos0:
         cap = state_tt.k_cache_paged.shape[0] * bs
-        row_off = int(getattr(state_tt, "slot_row_offset", 0))
         k_dev = ttnn.to_torch(ttnn.get_device_tensors(state_tt.k_cache_paged)[0]).reshape(cap, 256).to(torch.bfloat16)
         v_dev = ttnn.to_torch(ttnn.get_device_tensors(state_tt.v_cache_paged)[0]).reshape(cap, 256).to(torch.bfloat16)
         ik_dev = (
@@ -222,10 +221,10 @@ def _dsa_chunk_prefill(
                 if ik_dev is not None:
                     state_tt.idx_k_cache[l0:l1] = ik_dev[p_off : p_off + cnt]
         else:
-            state_tt.k_flat_host[:pos0] = k_dev[row_off : row_off + pos0]
-            state_tt.v_flat_host[:pos0] = v_dev[row_off : row_off + pos0]
+            state_tt.k_flat_host[:pos0] = k_dev[:pos0]
+            state_tt.v_flat_host[:pos0] = v_dev[:pos0]
             if ik_dev is not None:
-                state_tt.idx_k_cache[:pos0] = ik_dev[row_off : row_off + pos0]
+                state_tt.idx_k_cache[:pos0] = ik_dev[:pos0]
         state_tt._host_synced_len = pos0
 
     # 1. Batched Q (FP32 to match decode), K, V projections on device
@@ -284,17 +283,16 @@ def _dsa_chunk_prefill(
                         ik_sub.deallocate(True)
                     l_cur += run_rows
         else:
-            row_off = int(getattr(state_tt, "slot_row_offset", 0))
-            if row_off + pos1 > cap:
+            if pos1 > cap:
                 raise ValueError(
-                    f"DSA prefill row_off+pos1={row_off + pos1} exceeds paged KV cache capacity {cap}; "
+                    f"DSA prefill pos1={pos1} exceeds paged KV cache capacity {cap}; "
                     f"initialize model/runner with max_seq_len >= {pos1}."
                 )
-            # Write K, V, and idx_K directly into paged caches on device (ZERO host round-trip!)
-            copy_tiles_to_paged_kv(k_tt, state_tt.k_cache_paged, pos0=row_off + pos0, C=C, head_dim=256)
-            copy_tiles_to_paged_kv(v_tt, state_tt.v_cache_paged, pos0=row_off + pos0, C=C, head_dim=256)
+            # Standalone single-slot unpooled prefill (logical 0..pos1)
+            copy_tiles_to_paged_kv(k_tt, state_tt.k_cache_paged, pos0=pos0, C=C, head_dim=256)
+            copy_tiles_to_paged_kv(v_tt, state_tt.v_cache_paged, pos0=pos0, C=C, head_dim=256)
             if ik_bf16 is not None:
-                copy_tiles_to_paged_kv(ik_bf16, state_tt.idx_k_cache_paged, pos0=row_off + pos0, C=C, head_dim=dsa_layer.idx_head_dim)
+                copy_tiles_to_paged_kv(ik_bf16, state_tt.idx_k_cache_paged, pos0=pos0, C=C, head_dim=dsa_layer.idx_head_dim)
         if ik_bf16 is not None:
             ik_bf16.deallocate(True)
 
@@ -330,9 +328,8 @@ def _dsa_chunk_prefill(
                     for t in v_parts:
                         t.deallocate(True)
             else:
-                row_off = int(getattr(state_tt, "slot_row_offset", 0))
-                k_all = ttnn.slice(k_flat, [0, 0, row_off, 0], [1, 1, row_off + pos1, 256])
-                v_all = ttnn.slice(v_flat, [0, 0, row_off, 0], [1, 1, row_off + pos1, 256])
+                k_all = ttnn.slice(k_flat, [0, 0, 0, 0], [1, 1, pos1, 256])
+                v_all = ttnn.slice(v_flat, [0, 0, 0, 0], [1, 1, pos1, 256])
             k_flat.deallocate(False); v_flat.deallocate(False)
             own_kv = True
 
@@ -567,6 +564,17 @@ def _dsa_chunk_prefill(
         o_p.deallocate(False)
     else:
         # Tiny unaligned tail (< 32 tokens): update paged KV and idx_K directly on device via paged_update_cache!
+        # Finding 2 fix: ALWAYS use state_tt.block_table when present (never fixed slot page_table)!
+        pt_tail = None
+        if bt is not None:
+            n_blk_t = max(len(bt), (pos1 + bs - 1) // bs)
+            pt_row_t = torch.zeros((1, n_blk_t), dtype=torch.int32)
+            for bi, bid in enumerate(bt):
+                pt_row_t[0, bi] = int(bid)
+            pt_tail = ttnn.from_torch(pt_row_t, device=dsa_layer.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
+            active_pt = pt_tail
+        else:
+            active_pt = state_tt.page_table
         ik_bf16_tail = ttnn.typecast(ik_tt, ttnn.bfloat16) if (ik_tt is not None and getattr(state_tt, "idx_k_cache_paged", None) is not None) else None
         for r_i in range(C):
             k_row = ttnn.slice(k_tt, [0, 0, r_i, 0], [1, 1, r_i + 1, 256])
@@ -575,16 +583,18 @@ def _dsa_chunk_prefill(
             v_sh = ttnn.to_memory_config(v_row, dsa_layer.kv_sh_mem)
             k_row.deallocate(True); v_row.deallocate(True)
             p_tt = ttnn.from_torch(torch.tensor([pos0 + r_i], dtype=torch.int32), device=dsa_layer.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
-            ttnn.experimental.paged_update_cache(state_tt.k_cache_paged, k_sh, update_idxs_tensor=p_tt, page_table=state_tt.page_table)
-            ttnn.experimental.paged_update_cache(state_tt.v_cache_paged, v_sh, update_idxs_tensor=p_tt, page_table=state_tt.page_table)
+            ttnn.experimental.paged_update_cache(state_tt.k_cache_paged, k_sh, update_idxs_tensor=p_tt, page_table=active_pt)
+            ttnn.experimental.paged_update_cache(state_tt.v_cache_paged, v_sh, update_idxs_tensor=p_tt, page_table=active_pt)
             k_sh.deallocate(True); v_sh.deallocate(True)
             if ik_bf16_tail is not None:
                 ik_row = ttnn.slice(ik_bf16_tail, [0, 0, r_i, 0], [1, 1, r_i + 1, dsa_layer.idx_head_dim])
                 ik_sh = ttnn.to_memory_config(ik_row, dsa_layer.idx_kv_sh_mem)
                 ik_row.deallocate(True)
-                ttnn.experimental.paged_update_cache(state_tt.idx_k_cache_paged, ik_sh, update_idxs_tensor=p_tt, page_table=state_tt.page_table)
+                ttnn.experimental.paged_update_cache(state_tt.idx_k_cache_paged, ik_sh, update_idxs_tensor=p_tt, page_table=active_pt)
                 ik_sh.deallocate(True)
             p_tt.deallocate(True)
+        if pt_tail is not None:
+            pt_tail.deallocate(True)
         k_tt.deallocate(True); v_tt.deallocate(True)
         if ik_bf16_tail is not None:
             ik_bf16_tail.deallocate(True)
