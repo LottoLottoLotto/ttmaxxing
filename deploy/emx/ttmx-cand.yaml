@@ -1,0 +1,126 @@
+# SPDX-FileCopyrightText: © 2026 Lottolabs
+# SPDX-License-Identifier: Apache-2.0
+spec: emx.engine/v1
+id: ttmx-cand
+name: TTMaxxing on Tenstorrent (candidate tt-metal v0.86.0-dev20261221)
+description: >-
+  Side-by-side candidate tt-metal pin (v0.86.0-dev20261221 / 33a2dc1c) for P1
+  evaluation with isolated kernel/tensor caches and TT_METAL_TRACE_ALLOC_TRACKING=1.
+homepage: https://github.com/LottoLottoLotto/ttmaxxing
+
+binary:
+  env: DOCKER_BIN
+  candidates: [docker]
+  version: [version, --format, "{{.Client.Version}}"]
+
+vars:
+  image: "ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64@sha256:44e142d934b709a7a91290e68c2fc2d44aab2a601003bc865367fc2830b1bfd4"
+  ttmx_root: "/home/ttuser/work/nemochonk"
+  pydeps: "/home/ttuser/work/scratch/tt_cand_pydeps"
+  cache: "{data}/ttmx-cache-cand/{name}"
+  k1_cache: "{cache}/k1"
+  kernel_cache: "{cache}/kernel"
+  python: /opt/venv/bin/python3
+
+launch:
+  command:
+    - "{bin}"
+    - run
+    - --rm
+    - --init
+    - --name
+    - "emx-{instance}"
+    - --publish
+    - "127.0.0.1:{port}:8000"
+    - --device
+    - /dev/tenstorrent:/dev/tenstorrent
+    - -v
+    - /dev/hugepages-1G:/dev/hugepages-1G
+    - -v
+    - "{model_path}:/model:ro"
+    - -v
+    - "{ttmx_root}:/opt/ttmx:ro"
+    - -v
+    - "{pydeps}:/opt/pydeps:ro"
+    - -v
+    - "{cache}:/cache"
+    - -v
+    - "{k1_cache}:/k1_cache"
+    - -v
+    - "{kernel_cache}:/root/.cache/tt-metal-cache"
+    - --ipc=host
+    - -e
+    - ARCH_NAME=blackhole
+    - -e
+    - TT_MESH_GRAPH_DESC_PATH=/opt/venv/lib/python3.10/site-packages/ttnn/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto
+    - -e
+    - PYTHONPATH=/opt/pydeps:/opt/ttmx
+    - -e
+    - "TT_VISIBLE_DEVICES={devices}"
+    - -e
+    - TTMX_LOCK_MODE=emx
+    - -e
+    - TT_METAL_TRACE_ALLOC_TRACKING=1
+    - -e
+    - TT_METAL_TRACE_ALLOC_TRACEBACKS=1
+    - -e
+    - TTMX_API_KEY
+    - "{pre_args}"
+    - --entrypoint
+    - "{python}"
+    - "{image}"
+    - -m
+    - ttmx.cli
+    - serve
+    - --in-process
+    - --model
+    - /model
+    - --served-model-name
+    - "{name}"
+    - --stock-cache
+    - /cache
+    - --k1-cache
+    - /k1_cache
+    - --host
+    - 0.0.0.0
+    - --port
+    - "8000"
+  stop_signal: SIGTERM
+  stop_timeout: 60s
+  api_key_env: TTMX_API_KEY
+  cleanup:
+    - ["{bin}", rm, -f, "emx-{instance}"]
+  prepare:
+    - [mkdir, -p, "{cache}", "{k1_cache}", "{kernel_cache}"]
+
+health:
+  path: /health
+  timeout: 45m
+
+context:
+  path: /v1/models
+  field: data.0.max_model_len
+
+slots:
+  path: /props
+  field: total_slots
+
+vision:
+  path: /props
+  field: modalities.vision
+
+accelerator:
+  kind: tenstorrent
+  devices: 4
+  lock: emx
+  reset_on_kill: true
+
+flags:
+  ctx: [--max-seq-len, "{value}"]
+  parallel: [--max-num-seqs, "{value}"]
+  tp: [--tp, "{value}"]
+
+capabilities:
+  formats: [any]
+  quantizations: ["*"]
+  apis: [chat, completions, responses, messages]

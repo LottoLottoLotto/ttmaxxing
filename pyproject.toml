@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ttmx"
+version = "0.2.0"
+description = "TTMaxxing — Tenstorrent-native modular inference engine"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+[project.scripts]
+ttmx = "ttmx.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ttmx*"]

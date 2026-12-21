@@ -41,4 +41,8 @@ Tested FITQ's exact empirical-Bayes Hessian blend (`fitq/convert/capture.py:1095
 | **`fitq_blend`** (`alpha=n/(n+2d)`) | **`28.20` (`+6.60`)** | **`28.82` (`+3.39`)** | **`24.95` (`+5.07`)** | **`24.11` (`+0.88`)** | **`24.66` (`+0.04`)** | **`30.34` (`+4.70`)** |
 | **`fitq_all`** (`alpha=0`, EXL3) | `28.06` | `28.52` | `24.62` | `23.96` | `24.34` | `30.04` |
 
-**Finding:** Pushing all layer tokens through expert `e` to form the full-rank `Ad_e` prior + `alpha = n_e / (n_e + 2*d_in)` **completely cured the `w2` overfit** across every count bucket (`64–500` `w2` jumped `+7.43 dB` from `16.68` to `24.11 dB`, overall `e2e` jumped `+5.07 dB` over plain min-MSE BFP4 and `+2.16 dB` over routed GPTQ, strictly beating pure `fitq_all` in every bucket and layer). Only Layer 34's `w2` remained slightly below plain (`21.69` vs `23.14 dB`, while Layer 34 e2e still gained `+1.94 dB`).
+**Finding (held-out `eval_set_v2`, 20,446 tokens — NOT calibration):** Pushing all layer tokens through expert `e` to form the full-rank `Ad_e` prior + `alpha = n_e / (n_e + 2*d_in)` is a real improvement over routed GPTQ, **but does not uniformly cure `w2` overfit across all layers**:
+- **Per-layer `w2` (`fitq_blend` vs `plain_bfp4`):** L5 **`+1.08 dB`** (`22.47 -> 23.55`), **L34 `-1.45 dB`** (`23.14 -> 21.69`, still worse than plain rounding), L66 **`+3.58 dB`** (`25.49 -> 29.07`).
+- **Bucket `500–2000` `w2`:** `+0.04 dB` (`24.62 -> 24.66`, essentially flat vs plain).
+- **Per-layer e2e (`fitq_blend` vs `plain_bfp4`):** L5 `+2.13 dB` (`17.67 -> 19.80`), L34 `+1.94 dB` (`17.12 -> 19.07`), L66 `+5.21 dB` (`19.93 -> 25.14`). The pooled `+5.07 dB` e2e (`19.87 -> 24.95 dB`) is dominated by L66.
+- Follow-up (`quant/run_fitq_blend_l34_and_select.py`): test (a) per-expert calibration-split selector `{plain, blend}` for `w2` (chosen on held-out calibration split, never eval) and (b) L34 prior strength (`N = 4*d_in, 8*d_in`) before deciding on a full 28-layer solve.

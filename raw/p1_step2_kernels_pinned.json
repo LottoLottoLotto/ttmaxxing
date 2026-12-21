@@ -1,0 +1,12 @@
+{
+  "pin": "pinned",
+  "traced_all_reduce": {
+    "traced_ar_l1_fp32_us": 43.74,
+    "traced_ar_l1_bf16_us": 39.29
+  },
+  "d2_wide_read_norm": {
+    "ok": false,
+    "max_err": 3.562335
+  },
+  "elapsed_s": 1.8
+}

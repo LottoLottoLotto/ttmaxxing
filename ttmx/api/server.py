@@ -552,7 +552,7 @@ class _Handler(BaseHTTPRequestHandler):
         if path.startswith("/admin/tenants/") and path.endswith("/evict"):
             tenant = path.split("/")[3]
             n_s, n_b = srv.engine.evict_tenant(tenant)
-            self._send_json(200, {"tenant": tenant, "evicted_snapshots": n_s, "scrubbed_blocks": n_b})
+            self._send_json(200, {"tenant": tenant, "evicted_snapshots": n_s, "invalidated_blocks": n_b})
             return
         if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
             self._send_json(404, {"error": {"message": f"unknown path {path}"}})

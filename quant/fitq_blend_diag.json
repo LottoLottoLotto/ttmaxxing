@@ -1,4 +1,5 @@
 {
+  "eval_activations": "held-out eval_set_v2 (20,446 tokens, /home/ttuser/work/scratch/eval_v2_acts_3L/layer_{05,34,66}.pt; strictly disjoint from calibration corpus cal_corpus_v1.json)",
   "n_experts_total": 72,
   "elapsed_s": 414.9,
   "overall": {

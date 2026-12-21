@@ -42,9 +42,33 @@ def main(argv: Optional[List[str]] = None) -> int:
     cp.add_argument("--mode", choices=("fake", "card"), default="fake")
 
     sub.add_parser("list-models", help="List registered model plugins from model.toml manifests")
+    sub.add_parser("test", help="Run all cardless CPU test suites, import lint, and preflight_check")
 
     args = p.parse_args(argv)
     reg = default_registry()
+
+    if args.cmd == "test":
+        import subprocess
+
+        root = Path(__file__).resolve().parent.parent
+        env = os.environ.copy()
+        env["PYTHONPATH"] = f"{root}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(root)
+        suites = [
+            ("import_lint", [sys.executable, str(root / "ttmx/tests/test_import_lint.py")]),
+            ("core_and_mock", [sys.executable, str(root / "ttmx/tests/test_core_and_mock.py")]),
+            ("m2_contract", [sys.executable, str(root / "ttmx/tests/test_m2_contract.py")]),
+            ("m2_borrowed_design", [sys.executable, str(root / "ttmx/tests/test_m2_borrowed_design.py")]),
+            ("planner_and_eval", [sys.executable, str(root / "ttmx/tests/test_planner_and_eval.py")]),
+            ("preflight_check", [sys.executable, str(root / "preflight_check.py")]),
+        ]
+        for name, cmd in suites:
+            print(f"=== ttmx test: {name} ===", flush=True)
+            rc = subprocess.call(cmd, cwd=str(root), env=env)
+            if rc != 0:
+                print(f"FAILED: {name} (rc={rc})", flush=True)
+                return rc
+        print("ALL TTMX CPU SUITES + PREFLIGHT PASSED", flush=True)
+        return 0
 
     if args.cmd == "list-models":
         out = [

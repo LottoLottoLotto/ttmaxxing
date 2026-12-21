@@ -2,17 +2,37 @@
 set -euo pipefail
 
 # Safe detached container runner for NemoChonk-TT on 2x P300c (STOCK tt-metal ONLY, no overlay).
+# Optional first flag: --tt-metal-pin {pinned|cand} (default: pinned).
+PIN="pinned"
+if [ "${1:-}" = "--tt-metal-pin" ]; then
+  PIN="${2:?pin value required (pinned|cand)}"
+  shift 2
+fi
+
 TAG="${1:?tag required}"
 TIMEOUT_S="${2:?timeout_sec required}"
 SCRIPT="${3:?script required}"
 shift 3
 
-IMAGE="ghcr.io/tenstorrent/tt-inference-server/vllm-tt-metal-src-release-ubuntu-22.04-amd64@sha256:955f52308b34ee907d8f1446d5299769bf9e2d470490565efc5319c0bb141ebe"
-MGD="/home/container_app_user/tt-metal/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto"
-PY="/home/container_app_user/tt-metal/python_env/bin/python3"
 RAW_DIR="/home/ttuser/work/nemochonk/raw"
-KCACHE_DIR="/home/ttuser/work/scratch/tt_metal_cache"
-mkdir -p "$RAW_DIR" "$KCACHE_DIR"
+if [ "$PIN" = "cand" ]; then
+  IMAGE="ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64@sha256:44e142d934b709a7a91290e68c2fc2d44aab2a601003bc865367fc2830b1bfd4"
+  MGD="/opt/venv/lib/python3.10/site-packages/ttnn/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto"
+  PY="/opt/venv/bin/python3"
+  KCACHE_DIR="/home/ttuser/work/scratch/tt_metal_cache_cand"
+  KCACHE_MOUNT="/root/.cache/tt-metal-cache"
+  EXTRA_PYPATH="/home/ttuser/work/scratch/tt_cand_pydeps:/home/ttuser/work/nemochonk:/workspace/glimmer-tt"
+  EXTRA_ENV=(-e TT_METAL_TRACE_ALLOC_TRACKING=1 -e TT_METAL_TRACE_ALLOC_TRACEBACKS=1 -e NEMOCHONK_STOCK_CACHE=/home/ttuser/work/scratch/nemochonk_tt_cache_cand -e NEMOCHONK_K1_CACHE=/home/ttuser/work/scratch/nemochonk_k1_cache_cand)
+else
+  IMAGE="ghcr.io/tenstorrent/tt-inference-server/vllm-tt-metal-src-release-ubuntu-22.04-amd64@sha256:955f52308b34ee907d8f1446d5299769bf9e2d470490565efc5319c0bb141ebe"
+  MGD="/home/container_app_user/tt-metal/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto"
+  PY="/home/container_app_user/tt-metal/python_env/bin/python3"
+  KCACHE_DIR="/home/ttuser/work/scratch/tt_metal_cache"
+  KCACHE_MOUNT="/home/container_app_user/.cache/tt-metal-cache"
+  EXTRA_PYPATH="/home/container_app_user/tt-metal:/home/ttuser/work/nemochonk:/workspace/glimmer-tt"
+  EXTRA_ENV=()
+fi
+mkdir -p "$RAW_DIR" "$KCACHE_DIR" /home/ttuser/work/scratch/nemochonk_tt_cache_cand /home/ttuser/work/scratch/nemochonk_k1_cache_cand
 
 # 0. Mechanical static pre-flight: refuse to launch if raw trace APIs or swallowed device exceptions exist
 python3 /home/ttuser/work/nemochonk/preflight_check.py "/home/ttuser/work/nemochonk/${SCRIPT}"
@@ -30,7 +50,7 @@ CNAME="nemochonk_${TAG}_$$"
 LOG_FILE="${RAW_DIR}/${TAG}.log"
 TELEM_FILE="${RAW_DIR}/${TAG}_telemetry.txt"
 
-echo "=== Starting container ${CNAME} (timeout=${TIMEOUT_S}s, ttnn=stock) at $(date -u +%Y-%m-%dT%H:%M:%SZ) ===" | tee "$LOG_FILE"
+echo "=== Starting container ${CNAME} (timeout=${TIMEOUT_S}s, ttnn=${PIN}) at $(date -u +%Y-%m-%dT%H:%M:%SZ) ===" | tee "$LOG_FILE"
 
 CID=$(docker run -d --name "$CNAME" \
   --device=/dev/tenstorrent:/dev/tenstorrent \
@@ -40,12 +60,13 @@ CID=$(docker run -d --name "$CNAME" \
   --volume=/home/ttuser/work/glimmer-tt:/workspace/glimmer-tt:ro \
   --volume=/home/ttuser/work/models:/models:ro \
   --volume=/home/ttuser/work/scratch:/scratch \
-  --volume="${KCACHE_DIR}:/home/container_app_user/.cache/tt-metal-cache" \
+  --volume="${KCACHE_DIR}:${KCACHE_MOUNT}" \
   --ipc=host \
   -w /home/ttuser/work/nemochonk \
   -e ARCH_NAME=blackhole \
   -e TT_MESH_GRAPH_DESC_PATH="$MGD" \
-  -e PYTHONPATH="/home/container_app_user/tt-metal:/home/ttuser/work/nemochonk:/workspace/glimmer-tt" \
+  -e PYTHONPATH="${EXTRA_PYPATH}" \
+  "${EXTRA_ENV[@]}" \
   --entrypoint "$PY" \
   "$IMAGE" \
   "/home/ttuser/work/nemochonk/${SCRIPT}" "$@")

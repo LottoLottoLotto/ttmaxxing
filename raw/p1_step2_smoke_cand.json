@@ -1,0 +1,56 @@
+{
+  "pin": "cand",
+  "trace_alloc_tracker": {
+    "has_module": true,
+    "tracking_enabled": true
+  },
+  "ping": {
+    "n_chips": 4,
+    "max_err": 0.0,
+    "passed": true
+  },
+  "rmsnorm_sum_collision": {
+    "rms_norm": {
+      "M43_0": 0.00925,
+      "M44_1": 0.00917,
+      "M43_2": 0.00972
+    },
+    "sum": {
+      "M43_0": 0.04053,
+      "M44_1": 0.05969,
+      "M43_2": 0.04205
+    }
+  },
+  "paged_sdpa_splitk": {
+    "pos_32": {
+      "max_abs": 0.03646,
+      "pcc": 0.999746,
+      "ok": true
+    },
+    "pos_64": {
+      "max_abs": 0.0262,
+      "pcc": 0.999763,
+      "ok": true
+    },
+    "pos_128": {
+      "max_abs": 0.01511,
+      "pcc": 0.999744,
+      "ok": true
+    }
+  },
+  "all_reduce_bench": {
+    "all_reduce_tp_fp32_us": 29.55,
+    "all_reduce_tp_bf16_us": 69.42
+  },
+  "custom_kernels_tiny": {
+    "kv_tile_copy": {
+      "ok": true,
+      "max_err": 0.0
+    },
+    "dsa_topk_mask": {
+      "ok": true,
+      "n_kept": 16
+    }
+  },
+  "elapsed_s": 44.8
+}

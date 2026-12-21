@@ -1,0 +1,8 @@
+{
+  "pin": "cand",
+  "traced_all_reduce": {
+    "traced_ar_l1_fp32_us": 27.93,
+    "traced_ar_l1_bf16_us": 20.2
+  },
+  "elapsed_s": 4.42
+}

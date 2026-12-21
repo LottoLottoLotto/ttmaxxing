@@ -33,3 +33,20 @@
 
 - **Revalidation cost:** ~3–4 hours of card + CPU time (full kernel API audit + re-running: `verify M=2/M=4 == plain` bit-exact, 8,192-token GDP drift gate, 276-length two-pass prefill sweep, 14-prompt statistical gate vs FP32 reference, 8K/32K needle over HTTP, M1 + M2 live `emx` gates, `0` `allocator.cpp:110` warnings).
 - **Recommendation:** Worth doing **as a gated side-by-side experiment** primarily for (1) `trace_allocation_tracker` (eliminates our #1 hang class mechanically), (2) `all_reduce_async` one-shot / 80-core L1-sharded latency on P300x2, and (3) upstream `fused_recurrent_gated_delta_rule` + accurate `rms_norm` for future models (Qwen3.8 / DeepSeek-V4.1). **Do not switch the default pin** until every NemoChonk gate is green on the candidate image.
+
+---
+
+## 4. Measured P1 Step 0–3 Smoke & Microbenchmark Results (`2026-12-21`)
+
+- **Candidate artifact pulled by digest:** `ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64@sha256:44e142d934b709a7a91290e68c2fc2d44aab2a601003bc865367fc2830b1bfd4` (`v0.86.0-dev20261221`, `1.01 GB` compressed, actual pull time `10m18s`, isolated CPU pydeps in `/scratch/tt_cand_pydeps`, `--tt-metal-pin {pinned,cand}` in `run_container.sh`, `deploy/emx/ttmx-cand.yaml` validated).
+- **Same-session comparison (`raw/p1_step2_smoke_{pinned,cand}.json`, `raw/p1_step2_kernels_{pinned,cand}.json`):**
+  - `TT_METAL_TRACE_ALLOC_TRACKING=1`: `pinned` `false` -> `cand` **`true`** (active, zero false triggers).
+  - 4-chip dispatch ping: `max_err = 0.0` on both.
+  - Stock `rms_norm` default accuracy (`M=43/44/43`): `0.03127` max_abs (`pinned`) -> **`0.00917` (`cand`, 3.4× more accurate)**; `sum` unchanged (`0.0405`).
+  - Paged SDPA decode (`head_dim=256`, `pos=32/64/128`): `pcc >= 0.99974` on both.
+  - Untraced `all_reduce_tp` (`[1,1,1,3072]`): FP32 `155.41 µs` -> **`29.55 µs` (5.26×)**; BF16 `278.37 µs` -> **`69.42 µs` (4.01×)**.
+  - **Traced L1 `all_reduce_tp` (200 calls/run):** FP32 `43.74 µs` -> **`27.93 µs` (1.57×)**; BF16 `39.29 µs` -> **`20.20 µs` (1.95×)**.
+  - Custom kernels (`kv_tile_copy`, `dsa_topk_mask`): compiled & passed (`max_err = 0.0`, `n_kept = 16`) with zero changes on `cand`.
+- **Packaging / API Findings on `cand` (logged, not silently patched):**
+  1. `nemochonk_tt/k1_moe.py:19` imports `models.demos.deepseek_v3_b1.unified_kernel_descriptor` (`UnifiedKernelDescriptor`), which exists in `vllm-tt-metal-src-release` (full repo) but is absent from the minimal `tt-metalium` wheel image (`ModuleNotFoundError: No module named 'models'`).
+  2. `RealtimeProfilerManager::shutdown()` logs a non-fatal `D2HSocket destructor: barrier failed` warning for `MeshCoordinate([1, 1])` on `(1, 4)` mesh close, then exits `0` with all 4 `/proc/driver/tenstorrent/*/pids` empty.
