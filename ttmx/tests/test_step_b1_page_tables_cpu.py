@@ -346,10 +346,76 @@ def test_tenant_wipe_on_reallocation_and_unwritten_tail() -> None:
             eng.close()
 
 
+def test_loaded_runtime_info_and_flag_mismatch_fails_startup() -> None:
+    """Action 2 & 3: /health and /props report actual loaded state; mismatched flags or
+    --max-num-seqs > 1 without --in-process refuse to start loudly."""
+    import json
+    import subprocess
+    import urllib.request
+    from ttmx.api.server import TTMXHTTPServer, verify_loaded_config
+
+    class _LoadedAdapter(FakeModelAdapter):
+        def loaded_runtime_info(self):
+            return {
+                "precision": "bfp8",
+                "weight_override_sha256": "deadbeef1234",
+                "total_slots": 4,
+                "max_ctx": 8192,
+                "tt_metal_pin": "cand",
+            }
+
+    ad = _LoadedAdapter(max_seq_len=8192)
+    eng = InProcessEngine(ad, total_slots=4)
+    srv = TTMXHTTPServer(("127.0.0.1", 0), eng, None, model_name="fake-model")  # type: ignore[arg-type]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
+            h = json.loads(r.read().decode("utf-8"))
+        with urllib.request.urlopen(f"{base}/props", timeout=5) as r:
+            p = json.loads(r.read().decode("utf-8"))
+        for obj in (h, p):
+            assert obj["precision"] == "bfp8"
+            assert obj["weight_override_sha256"] == "deadbeef1234"
+            assert obj["total_slots"] == 4
+            assert obj["tt_metal_pin"] == "cand"
+        assert h["max_seq_len"] == 8192 and p["default_generation_settings"]["n_ctx"] == 8192
+
+        # Exact match passes
+        verify_loaded_config(eng, expected_precision="bfp8", expected_slots=4, expected_pin="cand")
+
+        # Flag that did not reach the engine MUST fail startup loudly!
+        for kw in (
+            {"expected_precision": "release"},
+            {"expected_slots": 8},
+            {"expected_pin": "pinned"},
+        ):
+            try:
+                verify_loaded_config(eng, **kw)
+                raise RuntimeError(f"Expected RuntimeError for mismatch {kw}")
+            except RuntimeError:
+                pass
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        eng.close()
+
+    # CLI refuses --max-num-seqs > 1 without --in-process!
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "ttmx/cli.py"), "serve", "--model", "nemochonk", "--max-num-seqs", "8"],
+        capture_output=True, text=True, env={"PYTHONPATH": str(ROOT)},
+    )
+    assert r.returncode != 0 and "--in-process" in (r.stderr + r.stdout), (
+        f"Expected non-zero exit mentioning --in-process, got rc={r.returncode} out={r.stderr!r}"
+    )
+
+
 if __name__ == "__main__":
     test_lint_no_slot_derived_physical_blocks()
     test_coalesce_block_runs_strict()
     test_contiguous_run_preference_and_fragmented_fallback()
     test_tenant_wipe_on_reallocation_and_unwritten_tail()
+    test_loaded_runtime_info_and_flag_mismatch_fails_startup()
     test_block_indexed_8client_staggered_tails_demotion_and_cancel()
     print("ALL STEP B-1 PAGE-TABLE + BLOCK-INDEXED KV + LINT TESTS PASSED")
