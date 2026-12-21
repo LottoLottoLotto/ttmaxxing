@@ -146,6 +146,7 @@ class NemoChonkBatchedRunner:
                             idx_k_cache_paged=self.dsa_idx_k_pool.get(mi),
                             k_flat_host=torch.zeros(self._aligned_slot_len, mx.head_dim, dtype=torch.bfloat16),
                             v_flat_host=torch.zeros(self._aligned_slot_len, mx.head_dim, dtype=torch.bfloat16),
+                            idx_k_cache=torch.zeros(self._aligned_slot_len, mx.idx_head_dim, dtype=torch.float32),
                             cur_len=0,
                             block_size=64,
                             slot_row_offset=s * self._aligned_slot_len,
@@ -319,6 +320,11 @@ class NemoChonkBatchedRunner:
             copy_tiles_to_paged_kv(self._zero_kv_chunk, self.dsa_k_pool[first_dsa], pos0=0, C=self._zero_chunk_rows, head_dim=256)
             if first_dsa in self.dsa_idx_k_pool:
                 copy_tiles_to_paged_kv(self._zero_ik_chunk, self.dsa_idx_k_pool[first_dsa], pos0=0, C=self._zero_chunk_rows, head_dim=64)
+            rem_tail = self._aligned_slot_len % self._zero_chunk_rows
+            if rem_tail > 0:
+                copy_tiles_to_paged_kv(self._zero_kv_chunk, self.dsa_k_pool[first_dsa], pos0=0, C=rem_tail, head_dim=256)
+                if first_dsa in self.dsa_idx_k_pool:
+                    copy_tiles_to_paged_kv(self._zero_ik_chunk, self.dsa_idx_k_pool[first_dsa], pos0=0, C=rem_tail, head_dim=64)
         else:
             ttnn.mul(self.dsa_states[0][first_dsa].k_cache_paged, 0.0, output_tensor=self.dsa_states[0][first_dsa].k_cache_paged)
             if getattr(self.dsa_states[0][first_dsa], "idx_k_cache_paged", None) is not None:

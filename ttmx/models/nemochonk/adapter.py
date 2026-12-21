@@ -140,7 +140,7 @@ class NemoChonkAdapter(TTModelAdapter):
         if self.max_slots > 1:
             self.runner = None
             self.mtp = None
-            slot_ctx = min(self.max_seq_len, 65536)
+            slot_ctx = min(self.max_seq_len, 33024)
             self.max_seq_len = slot_ctx
             if warmup:
                 # Warm prefill_chunked(4096) + sparse C=512 (>2048) BEFORE batched trace capture so solo 8K/32K and concurrent prefill have zero JIT spike!

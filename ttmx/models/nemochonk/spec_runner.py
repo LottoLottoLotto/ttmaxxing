@@ -159,6 +159,13 @@ class NemoChonkSpecRunner:
             base_ar = torch.arange(mask_alloc_len, dtype=torch.float32)
             for r in range(M):
                 ar_v[0, r, 0, :] = base_ar - float(r)
+            ar_v_short = None
+            if self._short_kv_len is not None:
+                sl = self._short_kv_len
+                ar_v_short = torch.empty((1, M, 1, sl), dtype=torch.float32)
+                base_ar_s = torch.arange(sl, dtype=torch.float32)
+                for r in range(M):
+                    ar_v_short[0, r, 0, :] = base_ar_s - float(r)
             self.vbufs[M] = {
                 "toks": ttnn.from_torch(torch.zeros((1, M), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep),
                 "pos_list": [
@@ -174,7 +181,7 @@ class NemoChonkSpecRunner:
                 "arange": ttnn.from_torch(ar_v, device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
                 "mask": ttnn.from_torch(torch.full((1, M, 1, mask_alloc_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep),
                 "mask_pt": torch.full((1, M, 1, mask_alloc_len), -1e9, dtype=torch.float32),
-                "arange_short": ttnn.from_torch(ar_v[:, :, :, : self._short_kv_len].contiguous(), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep) if self._short_kv_len is not None else None,
+                "arange_short": ttnn.from_torch(ar_v_short, device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep) if ar_v_short is not None else None,
                 "mask_short": ttnn.from_torch(torch.full((1, M, 1, self._short_kv_len), -1e9, dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep) if self._short_kv_len is not None else None,
                 "streams": [
                     ttnn.from_torch(
@@ -278,10 +285,10 @@ class NemoChonkSpecRunner:
 
     def _run_m1_graph(self, kv_len_limit: Optional[int] = None):
         m = self.model
-        use_short = (kv_len_limit is not None and self._short_kv_len is not None)
+        use_short = (kv_len_limit is not None and self._short_kv_len is not None and kv_len_limit <= self._short_kv_len)
         ar_buf = self._arange_m1_short if use_short else self._arange_m1
         mask_buf = self.mask_m1_short if use_short else self.mask_m1
-        if not self.use_paged_sdpa and not self.use_lc1_sparse:
+        if (not self.use_paged_sdpa and not self.use_lc1_sparse) or (self.use_lc1_sparse and use_short):
             # On-device causal mask: 0.0 for k <= pos_f_m1, -1e9 for k > pos_f_m1 (eliminates 1.1 ms host mask tilize!)
             gt_m = ttnn.gt(ar_buf, self.pos_f_m1)
             ttnn.mul(gt_m, -1e9, output_tensor=mask_buf)
@@ -337,6 +344,7 @@ class NemoChonkSpecRunner:
                             in0, st.k_cache_paged, st.v_cache_paged, st.idx_k_cache_paged,
                             1, [self.pos_m1], [st.page_table], self.pos_m1, st.page_table,
                             self.lc1_bufs[1], kv_len_limit=kv_len_limit, layer_key=mi,
+                            direct_mask_buf=(mask_buf if use_short else None),
                         )
                     else:
                         mixer_out = m.mixers[mi].forward_decode_inplace(in0, self.states[mi], self.pos_m1, mask_buf, kv_len_limit=kv_len_limit, use_paged_sdpa=self.use_paged_sdpa)
@@ -425,10 +433,10 @@ class NemoChonkSpecRunner:
     def _run_verify_M_graph(self, M: int, kv_len_limit: Optional[int] = None):
         m = self.model
         vb = self.vbufs[M]
-        use_short = (kv_len_limit is not None and self._short_kv_len is not None)
+        use_short = (kv_len_limit is not None and self._short_kv_len is not None and kv_len_limit <= self._short_kv_len)
         ar_buf = vb["arange_short"] if use_short else vb["arange"]
         mask_buf = vb["mask_short"] if use_short else vb["mask"]
-        if not self.use_paged_sdpa and not self.use_lc1_sparse:
+        if (not self.use_paged_sdpa and not self.use_lc1_sparse) or (self.use_lc1_sparse and use_short):
             # On-device causal mask for all M rows (eliminates 1.1 ms host mask tilize!)
             gt_v = ttnn.gt(ar_buf, vb["pos_f"])
             ttnn.mul(gt_v, -1e9, output_tensor=mask_buf)
@@ -490,6 +498,7 @@ class NemoChonkSpecRunner:
                             in0, st.k_cache_paged, st.v_cache_paged, st.idx_k_cache_paged,
                             M, vb["pos_list"], [st.page_table] * M, vb["pos_B"], vb["pt_B"],
                             self.lc1_bufs[M], kv_len_limit=kv_len_limit, layer_key=mi,
+                            direct_mask_buf=(mask_buf if use_short else None),
                         )
                     else:
                         mixer_out = m.mixers[mi].forward_verify_M_inplace(in0, self.states[mi], M, vb["pos_list"], mask_buf, kv_len_limit=kv_len_limit, use_paged_sdpa=self.use_paged_sdpa)
@@ -809,14 +818,14 @@ class NemoChonkSpecRunner:
             pb_h = ttnn.from_torch(torch.tensor([dummy_pos + r for r in range(M)], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
             ttnn.copy_host_to_device_tensor(pb_h, vb["pos_B"])
 
-        # Only recapture the ONE active sparse bucket reachable from cur_end (saves ~0.5s TTFT per prefill!)
+        # Only recapture the ONE active bucket reachable from cur_end (saves ~0.2-0.5s TTFT per prefill!)
         active_sparse = [
             b for b in self._sparse_buckets
             if cur_end is None or cur_end < b - 64
         ]
         if cur_end is not None and active_sparse:
-            active_sparse = [active_sparse[0]]
-        need_full_m1 = (cur_end is None) or (not active_sparse) or (cur_end >= active_sparse[-1] - 512)
+            active_sparse = [] if (self._short_kv_len is not None and need_short) else [active_sparse[0]]
+        need_full_m1 = (cur_end is None) or (not (self._short_kv_len is not None and need_short) and ((not active_sparse) or (cur_end >= active_sparse[-1] - 512)))
         if need_full_m1:
             with self.sess.capture_trace("decode_m1", cq_id=0):
                 self._run_m1_graph()
@@ -829,17 +838,24 @@ class NemoChonkSpecRunner:
         need_verify = (cur_end is None) or (cur_end < self._verify_max_len - 64)
         for M in self.verify_widths:
             if need_verify:
-                with self.sess.capture_trace(f"verify_m{M}", cq_id=0):
-                    self._run_verify_M_graph(M, kv_len_limit=self._verify_max_len if self._verify_max_len < self.max_seq_len else None)
                 if self._short_kv_len is not None and need_short:
                     with self.sess.capture_trace(f"verify_m{M}_short", cq_id=0):
                         self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
-                for b in self._verify_sparse_buckets:
-                    if cur_end is None or cur_end < b - 64:
-                        with self.sess.capture_trace(f"verify_m{M}_b{b}", cq_id=0):
-                            self._run_verify_M_graph(M, kv_len_limit=b)
-        with self.sess.capture_trace("mtp_step", cq_id=0):
-            self._run_mtp_graph()
+                else:
+                    v_sparse = [b for b in self._verify_sparse_buckets if cur_end is None or cur_end < b - 64]
+                    if cur_end is not None and v_sparse and cur_end < v_sparse[0] - 512:
+                        with self.sess.capture_trace(f"verify_m{M}_b{v_sparse[0]}", cq_id=0):
+                            self._run_verify_M_graph(M, kv_len_limit=v_sparse[0])
+                    else:
+                        with self.sess.capture_trace(f"verify_m{M}", cq_id=0):
+                            self._run_verify_M_graph(M, kv_len_limit=self._verify_max_len if self._verify_max_len < self.max_seq_len else None)
+                        for b in v_sparse:
+                            with self.sess.capture_trace(f"verify_m{M}_b{b}", cq_id=0):
+                                self._run_verify_M_graph(M, kv_len_limit=b)
+        need_full_mtp = (cur_end is None) or all(cur_end >= b - 64 for b in self._mtp_buckets)
+        if need_full_mtp:
+            with self.sess.capture_trace("mtp_step", cq_id=0):
+                self._run_mtp_graph()
         self._mtp_captured_buckets = []
         for b in self._mtp_buckets:
             if cur_end is not None and cur_end >= b - 64:
@@ -847,6 +863,8 @@ class NemoChonkSpecRunner:
             with self.sess.capture_trace(f"mtp_step_b{b}", cq_id=0):
                 self._run_mtp_graph(kv_len_limit=b)
             self._mtp_captured_buckets.append(b)
+            if cur_end is not None:
+                break
         with self.sess.capture_trace("mtp_kv_only", cq_id=0):
             self._run_mtp_kv_only_graph()
         with self.sess.capture_trace("set_mtp_h_m1", cq_id=0):
@@ -942,6 +960,21 @@ class NemoChonkSpecRunner:
                 if pos < b and f"decode_m1_b{b}" in self.sess._captured_traces:
                     t_name = f"decode_m1_b{b}"
                     break
+        if t_name not in self.sess._captured_traces:
+            self.sess.release_all_traces()
+            need_s = (self._short_kv_len is not None) and (pos < self._short_kv_len - 128)
+            self.recapture_traces(preserve_state=True, need_short=need_s, cur_end=pos)
+            ttnn.copy_host_to_device_tensor(th, self.tok_m1)
+            ttnn.copy_host_to_device_tensor(self._get_pos_h(pos), self.pos_m1)
+            ttnn.copy_host_to_device_tensor(self._get_pos_f(pos), self.pos_f_m1)
+            t_name = "decode_m1"
+            if self._short_kv_len is not None and pos < self._short_kv_len and "decode_m1_short" in self.sess._captured_traces:
+                t_name = "decode_m1_short"
+            else:
+                for b in self._sparse_buckets:
+                    if pos < b and f"decode_m1_b{b}" in self.sess._captured_traces:
+                        t_name = f"decode_m1_b{b}"
+                        break
         self.sess.execute_trace(t_name, cq_id=0, blocking=False)
 
         if return_logits:
@@ -1007,6 +1040,23 @@ class NemoChonkSpecRunner:
                 if start_pos + M <= b and f"verify_m{M}_b{b}" in self.sess._captured_traces:
                     t_name = f"verify_m{M}_b{b}"
                     break
+        if t_name not in self.sess._captured_traces:
+            self.sess.release_all_traces()
+            need_s = (self._short_kv_len is not None) and (start_pos + M <= self._short_kv_len - 128)
+            self.recapture_traces(preserve_state=True, need_short=need_s, cur_end=start_pos)
+            ttnn.copy_host_to_device_tensor(th, vb["toks"])
+            ttnn.copy_host_to_device_tensor(self._get_pos_f(start_pos), vb["pos_f"])
+            for r in range(M):
+                ttnn.copy_host_to_device_tensor(self._get_pos_h(start_pos + r), vb["pos_list"][r])
+            ttnn.copy_host_to_device_tensor(pb_h, vb["pos_B"])
+            t_name = f"verify_m{M}"
+            if self._short_kv_len is not None and start_pos + M <= self._short_kv_len and f"verify_m{M}_short" in self.sess._captured_traces:
+                t_name = f"verify_m{M}_short"
+            else:
+                for b in self._sparse_buckets:
+                    if start_pos + M <= b and f"verify_m{M}_b{b}" in self.sess._captured_traces:
+                        t_name = f"verify_m{M}_b{b}"
+                        break
         self.sess.execute_trace(t_name, cq_id=0, blocking=False)
 
         if return_logits:
@@ -1089,6 +1139,18 @@ class NemoChonkSpecRunner:
             if mtp_pos < b:
                 tname = f"mtp_step_b{b}"
                 break
+        if tname not in self.sess._captured_traces:
+            self.sess.release_all_traces()
+            need_s = (self._short_kv_len is not None) and (mtp_pos < self._short_kv_len - 128)
+            self.recapture_traces(preserve_state=True, need_short=need_s, cur_end=mtp_pos)
+            ttnn.copy_host_to_device_tensor(th, self.mtp_tok)
+            ttnn.copy_host_to_device_tensor(self._get_pos_h(mtp_pos), self.mtp_pos)
+            ttnn.copy_host_to_device_tensor(self._get_pos_f(mtp_pos), self.mtp_pos_f)
+            tname = "mtp_step"
+            for b in self._mtp_captured_buckets:
+                if mtp_pos < b:
+                    tname = f"mtp_step_b{b}"
+                    break
         self.sess.execute_trace(tname, cq_id=0, blocking=False)
 
         raw4 = ttnn.to_torch(self.mtp_am_out, mesh_composer=self._am_comp).reshape(4, -1).to(torch.int64).tolist()

@@ -1,0 +1,13 @@
+{
+  "steps": 512,
+  "start_pos": 32000,
+  "end_pos": 32511,
+  "exact_order_and_set_matches": 512,
+  "mismatches": 0,
+  "fast_path_hits": 507,
+  "fallback_misses": 5,
+  "hit_rate_pct": 99.02,
+  "first_mismatch": null,
+  "pass": true,
+  "elapsed_s": 2.07
+}

@@ -233,10 +233,10 @@ class DSALayerTT:
         )
 
     def compute_indexer_k_decode(self, x_bf16):
-        """Fast 1-op L1 LayerNorm indexer key [1, 1, B, 64] BF16 for decode (saves ~1 ms / 8L)."""
+        """Fast 2-op BF16 L1 LayerNorm indexer key [1, 1, B, 64] BF16 for decode."""
         cfg = self.cfgs["hifi4_fp32"]
         ik = ttnn.linear(
-            x_bf16, self.idx_wk, dtype=ttnn.float32,
+            x_bf16, self.idx_wk, dtype=ttnn.bfloat16,
             program_config=self.pc_idx_wk, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
         )
         ik_n = ttnn.layer_norm(
@@ -244,9 +244,7 @@ class DSALayerTT:
             memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
         )
         ik.deallocate(True)
-        ik_bf16 = ttnn.typecast(ik_n, ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG)
-        ik_n.deallocate(True)
-        return ik_bf16
+        return ik_n
 
     def compute_indexer_k(self, x_bf16):
         """Compute normalized indexer keys [1, 1, T, 64] FP32 on device."""
@@ -678,6 +676,7 @@ class DSALayerTT:
         lc1_bufs: dict,
         kv_len_limit: Optional[int] = None,
         layer_key=None,
+        direct_mask_buf=None,
     ):
         """LC1 Unified On-Device Sparse Top-2048 Exact FP32 MQA Decode for ALL callers
         (B=1 plain, M=2/4 verify, and B=2/4/8 batched lanes) and ALL context lengths (0..262K).
@@ -769,8 +768,8 @@ class DSALayerTT:
             ik_2d.deallocate(False)
 
             S_eff = int(ik_use.shape[2])
-            pc_mm1 = _make_idx_1d_pc(S_eff, in0_block_w=(1 if S_eff >= 131072 else 2), relu=True) if S_eff >= 8192 else None
-            pc_mm2 = _make_idx_1d_pc(S_eff, in0_block_w=1, relu=False) if S_eff >= 8192 else None
+            pc_mm1 = _make_idx_1d_pc(S_eff, in0_block_w=(1 if S_eff >= 131072 else 2), relu=True) if 8192 <= S_eff <= 264192 else None
+            pc_mm2 = _make_idx_1d_pc(S_eff, in0_block_w=1, relu=False) if 8192 <= S_eff <= 264192 else None
             rel_sc = ttnn.matmul(
                 iq, ik_use, transpose_b=True, dtype=ttnn.bfloat16,
                 activation=None if pc_mm1 is not None else "relu",
@@ -797,6 +796,36 @@ class DSALayerTT:
                 B=B, K=self.topk, direct_pos=False,
             )
         else:
+            if direct_mask_buf is not None:
+                # Zero-copy <= 2048 fast path for contiguous single-stream page tables (skips gather kernel!)
+                k2 = ttnn.reshape(k_pool, (1, 1, pool_len, self.head_dim))
+                v2 = ttnn.reshape(v_pool, (1, 1, pool_len, self.head_dim))
+                k_use = ttnn.slice(k2, [0, 0, 0, 0], [1, 1, kv_len_limit, self.head_dim]) if kv_len_limit < pool_len else k2
+                v_use = ttnn.slice(v2, [0, 0, 0, 0], [1, 1, kv_len_limit, self.head_dim]) if kv_len_limit < pool_len else v2
+                own_kv = (kv_len_limit < pool_len)
+                k2.deallocate(False); v2.deallocate(False)
+                q_4h = ttnn.reshape(q_flat, (1, B, self.n_heads, self.head_dim))
+                q_flat.deallocate(True)
+                kt = ttnn.transpose(k_use, -2, -1)
+                if own_kv:
+                    k_use.deallocate(True)
+                sc = ttnn.matmul(q_4h, kt, dtype=ttnn.float32, compute_kernel_config=cfg)
+                q_4h.deallocate(True); kt.deallocate(True)
+                scs = ttnn.mul(sc, self.scale); sc.deallocate(True)
+                scm = ttnn.add(scs, direct_mask_buf); scs.deallocate(True)
+                pr = ttnn.softmax(scm, dim=-1, numeric_stable=True, compute_kernel_config=cfg); scm.deallocate(True)
+                o_4h_f = ttnn.matmul(pr, v_use, dtype=ttnn.float32, compute_kernel_config=cfg); pr.deallocate(True)
+                if own_kv:
+                    v_use.deallocate(True)
+                o_4h = ttnn.typecast(o_4h_f, ttnn.bfloat16); o_4h_f.deallocate(True)
+                o_flat = ttnn.reshape(o_4h, (1, 1, B, self.n_heads * self.head_dim))
+                o_4h.deallocate(True)
+                y_partial = ttnn.linear(
+                    o_flat, self.wo, dtype=ttnn.float32,
+                    program_config=self.pc_wo, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+                )
+                o_flat.deallocate(True)
+                return all_reduce_tp(y_partial, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
             run_sparse_kv_gather(
                 k_pool, v_pool, lc1_bufs["out_idx"], pos_B_buf, pt_B_buf,
                 lc1_bufs["k_sel"], lc1_bufs["v_sel"], lc1_bufs["mask_sel"],

@@ -2,14 +2,14 @@
   "stage": "M3a Final Served 8-Client (256-tok) + Concurrent 8K + Real emx Gateway Gate",
   "emx_commit": "f3febdc949266a49b01a8c116033204ace0b2013",
   "emx_binary_sha256": "457045b66f0970829e636feb355e086d565a1ea00e5162ee85e829067acc5923",
-  "ensure_s": 49.14,
+  "ensure_s": 26.6,
   "discovery": {
     "emx_v1_models": {
       "data": [
         {
           "id": "nemochonk",
           "object": "model",
-          "created": 1797870966,
+          "created": 1797877084,
           "owned_by": "emx",
           "max_model_len": 33024,
           "context_length": 33024,
@@ -66,57 +66,10 @@
                 "status": "ready"
               }
             ],
-            "load_seconds": 49.1,
+            "load_seconds": 26.6,
             "registered": true,
             "weights": {
-              "status": "ready",
-              "id": "9f81ddf54b855a4796ab202c1b4156c319c709b46a031a4f8c16e89c98f115d3",
-              "files": [
-                {
-                  "path": "consolidated-00001-of-00004.safetensors",
-                  "bytes": 19998636842,
-                  "sha256": "f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e",
-                  "weight": true
-                },
-                {
-                  "path": "consolidated-00002-of-00004.safetensors",
-                  "bytes": 19978548978,
-                  "sha256": "6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e",
-                  "weight": true
-                },
-                {
-                  "path": "consolidated-00003-of-00004.safetensors",
-                  "bytes": 19998712196,
-                  "sha256": "c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5",
-                  "weight": true
-                },
-                {
-                  "path": "consolidated-00004-of-00004.safetensors",
-                  "bytes": 3314684526,
-                  "sha256": "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54",
-                  "weight": true
-                },
-                {
-                  "path": "consolidated.safetensors.index.json",
-                  "bytes": 5169469,
-                  "sha256": "9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c",
-                  "git_sha1": "d87754a3392d0d271fc619a5ebff6e9aa4e75761",
-                  "weight": false
-                },
-                {
-                  "path": "params.json",
-                  "bytes": 3908,
-                  "sha256": "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297",
-                  "git_sha1": "78f3dd24695a9b8bd2a19b6613fedd5a44ce8b7a",
-                  "weight": false
-                },
-                {
-                  "path": "tekken.json",
-                  "bytes": 33528416,
-                  "sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
-                  "weight": false
-                }
-              ]
+              "status": "hashing"
             }
           }
         }
@@ -167,34 +120,34 @@
   "concurrent_8x256_via_emx": {
     "exact_matches_vs_solo": 8,
     "total_tokens": 2040,
-    "wall_s": 15.351,
-    "wall_clock_agg_tok_s": 132.89,
-    "steady_state_window_s": 10.544,
-    "steady_state_tokens": 1771,
-    "steady_state_agg_tok_s": 167.97,
+    "wall_s": 10.42,
+    "wall_clock_agg_tok_s": 195.77,
+    "steady_state_window_s": 6.687,
+    "steady_state_tokens": 1725,
+    "steady_state_agg_tok_s": 257.98,
     "phase_breakdown_s": {
-      "co_batched_prefill_to_all_first_tok": 3.341,
-      "steady_state_8way_decode": 10.544,
-      "drain_tail": 1.466
+      "co_batched_prefill_to_all_first_tok": 2.31,
+      "steady_state_8way_decode": 6.687,
+      "drain_tail": 1.424
     },
-    "ttft_p50_ms": 2071.3,
-    "ttft_max_ms": 3340.0,
-    "itl_p50_ms": 47.6,
-    "itl_p95_ms": 48.4,
-    "itl_p99_ms": 48.9,
-    "itl_max_ms": 53.1
+    "ttft_p50_ms": 1313.6,
+    "ttft_max_ms": 2308.1,
+    "itl_p50_ms": 30.8,
+    "itl_p95_ms": 31.6,
+    "itl_p99_ms": 72.5,
+    "itl_max_ms": 118.7
   },
   "concurrent_8k_prefill_via_emx": {
-    "idle_8k_ttft_s": 5.82,
-    "concurrent_8k_ttft_s": 12.556,
-    "ttft_ratio_vs_idle": 2.16,
-    "baseline_4dec_agg_tok_s": 87.46,
-    "during_prefill_4dec_agg_tok_s": 20.62,
-    "decode_throughput_lost_pct": 76.4,
-    "decoders_itl_p50_ms": 46.4,
-    "decoders_itl_p95_ms": 532.6,
-    "decoders_itl_p99_ms": 566.7,
-    "decoders_itl_max_ms": 2124.0
+    "idle_8k_ttft_s": 6.382,
+    "concurrent_8k_ttft_s": 11.059,
+    "ttft_ratio_vs_idle": 1.73,
+    "baseline_4dec_agg_tok_s": 132.65,
+    "during_prefill_4dec_agg_tok_s": 23.04,
+    "decode_throughput_lost_pct": 82.6,
+    "decoders_itl_p50_ms": 30.2,
+    "decoders_itl_p95_ms": 478.3,
+    "decoders_itl_p99_ms": 503.1,
+    "decoders_itl_max_ms": 2342.8
   },
   "oversubscription_10_clients": {
     "completed": 10,

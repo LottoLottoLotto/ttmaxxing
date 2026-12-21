@@ -204,14 +204,20 @@ def main() -> int:
                 "top1_match": (t1_dec == t1_pf),
                 "pcc_ge_0995": (last_pcc >= 0.995),
             }
+            row["decode_vs_cpu_ref_mean_pcc_16"] = None
+            row["decode_vs_cpu_ref_min_pcc_16"] = None
+            row["decode_vs_cpu_ref_top1_16"] = "pending"
+            row["cpu_ref_pass"] = None
             if str(L) in cpu_refs and cpu_refs.get("corpus_sha256_16") == corpus_hash:
                 ref_16 = cpu_refs[str(L)]["logits_last16"].float()
                 if tuple(ref_16.shape) == (16, 262144):
                     pccs_ref = [pcc(dec_lgs[j], ref_16[j]) for j in range(16)]
                     t1_ref_hits = sum(1 for j in range(16) if int(dec_lgs[j].argmax()) == int(ref_16[j].argmax()))
-                    row["decode_vs_cpu_ref_mean_pcc_16"] = round(sum(pccs_ref) / 16.0, 6)
+                    mean_p = sum(pccs_ref) / 16.0
+                    row["decode_vs_cpu_ref_mean_pcc_16"] = round(mean_p, 6)
                     row["decode_vs_cpu_ref_min_pcc_16"] = round(min(pccs_ref), 6)
                     row["decode_vs_cpu_ref_top1_16"] = f"{t1_ref_hits}/16"
+                    row["cpu_ref_pass"] = bool(mean_p >= 0.990)
             length_rows.append(row)
             print(f"[LC GATE L={L}]", json.dumps(row), flush=True)
 
@@ -219,6 +225,9 @@ def main() -> int:
 
     unit_pass = all(v["pass"] for v in unit_overlap.values())
     pcc_pass = all(r["pcc_ge_0995"] for r in length_rows)
+    req_cpu_rows = [r for r in length_rows if r["L"] in (3072, 8192)]
+    cpu_ref_complete = all(r["cpu_ref_pass"] is not None for r in req_cpu_rows)
+    cpu_ref_pass = bool(cpu_ref_complete and all(r["cpu_ref_pass"] for r in req_cpu_rows))
     out = {
         "stage": "Item2_Long_Context_Semantics_Gate",
         "corpus_sha256_16": corpus_hash,
@@ -229,7 +238,9 @@ def main() -> int:
         "decode_vs_prefill_lengths": length_rows,
         "unit_pass": unit_pass,
         "pcc_pass": pcc_pass,
-        "all_pass": bool(unit_pass and pcc_pass),
+        "cpu_ref_status": "complete" if cpu_ref_complete else "incomplete",
+        "cpu_ref_pass": cpu_ref_pass,
+        "all_pass": bool(unit_pass and pcc_pass and cpu_ref_pass),
         "elapsed_s": round(time.perf_counter() - t0, 1),
     }
     Path("/home/ttuser/work/nemochonk/raw/item2_lc_semantics_gate.json").write_text(json.dumps(out, indent=2) + "\n")

@@ -11,9 +11,9 @@
     "lane_4_L513": 0.0,
     "lane_7_L1024": 0.0
   },
-  "gather_b8_1layer_ms": 0.8791,
-  "mqa_b8_1layer_ms": 0.3052,
-  "total_b8_8layers_ms": 9.474,
-  "elapsed_s": 1.553,
+  "gather_b8_1layer_ms": 0.3899,
+  "mqa_b8_1layer_ms": 0.3082,
+  "total_b8_8layers_ms": 5.584,
+  "elapsed_s": 1.517,
   "pass": true
 }
