@@ -185,6 +185,12 @@ class NemoChonkAdapter(TTModelAdapter):
         self.runner.reset_states()
         self._slot_state[slot] = _SlotDecodeState()
 
+    def ensure_short_traces(self) -> None:
+        """If a long (>=2K) prompt dropped short-KV traces, restore them off the request critical path."""
+        if self.runner._short_kv_len is not None and "decode_m1_short" not in self.sess._captured_traces:
+            self.sess.release_all_traces()
+            self.runner.recapture_traces(preserve_state=False, need_short=True)
+
     def capture_state(self, slot: int, owner_tokens: Tuple[int, ...], last_h_override: Optional[torch.Tensor] = None) -> StateSnapshot:
         self.runner.snapshot_gdp_on_device()
         if last_h_override is not None:
@@ -264,6 +270,9 @@ class NemoChonkAdapter(TTModelAdapter):
         prefill_path = "decode_m4"
         recap_ms = 0.0
         chunked_prefill_ms = 0.0
+
+        if full_suffix_len < PREFILL_CHUNKED_CROSSOVER and len(prompt_ids) < 2048:
+            self.ensure_short_traces()
 
         if full_suffix_len >= PREFILL_CHUNKED_CROSSOVER:
             prefill_path = "chunked"

@@ -1,0 +1,140 @@
+{
+  "stage": "TTMX M1 Gate",
+  "exactness": {
+    "code_1": {
+      "plain_eq_app": true,
+      "mtp_eq_app": true,
+      "first_tok_eq": true,
+      "len": 64
+    },
+    "code_2": {
+      "plain_eq_app": true,
+      "mtp_eq_app": true,
+      "first_tok_eq": true,
+      "len": 64
+    },
+    "math_1": {
+      "plain_eq_app": true,
+      "mtp_eq_app": true,
+      "first_tok_eq": true,
+      "len": 64
+    },
+    "math_2": {
+      "plain_eq_app": true,
+      "mtp_eq_app": true,
+      "first_tok_eq": true,
+      "len": 64
+    },
+    "prose_1": {
+      "plain_eq_app": true,
+      "mtp_eq_app": true,
+      "first_tok_eq": true,
+      "len": 64
+    },
+    "prose_2": {
+      "plain_eq_app": true,
+      "mtp_eq_app": true,
+      "first_tok_eq": true,
+      "len": 64
+    },
+    "qa_1": {
+      "plain_eq_app": true,
+      "mtp_eq_app": true,
+      "first_tok_eq": true,
+      "len": 64
+    },
+    "qa_2": {
+      "plain_eq_app": true,
+      "mtp_eq_app": true,
+      "first_tok_eq": true,
+      "len": 64
+    }
+  },
+  "needle": {
+    "prompt_tokens": 7527,
+    "passed": true,
+    "ttft_ms": 4848.67,
+    "wall_ms": 5777.8,
+    "decode_tok_s": 46.32,
+    "snippet": "COBALT-7392841\nI should respond with just the code. User provided secret code in prompt. This is benign extraction. I'll output COBALT-7392841. Ensure no extra."
+  },
+  "ttft": [
+    {
+      "L": 64,
+      "ttft_ms": 948.37,
+      "wall_ms": 949.1,
+      "prefill_tok_s": 67.5
+    },
+    {
+      "L": 2048,
+      "ttft_ms": 1202.56,
+      "wall_ms": 1203.4,
+      "prefill_tok_s": 1703.0
+    },
+    {
+      "L": 8192,
+      "ttft_ms": 4385.39,
+      "wall_ms": 4386.7,
+      "prefill_tok_s": 1868.0
+    },
+    {
+      "L": 32768,
+      "ttft_ms": 17887.97,
+      "wall_ms": 17890.1,
+      "prefill_tok_s": 1831.8
+    }
+  ],
+  "decode": {
+    "plain_m1_greedy": {
+      "dec_toks": 3565,
+      "cycles": 3565,
+      "engine_tok_s": 50.1,
+      "wall_tok_s": 50.1,
+      "device_tok_s": 50.14,
+      "median_host_loop_ms_per_cycle": 0.012
+    },
+    "adaptive_greedy": {
+      "dec_toks": 3565,
+      "cycles": 1657,
+      "engine_tok_s": 64.2,
+      "wall_tok_s": 64.2,
+      "device_tok_s": 64.23,
+      "median_host_loop_ms_per_cycle": 0.016
+    },
+    "adaptive_sampled": {
+      "dec_toks": 3483,
+      "cycles": 1710,
+      "engine_tok_s": 61.57,
+      "wall_tok_s": 61.57,
+      "device_tok_s": 61.6,
+      "median_host_loop_ms_per_cycle": 0.017
+    }
+  },
+  "safety": {
+    "sigterm_rc": 0,
+    "pids_empty": true,
+    "allocator_warnings": 0
+  },
+  "health": {
+    "status": "ok",
+    "engine": "ttmx",
+    "version": "0.1.0",
+    "model": "NemoChonk-Nano-95B-A7B-Preview",
+    "max_seq_len": 33024,
+    "startup_s": 30.01,
+    "requests_served": 0
+  },
+  "models": {
+    "object": "list",
+    "data": [
+      {
+        "id": "NemoChonk-Nano-95B-A7B-Preview",
+        "object": "model",
+        "owned_by": "local",
+        "max_model_len": 33024
+      }
+    ]
+  },
+  "sse_smoke_pass": true,
+  "m1_all_pass": false
+}

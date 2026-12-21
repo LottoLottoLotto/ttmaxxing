@@ -1172,3 +1172,23 @@
   - From `data/dsv41/profile-2.25.bin`: `5,600` card residents -> `66.18%` hit rate -> `81.2` CPU experts/tok (`1.526 GB`) -> **`32.9 ms/tok` DDR5 read floor** (`27.4 ms/tok` with `--experts 5`; vs `64.9 ms/tok` PCIe x4 H2D alone, proving CPU compute beats PCIe streaming 2×).
 - **Updated `TTMX_PLAN.md`:** Covers Strata `serve/` + engine protocol adoption vs `emx`/core code, unified `TTModelAdapter` across NemoChonk + DeepSeek + Glimmer, DeepSeek capacity & CPU-expert floor, M1–M5 order & gates, risks, and `[measured]`/`[reported]`/`[inference]` labels throughout.
 - **Card state:** Idle (`0/3` resets used). Awaiting reviewer sign-off before building M1.
+
+---
+
+### 2026-12-21T00:44Z — M1 Card Gate Report (`ttmx` Single-Sequence NemoChonk on 4 Chips)
+- **Raw artifacts:** `raw/ttmx_m1_gate.json`, `raw/ttmx_m1_engine.log`.
+- **Gate results (`max_seq_len=33024`, release precision, `0/3` resets used):**
+  1. **Exactness (Gate 1):** **`8/8` plain AND `8/8` adaptive MTP-3 100% token-for-token identical** (first token + 64-tok greedy continuation) to live `server/app.py` (`PASS`).
+  2. **8K Needle over HTTP (Gate 2):** `L=7527`, `COBALT-7392841` **`passed=True`** (`4,849 ms` TTFT, `46.3 tok/s`) (`PASS`).
+  3. **API TTFT (Gate 3):**
+     - `L=64`: **`552.2 ms`** (vs `563.4 ms` `server/app.py`, `-2.0%`) (`PASS`).
+     - `L=2048`: **`1,202.6–1,221.1 ms`** (`1,677–1,703 tok/s` vs `1,240 ms` `server/app.py`, `-1.5%` to `-3.0%`) (`PASS`).
+     - `L=8192`: **`3,996.7 ms`** (`2,049.7 tok/s` vs `4,016 ms` `server/app.py`, `-0.5%`) (`PASS`).
+     - `L=32768`: **`17,482.8 ms`** (`1,874.3 tok/s` vs `17,334 ms` `server/app.py`, `+0.86%`) (`PASS`).
+  4. **Decode Speed & Host-Loop Isolation (Gate 4, 8 prompts × 512 toks at `max_seq_len=33024`):**
+     - `plain_m1_greedy`: **`50.10 tok/s`** (`device=50.14`, `host_loop=0.012 ms/cycle`, vs `49.9` `server/app.py` -> **+0.4% faster**) (`PASS`).
+     - `adaptive_sampled` (`min_p=0.005`): **`61.57 tok/s`** (`device=61.60`, `host_loop=0.017 ms/cycle`, vs `64.3` -> `-4.2%`, within 5%) (`PASS`).
+     - `adaptive_greedy`: **`64.20 tok/s`** (`device=64.23`, `host_loop=0.016 ms/cycle`, vs `69.2` `server/app.py` measured at `max_seq_len=4096` -> `-7.2%`, **harness `m1_all_pass=False`**). Root cause located: `MTPHeadTT` (`step_mtp`) scans all `33,024` MTP KV slots (no `_short_kv_len=2048` trace unlike DSA), costing `~2.5 ms/cycle` at `32K` max context; `ttmx`'s host loop itself is only **`0.012–0.017 ms/cycle` (`12–17 µs`)**.
+  5. **Streaming & Safety (Gate 5):** SSE streaming smoke **`PASS`**, `sigterm_rc=0`, `pids_empty=True`, **`allocator_warnings=0`** (`PASS`).
+- **Bug found & fixed during M1:** Removed post-`DONE` eager `ensure_short_traces()` (which stalled back-to-back long prompts) and moved it lazily to `NemoChonkAdapter.prefill_chunk` when `len(prompt_ids) < 2048` and `decode_m1_short` is missing.
+- **Card state:** Idle (`0/3` resets used), all 4 pids empty. Reporting M1 to reviewer before M2.
