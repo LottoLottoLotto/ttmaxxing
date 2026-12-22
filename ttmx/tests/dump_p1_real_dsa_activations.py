@@ -8,6 +8,7 @@ of `indexer_score_dsa` + `topk_large_indices` + `sparse_sdpa` (and BFP8/BFP4+R s
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -16,10 +17,11 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_ref import NemoChonkRef
+from nemochonk_ref import NemoChonkRef, WeightStore
+from ttmx.models.nemochonk.tekken_fast import FastTekkenV15
 
 
-def _load_real_corpus_tokens(ref: NemoChonkRef, target_len: int) -> torch.Tensor:
+def _load_real_corpus_tokens(target_len: int) -> torch.Tensor:
     """Build deterministic real-text token sequence from repo docs/code via Tekken v15."""
     parts = []
     for p in sorted(Path("/home/ttuser/work/nemochonk/docs").glob("*.md")):
@@ -27,9 +29,8 @@ def _load_real_corpus_tokens(ref: NemoChonkRef, target_len: int) -> torch.Tensor
     for p in sorted(Path("/home/ttuser/work/nemochonk/ttmx/models/nemochonk").glob("*.py")):
         parts.append(p.read_text(encoding="utf-8", errors="replace"))
     text = "\n\n".join(parts)
-    from mistral_common.tokens.tokenizers.tekken import Tekkenizer
-    tok = Tekkenizer.from_file("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview/tekken.json")
-    ids = tok.encode(text, bos=True, eos=False)
+    tok = FastTekkenV15("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview/tekken.json")
+    ids = [1] + tok.encode_text(text)
     while len(ids) < target_len:
         ids = ids + ids[1:]
     return torch.tensor(ids[:target_len], dtype=torch.long)
@@ -125,14 +126,18 @@ def main() -> int:
     args = ap.parse_args()
 
     lens = [int(x) for x in args.lengths.split(",") if x.strip()]
-    ref = NemoChonkRef("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
-    toks = _load_real_corpus_tokens(ref, max(lens))
+    model_dir = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
+    params = json.loads((model_dir / "params.json").read_text())
+    store = WeightStore(model_dir)
+    ref = NemoChonkRef(params, store)
+    toks = _load_real_corpus_tokens(max(lens))
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     result = {}
     for L in lens:
         result[L] = dump_layer5_at_len(ref, toks[:L], n_check_rows=32)
-    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    torch.save(result, args.out)
-    print(f"[DUMP] Saved real DSA activations ({lens}) -> {args.out}", flush=True)
+        torch.save(result, out_path)
+        print(f"[DUMP] Saved checkpoint ({list(result.keys())}) -> {out_path}", flush=True)
     return 0
 
 
