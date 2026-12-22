@@ -52,7 +52,9 @@ class NemoChonkBatchedRunner:
         bytes_per_block: Optional[int] = None,
         use_trace_arena: bool = True,
         trace_arena_shape: Tuple[int, int, int, int] = (1, 1, 4096, 4096),
+        strict_yield_accounting: Optional[bool] = None,
     ) -> None:
+        import os
         self.model = model
         self.md = model.md
         self.session = session
@@ -61,8 +63,14 @@ class NemoChonkBatchedRunner:
         self.use_batched_paged_sdpa = bool(use_batched_paged_sdpa)
         self.use_lc1_sparse = not self.use_batched_paged_sdpa
         self.use_trace_arena = bool(use_trace_arena)
+        strict_acc = (
+            bool(strict_yield_accounting)
+            if strict_yield_accounting is not None
+            else (os.environ.get("TTMX_STRICT_YIELD_ACCOUNTING", "0") == "1")
+        )
         self._trace_arena: Optional[TraceScratchArena] = (
-            TraceScratchArena(self.md, arena_shape=trace_arena_shape) if self.use_trace_arena else None
+            TraceScratchArena(self.md, arena_shape=trace_arena_shape, strict_accounting=strict_acc)
+            if self.use_trace_arena else None
         )
         self.last_step_traced: bool = False
         self.dsa_ids = [b.mixer_idx for b in model.blocks if b.mixer_type != "M"]
@@ -564,19 +572,24 @@ class NemoChonkBatchedRunner:
         B: int,
         kv_lim: int,
         live_tensors_named: Sequence[Tuple[str, Any]],
+        *,
+        shape_key: Optional[Any] = None,
+        force_mem_view: bool = False,
     ) -> None:
         """Hard guard before replaying a live batched trace at a prefill yield point.
 
-        Enforces all-chip disjointness against REAL recorded scratch ranges, complete DRAM
-        accounting `(cur_dram - capture_dram) == sum(listed live tensors)`, and zero L1
-        delta against the capture-time L1 baseline.
+        Enforces all-chip disjointness on every yield, and full capture-time DRAM/L1 accounting
+        on first yield per shape (and after any recapture), or on every yield when strict_accounting
+        or force_mem_view is set.
         """
         if self._trace_arena is None:
             raise RuntimeError("HARD GUARD: traced yield requested without active TraceScratchArena")
         tname = self._trace_names.get((int(B), int(kv_lim)))
         if tname is None:
             raise RuntimeError(f"HARD GUARD: no live trace for (B={B}, kv_lim={kv_lim})")
-        self._trace_arena.assert_yield_accounting(tname, live_tensors_named)
+        self._trace_arena.assert_yield_accounting(
+            tname, live_tensors_named, shape_key=shape_key, force_mem_view=force_mem_view
+        )
 
     def kv_tier_for_pos(self, max_pos: int) -> int:
         for k in self.kv_tiers:

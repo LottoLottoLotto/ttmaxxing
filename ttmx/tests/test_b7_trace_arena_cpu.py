@@ -163,8 +163,26 @@ def test_arena_capture_and_complete_accounting() -> None:
         ("k3_bufs[2048].q_c", _FakeMultiChipTensor([_FakeDeviceTensor(0x800000, 8, 2048) for _ in range(4)])),
     ]
     fake_ttnn.dram_bytes_per_bank = 10_000_000 + 4096
-    arena.assert_yield_accounting("m3a_batched_B4_K2048", live_ok)
+    # First yield of shape (2048, 2048) runs get_memory_view; second yield skips get_memory_view
+    arena.assert_yield_accounting("m3a_batched_B4_K2048", live_ok, shape_key=(2048, 2048))
     assert arena.stats()["mem_view_calls"] == 1
+    arena.assert_yield_accounting("m3a_batched_B4_K2048", live_ok, shape_key=(2048, 2048))
+    assert arena.stats()["mem_view_calls"] == 1
+    # New chunk shape runs get_memory_view again
+    arena.assert_yield_accounting("m3a_batched_B4_K2048", live_ok, shape_key=(512, 512))
+    assert arena.stats()["mem_view_calls"] == 2
+    # Recapture clears verified shapes -> redoes get_memory_view for (2048, 2048)!
+    fake_ttnn.dram_bytes_per_bank = 10_000_000
+    arena.release("m3a_batched_B4_K2048")
+    arena.capture_with_arena("m3a_batched_B4_K2048", lambda: None)
+    fake_ttnn.dram_bytes_per_bank = 10_000_000 + 4096
+    arena.assert_yield_accounting("m3a_batched_B4_K2048", live_ok, shape_key=(2048, 2048))
+    assert arena.stats()["mem_view_calls"] == 3
+    # Strict mode runs get_memory_view on EVERY yield
+    arena.strict_accounting = True
+    arena.assert_yield_accounting("m3a_batched_B4_K2048", live_ok, shape_key=(2048, 2048))
+    assert arena.stats()["mem_view_calls"] == 4
+    arena.strict_accounting = False
 
     arena.release_all()
     assert entry.placeholder.deallocated

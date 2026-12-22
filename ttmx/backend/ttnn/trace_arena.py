@@ -180,6 +180,7 @@ class TraceScratchArena:
         arena_shape: Tuple[int, int, int, int] = (1, 1, 4096, 4096),  # 32 MiB BF16 = 4 MiB/bank
         num_dram_banks: int = 8,
         ttnn_mod: Any = None,
+        strict_accounting: bool = False,
     ) -> None:
         self.md = mesh_device
         self.arena_shape = tuple(arena_shape)
@@ -188,8 +189,11 @@ class TraceScratchArena:
             import ttnn as _ttnn
             ttnn_mod = _ttnn
         self._ttnn = ttnn_mod
+        self.strict_accounting = bool(strict_accounting)
         self.entries: Dict[str, CapturedArenaEntry] = {}
         self._hole_plugs: List[Tuple[Any, int]] = []  # [(tensor, bytes_per_bank), ...]
+        self._verified_shapes: Dict[str, set] = {}
+        self._capture_timings_ms: Dict[str, Dict[str, float]] = {}
         self._mem_view_calls: int = 0
         self._mem_view_ns: int = 0
 
@@ -279,18 +283,23 @@ class TraceScratchArena:
     ) -> CapturedArenaEntry:
         """Seal pre-existing holes -> reserve DRAM arena -> free -> capture with graph recording
         -> verify strict containment -> lock placeholder -> record capture-time DRAM & L1 baselines."""
+        t_all0 = time.perf_counter()
+        t_seal0 = time.perf_counter()
         if hasattr(self._ttnn, "ROW_MAJOR_LAYOUT") and hasattr(self._ttnn, "zeros"):
             with corruptible_allocation_scope(self.md, self._ttnn):
                 self.seal_dram_holes(rep_mapper=rep_mapper)
+        seal_ms = (time.perf_counter() - t_seal0) * 1000.0
         arena = self._alloc_arena_tensor(rep_mapper)
         arena_per_chip = tensor_dram_ranges_per_chip(arena, num_dram_banks=self.num_dram_banks, ttnn_mod=self._ttnn)
         arena.deallocate(True)
 
+        t_cap0 = time.perf_counter()
         self._ttnn.graph.begin_graph_capture(self._ttnn.graph.RunMode.NORMAL)
         try:
             capture_fn()
         finally:
             g_nodes = self._ttnn.graph.end_graph_capture()
+        cap_ms = (time.perf_counter() - t_cap0) * 1000.0
 
         dram_ranges, l1_ranges = extract_graph_allocs(g_nodes, num_dram_banks=self.num_dram_banks)
 
@@ -306,8 +315,10 @@ class TraceScratchArena:
                         f"[{s0:#x}, {s0 + s_sz:#x}) landed outside arena [{alo:#x}, {ahi:#x})!"
                     )
 
+        t_ph0 = time.perf_counter()
         with corruptible_allocation_scope(self.md, self._ttnn):
             placeholder = self._alloc_arena_tensor(rep_mapper)
+        ph_ms = (time.perf_counter() - t_ph0) * 1000.0
         ph_per_chip = tensor_dram_ranges_per_chip(placeholder, num_dram_banks=self.num_dram_banks, ttnn_mod=self._ttnn)
         if ph_per_chip != arena_per_chip:
             placeholder.deallocate(True)
@@ -329,6 +340,14 @@ class TraceScratchArena:
             capture_l1_per_bank=cap_l1,
         )
         self.entries[trace_name] = entry
+        # Redo first-yield-per-shape accounting after any capture/recapture!
+        self._verified_shapes[trace_name] = set()
+        self._capture_timings_ms[trace_name] = {
+            "seal_ms": round(seal_ms, 2),
+            "capture_graph_ms": round(cap_ms, 2),
+            "placeholder_ms": round(ph_ms, 2),
+            "total_ms": round((time.perf_counter() - t_all0) * 1000.0, 2),
+        }
         # Store baseline excluding arena-owned placeholders & hole plugs so capturing/releasing
         # a sibling trace bucket (e.g. B=8 alongside B=4) never skews DRAM accounting.
         entry.capture_dram_per_bank = cap_dram - self._arena_owned_dram_per_bank()
@@ -380,17 +399,19 @@ class TraceScratchArena:
         self,
         trace_name: str,
         live_tensors_named: Sequence[Tuple[str, Any]],
+        *,
+        shape_key: Optional[Any] = None,
+        force_mem_view: bool = False,
     ) -> None:
         """Complete live-list accounting + disjointness + capture-time L1 baseline guard.
 
-        1. Verifies EVERY listed live tensor on ALL chips is disjoint from REAL recorded
-           trace scratch ranges.
-        2. Reads live DRAM & L1 allocated bytes/bank via `get_memory_view` (timed for reporting)
-           and requires:
-             - `(cur_dram - capture_dram) == sum(unique listed live tensors' per-bank DRAM sizes)`
-               (catches any unlisted live tensor allocated since capture!)
-             - `cur_l1 == capture_l1` (capture-time baseline, catching any L1 buffer allocated
-               between capture and yield!).
+        1. ALWAYS verifies EVERY listed live tensor on ALL chips is disjoint from REAL recorded
+           trace scratch ranges (sub-ms, zero device sync).
+        2. Runs mechanical `get_memory_view` DRAM & L1 accounting (~16.9 ms/call) when:
+             - `force_mem_view` is True, OR
+             - `self.strict_accounting` is True (gates), OR
+             - `shape_key is None`, OR
+             - `shape_key` has not yet been verified since the last capture/recapture of `trace_name`.
         """
         entry = self.entries.get(trace_name)
         if entry is None:
@@ -414,6 +435,16 @@ class TraceScratchArena:
             if c0_addr not in seen_addrs_c0:
                 seen_addrs_c0[c0_addr] = c0_sz
 
+        verified = self._verified_shapes.setdefault(trace_name, set())
+        need_mem_view = (
+            force_mem_view
+            or self.strict_accounting
+            or (shape_key is None)
+            or (shape_key not in verified)
+        )
+        if not need_mem_view:
+            return
+
         listed_dram_sum = sum(seen_addrs_c0.values())
 
         # 2. Mechanical DRAM & L1 accounting against CAPTURE-TIME baselines
@@ -436,6 +467,8 @@ class TraceScratchArena:
                 f"HARD GUARD ({trace_name}): L1 live-at-yield delta is non-zero "
                 f"({cur_l1 - entry.capture_l1_per_bank} B/bank above capture baseline {entry.capture_l1_per_bank} B/bank)!"
             )
+        if shape_key is not None:
+            verified.add(shape_key)
 
     def assert_l1_zero_delta(self, baseline_l1_per_bank: int) -> None:
         """Mechanically verify zero L1 bytes are newly allocated & live above baseline."""
@@ -448,15 +481,27 @@ class TraceScratchArena:
 
     def stats(self) -> Dict[str, Any]:
         avg_us = (self._mem_view_ns / self._mem_view_calls / 1000.0) if self._mem_view_calls > 0 else 0.0
+        plug_bytes = sum(bpb for _, bpb in self._hole_plugs) * self.num_dram_banks
+        arena_bytes = (
+            sum(e.arena_ranges_per_chip[0][1] for e in self.entries.values() if e.arena_ranges_per_chip)
+            * self.num_dram_banks
+        )
         return {
             "active_traces": sorted(self.entries.keys()),
             "arena_shape": list(self.arena_shape),
+            "strict_accounting": self.strict_accounting,
             "scratch_range_counts": {k: len(v.dram_scratch_ranges) for k, v in self.entries.items()},
+            "hole_plug_count": len(self._hole_plugs),
+            "hole_plug_bytes_per_chip": plug_bytes,
+            "arena_placeholder_bytes_per_chip": arena_bytes,
+            "total_arena_and_plug_bytes_per_chip": plug_bytes + arena_bytes,
+            "capture_timings_ms": dict(self._capture_timings_ms),
             "mem_view_calls": self._mem_view_calls,
             "mem_view_avg_us": round(avg_us, 2),
         }
 
     def release(self, trace_name: str) -> None:
+        self._verified_shapes.pop(trace_name, None)
         entry = self.entries.pop(trace_name, None)
         if entry is not None and entry.placeholder is not None:
             entry.placeholder.deallocate(True)

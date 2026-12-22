@@ -3,6 +3,7 @@
 """Canonical TTModelAdapter for NemoChonk-Nano-95B-A7B-Preview on 4x Blackhole (TP=4)."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import math
 import os
@@ -331,6 +332,7 @@ class NemoChonkAdapter(TTModelAdapter):
             self._slot_state = {0: _SlotDecodeState()}
         self._closed = False
         self._yield_live_tensors: Optional[Sequence[Tuple[str, Any]]] = None
+        self._yield_shape_key: Optional[Any] = None
         self._slot_extra_live: Dict[int, List[Tuple[str, Any]]] = {}
         self.last_step_traced: bool = False
 
@@ -670,38 +672,29 @@ class NemoChonkAdapter(TTModelAdapter):
                     st_pf[mi].block_table = bt_tup
             sync_dev = bool(is_final or finalize_to_decode)
             eff_yield_cb = block_yield_cb
+            pf_chunk_sz = self._choose_chunk_size(len(toks_chunk))
             if keep_live_traces and block_yield_cb is not None:
                 extra_all: List[Tuple[str, Any]] = []
                 for ex in self._slot_extra_live.values():
                     extra_all.extend(ex)
+                cur_shape_key = (len(toks_chunk), pf_chunk_sz)
 
                 def _arena_guarded_yield(live_tensors_named: Sequence[Tuple[str, Any]]) -> None:
                     self._yield_live_tensors = list(live_tensors_named) + extra_all
+                    self._yield_shape_key = cur_shape_key
                     try:
                         block_yield_cb(self._yield_live_tensors)
                     finally:
                         self._yield_live_tensors = None
+                        self._yield_shape_key = None
 
                 eff_yield_cb = _arena_guarded_yield
+            pf_scope = corruptible_allocation_scope(self.model.md, ttnn) if keep_live_traces else contextlib.nullcontext()
             try:
-                pf_scope = corruptible_allocation_scope(self.model.md, ttnn) if keep_live_traces else None
-                if pf_scope is not None:
-                    with pf_scope:
-                        lg = prefill_chunked(
-                            self.model, toks_chunk, st_pf,
-                            chunk_size=self._choose_chunk_size(len(toks_chunk)),
-                            session=self.sess,
-                            sync_final_device_state=sync_dev,
-                            compute_logits=is_final,
-                            aligned_wy_split=True,
-                            pad_to_prepared_ladder=True,
-                            block_yield_cb=eff_yield_cb,
-                            block_yield_budget_s=block_yield_budget_s,
-                        )
-                else:
+                with pf_scope:
                     lg = prefill_chunked(
                         self.model, toks_chunk, st_pf,
-                        chunk_size=self._choose_chunk_size(len(toks_chunk)),
+                        chunk_size=pf_chunk_sz,
                         session=self.sess,
                         sync_final_device_state=sync_dev,
                         compute_logits=is_final,
@@ -712,6 +705,7 @@ class NemoChonkAdapter(TTModelAdapter):
                     )
             finally:
                 self._yield_live_tensors = None
+                self._yield_shape_key = None
             chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0
             cur_tok = -1
             if sync_dev:
@@ -903,7 +897,9 @@ class NemoChonkAdapter(TTModelAdapter):
                     self._batched.has_live_trace(B, kv_lim)
                     and self._yield_live_tensors is not None
                 ):
-                    self._batched.assert_yield_safe(B, kv_lim, self._yield_live_tensors)
+                    self._batched.assert_yield_safe(
+                        B, kv_lim, self._yield_live_tensors, shape_key=self._yield_shape_key
+                    )
                     out_toks, lgs = self._batched.step_batched(
                         B, sids, tids, poss, block_tables=bt_rows, return_logits=any_sampled,
                         skip_trace=False, allow_capture=False,
