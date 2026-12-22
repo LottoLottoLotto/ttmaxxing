@@ -102,17 +102,30 @@ class KVBlockPool:
 
     def release_blocks(self, block_ids: Sequence[int], req_id: str) -> None:
         for bid in block_ids:
-            if bid == 0:
+            if bid <= 0 or bid >= self.num_blocks:
                 continue
-            if self._active_mutable.get(bid) == req_id:
-                del self._active_mutable[bid]
             m = self._meta[bid]
+            # Never decrement a mutable block owned by a different active request
+            # (protects other clients if req.block_ids was corrupted with a foreign block).
+            active_owner = self._active_mutable.get(bid)
+            if active_owner is not None and active_owner != req_id:
+                continue
+            if not m.read_only_shared and m.owner_req is not None and m.owner_req != req_id:
+                continue
+            if active_owner == req_id:
+                del self._active_mutable[bid]
             if m.ref_count > 0:
                 m.ref_count -= 1
             if m.ref_count == 0:
                 # Keep owner_tenant/epoch intact for idle prefix reuse until overwritten or evicted
                 if bid not in self._free:
                     self._free.append(bid)
+
+    def release_req_mutable_blocks(self, req_id: str) -> None:
+        """Reclaim any mutable blocks still owned by req_id (prevents leaks if block_ids was corrupted)."""
+        owned = [bid for bid, owner in list(self._active_mutable.items()) if owner == req_id]
+        if owned:
+            self.release_blocks(owned, req_id)
 
     def evict_tenant(self, tenant_id: str) -> int:
         """Scrub all idle blocks belonging to tenant_id (bumps epoch, clears owner)."""
