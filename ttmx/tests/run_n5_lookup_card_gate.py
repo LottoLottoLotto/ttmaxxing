@@ -18,6 +18,7 @@ Verifies on default BFP8 build (TT_METAL_TRACE_ALLOC_TRACKING=1):
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import statistics
@@ -191,6 +192,9 @@ def _med_rng(vals: List[float]) -> Dict[str, float]:
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--exactness-only", action="store_true", help="1 repeat per prompt; verify 14/14 exactness & prog_cache_guard without requiring idle CPU")
+    cli_args = ap.parse_args()
     tok = NemoChonkTokenizer(MODEL_DIR)
     think_start_id = int(tok.THINK_START)
     think_end_id = int(tok.THINK_END)
@@ -313,7 +317,7 @@ def main() -> None:
         assert 32768 < len(long_ids) < 36864, f"Unexpected long_ctx length: {len(long_ids)}"
         prompt_specs.append(("long_ctx_33k", "long_ctx_gt32k", long_ids, 256, False))
 
-        n_repeats = 3
+        n_repeats = 1 if cli_args.exactness_only else 3
         exact_rows = []
         agg_by_ngram: Dict[str, List[float]] = {}
         arm_names = ("plain", "mtp_k1", "lookup")
@@ -470,10 +474,15 @@ def main() -> None:
             ["git", "-c", "safe.directory=*", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--short", "HEAD"],
             text=True,
         ).strip()
-        all_pass = all(r["passed"] for r in exact_rows) and bench8_no_loss and code_lookup_active and (not any_contended)
+        runtime_info_end = adapter.loaded_runtime_info()
+        all_pass = all(r["passed"] for r in exact_rows) and code_lookup_active and (
+            True if cli_args.exactness_only else (bench8_no_loss and not any_contended)
+        )
         out_obj = {
             "git_commit": git_commit,
+            "exactness_only": bool(cli_args.exactness_only),
             "runtime_info": runtime_info,
+            "runtime_info_end": runtime_info_end,
             "think_start_id": think_start_id,
             "think_end_id": think_end_id,
             "any_contended": any_contended,

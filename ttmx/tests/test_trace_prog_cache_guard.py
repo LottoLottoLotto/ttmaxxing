@@ -149,9 +149,40 @@ def test_mutation_removing_guard_fails_tests() -> None:
     print("  [PASS] mutation check: disabling guard causes both compile-under-trace tests to fail")
 
 
+def test_missing_counter_raises_on_session_open() -> None:
+    """Real device without num_program_cache_entries() MUST raise at DeviceSession.open()."""
+    if "ttnn" not in sys.modules:
+        _install_fake_ttnn()
+    import ttmx.backend.ttnn.lifecycle as lc
+
+    class _NoCounterDevice:
+        pass
+
+    orig_open = lc.open_p300x2_mesh
+    orig_close = lc.close_p300x2_mesh
+    closed = [False]
+    try:
+        lc.open_p300x2_mesh = lambda **kw: _NoCounterDevice()
+        lc.close_p300x2_mesh = lambda md: closed.__setitem__(0, True)
+        sess = lc.DeviceSession(install_sigterm=False)
+        raised = False
+        try:
+            sess.open()
+        except RuntimeError as exc:
+            assert "num_program_cache_entries" in str(exc)
+            raised = True
+        assert raised, "DeviceSession.open() MUST raise when num_program_cache_entries is missing!"
+        assert closed[0], "DeviceSession.open() must close mesh cleanly when guard verification fails"
+    finally:
+        lc.open_p300x2_mesh = orig_open
+        lc.close_p300x2_mesh = orig_close
+    print("  [PASS] missing num_program_cache_entries() raises HARD GUARD on DeviceSession.open()")
+
+
 if __name__ == "__main__":
     test_normal_trace_lifecycle_and_release_reset()
     test_compile_while_trace_live_raises_on_execute()
     test_compile_between_captures_raises_on_next_capture()
+    test_missing_counter_raises_on_session_open()
     test_mutation_removing_guard_fails_tests()
     print("ALL TRACE PROGRAM-CACHE GUARD CPU TESTS + MUTATION PASSED")

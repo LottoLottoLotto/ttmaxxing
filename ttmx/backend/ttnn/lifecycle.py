@@ -24,7 +24,7 @@ import signal
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import ttnn
 
@@ -111,7 +111,19 @@ class DeviceSession:
             num_command_queues=self.num_command_queues,
             trace_region_size=self.trace_region_size,
         )
+        try:
+            self._verify_prog_cache_counter()
+        except Exception:
+            self.close()
+            raise
         return self
+
+    def _verify_prog_cache_counter(self) -> None:
+        if self.mesh_device is None or not hasattr(self.mesh_device, "num_program_cache_entries"):
+            raise RuntimeError(
+                "HARD GUARD: MeshDevice does not expose num_program_cache_entries(); "
+                "cannot start without live-trace program-cache growth guard."
+            )
 
     def __enter__(self) -> "DeviceSession":
         return self.open()
@@ -163,9 +175,10 @@ class DeviceSession:
                 "buffers that collide with active trace buffers."
             )
 
-    def prog_cache_guard_stats(self) -> Dict[str, float]:
+    def prog_cache_guard_stats(self) -> Dict[str, Any]:
         n = self._prog_cache_check_calls
         return {
+            "active": bool(self.mesh_device is not None and hasattr(self.mesh_device, "num_program_cache_entries")),
             "checks": n,
             "avg_us_per_check": round((self._prog_cache_check_ns / n) / 1000.0, 3) if n else 0.0,
         }

@@ -1245,6 +1245,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "weight_override_sha256": rt["weight_override_sha256"],
                     "ttnn_version": rt["ttnn_version"],
                     "tt_metal_pin": rt["tt_metal_pin"],
+                    "prog_cache_guard": rt.get("prog_cache_guard"),
                     "startup_s": srv.engine.startup_s,
                     "requests_served": srv.engine.requests_served,
                 },

@@ -387,6 +387,7 @@ class NemoChonkAdapter(TTModelAdapter):
             "max_ctx": int(self.max_seq_len),
             "ttnn_version": self._loaded_ttnn_version,
             "tt_metal_pin": self._loaded_tt_metal_pin,
+            "prog_cache_guard": self.sess.prog_cache_guard_stats(),
         }
         if self._batched is not None and getattr(self._batched, "kv_pool_sizing_info", None):
             info["kv_pool_sizing"] = dict(self._batched.kv_pool_sizing_info)
