@@ -306,6 +306,24 @@ class NemoChonkAdapter(TTModelAdapter):
                         pad_to_prepared_ladder=True,
                         skip_recapture=True,
                     )
+                # Warm solo direct-offset=64 (block 1) short traces (both plain decode_m1_short AND
+                # spec verify_m2/m4_short) BEFORE persistent batched traces go live!
+                self.runner.set_block_table(list(range(1, min(65, self._batched._blocks_per_slot + 1))))
+                self.runner.reset_states()
+                self.runner.recapture_traces(
+                    preserve_state=False,
+                    need_short=True,
+                    cur_end=0,
+                    capture_spec=False,
+                )
+                self.sess.release_all_traces()
+                self.runner.recapture_traces(
+                    preserve_state=False,
+                    need_short=True,
+                    cur_end=0,
+                    capture_spec=True,
+                    verify_widths_override=(2, 4),
+                )
                 self.sess.release_all_traces()
                 self.runner.reset_states()
             # Capture ALL 6 persistent batched traces ONCE into ONE shared 32 MiB DRAM arena
