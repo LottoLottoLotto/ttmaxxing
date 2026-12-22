@@ -279,9 +279,9 @@ class NemoChonkAdapter(TTModelAdapter):
             if warmup:
                 # Set block_table BEFORE prefill warmup so pooled copy_tiles_to_paged_kv
                 # (head_dim=256 and head_dim=128) warms before persistent batched traces go live!
-                self.runner.set_block_table(list(range(1, min(69, self._batched._blocks_per_slot + 1))))
-                # Minimal prepared-ladder warmup (zero duplicates, <=45s warm ready):
-                # 4196 = 4096 + 100->128 warms C=4096 (short+sparse), C=128 (padded+sparse), and MTP/logits;
+                self.runner.set_block_table(list(range(1, min(135, self._batched._blocks_per_slot + 1))))
+                # Minimal prepared-ladder warmup:
+                # 8292 = 4096 (dense) + 4096 (sparse >4K + _ik_dev_chunks concat) + 100->128 (padded sparse);
                 # (2048, 1024, 512, 256) warm intermediate ladder shapes;
                 # 64, 63, and 32 warm unpadded + padded short C=64 with logits/MTP.
                 for warm_L, do_lg in ((2048, True), (1024, True), (512, True), (256, True), (64, True), (63, True), (32, True)):
@@ -297,11 +297,24 @@ class NemoChonkAdapter(TTModelAdapter):
                             pad_to_prepared_ladder=True,
                             skip_recapture=True,
                         )
-                if 4196 <= slot_ctx - 4:
+                if 4096 <= slot_ctx - 4:
+                    # Warm multi-chunk C=2048 (dense chunk 0 + sparse chunk 1 >2K for concurrent prefill!)
                     self.runner.reset_states()
                     self.runner.prefill_chunked_suffix(
-                        [1] * 4196,
-                        mtp_next_tokens=[1] * 4195,
+                        [1] * 4096,
+                        mtp_next_tokens=None,
+                        chunk_size=2048,
+                        return_last_h_norm=False,
+                        compute_logits=False,
+                        aligned_wy_split=True,
+                        pad_to_prepared_ladder=True,
+                        skip_recapture=True,
+                    )
+                if 8292 <= slot_ctx - 4:
+                    self.runner.reset_states()
+                    self.runner.prefill_chunked_suffix(
+                        [1] * 8292,
+                        mtp_next_tokens=[1] * 8291,
                         chunk_size=4096,
                         return_last_h_norm=True,
                         compute_logits=True,
@@ -309,25 +322,22 @@ class NemoChonkAdapter(TTModelAdapter):
                         pad_to_prepared_ladder=True,
                         skip_recapture=True,
                     )
-                # Warm solo direct-offset=64 (block 1) short traces (both plain decode_m1_short AND
-                # spec verify_m2/m4_short) BEFORE persistent batched traces go live!
-                self.runner.set_block_table(list(range(1, min(69, self._batched._blocks_per_slot + 1))))
+                # Warm solo block-1 direct-offset short traces + sparse long trace BEFORE persistent batched traces go live!
+                self.runner.set_block_table(list(range(1, min(135, self._batched._blocks_per_slot + 1))))
                 self.runner.reset_states()
-                self.runner.recapture_traces(
-                    preserve_state=True,
-                    need_short=True,
-                    cur_end=0,
-                    capture_spec=False,
-                )
-                self.sess.release_all_traces()
-                self.runner.recapture_traces(
-                    preserve_state=True,
-                    need_short=True,
-                    cur_end=0,
-                    capture_spec=True,
-                    verify_widths_override=(2, 4),
-                )
-                self.sess.release_all_traces()
+                for need_s, c_end, cap_s, vw in (
+                    (True, 0, False, None),
+                    (True, 0, True, (2, 4)),
+                    (False, 8192, False, None),
+                ):
+                    self.runner.recapture_traces(
+                        preserve_state=True,
+                        need_short=need_s,
+                        cur_end=c_end,
+                        capture_spec=cap_s,
+                        verify_widths_override=vw,
+                    )
+                    self.sess.release_all_traces()
                 self.runner.reset_states()
             # Capture ALL 6 persistent batched traces ONCE into ONE shared 32 MiB DRAM arena
             # AFTER BatchedRunner + SpecRunner + prefill ladder warmups (zero serve-time recaptures!).
