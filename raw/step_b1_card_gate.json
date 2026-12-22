@@ -1,0 +1,64 @@
+{
+  "precision": "bfp8",
+  "bfp8_classes": [
+    "dense_ffn",
+    "dsa_proj",
+    "gdp_qkvgdb",
+    "gdp_wo",
+    "latent_proj",
+    "lm_head",
+    "mtp_head",
+    "router_gate",
+    "shared_ffn"
+  ],
+  "q4_weights_path": "/home/ttuser/work/scratch/q4_nonexpert_bfp8.pt",
+  "ttnn_version": "0.1.dev1",
+  "tt_metal_pin": "cand",
+  "checks": {
+    "proof1_wipe_all_4_chips_under_live_traces": {
+      "dirty_before_max_abs": 8.5,
+      "k_after_wipe_all4chips_max_abs": 0.0,
+      "v_after_wipe_all4chips_max_abs": 0.0,
+      "idx_k_after_wipe_all4chips_max_abs": 0.0,
+      "live_traces_active": 3,
+      "time_1_block_ms": 1.651,
+      "time_8_blocks_ms": 4.018,
+      "time_64_blocks_ms": 6.492,
+      "time_3907_blocks_ms": 361.06,
+      "pass": true
+    },
+    "proof2_unaligned_tail_pt_tail_buf": {
+      "prompt_len": 77,
+      "block_table": [
+        30,
+        31
+      ],
+      "old_slot0_blocks_1_2_max_abs": 0.0,
+      "tail_block_31_max_abs": 6.5625,
+      "preallocated_pt_tail_buf": true,
+      "pass": true
+    },
+    "proof3a_staggered_and_cancel_208tok": {
+      "max_abs_logits_vs_solo": 0.0,
+      "lane0_208tok_exact": true,
+      "lane1_208tok_exact": true,
+      "pass": true
+    },
+    "proof3b_solo_demotion_nonempty_pool_208tok": {
+      "solo_bt": [
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12
+      ],
+      "max_abs_logits_vs_solo": 0.0,
+      "solo_208tok_exact_after_demotion": true,
+      "pass": true
+    }
+  },
+  "all_pass": true
+}

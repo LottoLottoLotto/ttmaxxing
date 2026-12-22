@@ -1,0 +1,32 @@
+{
+  "health": {
+    "status": "ok",
+    "engine": "ttmx",
+    "version": "0.1.0",
+    "model": "nemochonk",
+    "max_seq_len": 262144,
+    "total_slots": 1,
+    "precision": "bfp8",
+    "bfp8_classes": [
+      "dense_ffn",
+      "dsa_proj",
+      "gdp_qkvgdb",
+      "gdp_wo",
+      "latent_proj",
+      "lm_head",
+      "mtp_head",
+      "router_gate",
+      "shared_ffn"
+    ],
+    "weight_override_sha256": "9bcbc57c5d242d2cde68a6628e573aa38879772b6967b2b73f60c63d2dc239e6",
+    "ttnn_version": "0.1.dev1",
+    "tt_metal_pin": "cand",
+    "startup_s": 40.76,
+    "requests_served": 0
+  },
+  "turn1_prompt_tokens": 3923,
+  "turn2_cached_tokens": 3923,
+  "turn2_finish_reason": "stop",
+  "turn2_content": "1, 2, 3, 4",
+  "passed": true
+}
