@@ -459,9 +459,25 @@ class NemoChonkAdapter(TTModelAdapter):
         for blk in self.model.blocks:
             if blk.mixer_type == "M":
                 st = st_pf.get(blk.mixer_idx)
-                if st is not None and st is not self._pf_gdp_pool.get(blk.mixer_idx):
+                if st is None:
+                    continue
+                if getattr(st, "conv_tail3_rm", None) is not None:
+                    if not getattr(st, "_tail3_borrowed", False):
+                        st.conv_tail3_rm.deallocate(True)
+                    st.conv_tail3_rm = None
+                    st._tail3_borrowed = False
+                if st is not self._pf_gdp_pool.get(blk.mixer_idx):
                     st.S.deallocate(True)
                     st.conv_packed.deallocate(True)
+
+    def _release_dangling_solo_traces(self) -> None:
+        """Ensure no solo spec_runner trace (decode_m1 / verify_m*) remains live when entering batched mode."""
+        if self._batched is None:
+            return
+        batched_names = set(self._batched._trace_names.values())
+        if any(name not in batched_names for name in self.sess._captured_traces):
+            self._batched.release_all_traces()
+            self.sess.release_all_traces()
 
     @property
     def supports_solo_spec(self) -> bool:
