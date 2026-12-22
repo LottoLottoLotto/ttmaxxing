@@ -486,9 +486,24 @@ class InProcessEngine:
                             self._finish_batched_req(req, done_reason)
                     continue
 
-            # Align short-prompt co-batching threshold (17) with NemoChonkAdapter PREFILL_CHUNKED_CROSSOVER
-            # so solo and batched lanes ALWAYS execute the exact same prefill path (0.0 bit-identity)!
-            _SHORT_COBATCH_LIMIT = 17
+            # Short-prompt co-batching:
+            # - A lone short prompt (17..64 tok) takes the solo padded C=64 path above (lone TTFT unchanged).
+            # - When >= 2 short prompts (<= 64 tok remaining) are active/waiting concurrently on the batched
+            #   path, co-batch them in lockstep inside step_batched (recovering 8-client wall >= 195 tok/s
+            #   instead of serializing 8 sequential C=64 padded prefills).
+            _SINGLE_COBATCH_LIMIT = 17
+            _MULTI_COBATCH_LIMIT = 65
+            with self._sched_cond:
+                _n_short_pf_64 = sum(
+                    1
+                    for r in self._sched.active.values()
+                    if r.is_prefilling
+                    and not r.cancelled
+                    and not r.finished
+                    and not r.pending_wipe_blocks
+                    and (len(r.prompt_ids) - r.prefill_pos) < _MULTI_COBATCH_LIMIT
+                )
+            _SHORT_COBATCH_LIMIT = _MULTI_COBATCH_LIMIT if _n_short_pf_64 >= 2 else _SINGLE_COBATCH_LIMIT
 
             def _is_tail_cobatch(r: ScheduledRequest) -> bool:
                 return (

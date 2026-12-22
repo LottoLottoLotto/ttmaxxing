@@ -1,0 +1,13 @@
+{
+  "step": "master_followup",
+  "required_artifacts": [
+    {
+      "path": "raw/m3a_emx_8client_gate.json",
+      "description": "Unchanged served 8-client (8x256) + concurrent 8K + emx gate (wall >= 195 tok/s, 8/8 exact, 0 leaks)"
+    },
+    {
+      "path": "raw/transition_gate.json",
+      "description": "1 -> 8 -> 1 -> 4 -> cancel -> 8 transition gate on one live server (all exact, B=4 after 8, 0 leaks)"
+    }
+  ]
+}

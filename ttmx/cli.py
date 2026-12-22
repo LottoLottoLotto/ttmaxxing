@@ -156,6 +156,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("padded_prefill", [sys.executable, str(root / "ttmx/tests/test_padded_prefill_cpu.py")]),
             ("lookup_drafter", [sys.executable, str(root / "ttmx/tests/test_lookup_drafter.py")]),
             ("trace_prog_cache_guard", [sys.executable, str(root / "ttmx/tests/test_trace_prog_cache_guard.py")]),
+            ("dangling_solo_trace_fix", [sys.executable, str(root / "ttmx/tests/test_dangling_solo_trace_fix.py")]),
+            ("master_followup_cpu", [sys.executable, str(root / "ttmx/tests/test_master_followup_cpu.py")]),
             ("preflight_check", [sys.executable, str(root / "preflight_check.py")]),
         ]
         for name, cmd in suites:

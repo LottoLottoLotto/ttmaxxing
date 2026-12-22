@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections import deque
+import heapq
 from dataclasses import dataclass, field
 from typing import Deque, Dict, List, Literal, Optional, Sequence, Tuple
 
@@ -195,7 +196,10 @@ class HybridScheduler:
         self.chunk_align_concurrent = int(chunk_align_concurrent)
         self.batch_buckets = tuple(int(b) for b in batch_buckets)
 
-        self._free_slots: List[int] = list(range(self.max_slots - 1, -1, -1))
+        # Min-heap of free slots so we ALWAYS allocate the lowest free slot (0, 1, 2, ...),
+        # preventing 4 active users from ever landing in slots 4..7 and running the B=8 trace.
+        self._free_slots: List[int] = list(range(self.max_slots))
+        heapq.heapify(self._free_slots)
         # Per-tenant waiting queues for Deficit Round-Robin (DRR) fairness
         self._tenant_short: Dict[str, Deque[ScheduledRequest]] = {}
         self._tenant_long: Dict[str, Deque[ScheduledRequest]] = {}
@@ -342,11 +346,7 @@ class HybridScheduler:
                     self._head_bypass_count += 1
             if req is None:
                 break
-            if not self.active and 0 in self._free_slots:
-                self._free_slots.remove(0)
-                slot = 0
-            else:
-                slot = self._free_slots.pop()
+            slot = heapq.heappop(self._free_slots)
             req.slot = slot
             self.active[slot] = req
             admitted.append(req)
@@ -395,5 +395,5 @@ class HybridScheduler:
         if req is not None:
             req.slot = -1
             if slot not in self._free_slots:
-                self._free_slots.append(slot)
+                heapq.heappush(self._free_slots, slot)
         return req

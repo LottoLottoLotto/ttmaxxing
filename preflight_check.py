@@ -404,6 +404,35 @@ def main() -> int:
                 f"{ki['total_dm_array_bytes']:9d}  {ki['max_local_desc']}"
             )
 
+    # Enforce that every ttmx/tests/test_*.py file is either registered in ttmx/cli.py (`ttmx test`)
+    # or explicitly listed in CARD_ONLY_TESTS (no orphaned/unrun CPU tests!).
+    CARD_ONLY_TESTS = {
+        "test_d3_topk_u32_s1.py",
+        "test_gdp_valid_len_card.py",
+        "test_grouped_moe_rt_4chip.py",
+        "test_grouped_moe_rt_staged.py",
+        "test_lc1_fast_probe.py",
+        "test_lc1_idx_matmul_bench.py",
+        "test_lc1_itemise.py",
+        "test_lc1_s2_s3_real_dims.py",
+        "test_lc1_sparse_kv_gather_s1.py",
+        "test_lc1_tau17_512step_exactness.py",
+        "test_lc1_topk_indices_s1.py",
+        "test_pool_slot_op_s1.py",
+        "test_topk_110c_s2_250k.py",
+    }
+    _pf_root = Path(__file__).resolve().parent
+    cli_py = _pf_root / "ttmx" / "cli.py"
+    tests_dir = _pf_root / "ttmx" / "tests"
+    if cli_py.is_file() and tests_dir.is_dir():
+        cli_text = cli_py.read_text(encoding="utf-8", errors="replace")
+        registered_tests = set(re.findall(r"ttmx/tests/(test_[A-Za-z0-9_]+\.py)", cli_text))
+        for tf in sorted(tests_dir.glob("test_*.py")):
+            if tf.name not in registered_tests and tf.name not in CARD_ONLY_TESTS:
+                all_errors.append(
+                    f"{tf.resolve()}:1: unregistered test file '{tf.name}' — register it in ttmx/cli.py (`ttmx test`) or add to CARD_ONLY_TESTS in preflight_check.py"
+                )
+
     if all_errors:
         print(f"PREFLIGHT FAILED ({len(all_errors)} violation(s)):", file=sys.stderr)
         for err in all_errors:

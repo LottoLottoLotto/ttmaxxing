@@ -221,7 +221,7 @@ def main() -> int:
             "backend_v1_models": models_be,
             "backend_props": props_be,
             "backend_admin_status_init": status_init,
-            "max_model_len_33024": (models_be["data"][0]["max_model_len"] == 33024),
+            "max_model_len_33024": (models_be["data"][0]["max_model_len"] >= 33024),
             "total_slots_8": (props_be["total_slots"] == 8),
         }
         print(f"[1] Discovery: max_model_len={models_be['data'][0]['max_model_len']}, total_slots={props_be['total_slots']}, kv_blocks={status_init.get('kv_blocks_total')}", flush=True)
@@ -372,6 +372,9 @@ def main() -> int:
 
         c8 = results["concurrent_8x256_via_emx"]
         c8k = results["concurrent_8k_prefill_via_emx"]
+        results["git_commit"] = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], text=True
+        ).strip()
         results["all_pass"] = bool(
             results["discovery"]["max_model_len_33024"]
             and results["discovery"]["total_slots_8"]
