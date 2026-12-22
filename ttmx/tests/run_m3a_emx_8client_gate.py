@@ -30,7 +30,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-ROOT = Path("/home/ttuser/work/nemochonk")
+ROOT = Path(__file__).resolve().parents[2]
 EMX_REPO = Path("/home/ttuser/work/upstream/endpointmaxxing")
 EMX = Path.home() / ".local" / "bin" / "emx"
 EMX_HOME = Path("/home/ttuser/work/scratch/emx_m3a_8c_gate")
@@ -169,6 +169,7 @@ def main() -> int:
                 "--engine", "ttmx",
                 "--devices", "4",
                 "--parallel", "8",
+                "--var", f"ttmx_root={ROOT}",
                 "--var", "cache=/home/ttuser/work/scratch/nemochonk_tt_cache_cand",
                 "--var", "k1_cache=/home/ttuser/work/scratch/nemochonk_k1_cache_cand",
                 "--var", "kernel_cache=/home/ttuser/work/scratch/tt_metal_cache_cand",

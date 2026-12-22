@@ -4,6 +4,7 @@
 # Launch TTMaxxing (ttmx) resident engine inside the pinned tt-metal container over stdin/stdout.
 set -euo pipefail
 
+TTMX_ROOT="${TTMX_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 PIN="${TTMX_TT_METAL_PIN:-cand}"
 if [ "$PIN" = "cand" ]; then
   IMAGE="ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64@sha256:44e142d934b709a7a91290e68c2fc2d44aab2a601003bc865367fc2830b1bfd4"
@@ -12,7 +13,7 @@ if [ "$PIN" = "cand" ]; then
   KCACHE_MNT="/root/.cache/tt-metal-cache"
   STOCK_CACHE="${NEMOCHONK_STOCK_CACHE:-/home/ttuser/work/scratch/nemochonk_tt_cache_cand}"
   K1_CACHE="${NEMOCHONK_K1_CACHE:-/home/ttuser/work/scratch/nemochonk_k1_cache_cand}"
-  PYPATH="/home/ttuser/work/scratch/tt_cand_pydeps:/home/ttuser/work/nemochonk"
+  PYPATH="/home/ttuser/work/scratch/tt_cand_pydeps:${TTMX_ROOT}"
   EXTRA_ENV=(-e TT_MESH_GRAPH_DESC_PATH=/opt/venv/lib/python3.10/site-packages/ttnn/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto -e TT_METAL_TRACE_ALLOC_TRACKING=1 -e TT_METAL_TRACE_ALLOC_TRACEBACKS=1)
 else
   IMAGE="ghcr.io/tenstorrent/tt-inference-server/vllm-tt-metal-src-release-ubuntu-22.04-amd64@sha256:955f52308b34ee907d8f1446d5299769bf9e2d470490565efc5319c0bb141ebe"
@@ -21,14 +22,14 @@ else
   KCACHE_MNT="/home/container_app_user/.cache/tt-metal-cache"
   STOCK_CACHE="${NEMOCHONK_STOCK_CACHE:-/home/ttuser/work/scratch/nemochonk_tt_cache}"
   K1_CACHE="${NEMOCHONK_K1_CACHE:-/home/ttuser/work/scratch/nemochonk_k1_cache}"
-  PYPATH="/home/container_app_user/tt-metal:/home/ttuser/work/nemochonk"
+  PYPATH="/home/container_app_user/tt-metal:${TTMX_ROOT}"
   EXTRA_ENV=(-e TT_METAL_HOME=/home/container_app_user/tt-metal)
 fi
 CNAME="${TTMX_CONTAINER_NAME:-ttmx_engine_$$}"
 mkdir -p "$KCACHE_DIR" "$STOCK_CACHE" "$K1_CACHE"
 
 # 1. Static pre-flight check before touching the cards
-python3 /home/ttuser/work/nemochonk/preflight_check.py /home/ttuser/work/nemochonk/ttmx/models/nemochonk/adapter.py >&2
+python3 "${TTMX_ROOT}/preflight_check.py" "${TTMX_ROOT}/ttmx/models/nemochonk/adapter.py" >&2
 
 # 2. Verify all 4 Blackhole chips are idle
 for i in 0 1 2 3; do

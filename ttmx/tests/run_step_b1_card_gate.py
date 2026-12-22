@@ -36,9 +36,9 @@ from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.models.nemochonk.prefill import prefill_chunked
 from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
-from ttmx.models.nemochonk.mtp_head import MTPHeadTT
-from ttmx.models.nemochonk.tokenizer import FastTekkenV15
-from ttmx.runtime.device_session import DeviceSession
+from ttmx.blocks.mtp import MTPHeadTT
+from ttmx.models.nemochonk.tekken_fast import FastTekkenV15
+from ttmx.backend.ttnn.lifecycle import DeviceSession
 
 
 def _check_all_4_chips_zero(tensor_mesh: ttnn.Tensor, block_ids: List[int]) -> float:
@@ -58,7 +58,8 @@ def main() -> int:
     out_path = Path(os.environ.get("TTMX_OUT", str(ROOT / "raw" / "step_b1_card_gate.json")))
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    tok = FastTekkenV15()
+    model_dir = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
+    tok = FastTekkenV15(model_dir / "tekken.json")
     prompts_txt = [
         "Explain how a B-tree maintains balance during insertions and deletions, including node splits and merges.",
         "Write a concise Python implementation of Dijkstra's shortest path algorithm using heapq and explain its complexity.",
@@ -90,18 +91,22 @@ def main() -> int:
         md = sess.mesh_device
         m = NemoChonkModelTT(
             md,
-            model_dir="/home/ttuser/work/models/nemochonk",
+            model_dir,
+            cache_dir="/home/ttuser/work/scratch/nemochonk_tt_cache_cand",
+            max_seq_len=2048,
+            session=sess,
+            use_k1=True,
+            k1_cache_dir="/home/ttuser/work/scratch/nemochonk_k1_cache_cand",
             bfp8_classes=bfp8_classes,
             q4_weights_path=q4_path,
-            k1_cache_dir="/home/ttuser/work/scratch/nemochonk_k1_cache",
-            tensor_cache_dir="/home/ttuser/work/scratch/nemochonk_tensor_cache_v86",
         )
         first_dsa = next(b.mixer_idx for b in m.blocks if b.mixer_type != "M")
 
         # 1. Compute solo references (208 generated tokens for prompts 0 and 1, checkpoints at 0, 64, 128, 207)
         mtp = MTPHeadTT(
             md, m.store, m.params, m.cfgs, m.emb_w, m.lm_head_w, m.pc_lm_head,
-            max_seq_len=2048, k1_cache_dir="/home/ttuser/work/scratch/nemochonk_k1_cache",
+            max_seq_len=2048,
+            k1_cache_dir="/home/ttuser/work/scratch/nemochonk_k1_cache_cand",
             use_bfp8=(precision == "bfp8"),
         )
         sr_solo = NemoChonkSpecRunner(m, mtp, sess, max_seq_len=2048, verify_widths=(2, 4))
@@ -185,7 +190,7 @@ def main() -> int:
         print(f"[Proof 1 wipe 4-chips] ok={ok_p1} 1blk={t_1blk_ms:.2f}ms 64blk={t_64blk_ms:.2f}ms 3907blk={t_3907_ms:.1f}ms", flush=True)
 
         # --- Proof 2: Pre-allocated pt_tail_buf unaligned-tail prefill (<32 tok tail) into exact block_table ---
-        # Prefill 45 tokens (32-aligned chunk + 13-token unaligned tail) into non-contiguous blocks (30, 31)
+        # Prefill 77 tokens (64-token aligned chunk into blk 30 + 13-token unaligned tail into blk 31)
         # while verifying blocks 1..2 (slot 0's old range) remain 0.0 and block 31 receives the tail!
         br.release_all_traces()
         bt_tail = (30, 31)
@@ -201,11 +206,12 @@ def main() -> int:
                 st.block_table = bt_tail
                 st.pos = 0
                 p2_states[mi] = st
+        p2_seq = (pids[0] * 3)[:77]
         prefill_chunked(
             m,
-            pids[0][:45],
+            p2_seq,
             p2_states,
-            chunk_size=32,
+            chunk_size=64,
             session=sess,
             aligned_wy_split=True,
             compute_logits=False,
@@ -217,7 +223,7 @@ def main() -> int:
         tail_blk31_nonzero = _check_all_4_chips_zero(br.dsa_k_pool[first_dsa], [31])
         ok_p2 = (old_slot0_after_tail == 0.0 and tail_blk31_nonzero > 0.0)
         res["checks"]["proof2_unaligned_tail_pt_tail_buf"] = {
-            "prompt_len": 45,
+            "prompt_len": 77,
             "block_table": list(bt_tail),
             "old_slot0_blocks_1_2_max_abs": old_slot0_after_tail,
             "tail_block_31_max_abs": tail_blk31_nonzero,
@@ -298,9 +304,9 @@ def main() -> int:
             if need:
                 dem_max_diff = max(dem_max_diff, float((lg.float().cpu() - solo_lgs[0][s]).abs().max().item()))
             cur_s0 = nxt
-        # Demote solo -> batched (copy GDP into slot 0, zero KV copy!) and continue 204 more tokens alongside lane 1!
-        sr_shared.close()
+        # Demote solo -> batched (copy GDP into slot 0 BEFORE closing sr_shared, zero KV copy!) and continue 204 more tokens alongside lane 1!
         br.load_slot_from_states(0, sr_shared.states, copy_dsa=False)
+        sr_shared.close()
         bt_j1 = (20, 21, 22, 23, 24, 25, 26, 27)
         br.prepare_blocks(bt_j1)
         br.zero_slot(1)
