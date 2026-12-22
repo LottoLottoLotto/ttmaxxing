@@ -677,6 +677,7 @@ class DSALayerTT:
         kv_len_limit: Optional[int] = None,
         layer_key=None,
         direct_mask_buf=None,
+        direct_row_offset: int = 0,
     ):
         """LC1 Unified On-Device Sparse Top-2048 Exact FP32 MQA Decode for ALL callers
         (B=1 plain, M=2/4 verify, and B=2/4/8 batched lanes) and ALL context lengths (0..262K).
@@ -800,9 +801,13 @@ class DSALayerTT:
                 # Zero-copy <= 2048 fast path for contiguous single-stream page tables (skips gather kernel!)
                 k2 = ttnn.reshape(k_pool, (1, 1, pool_len, self.head_dim))
                 v2 = ttnn.reshape(v_pool, (1, 1, pool_len, self.head_dim))
-                k_use = ttnn.slice(k2, [0, 0, 0, 0], [1, 1, kv_len_limit, self.head_dim]) if kv_len_limit < pool_len else k2
-                v_use = ttnn.slice(v2, [0, 0, 0, 0], [1, 1, kv_len_limit, self.head_dim]) if kv_len_limit < pool_len else v2
-                own_kv = (kv_len_limit < pool_len)
+                r0 = int(direct_row_offset)
+                if r0 == 0 and kv_len_limit >= pool_len:
+                    k_use, v_use, own_kv = k2, v2, False
+                else:
+                    k_use = ttnn.slice(k2, [0, 0, r0, 0], [1, 1, r0 + kv_len_limit, self.head_dim])
+                    v_use = ttnn.slice(v2, [0, 0, r0, 0], [1, 1, r0 + kv_len_limit, self.head_dim])
+                    own_kv = True
                 k2.deallocate(False); v2.deallocate(False)
                 q_4h = ttnn.reshape(q_flat, (1, B, self.n_heads, self.head_dim))
                 q_flat.deallocate(True)

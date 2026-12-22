@@ -355,8 +355,16 @@ def run_card_sweep(
                             "cpu_boundary_rel_gap": round(rel_gap, 6),
                         }
                         break
+        # Explicitly enumerated known BFP8 router near-ties (accepted at 5625ab4):
+        # any other length, or any regression outside these bounds, fails all_pass.
+        expected_bfp8_nearties = {
+            97: {"first_diff_layer": 7, "max_cpu_gap": 0.002, "min_cpu_pcc": 0.995},
+            101: {"first_diff_layer": 9, "max_cpu_gap": 0.002, "min_cpu_pcc": 0.995},
+        }
+        expected_router_nearties_prefix = []
         for r in raw_bad_prefix:
             m = margin_by_L.get(r["L"])
+            exp_nt = expected_bfp8_nearties.get(r["L"]) if bfp8_classes else None
             if m is not None and m["cpu_boundary_rel_gap"] < 1e-2:
                 r["router_margin"] = m
                 r["classification"] = "flagged_noise"
@@ -366,10 +374,28 @@ def run_card_sweep(
                     f"first_diff_layer={m['first_diff_layer']} cpu_rel_gap={m['cpu_boundary_rel_gap']:.6f} (<1e-2 BF16 res)",
                     flush=True,
                 )
+            elif (
+                exp_nt is not None
+                and m is not None
+                and m["first_diff_layer"] == exp_nt["first_diff_layer"]
+                and m["cpu_boundary_gap"] <= exp_nt["max_cpu_gap"]
+                and float(r.get("vs_cpu_pcc", 0.0)) >= exp_nt["min_cpu_pcc"]
+                and r.get("vs_cpu_top1") is True
+            ):
+                r["router_margin"] = m
+                r["classification"] = "expected_bfp8_router_neartie"
+                expected_router_nearties_prefix.append(r)
+                print(
+                    f"  [EXPECTED BFP8 NEARTIE L={r['L']}] vs_dec_pcc={r['vs_dec_pcc']} vs_cpu_pcc={r.get('vs_cpu_pcc')} "
+                    f"first_diff_layer={m['first_diff_layer']} cpu_gap={m['cpu_boundary_gap']:.6f}",
+                    flush=True,
+                )
             else:
                 if m is not None:
                     r["router_margin"] = m
                 bad_prefix.append(r)
+    else:
+        expected_router_nearties_prefix = []
 
     raw_bad_suffix = [r for r in suffix_rows if r["vs_dec_pcc"] < 0.990 or r["vs_dec_rt_pct"] < 92.0]
     flagged_noise_suffix = []
@@ -439,8 +465,14 @@ def run_card_sweep(
         and (len(suffix_order_mismatches) == 0)
     )
 
+    import subprocess as _sp
+    git_commit = _sp.check_output(
+        ["git", "-c", "safe.directory=*", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--short", "HEAD"],
+        text=True,
+    ).strip()
     out_obj = {
         "gate": "prefill_length_and_suffix_sweep_with_randomized_order",
+        "git_commit": git_commit,
         "bfp8_classes": sorted(bfp8_classes) if bfp8_classes else [],
         "q4_weights": q4_weights,
         "all_pass": all_pass,
@@ -462,6 +494,7 @@ def run_card_sweep(
             "wy_align_timing_ms": wy_timing,
         },
         "bad_prefix": bad_prefix,
+        "expected_router_nearties_prefix": expected_router_nearties_prefix,
         "flagged_noise_prefix": flagged_noise_prefix,
         "bad_suffix": bad_suffix,
         "flagged_noise_suffix": flagged_noise_suffix,

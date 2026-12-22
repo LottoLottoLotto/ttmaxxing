@@ -375,11 +375,15 @@ class NemoChonkSpecRunner:
                 else:
                     if self.use_lc1_sparse:
                         st = self.states[mi]
+                        d_off = self._direct_row_offset_for_short(kv_len_limit) if use_short else None
+                        if use_short:
+                            self._captured_direct_row_offset = d_off
                         mixer_out = m.mixers[mi].forward_sparse_decode_inplace(
                             in0, st.k_cache_paged, st.v_cache_paged, st.idx_k_cache_paged,
                             1, [self.pos_m1], [self._pt_m1], self.pos_m1, self._pt_m1,
                             self.lc1_bufs[1], kv_len_limit=kv_len_limit, layer_key=mi,
-                            direct_mask_buf=(mask_buf if (use_short and self._external_dsa_states is None) else None),
+                            direct_mask_buf=(mask_buf if d_off is not None else None),
+                            direct_row_offset=(d_off or 0),
                         )
                     else:
                         mixer_out = m.mixers[mi].forward_decode_inplace(in0, self.states[mi], self.pos_m1, mask_buf, kv_len_limit=kv_len_limit, use_paged_sdpa=self.use_paged_sdpa)
@@ -529,11 +533,15 @@ class NemoChonkSpecRunner:
                 else:
                     if self.use_lc1_sparse:
                         st = self.states[mi]
+                        d_off = self._direct_row_offset_for_short(kv_len_limit) if use_short else None
+                        if use_short:
+                            self._captured_direct_row_offset = d_off
                         mixer_out = m.mixers[mi].forward_sparse_decode_inplace(
                             in0, st.k_cache_paged, st.v_cache_paged, st.idx_k_cache_paged,
                             M, vb["pos_list"], [vb["pt_row"]] * M, vb["pos_B"], vb["pt_B"],
                             self.lc1_bufs[M], kv_len_limit=kv_len_limit, layer_key=mi,
-                            direct_mask_buf=(mask_buf if (use_short and self._external_dsa_states is None) else None),
+                            direct_mask_buf=(mask_buf if d_off is not None else None),
+                            direct_row_offset=(d_off or 0),
                         )
                     else:
                         mixer_out = m.mixers[mi].forward_verify_M_inplace(in0, self.states[mi], M, vb["pos_list"], mask_buf, kv_len_limit=kv_len_limit, use_paged_sdpa=self.use_paged_sdpa)
@@ -761,6 +769,24 @@ class NemoChonkSpecRunner:
         self.capture_s = round(time.perf_counter() - t0, 2)
         print(f"NemoChonkSpecRunner: captured M=1, verify={self.verify_widths}, mtp, rollback in {self.capture_s}s.", flush=True)
 
+    def _direct_row_offset_for_short(self, kv_len_limit: Optional[int]) -> Optional[int]:
+        """Return contiguous physical row offset for <=2048 zero-copy direct attention, or None to use gather."""
+        if self._external_dsa_states is None:
+            return 0
+        bt = self._last_block_table
+        if not bt or kv_len_limit is None:
+            return None
+        b0 = bt[0]
+        if any(bt[i] != b0 + i for i in range(len(bt))):
+            return None
+        st0 = self.states[self.dsa_ids[0]]
+        bs = int(st0.block_size)
+        pool_len = int(st0.k_cache_paged.shape[0]) * bs
+        r0 = b0 * bs
+        if r0 + int(kv_len_limit) > pool_len:
+            return None
+        return r0
+
     def set_block_table(self, block_table: Sequence[int]) -> None:
         """Bind a real physical block_table from KVBlockPool into solo M=1, verify M, and prefill states.
 
@@ -782,6 +808,16 @@ class NemoChonkSpecRunner:
             rb = ttnn.from_torch(row.repeat(M, 1), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
             ttnn.copy_host_to_device_tensor(rb, vb["pt_B"])
         self._last_block_table = bt_key
+        # If a short direct-slice trace is active and the block table moved or became non-contiguous,
+        # invalidate traces so the next step recaptures with the new offset (or gather if fragmented).
+        cap_off = getattr(self, "_captured_direct_row_offset", None)
+        if cap_off is not None and any(
+            k in self.sess._captured_traces for k in ("decode_m1_short", "verify_m2_short", "verify_m4_short")
+        ):
+            new_off = self._direct_row_offset_for_short(self._short_kv_len)
+            if new_off != cap_off:
+                self.sess.release_all_traces()
+                self._captured_direct_row_offset = None
 
     def reset_states(self):
         for mi in self.gdp_ids:

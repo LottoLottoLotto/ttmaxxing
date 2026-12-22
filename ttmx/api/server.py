@@ -653,9 +653,10 @@ class InProcessEngine:
         # A1: Validate each request individually first so a corrupted request errors alone
         # without killing clean concurrent clients and WITHOUT calling self.adapter.decode_step!
         bad_reqs: List[Tuple[ScheduledRequest, Exception]] = []
+        solo_check_all = (len(live) == 1)
         for r in live:
             try:
-                self._assert_batched_decode_blocks([r], spec_mode=solo_spec_mode, check_all_active=False)
+                self._assert_batched_decode_blocks([r], spec_mode=solo_spec_mode, check_all_active=solo_check_all)
             except Exception as exc:
                 bad_reqs.append((r, exc))
         if bad_reqs:
@@ -668,7 +669,8 @@ class InProcessEngine:
                     self._finish_batched_req(r, "error")
             return
         try:
-            self._assert_batched_decode_blocks(live, spec_mode=solo_spec_mode)
+            if len(live) > 1:
+                self._assert_batched_decode_blocks(live, spec_mode=solo_spec_mode)
             res = self.adapter.decode_step(cmd)
         except Exception as exc:
             with self._sched_cond:

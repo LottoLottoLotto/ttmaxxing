@@ -9,6 +9,9 @@
   ],
   "artifacts": [
     "raw/step_b2_card_gate.json",
-    "raw/step_b2_emx_gate.json"
+    "raw/step_b2_emx_gate.json",
+    "raw/step_b2_prefill_and_oom_gate.json",
+    "raw/step_b2_length_sweep.json",
+    "raw/step_b2_lone_parity.json"
   ]
 }
