@@ -308,11 +308,14 @@ class GDPLayerTT:
             )
         return self._k2_conv_kernels[key]
 
-    def init_state(self) -> GDPStateTT:
+    def init_state(self, *, include_legacy_conv: bool = True) -> GDPStateTT:
         rep = rep_mapper(self.md)
-        z_q = [ttnn.from_torch(torch.zeros((1, 1, 1, self.H * self.Dk), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep) for _ in range(3)]
-        z_k = [ttnn.from_torch(torch.zeros((1, 1, 1, self.H * self.Nh * self.Dk), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep) for _ in range(3)]
-        z_v = [ttnn.from_torch(torch.zeros((1, 1, 1, self.H * self.Nh * self.Dv), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep) for _ in range(3)]
+        if include_legacy_conv:
+            z_q = [ttnn.from_torch(torch.zeros((1, 1, 1, self.H * self.Dk), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep) for _ in range(3)]
+            z_k = [ttnn.from_torch(torch.zeros((1, 1, 1, self.H * self.Nh * self.Dk), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep) for _ in range(3)]
+            z_v = [ttnn.from_torch(torch.zeros((1, 1, 1, self.H * self.Nh * self.Dv), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep) for _ in range(3)]
+        else:
+            z_q, z_k, z_v = [], [], []
         S = ttnn.from_torch(torch.zeros((1, self.H, self.Dk, self.Dv), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
         conv_packed = ttnn.from_torch(torch.zeros((1, self.H, 96, 32), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
         return GDPStateTT(conv_q=z_q, conv_k=z_k, conv_v=z_v, S=S, conv_packed=conv_packed)

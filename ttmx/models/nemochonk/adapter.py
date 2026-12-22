@@ -231,7 +231,7 @@ class NemoChonkAdapter(TTModelAdapter):
             self._pf_z0_cp = ttnn.from_torch(torch.zeros((1, 6, 96, 32), dtype=torch.float32), device=md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep_m)
             for blk in self.model.blocks:
                 if blk.mixer_type == "M":
-                    self._pf_gdp_pool[blk.mixer_idx] = self.model.mixers[blk.mixer_idx].init_state()
+                    self._pf_gdp_pool[blk.mixer_idx] = self.model.mixers[blk.mixer_idx].init_state(include_legacy_conv=False)
             # Allocate MTPHeadTT BEFORE measuring live free DRAM so its 262K KV is already accounted for
             self.mtp = MTPHeadTT(
                 md,
@@ -502,8 +502,7 @@ class NemoChonkAdapter(TTModelAdapter):
                     st.conv_tail3_rm = None
                     st._tail3_borrowed = False
                 if st is not self._pf_gdp_pool.get(blk.mixer_idx):
-                    st.S.deallocate(True)
-                    st.conv_packed.deallocate(True)
+                    st.deallocate()
 
     def _release_solo_traces_only(self) -> None:
         """Release ONLY solo spec_runner traces, leaving persistent batched traces + shared arena intact."""
@@ -551,7 +550,10 @@ class NemoChonkAdapter(TTModelAdapter):
 
     def reset_slot(self, slot: int) -> None:
         if self._batched is not None:
-            self._slot_prefill_states.pop(slot, None)
+            st_pf = self._slot_prefill_states.pop(slot, None)
+            if st_pf is not None:
+                self._free_gdp_only_states(st_pf)
+            self._slot_extra_live.pop(slot, None)
             if slot == 0 and self._solo_active and self.runner is not None:
                 self.runner.reset_states()
                 self._solo_active = False
@@ -708,7 +710,7 @@ class NemoChonkAdapter(TTModelAdapter):
                         if reuse_pool:
                             st_new[mi] = self._pf_gdp_pool[mi]
                         else:
-                            st_m = self.model.mixers[mi].init_state()
+                            st_m = self.model.mixers[mi].init_state(include_legacy_conv=False)
                             st_new[mi] = st_m
                             extra_live.append((f"non_pool_gdp[{mi}].S", st_m.S))
                             extra_live.append((f"non_pool_gdp[{mi}].conv_packed", st_m.conv_packed))
@@ -760,23 +762,6 @@ class NemoChonkAdapter(TTModelAdapter):
             finally:
                 self._yield_live_tensors = None
                 self._yield_shape_key = None
-            if keep_live_traces and self._batched is not None and getattr(self._batched, "_trace_arena", None) is not None and self._batched._trace_names:
-                grew_pf = self.sess.prog_cache_grew() > 0
-                if grew_pf:
-                    extra_post: List[Tuple[str, Any]] = []
-                    for ex in self._slot_extra_live.values():
-                        extra_post.extend(ex)
-                    for st_map in self._slot_prefill_states.values():
-                        for mi_k, st_v in st_map.items():
-                            t3 = getattr(st_v, "conv_tail3_rm", None)
-                            if t3 is not None and not getattr(st_v, "_tail3_borrowed", False):
-                                extra_post.append((f"pf_tail3[{mi_k}]", t3))
-                    self._batched._trace_arena.assert_post_prefill_zero_leak(
-                        extra_live_tensors=extra_post, prog_cache_grew=True
-                    )
-                    self.sess.acknowledge_verified_prefill_programs(
-                        arena_protected_traces=self._batched._trace_arena.arena_protected_trace_names()
-                    )
             chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0
             cur_tok = -1
             if sync_dev:
@@ -784,9 +769,10 @@ class NemoChonkAdapter(TTModelAdapter):
                 self._free_gdp_only_states(st_pf)
                 self._slot_prefill_states.pop(slot, None)
                 self._slot_extra_live.pop(slot, None)
-            if keep_live_traces and getattr(self._batched, "_trace_arena", None) is not None:
-                # Mechanically verify 0 unlisted persistent DRAM/L1 bytes before acknowledging
-                # variable-kv_len prefill program-cache entries (e.g. for 32K/239K chunks).
+            if keep_live_traces and getattr(self._batched, "_trace_arena", None) is not None and self._batched._trace_names:
+                # Option 1 Rules 1-2: mechanically verify 0 L1 growth and bounded outside-arena
+                # persistent DRAM (or exact 0 unlisted DRAM when prog_cache did not grow) before
+                # acknowledging variable-kv_len prefill program-cache entries.
                 rem_live: List[Tuple[str, Any]] = []
                 for ex in self._slot_extra_live.values():
                     rem_live.extend(ex)
@@ -795,8 +781,14 @@ class NemoChonkAdapter(TTModelAdapter):
                         t_t = getattr(st_o, "conv_tail3_rm", None)
                         if t_t is not None and not getattr(st_o, "_tail3_borrowed", False) and hasattr(t_t, "buffer_address"):
                             rem_live.append((f"states[{mi_s}].conv_tail3_rm", t_t))
-                self._batched._trace_arena.assert_post_prefill_zero_leak(extra_live_tensors=rem_live)
-                self.sess.acknowledge_verified_prefill_programs()
+                grew_pf = self.sess.prog_cache_grew() > 0
+                self._batched._trace_arena.assert_post_prefill_zero_leak(
+                    extra_live_tensors=rem_live, prog_cache_grew=grew_pf
+                )
+                if grew_pf:
+                    self.sess.acknowledge_verified_prefill_programs(
+                        arena_protected_traces=self._batched._trace_arena.arena_protected_trace_names()
+                    )
             if is_final:
                 if sampled:
                     p0 = _sampling.filter_logits_to_probs(lg.float(), temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p)

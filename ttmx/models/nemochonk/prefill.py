@@ -1393,6 +1393,7 @@ def prefill_chunked(
             h_read = wide_read_tt(streams, model.readout_facs)
             for s in streams:
                 s.deallocate(True)
+            streams = None
             h_norm = exact_rmsnorm(h_read, model.final_norm_w, model.norm_eps, out_dtype=ttnn.bfloat16)
             h_read.deallocate(True)
             if mtp_head is not None and mtp_next_tokens is not None:
@@ -1455,7 +1456,14 @@ def prefill_chunked(
         else:
             for s in streams:
                 s.deallocate(True)
+        streams = None
     finally:
+        if streams is not None:
+            for s in streams:
+                try:
+                    s.deallocate(True)
+                except Exception:
+                    pass
         if k1_prefill_bufs is not None:
             for t in k1_prefill_bufs.values():
                 t.deallocate(True)
