@@ -379,7 +379,7 @@ class NemoChonkSpecRunner:
                             in0, st.k_cache_paged, st.v_cache_paged, st.idx_k_cache_paged,
                             1, [self.pos_m1], [self._pt_m1], self.pos_m1, self._pt_m1,
                             self.lc1_bufs[1], kv_len_limit=kv_len_limit, layer_key=mi,
-                            direct_mask_buf=(mask_buf if use_short else None),
+                            direct_mask_buf=(mask_buf if (use_short and self._external_dsa_states is None) else None),
                         )
                     else:
                         mixer_out = m.mixers[mi].forward_decode_inplace(in0, self.states[mi], self.pos_m1, mask_buf, kv_len_limit=kv_len_limit, use_paged_sdpa=self.use_paged_sdpa)
@@ -533,7 +533,7 @@ class NemoChonkSpecRunner:
                             in0, st.k_cache_paged, st.v_cache_paged, st.idx_k_cache_paged,
                             M, vb["pos_list"], [vb["pt_row"]] * M, vb["pos_B"], vb["pt_B"],
                             self.lc1_bufs[M], kv_len_limit=kv_len_limit, layer_key=mi,
-                            direct_mask_buf=(mask_buf if use_short else None),
+                            direct_mask_buf=(mask_buf if (use_short and self._external_dsa_states is None) else None),
                         )
                     else:
                         mixer_out = m.mixers[mi].forward_verify_M_inplace(in0, self.states[mi], M, vb["pos_list"], mask_buf, kv_len_limit=kv_len_limit, use_paged_sdpa=self.use_paged_sdpa)
