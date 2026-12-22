@@ -11,6 +11,67 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+# Measured D2 per-chip DRAM constants (4x Blackhole p300c, 31.742 GiB allocatable after 128 MiB trace):
+# 8 DSA layers x 64 tokens/block x (256 K + 256 V + 64 idx_K) x 2 B (BF16) = 589,824 B/block.
+KV_BYTES_PER_BLOCK_NEMOCHONK: int = 8 * 64 * (256 + 256 + 64) * 2  # 589,824 B (576 KiB)
+# Available per-chip DRAM for shared DSA K/V/idx_K pool after weights + 8-slot GDP + 262K MTP KV + C=4096 scratch:
+DRAM_KV_BUDGET_BYTES: Dict[str, int] = {
+    "bfp8": int(4.74 * (1024 ** 3)),     # 4.74 GiB/chip free on BFP8+GPTQ default
+    "release": int(3.01 * (1024 ** 3)),  # 3.01 GiB/chip free on BF16 release
+}
+DEFAULT_KV_POOL_BLOCKS: Dict[str, int] = {
+    "bfp8": 6144,     # 393,216 tokens (3.46 GiB/chip): 1x 250K + 7x 20K simultaneously
+    "release": 4608,  # 294,912 tokens (2.59 GiB/chip): 1x 250K + 7x 6.4K simultaneously
+}
+
+
+def default_kv_pool_blocks(precision: str, max_seq_len: int, *, block_size: int = 64) -> int:
+    """Return the default shared KV pool block count for `precision` and `max_seq_len`."""
+    prec = (precision or "bfp8").strip().lower()
+    min_needed = max(1, (int(max_seq_len) + block_size - 1) // block_size)
+    base = DEFAULT_KV_POOL_BLOCKS.get(prec, DEFAULT_KV_POOL_BLOCKS["bfp8"])
+    return max(base, min_needed)
+
+
+def validate_kv_pool_budget(
+    precision: str,
+    pool_blocks: int,
+    max_seq_len: int,
+    *,
+    block_size: int = 64,
+    bytes_per_block: int = KV_BYTES_PER_BLOCK_NEMOCHONK,
+    budget_bytes_override: Optional[int] = None,
+) -> Dict[str, object]:
+    """Startup memory check: verify shared KV pool fits per-chip DRAM AND can hold 1 max_seq_len request.
+
+    Raises RuntimeError loudly on any violation so OOM or silent truncation never occurs at serve time.
+    """
+    prec = (precision or "bfp8").strip().lower()
+    min_needed = max(1, (int(max_seq_len) + block_size - 1) // block_size)
+    if int(pool_blocks) < min_needed:
+        raise RuntimeError(
+            f"Startup KV pool check failed: pool_blocks={pool_blocks} ({pool_blocks * block_size} tokens) "
+            f"< required {min_needed} blocks for max_seq_len={max_seq_len}."
+        )
+    budget_b = int(budget_bytes_override) if budget_bytes_override is not None else DRAM_KV_BUDGET_BYTES.get(prec, DRAM_KV_BUDGET_BYTES["bfp8"])
+    need_b = (int(pool_blocks) + 1) * int(bytes_per_block)  # +1 for sentinel block 0
+    if need_b > budget_b:
+        max_safe = max(0, (budget_b // int(bytes_per_block)) - 1)
+        raise RuntimeError(
+            f"Startup KV pool DRAM check failed for precision={prec!r}: "
+            f"pool_blocks={pool_blocks} requires {need_b / (1024 ** 3):.2f} GiB/chip "
+            f"> measured free budget {budget_b / (1024 ** 3):.2f} GiB/chip "
+            f"(max safe pool_blocks={max_safe} = {max_safe * block_size} tokens)."
+        )
+    return {
+        "precision": prec,
+        "pool_blocks": int(pool_blocks),
+        "pool_tokens": int(pool_blocks) * block_size,
+        "max_seq_len": int(max_seq_len),
+        "kv_pool_gib_per_chip": round(need_b / (1024 ** 3), 3),
+        "dram_budget_gib_per_chip": round(budget_b / (1024 ** 3), 3),
+    }
+
 
 def coalesce_block_runs(block_ids: Sequence[int]) -> List[Tuple[int, int]]:
     """Coalesce a sequence of physical block IDs into maximal contiguous runs (start_block, count).

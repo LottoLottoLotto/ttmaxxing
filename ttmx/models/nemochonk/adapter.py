@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 import ttnn
 
+from ttmx.core.kv_pool import default_kv_pool_blocks, validate_kv_pool_budget
 from ttmx.core.scheduler import select_batch_bucket
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
@@ -113,6 +114,7 @@ class NemoChonkAdapter(TTModelAdapter):
         warmup: bool = True,
         max_slots: int = 1,
         precision: Optional[str] = None,
+        kv_pool_blocks: Optional[int] = None,
     ) -> None:
         eff_prec = (precision or os.environ.get("NEMOCHONK_PRECISION", "bfp8")).strip().lower()
         if eff_prec not in ("bfp8", "release"):
@@ -155,6 +157,13 @@ class NemoChonkAdapter(TTModelAdapter):
         self.k1_cache = k1_cache
         self.max_seq_len = int(max_seq_len)
         self.max_slots = max(1, int(max_slots))
+        self.kv_pool_blocks: Optional[int] = None
+        if self.max_slots > 1:
+            if kv_pool_blocks is None:
+                env_kb = os.environ.get("TTMX_KV_POOL_BLOCKS", "").strip()
+                kv_pool_blocks = int(env_kb) if env_kb.isdigit() and int(env_kb) > 0 else default_kv_pool_blocks(self._loaded_precision, self.max_seq_len)
+            validate_kv_pool_budget(self._loaded_precision, int(kv_pool_blocks), self.max_seq_len)
+            self.kv_pool_blocks = int(kv_pool_blocks)
         self.device_group = device_group or DeviceGroup.p300x2()
         self._lock_mgr = ChipLockManager(self.device_group.chip_ids, lock_mode=lock_mode)  # type: ignore[arg-type]
         self._lock_mgr.acquire()
@@ -187,8 +196,7 @@ class NemoChonkAdapter(TTModelAdapter):
         if self.max_slots > 1:
             self.runner = None
             self.mtp = None
-            slot_ctx = min(self.max_seq_len, 33024)
-            self.max_seq_len = slot_ctx
+            slot_ctx = self.max_seq_len
             if warmup:
                 # B7-1: Warm prepared chunk ladder C in {4096, 2048, 512, 256, 192, 128, 64}
                 # across BOTH short (<=2048) and sparse (>2048) positions BEFORE any trace capture
@@ -214,7 +222,12 @@ class NemoChonkAdapter(TTModelAdapter):
                     self._pf_gdp_pool[blk.mixer_idx] = self.model.mixers[blk.mixer_idx].init_state()
             buckets = tuple(b for b in (2, 4, 8) if b <= max(2, self.max_slots))
             self._batched = NemoChonkBatchedRunner(
-                self.model, self.sess, max_slots=self.max_slots, slot_ctx_len=slot_ctx, batch_buckets=buckets,
+                self.model,
+                self.sess,
+                max_slots=self.max_slots,
+                slot_ctx_len=slot_ctx,
+                batch_buckets=buckets,
+                pool_blocks=self.kv_pool_blocks,
             )
             # B7-2: Share slot 0's DSA KV pool with MTPHeadTT + NemoChonkSpecRunner (0 extra KV!)
             # so a lone client on an 8-slot server runs the exact same adaptive-MTP path as 1-slot!
@@ -384,6 +397,12 @@ class NemoChonkAdapter(TTModelAdapter):
         """Allocation-free on-device zeroing of newly allocated physical KV blocks (safe under live traces)."""
         if self._batched is not None and block_ids:
             self._batched.prepare_blocks(block_ids)
+
+    def prepare_blocks_slice(self, pending_blocks: List[int], max_blocks: int = 128) -> int:
+        """Wipe up to `max_blocks` from `pending_blocks` in-place (bounded latency under live traces)."""
+        if self._batched is not None and pending_blocks:
+            return self._batched.prepare_blocks_slice(pending_blocks, max_blocks=max_blocks)
+        return 0
 
     def reset_slot(self, slot: int) -> None:
         if self._batched is not None:

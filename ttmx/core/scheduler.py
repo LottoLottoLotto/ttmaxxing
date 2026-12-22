@@ -74,11 +74,11 @@ def plan_step(
         decode is active so p99 ITL stays <= 600 ms.
     """
     prefilling = sorted(
-        [r for r in active_requests if r.is_prefilling and not r.cancelled],
+        [r for r in active_requests if r.is_prefilling and not r.cancelled and not r.pending_wipe_blocks],
         key=lambda r: r.slot,
     )
     decoding = sorted(
-        [r for r in active_requests if not r.is_prefilling and not r.finished and not r.cancelled],
+        [r for r in active_requests if not r.is_prefilling and not r.finished and not r.cancelled and not r.pending_wipe_blocks],
         key=lambda r: r.slot,
     )
     if not prefilling and not decoding:
@@ -123,6 +123,9 @@ class ScheduledRequest:
     sampling: SamplingConfig
     slot: int = -1
     block_ids: List[int] = field(default_factory=list)
+    pending_wipe_blocks: List[int] = field(default_factory=list)
+    need_blocks: int = 0
+    enqueued_at: float = 0.0
     reused_tokens: int = 0
     prefill_pos: int = 0
     decode_pos: int = 0
@@ -172,10 +175,50 @@ class HybridScheduler:
         self.active: Dict[int, ScheduledRequest] = {}  # slot -> request
         self._decode_turns_since_prefill: int = 0
         self._prefill_rr_cursor: int = 0
+        self._blocked_head_req_id: Optional[str] = None
+        self._head_bypass_count: int = 0
 
     @property
     def free_slots(self) -> int:
         return len(self._free_slots)
+
+    @property
+    def queued_count(self) -> int:
+        n = 0
+        for tid in self._tenant_order:
+            n += sum(1 for r in self._tenant_short.get(tid, ()) if not r.cancelled)
+            n += sum(1 for r in self._tenant_long.get(tid, ()) if not r.cancelled)
+        return n
+
+    def expire_timed_out_queued(self, now: float, timeout_s: float) -> List[ScheduledRequest]:
+        """Remove and return queued requests whose wait exceeded `timeout_s` (for HTTP 429)."""
+        if timeout_s <= 0:
+            return []
+        expired: List[ScheduledRequest] = []
+        keep_order: Deque[str] = deque()
+        for tid in self._tenant_order:
+            sq = self._tenant_short[tid]
+            lq = self._tenant_long[tid]
+            for q in (sq, lq):
+                kept = deque()
+                while q:
+                    r = q.popleft()
+                    if r.cancelled:
+                        continue
+                    if r.enqueued_at > 0.0 and (now - r.enqueued_at) >= timeout_s:
+                        r.cancelled = True
+                        r.finish_reason = "rate_limited"
+                        expired.append(r)
+                        if r.req_id == self._blocked_head_req_id:
+                            self._blocked_head_req_id = None
+                            self._head_bypass_count = 0
+                    else:
+                        kept.append(r)
+                q.extend(kept)
+            if sq or lq:
+                keep_order.append(tid)
+        self._tenant_order = keep_order
+        return expired
 
     def submit(self, req: ScheduledRequest) -> None:
         tid = req.tenant_id or "default"
@@ -210,9 +253,65 @@ class HybridScheduler:
                 return req
         return None
 
-    def _admit_waiting(self) -> None:
+    def _peek_next_waiting(self) -> Optional[ScheduledRequest]:
+        """Peek the next non-cancelled waiting request in DRR order without popping."""
+        while self._tenant_order:
+            tid = self._tenant_order[0]
+            sq = self._tenant_short[tid]
+            lq = self._tenant_long[tid]
+            while sq and sq[0].cancelled:
+                sq.popleft()
+            if sq:
+                return sq[0]
+            while lq and lq[0].cancelled:
+                lq.popleft()
+            if lq:
+                return lq[0]
+            self._tenant_order.popleft()
+        return None
+
+    def _pop_fitting_waiting(self, free_blocks: int) -> Optional[ScheduledRequest]:
+        """Pop the first waiting request whose `need_blocks <= free_blocks` (bypassing a blocked large head)."""
+        for tid in list(self._tenant_order):
+            for q in (self._tenant_short[tid], self._tenant_long[tid]):
+                for idx, cand in enumerate(q):
+                    if not cand.cancelled and cand.need_blocks <= free_blocks:
+                        del q[idx]
+                        if not self._tenant_short[tid] and not self._tenant_long[tid]:
+                            try:
+                                self._tenant_order.remove(tid)
+                            except ValueError:
+                                pass
+                        return cand
+        return None
+
+    def _admit_waiting(self, free_blocks: Optional[int] = None, max_bypass: int = 4) -> List[ScheduledRequest]:
+        admitted: List[ScheduledRequest] = []
+        rem_blocks = int(free_blocks) if free_blocks is not None else None
         while self._free_slots and self._tenant_order:
-            req = self._pop_next_waiting()
+            if rem_blocks is None:
+                req = self._pop_next_waiting()
+            else:
+                head = self._peek_next_waiting()
+                if head is None:
+                    break
+                if head.need_blocks <= rem_blocks:
+                    req = self._pop_next_waiting()
+                    if req is not None and req.req_id == self._blocked_head_req_id:
+                        self._blocked_head_req_id = None
+                        self._head_bypass_count = 0
+                else:
+                    # Head request doesn't fit yet: allow bounded short-request bypass to prevent HOL stall,
+                    # then hold new admissions to prevent starving the large (e.g. 250K) request!
+                    if self._blocked_head_req_id != head.req_id:
+                        self._blocked_head_req_id = head.req_id
+                        self._head_bypass_count = 0
+                    if self._head_bypass_count >= max_bypass:
+                        break
+                    req = self._pop_fitting_waiting(rem_blocks)
+                    if req is None:
+                        break
+                    self._head_bypass_count += 1
             if req is None:
                 break
             if not self.active and 0 in self._free_slots:
@@ -222,6 +321,10 @@ class HybridScheduler:
                 slot = self._free_slots.pop()
             req.slot = slot
             self.active[slot] = req
+            admitted.append(req)
+            if rem_blocks is not None:
+                rem_blocks = max(0, rem_blocks - max(0, int(req.need_blocks)))
+        return admitted
 
     def plan(self, max_seq_len: int = 33024) -> StepPlan:
         """Pure planning helper: returns StepPlan for current active requests."""
@@ -237,8 +340,14 @@ class HybridScheduler:
             batch_buckets=self.batch_buckets,
         )
 
-    def next_turn(self, max_seq_len: int = 33024) -> Tuple[Literal["idle", "prefill", "decode"], List[ScheduledRequest]]:
-        self._admit_waiting()
+    def next_turn(
+        self,
+        max_seq_len: int = 33024,
+        *,
+        free_blocks: Optional[int] = None,
+        max_bypass: int = 4,
+    ) -> Tuple[Literal["idle", "prefill", "decode"], List[ScheduledRequest]]:
+        self._admit_waiting(free_blocks=free_blocks, max_bypass=max_bypass)
         sp = self.plan(max_seq_len=max_seq_len)
         self._decode_turns_since_prefill = sp.next_decode_turns_since_prefill
         self._prefill_rr_cursor = sp.next_prefill_rr_cursor

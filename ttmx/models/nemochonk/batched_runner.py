@@ -46,6 +46,7 @@ class NemoChonkBatchedRunner:
         slot_ctx_len: int = 2048,
         batch_buckets: Sequence[int] = (2, 4, 8),
         use_batched_paged_sdpa: bool = False,
+        pool_blocks: Optional[int] = None,
     ) -> None:
         self.model = model
         self.md = model.md
@@ -58,8 +59,10 @@ class NemoChonkBatchedRunner:
         if self.use_batched_paged_sdpa:
             self.kv_tiers = (self.slot_ctx_len,)
         elif self.use_lc1_sparse:
-            # 2 tiers: fast <=2048 (skip_sparse=True) and full sparse (>2048, 1-launch batched over shared pool)
-            self.kv_tiers = (2048, self.slot_ctx_len) if self.slot_ctx_len > 2048 else (self.slot_ctx_len,)
+            # Step B-2: 3-tier ladder (2048 fast dense, 33024 mid sparse, slot_ctx_len full sparse)
+            tiers = [k for k in (2048, 33024) if k < self.slot_ctx_len]
+            tiers.append(self.slot_ctx_len)
+            self.kv_tiers = tuple(tiers)
         else:
             tiers = [k for k in (2048, 8192) if k < self.slot_ctx_len]
             tiers.append(self.slot_ctx_len)
@@ -86,7 +89,8 @@ class NemoChonkBatchedRunner:
         self._use_shared_dsa_pool = self.use_batched_paged_sdpa or self.use_lc1_sparse
         # Block 0 is permanently reserved as the null/padding sentinel (matching KVBlockPool).
         # No physical block is ever derived from a slot number; all accesses use explicit block_tables.
-        self._total_pool_blocks = self.max_slots * self._blocks_per_slot + 1
+        self.usable_pool_blocks = int(pool_blocks) if pool_blocks is not None else (self.max_slots * self._blocks_per_slot)
+        self._total_pool_blocks = self.usable_pool_blocks + 1
         self._zero_chunk_rows = min(2048, self._aligned_slot_len)
         self._zero_kv_chunk = ttnn.from_torch(
             torch.zeros((1, 1, self._zero_chunk_rows, 256), dtype=torch.bfloat16),
@@ -589,6 +593,19 @@ class NemoChonkBatchedRunner:
                     cur_b += step_b
                     rem_b -= step_b
         ttnn.synchronize_device(self.md)
+
+    def prepare_blocks_slice(self, pending_blocks: List[int], max_blocks: int = 128) -> int:
+        """Wipe up to `max_blocks` from the front of `pending_blocks` in-place (bounded latency).
+
+        Returns the number of blocks wiped in this slice.
+        """
+        if not pending_blocks or max_blocks <= 0:
+            return 0
+        n = min(int(max_blocks), len(pending_blocks))
+        chunk = pending_blocks[:n]
+        self.prepare_blocks(chunk)
+        del pending_blocks[:n]
+        return n
 
     def zero_slot(self, slot: int) -> None:
         """Zero per-slot recurrent GDP state (S_pool, conv_pool) and reset DSA metadata ON-DEVICE.

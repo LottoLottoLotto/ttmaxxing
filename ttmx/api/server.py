@@ -152,6 +152,16 @@ class EngineDriver(Protocol):
     def close(self) -> None: ...
 
 
+class AdmissionRejectedError(Exception):
+    """Structured admission rejection (HTTP 400 invalid/oversized or HTTP 429 busy/timeout)."""
+
+    def __init__(self, status_code: int, message: str, *, retry_after: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+        self.message = str(message)
+        self.retry_after = retry_after
+
+
 class InProcessEngine:
     """Drives a TTModelAdapter directly in-process (ideal for Docker + emx SIGTERM lifecycle)."""
 
@@ -175,11 +185,20 @@ class InProcessEngine:
         self._eos = set(info.eos_token_ids)
         self._compat_hash = make_compat_hash(info.model_id, quant_mode=str(getattr(adapter, "precision", "bfp8")))
         blocks_per_slot = (info.max_ctx + info.kv_block_size - 1) // info.kv_block_size
+        adapter_pool_blocks = getattr(adapter, "kv_pool_blocks", None)
+        if adapter_pool_blocks is not None and int(adapter_pool_blocks) > 0:
+            pool_num_blocks = int(adapter_pool_blocks) + 1  # +1 for reserved sentinel block 0
+        else:
+            pool_num_blocks = max(64, self.total_slots * blocks_per_slot + self.total_slots + 4)
         self._kv_pool = KVBlockPool(
-            num_blocks=max(64, self.total_slots * blocks_per_slot + self.total_slots + 4),
+            num_blocks=pool_num_blocks,
             block_size=info.kv_block_size,
             assert_ownership=True,
         )
+        self._max_queue_depth = max(1, int(os.environ.get("TTMX_MAX_QUEUE_DEPTH", "64")))
+        self._queue_timeout_s = max(0.05, float(os.environ.get("TTMX_QUEUE_TIMEOUT_S", "30.0")))
+        self._wipe_slice_concurrent = max(1, int(os.environ.get("TTMX_WIPE_SLICE_BLOCKS", "128")))
+        self._wipe_slice_idle = max(1, int(os.environ.get("TTMX_WIPE_SLICE_IDLE_BLOCKS", "512")))
         self._snaps = SnapshotStore(align=2048, max_snapshots=1)
         self._req_n = 0
         self._closed = False
@@ -203,6 +222,10 @@ class InProcessEngine:
 
     def _assert_batched_prefill_blocks(self, req: ScheduledRequest, start_pos: int, n_tokens: int) -> None:
         assert self._sched is not None
+        if req.pending_wipe_blocks:
+            raise AssertionError(
+                f"KV write before wipe finished: req={req.req_id} pending={len(req.pending_wipe_blocks)}"
+            )
         bs = self.info.kv_block_size
         with self._sched_cond:
             req_blocks = {
@@ -244,6 +267,10 @@ class InProcessEngine:
         self._kv_pool.assert_valid_step(req_blocks)
         max_verify = (1 + max(0, int(self.info.max_draft_k))) if spec_mode else 1
         for r in live:
+            if r.pending_wipe_blocks:
+                raise AssertionError(
+                    f"KV write before wipe finished: req={r.req_id} pending={len(r.pending_wipe_blocks)}"
+                )
             if r.is_prefilling:
                 p0, p1 = r.prefill_pos, r.prefill_pos
             else:
@@ -265,6 +292,7 @@ class InProcessEngine:
         if req.block_ids:
             self._kv_pool.release_blocks(req.block_ids, req.req_id)
             req.block_ids = []
+        req.pending_wipe_blocks.clear()
         self._kv_pool.release_req_mutable_blocks(req.req_id)
         req.finished = True
         req.finish_reason = reason
@@ -292,20 +320,63 @@ class InProcessEngine:
         elif meta is not None:
             meta["out_q"].put(None)
 
+    def _wipe_one_slice(self, req: ScheduledRequest, max_blocks: int) -> int:
+        """Wipe up to `max_blocks` from `req.pending_wipe_blocks` in-place."""
+        if req.cancelled or req.finished or not req.pending_wipe_blocks:
+            return 0
+        prep_slice = getattr(self.adapter, "prepare_blocks_slice", None)
+        if prep_slice is not None:
+            return int(prep_slice(req.pending_wipe_blocks, max_blocks=max_blocks))
+        prep = getattr(self.adapter, "prepare_blocks", None)
+        if prep is not None:
+            n = min(int(max_blocks), len(req.pending_wipe_blocks))
+            chunk = req.pending_wipe_blocks[:n]
+            prep(chunk)
+            del req.pending_wipe_blocks[:n]
+            return n
+        req.pending_wipe_blocks.clear()
+        return 0
+
     def _batched_worker_loop(self) -> None:
         assert self._sched is not None
         bs = self.info.kv_block_size
+        has_wipe = (
+            getattr(self.adapter, "prepare_blocks_slice", None) is not None
+            or getattr(self.adapter, "prepare_blocks", None) is not None
+        )
         while True:
+            wip_req: Optional[ScheduledRequest] = None
             with self._sched_cond:
                 while not self._closed and not self._sched.active and not self._sched._tenant_order:
                     self._sched_cond.wait(timeout=0.05)
                 if self._closed:
                     break
+                # Step B-2: Expire queued requests whose wait exceeded queue_timeout_s -> HTTP 429
+                expired = self._sched.expire_timed_out_queued(time.monotonic(), self._queue_timeout_s)
+                for er in expired:
+                    er.finished = True
+                    er.finish_reason = "timeout"
+                    m_exp = self._req_meta.pop(er.req_id, None)
+                    if m_exp is not None:
+                        m_exp["out_q"].put(
+                            (
+                                "error",
+                                AdmissionRejectedError(
+                                    429,
+                                    "server busy: KV pool capacity wait timed out",
+                                    retry_after=1,
+                                ),
+                            )
+                        )
+                        m_exp["out_q"].put(None)
                 for s in list(self._sched.active.keys()):
                     r = self._sched.active[s]
                     if r.cancelled:
                         self._finish_batched_req(r, "cancelled")
-                kind, batch = self._sched.next_turn(max_seq_len=self.max_ctx)
+                kind, batch = self._sched.next_turn(
+                    max_seq_len=self.max_ctx,
+                    free_blocks=self._kv_pool.num_free_blocks,
+                )
                 for r in list(self._sched.active.values()):
                     if not r.block_ids and not r.cancelled:
                         extra_k = 0 if r.sampling.spec_k == 0 else max(0, int(self.info.max_draft_k))
@@ -313,16 +384,26 @@ class InProcessEngine:
                         need = max(1, (total_pos + bs - 1) // bs)
                         try:
                             r.block_ids = self._kv_pool.alloc_blocks(need, r.tenant_id, r.req_id)
-                            prep = getattr(self.adapter, "prepare_blocks", None)
-                            if prep is not None:
-                                prep(r.block_ids)
+                            if has_wipe:
+                                r.pending_wipe_blocks = list(r.block_ids)
                         except RuntimeError as exc:
                             m_err = self._req_meta.get(r.req_id)
                             if m_err is not None:
                                 m_err["out_q"].put(("error", exc))
                             r.cancelled = True
                             self._finish_batched_req(r, "oom")
+                # Never allow a request with unwiped blocks into prefill or decode
+                if batch:
+                    batch = [r for r in batch if not r.pending_wipe_blocks and not r.cancelled and not r.finished]
+                    if not batch:
+                        kind = "idle"
+                for r in sorted(self._sched.active.values(), key=lambda x: x.slot):
+                    if r.pending_wipe_blocks and not r.cancelled and not r.finished:
+                        wip_req = r
+                        break
             if kind == "idle" or not batch:
+                if wip_req is not None:
+                    self._wipe_one_slice(wip_req, self._wipe_slice_idle)
                 continue
 
             # B7-2: If >1 request is now active while solo-spec (slot 0 MTP) was active, demote seamlessly (~0.4 ms)
@@ -387,13 +468,19 @@ class InProcessEngine:
             # B7-1: Co-batch any prefill with < 64 tokens remaining (short prompts OR <64 tails of long prompts)
             # directly inside the B-row traced decode step -> ZERO serve-time compiles, ZERO ITL pause!
             def _is_tail_cobatch(r: ScheduledRequest) -> bool:
-                return r.is_prefilling and not r.cancelled and not r.finished and (len(r.prompt_ids) - r.prefill_pos) < 64
+                return (
+                    r.is_prefilling
+                    and not r.cancelled
+                    and not r.finished
+                    and not r.pending_wipe_blocks
+                    and (len(r.prompt_ids) - r.prefill_pos) < 64
+                )
 
             if kind == "prefill" and _is_tail_cobatch(batch[0]):
                 with self._sched_cond:
                     long_pf = [
                         r for r in self._sched.active.values()
-                        if r.is_prefilling and not r.cancelled and not r.finished and (len(r.prompt_ids) - r.prefill_pos) >= 64
+                        if r.is_prefilling and not r.cancelled and not r.finished and not r.pending_wipe_blocks and (len(r.prompt_ids) - r.prefill_pos) >= 64
                     ]
                     if long_pf:
                         batch = [long_pf[0]]
@@ -401,7 +488,7 @@ class InProcessEngine:
                         kind = "decode"
                         batch = [
                             r for r in self._sched.active.values()
-                            if not r.cancelled and not r.finished and (not r.is_prefilling or _is_tail_cobatch(r))
+                            if not r.cancelled and not r.finished and not r.pending_wipe_blocks and (not r.is_prefilling or _is_tail_cobatch(r))
                         ]
             elif kind == "decode":
                 with self._sched_cond:
@@ -487,10 +574,13 @@ class InProcessEngine:
                         with self._sched_cond:
                             self._finish_batched_req(req, done_reason)
             elif kind == "decode":
-                live = [r for r in batch if not r.cancelled and not r.finished]
+                live = [r for r in batch if not r.cancelled and not r.finished and not r.pending_wipe_blocks]
                 if not live:
                     continue
                 self._execute_batched_decode_turn(live, force_untraced=False)
+            # Step B-2: Interleave at most ONE bounded wipe slice (<=128 blocks ~12ms) per active turn
+            if wip_req is not None and not wip_req.cancelled and not wip_req.finished and wip_req.pending_wipe_blocks:
+                self._wipe_one_slice(wip_req, self._wipe_slice_concurrent)
 
     def _execute_batched_decode_turn(self, live: List[ScheduledRequest], *, force_untraced: bool = False) -> None:
         assert self._sched is not None
@@ -617,6 +707,33 @@ class InProcessEngine:
                 with self._sched_cond:
                     self._finish_batched_req(r, done_reason or "cancelled")
 
+    def validate_admission(self, prompt_ids: Sequence[int], max_new: int, *, spec_k: int = -1) -> int:
+        """Check context/pool fit (400) and queue depth (429) before starting generation/SSE."""
+        bs = self.info.kv_block_size
+        extra_k = 0 if spec_k == 0 else max(0, int(self.info.max_draft_k))
+        if len(prompt_ids) + max_new > self.max_ctx:
+            raise AdmissionRejectedError(
+                400,
+                f"prompt_tokens ({len(prompt_ids)}) + max_tokens ({max_new}) exceeds max_model_len ({self.max_ctx})",
+            )
+        total_pos = min(self.max_ctx, len(prompt_ids) + max_new + extra_k)
+        need_blocks = max(1, (total_pos + bs - 1) // bs)
+        usable_blocks = max(0, self._kv_pool.num_blocks - 1)
+        if need_blocks > usable_blocks:
+            raise AdmissionRejectedError(
+                400,
+                f"request requires {need_blocks} KV blocks ({total_pos} tokens) > pool capacity {usable_blocks} blocks",
+            )
+        if self.total_slots > 1 and self._sched is not None:
+            with self._sched_cond:
+                if self._sched.queued_count >= self._max_queue_depth:
+                    raise AdmissionRejectedError(
+                        429,
+                        f"server busy: admission queue full ({self._max_queue_depth})",
+                        retry_after=1,
+                    )
+        return need_blocks
+
     def _generate_batched(
         self,
         prompt_ids: List[int],
@@ -630,10 +747,17 @@ class InProcessEngine:
         tenant_id: str,
     ) -> Iterator[Tuple[str, Any]]:
         assert self._sched is not None
+        need_blocks = self.validate_admission(prompt_ids, max_new, spec_k=spec_k)
         out_q: "queue.Queue[Optional[Tuple[str, Any]]]" = queue.Queue()
         with self._sched_cond:
             if self._closed:
                 raise RuntimeError("engine is closed")
+            if self._sched.queued_count >= self._max_queue_depth:
+                raise AdmissionRejectedError(
+                    429,
+                    f"server busy: admission queue full ({self._max_queue_depth})",
+                    retry_after=1,
+                )
             self._req_n += 1
             req_id = f"req-{self._req_n}"
             req = ScheduledRequest(
@@ -642,6 +766,8 @@ class InProcessEngine:
                 prompt_ids=list(prompt_ids),
                 max_new_tokens=max_new,
                 sampling=SamplingConfig(temperature=temperature, top_p=top_p, min_p=min_p, seed=seed, spec_k=spec_k),
+                need_blocks=need_blocks,
+                enqueued_at=time.monotonic(),
             )
             self._req_meta[req_id] = {
                 "out_q": out_q,
@@ -1041,13 +1167,24 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write(f"[ttmx.http] {self.address_string()} - {fmt % args}\n")
 
-    def _send_json(self, status: int, obj: Dict[str, Any]) -> None:
+    def _send_json(self, status: int, obj: Dict[str, Any], extra_headers: Optional[Dict[str, str]] = None) -> None:
         body = json.dumps(obj).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_admission_error(self, exc: AdmissionRejectedError, *, anthropic: bool = False) -> None:
+        hdrs = {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None
+        err_type = "rate_limit_error" if exc.status_code == 429 else "invalid_request_error"
+        if anthropic:
+            self._send_json(exc.status_code, {"type": "error", "error": {"type": err_type, "message": exc.message}}, extra_headers=hdrs)
+        else:
+            self._send_json(exc.status_code, {"error": {"message": exc.message, "type": err_type}}, extra_headers=hdrs)
 
     def _check_auth(self, srv: TTMXHTTPServer) -> bool:
         if not srv.api_key:
@@ -1076,6 +1213,8 @@ class _Handler(BaseHTTPRequestHandler):
                     "model": srv.model_name,
                     "max_seq_len": rt["max_ctx"],
                     "total_slots": rt["total_slots"],
+                    "kv_blocks_total": max(0, getattr(getattr(srv.engine, "_kv_pool", None), "num_blocks", 1) - 1),
+                    "kv_blocks_free": getattr(getattr(srv.engine, "_kv_pool", None), "num_free_blocks", -1),
                     "precision": rt["precision"],
                     "bfp8_classes": rt["bfp8_classes"],
                     "weight_override_sha256": rt["weight_override_sha256"],
@@ -1299,6 +1438,9 @@ class _Handler(BaseHTTPRequestHandler):
                                 break
                 elif kind == "done":
                     done_meta = val
+        except AdmissionRejectedError as exc:
+            self._send_admission_error(exc)
+            return
         except Exception as exc:
             self._send_json(500, {"error": {"message": str(exc)}})
             return
@@ -1394,6 +1536,12 @@ class _Handler(BaseHTTPRequestHandler):
         stops: Tuple[str, ...] = (),
         is_completions: bool = False,
     ) -> None:
+        if hasattr(srv.engine, "validate_admission"):
+            try:
+                srv.engine.validate_admission(prompt_ids, max_tokens, spec_k=spec_k)
+            except AdmissionRejectedError as exc:
+                self._send_admission_error(exc)
+                return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -1584,6 +1732,12 @@ class _Handler(BaseHTTPRequestHandler):
         matcher = StopMatcher(stops)
 
         if stream:
+            if hasattr(srv.engine, "validate_admission"):
+                try:
+                    srv.engine.validate_admission(prompt_ids, max_tokens, spec_k=spec_k)
+                except AdmissionRejectedError as exc:
+                    self._send_admission_error(exc, anthropic=True)
+                    return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
@@ -1678,6 +1832,9 @@ class _Handler(BaseHTTPRequestHandler):
                                 break
                 elif kind == "done":
                     done_meta = val
+        except AdmissionRejectedError as exc:
+            self._send_admission_error(exc, anthropic=True)
+            return
         finally:
             gen_iter.close()
         if matcher.stopped and not done_meta:
@@ -1780,6 +1937,9 @@ class _Handler(BaseHTTPRequestHandler):
                                 break
                 elif kind == "done":
                     done_meta = val
+        except AdmissionRejectedError as exc:
+            self._send_admission_error(exc)
+            return
         finally:
             gen_iter.close()
         if matcher.stopped and not done_meta:
