@@ -61,14 +61,17 @@ def _make_prompt(n: int, seed: int) -> List[int]:
     return [200 + ((seed * 131 + i * 37) % 18000) for i in range(n)]
 
 
-def _stream_req(base_url: str, prompt_ids: List[int], max_tokens: int, timeout_s: float = 180.0) -> Dict[str, Any]:
-    body = json.dumps({
+def _stream_req(base_url: str, prompt_ids: List[int], max_tokens: int, timeout_s: float = 180.0, spec_k: int = -1) -> Dict[str, Any]:
+    payload_dict: Dict[str, Any] = {
         "model": "nemochonk",
-        "prompt": prompt_ids,
+        "prompt_token_ids": prompt_ids,
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": True,
-    }).encode("utf-8")
+    }
+    if spec_k >= 0:
+        payload_dict["spec_k"] = spec_k
+    body = json.dumps(payload_dict).encode("utf-8")
     req = urllib.request.Request(
         f"{base_url}/v1/completions",
         data=body,
@@ -89,16 +92,20 @@ def _stream_req(base_url: str, prompt_ids: List[int], max_tokens: int, timeout_s
                 if payload == "[DONE]":
                     break
                 obj = json.loads(payload)
+                if "error" in obj:
+                    err = f"SSE error: {obj['error']}"
+                    break
                 ch = (obj.get("choices") or [{}])[0]
-                if ch.get("text"):
-                    tok_times.append(time.perf_counter())
                 if ch.get("finish_reason") is not None:
-                    finish_reason = ch.get("finish_reason")
+                    finish_reason = str(ch["finish_reason"])
+                txt = ch.get("text", "")
+                if txt != "" or ch.get("finish_reason") is None:
+                    tok_times.append(time.perf_counter())
     except Exception as e:
         err = f"{type(e).__name__}: {e}"
     t_end = time.perf_counter()
-    if err is None and finish_reason is None:
-        err = f"premature EOF after {len(tok_times)}/{max_tokens}"
+    if err is None and (finish_reason is None or len(tok_times) == 0):
+        err = f"premature/empty EOF after {len(tok_times)}/{max_tokens} (finish={finish_reason})"
     ttft_ms = (tok_times[0] - t0) * 1000.0 if tok_times else -1.0
     itls = [(tok_times[i] - tok_times[i - 1]) * 1000.0 for i in range(1, len(tok_times))]
     itls_sorted = sorted(itls)
@@ -169,16 +176,35 @@ def run_single(base_url: str, mode: str, label: str, out_path: Path) -> int:
     data: Dict[str, Any] = {"label": label, "mode": mode, "load_start": load0, "health_start": h0}
 
     if mode == "full":
-        # Warm 1 tiny request so first-request HTTP/TCP jitter is excluded
+        # Run batched rows BEFORE lone solo rows on BOTH servers (master e4731c8 has a
+        # dangling-solo-trace bug when switching solo -> batched; B7 fixes it).
+        c8 = _run_idle_batch(base_url, 8, 128)
+        if c8["errors"]:
+            raise RuntimeError(f"[{label}] client8 failed: {c8['errors']}")
+        b4 = _run_idle_batch(base_url, 4, 128)
+        if b4["errors"]:
+            raise RuntimeError(f"[{label}] base_4dec failed: {b4['errors']}")
+        r_4_8k = _run_concurrent(base_url, 4, 160, pf_8k, 16, 180.0)
+        if r_4_8k["errors"]:
+            raise RuntimeError(f"[{label}] 4dec_8k failed: {r_4_8k['errors']}")
+        b7 = _run_idle_batch(base_url, 7, 128)
+        if b7["errors"]:
+            raise RuntimeError(f"[{label}] base_7dec failed: {b7['errors']}")
+        r_7_8k = _run_concurrent(base_url, 7, 160, pf_8k, 16, 180.0)
+        if r_7_8k["errors"]:
+            raise RuntimeError(f"[{label}] 7dec_8k failed: {r_7_8k['errors']}")
+        r_4_32k = _run_concurrent(base_url, 4, 320, pf_32k, 16, 300.0)
+        if r_4_32k["errors"]:
+            raise RuntimeError(f"[{label}] 4dec_32k failed: {r_4_32k['errors']}")
+
+        # Warm 1 tiny solo request, then measure lone 64-tok and lone 8K
         _stream_req(base_url, _make_prompt(64, 999), 8, 60.0)
         l64 = _stream_req(base_url, _make_prompt(64, 1), 128, 60.0)
+        if l64["error"]:
+            raise RuntimeError(f"[{label}] lone_64 failed: {l64['error']}")
         l8k = _stream_req(base_url, pf_8k, 16, 120.0)
-        c8 = _run_idle_batch(base_url, 8, 128)
-        b4 = _run_idle_batch(base_url, 4, 128)
-        r_4_8k = _run_concurrent(base_url, 4, 160, pf_8k, 16, 180.0)
-        b7 = _run_idle_batch(base_url, 7, 128)
-        r_7_8k = _run_concurrent(base_url, 7, 160, pf_8k, 16, 180.0)
-        r_4_32k = _run_concurrent(base_url, 4, 320, pf_32k, 16, 300.0)
+        if l8k["error"]:
+            raise RuntimeError(f"[{label}] lone_8k failed: {l8k['error']}")
 
         r_4_8k["kept_pct"] = round(100.0 * r_4_8k["dec_tok_s_mean"] / b4["per_stream_tok_s"], 1) if b4["per_stream_tok_s"] > 0 else 0.0
         r_7_8k["kept_pct"] = round(100.0 * r_7_8k["dec_tok_s_mean"] / b7["per_stream_tok_s"], 1) if b7["per_stream_tok_s"] > 0 else 0.0
