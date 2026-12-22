@@ -476,6 +476,106 @@ def test_shared_single_arena_6_persistent_traces() -> None:
     assert arena._shared_placeholder is None
 
 
+def test_option1_arena_only_prog_refresh_and_mutations() -> None:
+    """Option 1 Rules 1-4:
+    1. Solo trace live + growth -> HARD ERROR on baseline refresh; arena-only -> allowed.
+    2. Program growth forces full DRAM+L1 accounting even on already-verified shape_key;
+       L1 growth -> HARD ERROR; bounded outside-arena DRAM -> counted in stats();
+       exceeding bound -> HARD ERROR.
+    3. Persistent DRAM buffer inside the arena range -> HARD ERROR.
+    """
+    from ttmx.backend.ttnn.lifecycle import DeviceSession
+
+    # --- Test 1: Solo trace live blocks baseline refresh ---
+    class _FakeMD:
+        def __init__(self) -> None:
+            self.entries = 100
+        def num_program_cache_entries(self) -> int:
+            return self.entries
+
+    sess = DeviceSession(fabric_config="stub")
+    md = _FakeMD()
+    sess.mesh_device = md
+    sess._captured_traces = {"m3a_batched_B2_K2048": 1, "decode_m1_b32768": 2}
+    sess._trace_prog_cache_baseline = 100
+    md.entries = 104  # +4 programs compiled
+    raised_solo = False
+    try:
+        sess.acknowledge_verified_prefill_programs(arena_protected_traces=["m3a_batched_B2_K2048"])
+    except RuntimeError as e:
+        raised_solo = "non-arena trace" in str(e) and "decode_m1_b32768" in str(e)
+    assert raised_solo, "Option 1 Rule 1 violated: solo trace live did NOT block baseline refresh!"
+
+    # Remove solo trace -> only arena-protected trace live -> refresh succeeds!
+    sess._captured_traces = {"m3a_batched_B2_K2048": 1}
+    delta = sess.acknowledge_verified_prefill_programs(arena_protected_traces=["m3a_batched_B2_K2048"])
+    assert delta == 4
+    assert sess._trace_prog_cache_baseline == 104
+    assert sess.prog_cache_grew() == 0
+
+    # --- Test 2: Program growth forces mem_view, counts outside-arena DRAM, raises on L1 or bound ---
+    arena, fake_ttnn = _make_clean_arena()
+    arena.capture_batch_into_shared_arena([("m3a_batched_B2_K2048", lambda: None, None)])
+    live_ok = [("streams[0]", _FakeMultiChipTensor([_FakeDeviceTensor(0x700000, 8, 2048) for _ in range(4)]))]
+    fake_ttnn.dram_bytes_per_bank = 10_000_000 + 2048
+    # First yield verifies shape_key=(4096, 4096)
+    arena.assert_yield_accounting("m3a_batched_B2_K2048", live_ok, shape_key=(4096, 4096))
+    calls_before = arena.stats()["mem_view_calls"]
+
+    # Second yield on SAME verified shape_key WITH prog_cache_grew=True and +12,288 B/bank persistent table DRAM
+    fake_ttnn.dram_bytes_per_bank = 10_000_000 + 2048 + 12288
+    arena.assert_yield_accounting("m3a_batched_B2_K2048", live_ok, shape_key=(4096, 4096), prog_cache_grew=True)
+    st = arena.stats()
+    assert st["mem_view_calls"] == calls_before + 1, "prog_cache_grew=True did NOT force get_memory_view!"
+    assert st["prog_cache_persistent_dram_bytes_per_chip"] == 12288 * 8
+    assert st["prog_cache_dram_events"] == 1
+
+    # Third yield on SAME shape_key WITH prog_cache_grew=False and another +4096 B/bank leak -> MUST RAISE!
+    fake_ttnn.dram_bytes_per_bank = 10_000_000 + 2048 + 12288 + 4096
+    raised_leak = False
+    try:
+        arena.assert_yield_accounting("m3a_batched_B2_K2048", live_ok, shape_key=(4096, 4096), force_mem_view=True, prog_cache_grew=False)
+    except RuntimeError as e:
+        raised_leak = "DRAM live-at-yield accounting mismatch" in str(e)
+    assert raised_leak, "Unlisted DRAM leak without prog_cache_grew did NOT raise!"
+
+    # L1 growth during prog_cache_grew=True -> MUST RAISE (Rule 2 + Rule 4 mutation)!
+    fake_ttnn.dram_bytes_per_bank = 10_000_000 + 2048 + 12288
+    fake_ttnn.l1_bytes_per_bank = 4096 + 512
+    raised_l1 = False
+    try:
+        arena.assert_yield_accounting("m3a_batched_B2_K2048", live_ok, shape_key=(4096, 4096), prog_cache_grew=True)
+    except RuntimeError as e:
+        raised_l1 = "L1 live-at-yield delta is non-zero" in str(e)
+    assert raised_l1, "Option 1 Rule 2/4 violated: L1 growth under prog_cache_grew=True did NOT raise!"
+    fake_ttnn.l1_bytes_per_bank = 4096
+
+    # --- Test 3: Persistent buffer inside the arena range -> MUST RAISE (Rule 4 mutation) ---
+    # Recorded scratch inside arena is [0x200000, 0x200000 + 4096) and [0x210000, 0x210000 + 8192)
+    raised_inside = False
+    try:
+        arena.assert_yield_accounting(
+            "m3a_batched_B2_K2048",
+            live_ok,
+            shape_key=(4096, 4096),
+            prog_cache_grew=True,
+            extra_dram_ranges=[(0x200200, 1024)],
+        )
+    except RuntimeError as e:
+        raised_inside = "overlaps recorded trace scratch" in str(e)
+    assert raised_inside, "Option 1 Rule 4 violated: persistent buffer inside arena range did NOT raise!"
+
+    # --- Test 4: Exceeding persistent DRAM bound -> MUST RAISE ---
+    fake_ttnn.dram_bytes_per_bank = 10_000_000 + 2048 + arena._prog_cache_dram_bound_per_bank + 4096
+    raised_bound = False
+    try:
+        arena.assert_yield_accounting("m3a_batched_B2_K2048", live_ok, shape_key=(4096, 4096), prog_cache_grew=True)
+    except RuntimeError as e:
+        raised_bound = "exceeded bound" in str(e)
+    assert raised_bound, "Option 1 Rule 2 violated: persistent prog-cache DRAM above bound did NOT raise!"
+    print("  [option1] Rules 1-4 + 3 mutations PASSED (solo-live, L1-growth, inside-arena, bound)", flush=True)
+
+
 def main() -> int:
     test_arena_capture_and_complete_accounting()
     test_shared_single_arena_6_persistent_traces()
@@ -487,7 +587,8 @@ def main() -> int:
     test_dynamic_yield_policy_adapts_to_measured_step_ms()
     test_server_traced_yield_achieved_share_and_fallback()
     test_mutations_catch_guard_removals()
-    print("B7 TRACE ARENA CPU TESTS + 4 MUTATIONS PASSED", flush=True)
+    test_option1_arena_only_prog_refresh_and_mutations()
+    print("B7 TRACE ARENA CPU TESTS + 7 MUTATIONS PASSED", flush=True)
     return 0
 
 

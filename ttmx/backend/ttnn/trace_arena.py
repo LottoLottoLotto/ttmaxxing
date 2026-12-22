@@ -199,6 +199,16 @@ class TraceScratchArena:
         self._capture_timings_ms: Dict[str, Dict[str, float]] = {}
         self._mem_view_calls: int = 0
         self._mem_view_ns: int = 0
+        # Option 1 Rule 2: track persistent DRAM allocated by newly compiled programs (kernel
+        # binaries / cached tables) outside the held arena, with a hard bound per chip.
+        self._prog_cache_persistent_dram_per_bank: int = 0
+        self._prog_cache_dram_bound_per_bank: int = int(32 * 1024 * 1024) // max(1, int(self.num_dram_banks))
+        self._prog_cache_dram_events: int = 0
+        self._prog_cache_max_single_delta_per_bank: int = 0
+
+    def arena_protected_trace_names(self) -> List[str]:
+        """Return trace names whose arena placeholder is currently held."""
+        return sorted(name for name, e in self.entries.items() if e.placeholder is not None)
 
     def _arena_owned_dram_per_bank(self) -> int:
         total = sum(bpb for _, bpb in self._hole_plugs)
@@ -500,20 +510,30 @@ class TraceScratchArena:
         *,
         shape_key: Optional[Any] = None,
         force_mem_view: bool = False,
+        prog_cache_grew: bool = False,
+        extra_dram_ranges: Sequence[Tuple[int, int]] = (),
     ) -> None:
         """Complete live-list accounting + disjointness + capture-time L1 baseline guard.
 
-        1. ALWAYS verifies EVERY listed live tensor on ALL chips is disjoint from REAL recorded
-           trace scratch ranges (sub-ms, zero device sync).
+        1. ALWAYS verifies EVERY listed live tensor on ALL chips (plus any `extra_dram_ranges`)
+           is disjoint from REAL recorded trace scratch ranges (sub-ms, zero device sync).
         2. Runs mechanical `get_memory_view` DRAM & L1 accounting (~16.9 ms/call) when:
              - `force_mem_view` is True, OR
              - `self.strict_accounting` is True (gates), OR
+             - `prog_cache_grew` is True (Option 1 Rule 2: ALWAYS check on program growth!), OR
              - `shape_key is None`, OR
              - `shape_key` has not yet been verified since the last capture/recapture of `trace_name`.
+        3. L1 growth is ALWAYS a hard error (even when `prog_cache_grew=True`).
+        4. Unlisted DRAM growth is a hard error unless `prog_cache_grew=True`, the arena
+           placeholder is held (so no new DRAM buffer can land in the arena), and cumulative
+           persistent program-cache DRAM stays within `_prog_cache_dram_bound_per_bank`.
         """
         entry = self.entries.get(trace_name)
         if entry is None:
             raise RuntimeError(f"HARD GUARD: no arena entry recorded for live trace '{trace_name}'")
+
+        if extra_dram_ranges:
+            self.assert_live_ranges_disjoint(trace_name, extra_dram_ranges, label="persistent_prog_dram")
 
         # 1. Disjointness on ALL chips + sum unique per-bank DRAM sizes (chip 0 canonical)
         seen_addrs_c0: Dict[int, int] = {}
@@ -537,6 +557,7 @@ class TraceScratchArena:
         need_mem_view = (
             force_mem_view
             or self.strict_accounting
+            or prog_cache_grew
             or (shape_key is None)
             or (shape_key not in verified)
         )
@@ -552,28 +573,60 @@ class TraceScratchArena:
         self._mem_view_ns += time.perf_counter_ns() - t0
         self._mem_view_calls += 1
 
-        actual_dram_delta = (cur_dram - self._arena_owned_dram_per_bank()) - entry.capture_dram_per_bank
-        if actual_dram_delta != listed_dram_sum:
-            raise RuntimeError(
-                f"HARD GUARD ({trace_name}): DRAM live-at-yield accounting mismatch! "
-                f"actual_delta={actual_dram_delta} B/bank (cur_excl_arena={cur_dram - self._arena_owned_dram_per_bank()}, "
-                f"capture_excl_arena={entry.capture_dram_per_bank}) "
-                f"!= listed_live_sum={listed_dram_sum} B/bank ({len(seen_addrs_c0)} unique listed tensors)"
-            )
+        # Rule 2: L1 growth is ALWAYS a hard error (L1 scratch is NOT protected by DRAM placeholder!)
         if cur_l1 > entry.capture_l1_per_bank:
             raise RuntimeError(
                 f"HARD GUARD ({trace_name}): L1 live-at-yield delta is non-zero "
                 f"({cur_l1 - entry.capture_l1_per_bank} B/bank above capture baseline {entry.capture_l1_per_bank} B/bank)!"
             )
+
+        actual_dram_delta = (cur_dram - self._arena_owned_dram_per_bank()) - entry.capture_dram_per_bank
+        expected_dram_delta = listed_dram_sum + self._prog_cache_persistent_dram_per_bank
+        unexplained = actual_dram_delta - expected_dram_delta
+        if unexplained != 0:
+            if prog_cache_grew and unexplained > 0:
+                if entry.placeholder is None:
+                    raise RuntimeError(
+                        f"HARD GUARD ({trace_name}): persistent program-cache DRAM delta (+{unexplained} B/bank) "
+                        f"with NO arena placeholder held!"
+                    )
+                new_total = self._prog_cache_persistent_dram_per_bank + unexplained
+                if new_total > self._prog_cache_dram_bound_per_bank:
+                    raise RuntimeError(
+                        f"HARD GUARD ({trace_name}): persistent program-cache DRAM exceeded bound! "
+                        f"total={new_total * self.num_dram_banks / (1024**2):.3f} MiB/chip "
+                        f"(delta=+{unexplained} B/bank) > bound={self._prog_cache_dram_bound_per_bank * self.num_dram_banks / (1024**2):.2f} MiB/chip"
+                    )
+                self._prog_cache_persistent_dram_per_bank = new_total
+                self._prog_cache_dram_events += 1
+                if unexplained > self._prog_cache_max_single_delta_per_bank:
+                    self._prog_cache_max_single_delta_per_bank = unexplained
+            else:
+                raise RuntimeError(
+                    f"HARD GUARD ({trace_name}): DRAM live-at-yield accounting mismatch! "
+                    f"actual_delta={actual_dram_delta} B/bank (cur_excl_arena={cur_dram - self._arena_owned_dram_per_bank()}, "
+                    f"capture_excl_arena={entry.capture_dram_per_bank}) "
+                    f"!= expected={expected_dram_delta} B/bank "
+                    f"(listed_live_sum={listed_dram_sum} + prog_cache_persistent={self._prog_cache_persistent_dram_per_bank}, "
+                    f"{len(seen_addrs_c0)} unique listed tensors)"
+                )
         if shape_key is not None:
             verified.add(shape_key)
 
-    def assert_post_prefill_zero_leak(self, *, extra_live_tensors: Sequence[Tuple[str, Any]] = ()) -> None:
-        """Mechanically verify 0 unlisted DRAM bytes and 0 L1 bytes remain allocated vs capture baseline."""
+    def assert_post_prefill_zero_leak(
+        self,
+        *,
+        extra_live_tensors: Sequence[Tuple[str, Any]] = (),
+        prog_cache_grew: bool = False,
+    ) -> None:
+        """Mechanically verify 0 unlisted DRAM bytes (or bounded outside-arena prog-cache DRAM
+        when `prog_cache_grew=True`) and 0 L1 bytes remain allocated vs capture baseline."""
         if not self.entries:
             return
         first_name = next(iter(self.entries.keys()))
-        self.assert_yield_accounting(first_name, extra_live_tensors, force_mem_view=True)
+        self.assert_yield_accounting(
+            first_name, extra_live_tensors, force_mem_view=True, prog_cache_grew=prog_cache_grew
+        )
 
     def assert_l1_zero_delta(self, baseline_l1_per_bank: int) -> None:
         """Mechanically verify zero L1 bytes are newly allocated & live above baseline."""
@@ -609,6 +662,15 @@ class TraceScratchArena:
             "capture_timings_ms": dict(self._capture_timings_ms),
             "mem_view_calls": self._mem_view_calls,
             "mem_view_avg_us": round(avg_us, 2),
+            "prog_cache_persistent_dram_bytes_per_chip": self._prog_cache_persistent_dram_per_bank * self.num_dram_banks,
+            "prog_cache_persistent_dram_mib_per_chip": round(
+                (self._prog_cache_persistent_dram_per_bank * self.num_dram_banks) / (1024 ** 2), 4
+            ),
+            "prog_cache_dram_bound_mib_per_chip": round(
+                (self._prog_cache_dram_bound_per_bank * self.num_dram_banks) / (1024 ** 2), 2
+            ),
+            "prog_cache_dram_events": self._prog_cache_dram_events,
+            "prog_cache_max_single_delta_bytes_per_chip": self._prog_cache_max_single_delta_per_bank * self.num_dram_banks,
         }
 
     def release(self, trace_name: str) -> None:

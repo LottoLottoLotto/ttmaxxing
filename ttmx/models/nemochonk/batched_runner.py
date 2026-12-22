@@ -617,13 +617,21 @@ class NemoChonkBatchedRunner:
         tname = self._trace_names.get((int(B), int(kv_lim)))
         if tname is None:
             raise RuntimeError(f"HARD GUARD: no live trace for (B={B}, kv_lim={kv_lim})")
+        grew = bool(hasattr(self.session, "prog_cache_grew") and self.session.prog_cache_grew() > 0)
         self._trace_arena.assert_yield_accounting(
-            tname, live_tensors_named, shape_key=shape_key, force_mem_view=force_mem_view
+            tname,
+            live_tensors_named,
+            shape_key=shape_key,
+            force_mem_view=force_mem_view,
+            prog_cache_grew=grew,
         )
-        # Only after mechanical DRAM+L1 accounting proves 0 unlisted persistent bytes, acknowledge
-        # any variable-kv_len prefill program-cache entries so decode execute_trace stays guarded.
-        if hasattr(self.session, "acknowledge_verified_prefill_programs"):
-            self.session.acknowledge_verified_prefill_programs()
+        # Option 1 Rules 1-2: ONLY after mechanical DRAM+L1 accounting proves 0 L1 growth and
+        # bounded outside-arena persistent DRAM, and ONLY when every live trace is arena-protected,
+        # advance the program-cache baseline so decode execute_trace stays guarded.
+        if grew and hasattr(self.session, "acknowledge_verified_prefill_programs"):
+            self.session.acknowledge_verified_prefill_programs(
+                arena_protected_traces=self._trace_arena.arena_protected_trace_names()
+            )
 
     def kv_tier_for_pos(self, max_pos: int) -> int:
         for k in self.kv_tiers:

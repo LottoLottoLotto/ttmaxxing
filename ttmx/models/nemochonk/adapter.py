@@ -760,6 +760,23 @@ class NemoChonkAdapter(TTModelAdapter):
             finally:
                 self._yield_live_tensors = None
                 self._yield_shape_key = None
+            if keep_live_traces and self._batched is not None and getattr(self._batched, "_trace_arena", None) is not None and self._batched._trace_names:
+                grew_pf = self.sess.prog_cache_grew() > 0
+                if grew_pf:
+                    extra_post: List[Tuple[str, Any]] = []
+                    for ex in self._slot_extra_live.values():
+                        extra_post.extend(ex)
+                    for st_map in self._slot_prefill_states.values():
+                        for mi_k, st_v in st_map.items():
+                            t3 = getattr(st_v, "conv_tail3_rm", None)
+                            if t3 is not None and not getattr(st_v, "_tail3_borrowed", False):
+                                extra_post.append((f"pf_tail3[{mi_k}]", t3))
+                    self._batched._trace_arena.assert_post_prefill_zero_leak(
+                        extra_live_tensors=extra_post, prog_cache_grew=True
+                    )
+                    self.sess.acknowledge_verified_prefill_programs(
+                        arena_protected_traces=self._batched._trace_arena.arena_protected_trace_names()
+                    )
             chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0
             cur_tok = -1
             if sync_dev:
@@ -877,7 +894,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 capture_spec=(need_mtp or bool(req_verify_widths)),
                 verify_widths_override=req_verify_widths,
                 post_prefill_verify_cb=(
-                    (lambda: (self._batched._trace_arena.assert_post_prefill_zero_leak(), self.sess.acknowledge_verified_prefill_programs()))
+                    (lambda: self._verify_post_prefill_arena())
                     if (self._batched is not None and getattr(self._batched, "_trace_arena", None) is not None and self._batched._trace_names)
                     else None
                 ),
@@ -1050,6 +1067,16 @@ class NemoChonkAdapter(TTModelAdapter):
             next_draft_k=(st.cur_k,),
             device_ms=(time.perf_counter() - t0) * 1000.0,
         )
+
+    def _verify_post_prefill_arena(self) -> None:
+        if self._batched is None or getattr(self._batched, "_trace_arena", None) is None or not self._batched._trace_names:
+            return
+        grew = self.sess.prog_cache_grew() > 0
+        self._batched._trace_arena.assert_post_prefill_zero_leak(prog_cache_grew=grew)
+        if grew:
+            self.sess.acknowledge_verified_prefill_programs(
+                arena_protected_traces=self._batched._trace_arena.arena_protected_trace_names()
+            )
 
     def slot_draft_stats(self, slot: int = 0) -> Dict[str, Any]:
         st = self._slot_state.get(slot)

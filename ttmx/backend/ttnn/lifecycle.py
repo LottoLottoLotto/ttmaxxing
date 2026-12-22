@@ -176,19 +176,44 @@ class DeviceSession:
                 "buffers that collide with active trace buffers."
             )
 
-    def acknowledge_verified_prefill_programs(self) -> int:
-        """Advance program-cache baseline ONLY after TraceScratchArena mechanically verifies
-        0 unlisted persistent DRAM bytes and 0 persistent L1 bytes were allocated during
-        variable-kv_len prefill. Returns the number of newly acknowledged entries."""
+    def prog_cache_grew(self) -> int:
+        """Return positive delta if program cache grew above trace baseline, else 0."""
         if self._trace_prog_cache_baseline is None:
             return 0
         cur = self._read_prog_cache_entries()
         if cur is not None and cur > self._trace_prog_cache_baseline:
-            delta = cur - self._trace_prog_cache_baseline
-            self._prefill_verified_prog_entries += delta
-            self._trace_prog_cache_baseline = cur
-            return delta
+            return int(cur - self._trace_prog_cache_baseline)
         return 0
+
+    def acknowledge_verified_prefill_programs(
+        self,
+        *,
+        arena_protected_traces: Optional[Sequence[str]] = None,
+    ) -> int:
+        """Advance program-cache baseline ONLY when:
+        1. EVERY live trace is arena-protected (placeholder held) — if a solo or non-arena
+           trace is live, growth stays a HARD ERROR;
+        2. TraceScratchArena has mechanically verified 0 L1 growth and bounded outside-arena
+           persistent DRAM during prefill.
+        Returns the number of newly acknowledged entries.
+        """
+        if self._trace_prog_cache_baseline is None:
+            return 0
+        cur = self._read_prog_cache_entries()
+        if cur is None or cur <= self._trace_prog_cache_baseline:
+            return 0
+        live = set(self._captured_traces.keys())
+        protected = set(arena_protected_traces) if arena_protected_traces is not None else set()
+        unprotected = sorted(live - protected)
+        if unprotected:
+            raise RuntimeError(
+                f"HARD GUARD: cannot refresh program-cache baseline ({self._trace_prog_cache_baseline} -> {cur}) "
+                f"while non-arena trace(s) {unprotected} are live!"
+            )
+        delta = cur - self._trace_prog_cache_baseline
+        self._prefill_verified_prog_entries += delta
+        self._trace_prog_cache_baseline = cur
+        return delta
 
     def prog_cache_guard_stats(self) -> Dict[str, Any]:
         n = self._prog_cache_check_calls
