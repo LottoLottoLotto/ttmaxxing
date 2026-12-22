@@ -156,29 +156,67 @@ class DraftDecision:
 
 @dataclass
 class DraftStats:
-    """Per-request or aggregate draft source telemetry."""
+    """Per-request or aggregate draft source telemetry, including per-match-length breakdown."""
 
     lookup_cycles: int = 0
     lookup_drafted: int = 0
     lookup_accepted: int = 0
+    lookup_time_s: float = 0.0
     mtp_cycles: int = 0
     mtp_drafted: int = 0
     mtp_accepted: int = 0
+    mtp_time_s: float = 0.0
     plain_cycles: int = 0
+    plain_time_s: float = 0.0
+    # Per matched n-gram length (e.g. 2, 3, 4, 5): {n: [cycles, drafted, accepted, time_s]}
+    lookup_by_ngram: Dict[int, List[float]] | None = None
 
-    def as_dict(self) -> Dict[str, int | float]:
+    def record_lookup(self, matched_ngram: int, drafted: int, accepted: int, elapsed_s: float = 0.0) -> None:
+        self.lookup_cycles += 1
+        self.lookup_drafted += int(drafted)
+        self.lookup_accepted += int(accepted)
+        self.lookup_time_s += float(elapsed_s)
+        if self.lookup_by_ngram is None:
+            self.lookup_by_ngram = {}
+        rec = self.lookup_by_ngram.get(int(matched_ngram))
+        if rec is None:
+            self.lookup_by_ngram[int(matched_ngram)] = [1.0, float(drafted), float(accepted), float(elapsed_s)]
+        else:
+            rec[0] += 1.0
+            rec[1] += float(drafted)
+            rec[2] += float(accepted)
+            rec[3] += float(elapsed_s)
+
+    def as_dict(self) -> Dict[str, object]:
         tot_cyc = self.lookup_cycles + self.mtp_cycles + self.plain_cycles
+        by_ng: Dict[str, Dict[str, float | int]] = {}
+        for n in sorted((self.lookup_by_ngram or {}).keys()):
+            cyc, dr, acc, ts = (self.lookup_by_ngram or {})[n]
+            committed = cyc + acc
+            by_ng[str(n)] = {
+                "cycles": int(cyc),
+                "drafted": int(dr),
+                "accepted": int(acc),
+                "accept_rate": round(acc / dr, 4) if dr else 0.0,
+                "mean_accepted_per_cycle": round(acc / cyc, 4) if cyc else 0.0,
+                "net_ms_per_tok": round((ts * 1000.0) / committed, 3) if (ts > 0 and committed > 0) else 0.0,
+                "total_ms": round(ts * 1000.0, 2),
+            }
         return {
             "lookup_cycles": self.lookup_cycles,
             "lookup_drafted": self.lookup_drafted,
             "lookup_accepted": self.lookup_accepted,
             "lookup_accept_rate": (self.lookup_accepted / self.lookup_drafted) if self.lookup_drafted else 0.0,
             "lookup_cycle_share": (self.lookup_cycles / tot_cyc) if tot_cyc else 0.0,
+            "lookup_net_ms_per_tok": round((self.lookup_time_s * 1000.0) / max(self.lookup_cycles + self.lookup_accepted, 1), 3) if self.lookup_time_s > 0 else 0.0,
+            "lookup_by_ngram": by_ng,
             "mtp_cycles": self.mtp_cycles,
             "mtp_drafted": self.mtp_drafted,
             "mtp_accepted": self.mtp_accepted,
             "mtp_accept_rate": (self.mtp_accepted / self.mtp_drafted) if self.mtp_drafted else 0.0,
+            "mtp_net_ms_per_tok": round((self.mtp_time_s * 1000.0) / max(self.mtp_cycles + self.mtp_accepted, 1), 3) if self.mtp_time_s > 0 else 0.0,
             "plain_cycles": self.plain_cycles,
+            "plain_net_ms_per_tok": round((self.plain_time_s * 1000.0) / max(self.plain_cycles, 1), 3) if self.plain_time_s > 0 else 0.0,
         }
 
 

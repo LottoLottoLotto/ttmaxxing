@@ -15,7 +15,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from ttmx.blocks.spec_dispatch import execute_spec_decode_step
+from ttmx.blocks.spec_dispatch import execute_spec_decode_step, feed_prompt_to_drafter
 from ttmx.core.interfaces import SamplingConfig
 from ttmx.core.lookup_drafter import (
     DraftDepthPolicy,
@@ -43,6 +43,8 @@ class _MockSpecRunner:
         self.verify_calls = 0
         self.rollback_calls = 0
         self.mtp_h_set_calls = 0
+        self.mtp_h_from_m1_calls = 0
+        self.mtp_kv_only_calls: List[Tuple[int, int]] = []
 
     def reset(self, prompt: List[int]) -> None:
         self.history = list(prompt)
@@ -52,6 +54,8 @@ class _MockSpecRunner:
         self.verify_calls = 0
         self.rollback_calls = 0
         self.mtp_h_set_calls = 0
+        self.mtp_h_from_m1_calls = 0
+        self.mtp_kv_only_calls = []
 
     def _logits_for_state(self, hist: List[int]) -> torch.Tensor:
         # Deterministic logits from full state history; if scripted_tail has an entry for
@@ -105,9 +109,13 @@ class _MockSpecRunner:
 
     def _set_mtp_h_from_m1(self) -> None:
         self.mtp_h_set_calls += 1
+        self.mtp_h_from_m1_calls += 1
 
     def _set_mtp_h_from_verify(self, M: int, r: int) -> None:
         self.mtp_h_set_calls += 1
+
+    def step_mtp_kv_only(self, tok: int, mtp_pos: int) -> None:
+        self.mtp_kv_only_calls.append((int(tok), int(mtp_pos)))
 
     def _chain_mtp_h(self) -> None:
         pass
@@ -392,10 +400,101 @@ def test_mutations_caught() -> None:
     print("  [PASS] All 3 N5 mutations caught (M1 no-feed, M2 no-rollback, M3 ignore-spec_k=0)")
 
 
+def test_plain_step_clears_mtp_h_primed_and_re_primes() -> None:
+    """Item 3: after a plain M=1 step, mtp_h_primed MUST return False so a later MTP draft re-primes from m1."""
+    runner = _MockSpecRunner(vocab_size=128)
+    runner.reset([1, 2, 3, 4])
+    drafter = SuffixLookupDrafter()
+    drafter.feed([1, 2, 3, 4])
+    pol = DraftDepthPolicy(default_mtp_k=1, enable_lookup=False)
+    stats = DraftStats()
+    sc = SamplingConfig(temperature=0.0, spec_k=-1)
+
+    # Start with mtp_h_primed=True (simulating previous verify step), run a PLAIN step
+    emitted, _, _, _, _, primed_after_plain, src = execute_spec_decode_step(
+        runner, drafter, pol, stats,
+        cur_tok=5, cur_pos=4, max_seq_len=1024, sampling=sc,
+        mode="plain", mtp_h_primed=True,
+    )
+    assert src == "none"
+    assert primed_after_plain is False, "Plain step MUST return mtp_h_primed=False!"
+
+    # Next MTP step MUST call _set_mtp_h_from_m1() because primed_after_plain is False
+    m1_set_before = runner.mtp_h_from_m1_calls
+    _, _, _, _, _, primed_after_mtp, src2 = execute_spec_decode_step(
+        runner, drafter, pol, stats,
+        cur_tok=emitted[-1], cur_pos=5, max_seq_len=1024, sampling=sc,
+        mode="spec", mtp_h_primed=primed_after_plain,
+    )
+    assert src2 == "mtp" and primed_after_mtp is True
+    assert runner.mtp_h_from_m1_calls == m1_set_before + 1, "MTP step after plain MUST re-prime from m1!"
+    print("  [PASS] plain step clears mtp_h_primed=False and next MTP step re-primes from m1")
+
+
+def test_chunked_and_cached_prefix_full_prompt_feed() -> None:
+    """Item 4: drafter receives the FULL prompt on chunked prefill AND cached-prefix restore."""
+    # Case A: prompt arrives in 3 chunks (no full_prompt_ids)
+    d_chunk = SuffixLookupDrafter(min_ngram=2, max_ngram=5)
+    c1 = [10, 20, 30, 40, 50]
+    c2 = [60, 70, 80, 90]
+    c3 = [10, 20]
+    feed_prompt_to_drafter(d_chunk, token_ids=c1, start_pos=0, is_final=False)
+    feed_prompt_to_drafter(d_chunk, token_ids=c2, start_pos=5, is_final=False)
+    feed_prompt_to_drafter(d_chunk, token_ids=c3, start_pos=9, is_final=True, first_emitted=30)
+    # Suffix [20, 30] matches chunk 1 -> predicts [40, 50, 60]
+    toks_c, mlen_c = d_chunk.draft(3)
+    assert mlen_c == 3 and toks_c == [40, 50, 60], f"Chunked feed missed earlier chunk: {(toks_c, mlen_c)}"
+
+    # Case B: cached prefix (2048 tokens reused, only tiny suffix passed as token_ids, full_prompt_ids provided)
+    d_cache = SuffixLookupDrafter(min_ngram=2, max_ngram=5)
+    cached_prefix = [500 + (i % 400) for i in range(2048)]
+    # Plant a unique 3-gram in the cached prefix
+    cached_prefix[100:106] = [9001, 9002, 9003, 9004, 9005, 9006]
+    suffix = [777, 9001, 9002]
+    full_prompt = cached_prefix + suffix
+    feed_prompt_to_drafter(
+        d_cache, token_ids=suffix, start_pos=2048, is_final=True,
+        full_prompt_ids=full_prompt, first_emitted=9003,
+    )
+    toks_p, mlen_p = d_cache.draft(3)
+    assert mlen_p == 3 and toks_p == [9004, 9005, 9006], f"Cached-prefix feed missed prefix: {(toks_p, mlen_p)}"
+    print("  [PASS] drafter receives full prompt across chunked prefill and cached-prefix restore")
+
+
+def test_per_ngram_stats_and_mtp_hole_filling() -> None:
+    """Items 1 & 2: per-match-length stats (2,3,4,5) and optional fill_mtp_holes trace calls."""
+    runner = _MockSpecRunner(vocab_size=128)
+    prompt = [1, 2, 10, 20, 30, 40, 50, 60, 10, 20, 30]
+    runner.reset(prompt)
+    drafter = SuffixLookupDrafter(min_ngram=2, max_ngram=5)
+    drafter.feed(prompt)
+    pol = DraftDepthPolicy(default_mtp_k=1, max_lookup_k=3, min_lookup_match=2, enable_lookup=True)
+    stats = DraftStats()
+    sc = SamplingConfig(temperature=0.0, spec_k=-1)
+
+    emitted, dr, acc, _, _, primed, src = execute_spec_decode_step(
+        runner, drafter, pol, stats,
+        cur_tok=40, cur_pos=len(prompt), max_seq_len=1024, sampling=sc,
+        mode="spec", mtp_h_primed=True, fill_mtp_holes=True,
+    )
+    assert src == "lookup" and dr == 3
+    sd = stats.as_dict()
+    assert "3" in sd["lookup_by_ngram"], f"Expected match_len=3 bucket in stats: {sd}"
+    assert sd["lookup_by_ngram"]["3"]["cycles"] == 1
+    # fill_mtp_holes=True must fill cur_pos-1 + acc holes
+    assert len(runner.mtp_kv_only_calls) == 1 + acc, (
+        f"Expected {1 + acc} mtp_kv_only hole fills, got {runner.mtp_kv_only_calls}"
+    )
+    print(f"  [PASS] per-ngram stats ({sd['lookup_by_ngram']}) & fill_mtp_holes ({len(runner.mtp_kv_only_calls)} fills)")
+
+
 if __name__ == "__main__":
     test_suffix_lookup_basic_and_recency()
     test_rolling_window_250k_prompt_and_zero_rebuild_stall()
     test_draft_depth_policy_and_crossover()
     test_execute_spec_decode_step_greedy_and_sampled_bit_exact()
+    test_plain_step_clears_mtp_h_primed_and_re_primes()
+    test_chunked_and_cached_prefix_full_prompt_feed()
+    test_per_ngram_stats_and_mtp_hole_filling()
     test_mutations_caught()
     print("ALL N5 LOOKUP DRAFTER + DRAFT-DEPTH POLICY CPU TESTS PASSED")

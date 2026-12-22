@@ -3,17 +3,19 @@
 """N5 Card Gate: Host SuffixLookupDrafter + DraftDepthPolicy exactness & speedup on 4x Blackhole.
 
 Verifies on default BFP8 build (TT_METAL_TRACE_ALLOC_TRACKING=1):
-  1. Bit-identity vs plain M=1 (spec_k=0) on 11 prompts (8 standard bench prompts + code-edit, RAG, JSON):
-     - Greedy (T=0.0): auto (lookup+K=1) == plain 100% identical tokens.
-     - Position-keyed sampled (T=1.0, top_p=1.0, min_p=0.005, seed=42): auto == plain 100% identical tokens.
-  2. Like-for-like speed comparison (same session, CPU idle):
-     - Reports tok/s per prompt class (bench_8, code_edit, rag_quote, json_tool) for plain, MTP K=1, and N5 Lookup+K=1.
-     - Asserts no loss > 1.0% vs MTP K=1 on prompts where lookup never hits (and on bench_8 aggregate).
-     - Asserts lookup_cycles > 0 on code_edit.
+  1. Bit-identity vs plain M=1 (spec_k=0) on 13 prompts (8 bench + code_edit + rag_quote + json_tool
+     + multiturn_quote + long_ctx_33k > 32K), 256 generated tokens:
+     - Greedy (T=0.0): lookup+K=1 == K=1 == plain (100% identical tokens).
+     - Position-keyed sampled (T=1.0, top_p=1.0, min_p=0.005, seed=42): lookup+K=1 == plain (100%).
+  2. Like-for-like speed comparison with 3 alternating repeats (plain / K1 / lookup interleaved):
+     - Reports median and [min, max] tok/s per prompt and per class.
+     - Reports aggregate per-match-length (2, 3, 4, 5) acceptance and net ms/tok for break-even sizing.
+     - Measures MTP cache hole-filling (`fill_mtp_holes=False` vs `True`) on MTP acceptance & net tok/s.
 """
 from __future__ import annotations
 
 import json
+import statistics
 import subprocess
 import time
 from pathlib import Path
@@ -46,10 +48,12 @@ def _run_one(
     sampling: SamplingConfig,
     *,
     enable_lookup: bool,
+    fill_mtp_holes: bool = False,
     mode: str = "spec",
 ) -> Tuple[List[int], float, Dict]:
     adapter.reset_slot(0)
     adapter._draft_policy.enable_lookup = bool(enable_lookup)
+    adapter._fill_mtp_holes = bool(fill_mtp_holes)
     cur_tok, _meta = adapter.prefill_chunk(
         0, prompt_ids, 0, [], sampling, is_final=True, full_prompt_ids=prompt_ids
     )
@@ -77,13 +81,21 @@ def _run_one(
     return out, tok_s, adapter.slot_draft_stats(0)
 
 
+def _med_rng(vals: List[float]) -> Dict[str, float]:
+    return {
+        "median": round(float(statistics.median(vals)), 2),
+        "min": round(float(min(vals)), 2),
+        "max": round(float(max(vals)), 2),
+    }
+
+
 def main() -> None:
     tok = NemoChonkTokenizer(MODEL_DIR)
     adapter = NemoChonkAdapter(
         model_dir=MODEL_DIR,
         stock_cache=STOCK_CACHE,
         k1_cache=K1_CACHE,
-        max_seq_len=33024,
+        max_seq_len=40960,
         precision="bfp8",
         warmup=True,
         max_slots=1,
@@ -135,46 +147,150 @@ def main() -> None:
                 ),
             }]),
         ))
+        prompt_specs.append((
+            "multiturn_quote",
+            "multiturn_chat_quote",
+            tok.format_chat([
+                {
+                    "role": "user",
+                    "content": (
+                        "Remember these three deployment rules for our inference cluster: "
+                        "(1) Always enable TT_METAL_TRACE_ALLOC_TRACKING=1 on candidate builds to catch live-trace allocations. "
+                        "(2) Never use pkill -f with a substring that matches the calling wrapper command. "
+                        "(3) Every merge to master requires ttmx premerge PASS with all artifacts matching HEAD."
+                    ),
+                },
+                {
+                    "role": "assistant",
+                    "content": "Understood. I have recorded all three deployment rules for the cluster.",
+                },
+                {
+                    "role": "user",
+                    "content": "Repeat all three deployment rules verbatim as a numbered checklist, and add a short rationale under each.",
+                },
+            ]),
+        ))
 
+        # Long-context row starting past 32K (> 32,768 tokens)
+        filler_para = (
+            "The distributed inference engine schedules prefill chunks and batched decode steps across four Blackhole "
+            "chips connected in a two-link ring topology while maintaining strict per-tenant KV block isolation. "
+        )
+        long_text = (filler_para * 1350) + "\nNow summarize the main architectural guarantees mentioned above in one concise paragraph."
+        long_ids = tok.format_chat([{"role": "user", "content": long_text}])
+        if len(long_ids) <= 32768:
+            # Pad deterministically to ~33,100 tokens
+            pad_unit = tok.encode(filler_para)
+            while len(long_ids) < 33100:
+                long_ids = long_ids[:16] + pad_unit + long_ids[16:]
+        prompt_specs.append(("long_ctx_33k", "long_ctx_gt32k", long_ids))
+
+        n_gen = 256
+        n_repeats = 3
         exact_rows = []
+        agg_by_ngram: Dict[str, List[float]] = {}
+
         for pclass, pname, pids in prompt_specs:
             sc_plain = SamplingConfig(temperature=0.0, spec_k=0)
             sc_auto = SamplingConfig(temperature=0.0, spec_k=-1)
-            out_p, tps_p, _ = _run_one(adapter, pids, 128, sc_plain, enable_lookup=False, mode="plain")
-            out_k1, tps_k1, _ = _run_one(adapter, pids, 128, sc_auto, enable_lookup=False, mode="spec")
-            out_n5, tps_n5, st_n5 = _run_one(adapter, pids, 128, sc_auto, enable_lookup=True, mode="spec")
+            tps_p_list: List[float] = []
+            tps_k1_list: List[float] = []
+            tps_n5_list: List[float] = []
+            out_p_ref = None
+            greedy_ok = True
+            st_n5_last: Dict = {}
+            for _rep in range(n_repeats):
+                op, tp, _ = _run_one(adapter, pids, n_gen, sc_plain, enable_lookup=False, mode="plain")
+                ok1, tk1, _ = _run_one(adapter, pids, n_gen, sc_auto, enable_lookup=False, mode="spec")
+                on5, tn5, st_n5 = _run_one(adapter, pids, n_gen, sc_auto, enable_lookup=True, mode="spec")
+                if out_p_ref is None:
+                    out_p_ref = op
+                if op != out_p_ref or ok1 != out_p_ref or on5 != out_p_ref:
+                    greedy_ok = False
+                tps_p_list.append(tp)
+                tps_k1_list.append(tk1)
+                tps_n5_list.append(tn5)
+                st_n5_last = st_n5
 
+            # Aggregate per-match-length stats from the last repeat
+            for ng_s, ng_d in (st_n5_last.get("lookup_by_ngram") or {}).items():
+                acc_rec = agg_by_ngram.setdefault(ng_s, [0.0, 0.0, 0.0, 0.0])
+                acc_rec[0] += float(ng_d["cycles"])
+                acc_rec[1] += float(ng_d["drafted"])
+                acc_rec[2] += float(ng_d["accepted"])
+                acc_rec[3] += float(ng_d["total_ms"])
+
+            # Sampled exactness (256 tokens, T=1.0, top_p=1.0, min_p=0.005, seed=42)
             sc_sp = SamplingConfig(temperature=1.0, top_p=1.0, min_p=0.005, seed=42, spec_k=0)
             sc_sa = SamplingConfig(temperature=1.0, top_p=1.0, min_p=0.005, seed=42, spec_k=-1)
-            out_sp, _, _ = _run_one(adapter, pids, 128, sc_sp, enable_lookup=False, mode="plain")
-            out_sa, _, st_sa = _run_one(adapter, pids, 128, sc_sa, enable_lookup=True, mode="spec")
+            out_sp, _, _ = _run_one(adapter, pids, n_gen, sc_sp, enable_lookup=False, mode="plain")
+            out_sa, _, st_sa = _run_one(adapter, pids, n_gen, sc_sa, enable_lookup=True, mode="spec")
 
+            med_p = statistics.median(tps_p_list)
+            med_k1 = statistics.median(tps_k1_list)
+            med_n5 = statistics.median(tps_n5_list)
             row = {
                 "prompt_class": pclass,
                 "prompt": pname,
                 "prompt_tokens": len(pids),
-                "greedy_exact_vs_plain": (out_n5 == out_p) and (out_k1 == out_p),
+                "n_gen": n_gen,
+                "repeats": n_repeats,
+                "greedy_exact_vs_plain": greedy_ok,
                 "sampled_exact_vs_plain": (out_sa == out_sp),
-                "plain_tok_s": round(tps_p, 2),
-                "mtp_k1_tok_s": round(tps_k1, 2),
-                "n5_lookup_k1_tok_s": round(tps_n5, 2),
-                "delta_vs_mtp_k1_pct": round((tps_n5 / max(tps_k1, 1e-6) - 1.0) * 100.0, 2),
-                "n5_greedy_stats": st_n5,
+                "plain_tok_s": _med_rng(tps_p_list),
+                "mtp_k1_tok_s": _med_rng(tps_k1_list),
+                "n5_lookup_k1_tok_s": _med_rng(tps_n5_list),
+                "delta_vs_mtp_k1_pct": round((med_n5 / max(med_k1, 1e-6) - 1.0) * 100.0, 2),
+                "n5_greedy_stats": st_n5_last,
                 "n5_sampled_stats": st_sa,
-                "passed": (out_n5 == out_p) and (out_k1 == out_p) and (out_sa == out_sp),
+                "passed": greedy_ok and (out_sa == out_sp),
             }
             exact_rows.append(row)
             print(json.dumps(row), flush=True)
 
-        # Aggregate tok/s per prompt class
+        # Item 2: Measure MTP cache hole-filling (`fill_mtp_holes=False` vs `True`) on 3 representative prompts
+        hole_eval = []
+        hole_targets = [x for x in prompt_specs if x[1] in ("bench_4_explain", "code_edit_scheduler", "rag_quote_spec")]
+        sc_auto = SamplingConfig(temperature=0.0, spec_k=-1)
+        for _cls, pname, pids in hole_targets:
+            t_no, t_yes = [], []
+            st_no, st_yes = {}, {}
+            for _rep in range(3):
+                _, t0, st_no = _run_one(adapter, pids, n_gen, sc_auto, enable_lookup=True, fill_mtp_holes=False, mode="spec")
+                _, t1, st_yes = _run_one(adapter, pids, n_gen, sc_auto, enable_lookup=True, fill_mtp_holes=True, mode="spec")
+                t_no.append(t0); t_yes.append(t1)
+            hole_eval.append({
+                "prompt": pname,
+                "no_fill_tok_s": _med_rng(t_no),
+                "fill_holes_tok_s": _med_rng(t_yes),
+                "no_fill_mtp_acc_rate": round(float(st_no.get("mtp_accept_rate", 0.0)), 4),
+                "fill_holes_mtp_acc_rate": round(float(st_yes.get("mtp_accept_rate", 0.0)), 4),
+                "delta_tok_s_pct": round((statistics.median(t_yes) / max(statistics.median(t_no), 1e-6) - 1.0) * 100.0, 2),
+            })
+
+        # Aggregate per-match-length breakdown (2, 3, 4, 5)
+        ngram_summary = {}
+        for ng_s in sorted(agg_by_ngram.keys(), key=int):
+            cyc, dr, acc, tot_ms = agg_by_ngram[ng_s]
+            committed = cyc + acc
+            ngram_summary[ng_s] = {
+                "cycles": int(cyc),
+                "drafted": int(dr),
+                "accepted": int(acc),
+                "accept_rate": round(acc / dr, 4) if dr else 0.0,
+                "mean_accepted_per_cycle": round(acc / cyc, 4) if cyc else 0.0,
+                "net_ms_per_tok": round(tot_ms / committed, 3) if committed else 0.0,
+            }
+
+        # Aggregate tok/s per prompt class (using per-prompt medians)
         by_class: Dict[str, Dict[str, float]] = {}
-        for cls in ("bench_8", "code_edit", "rag_quote", "json_tool"):
+        for cls in ("bench_8", "code_edit", "rag_quote", "json_tool", "multiturn_quote", "long_ctx_33k"):
             c_rows = [r for r in exact_rows if r["prompt_class"] == cls]
             if not c_rows:
                 continue
-            mean_p = sum(r["plain_tok_s"] for r in c_rows) / len(c_rows)
-            mean_k1 = sum(r["mtp_k1_tok_s"] for r in c_rows) / len(c_rows)
-            mean_n5 = sum(r["n5_lookup_k1_tok_s"] for r in c_rows) / len(c_rows)
+            mean_p = sum(r["plain_tok_s"]["median"] for r in c_rows) / len(c_rows)
+            mean_k1 = sum(r["mtp_k1_tok_s"]["median"] for r in c_rows) / len(c_rows)
+            mean_n5 = sum(r["n5_lookup_k1_tok_s"]["median"] for r in c_rows) / len(c_rows)
             by_class[cls] = {
                 "n_prompts": len(c_rows),
                 "plain_tok_s": round(mean_p, 2),
@@ -183,7 +299,6 @@ def main() -> None:
                 "delta_vs_mtp_k1_pct": round((mean_n5 / max(mean_k1, 1e-6) - 1.0) * 100.0, 2),
             }
 
-        # Reviewer gate: no loss > 1% where lookup never hits (and on bench_8 aggregate)
         zero_hit_rows = [r for r in exact_rows if r["n5_greedy_stats"]["lookup_cycles"] == 0]
         zero_hit_no_loss = all(r["delta_vs_mtp_k1_pct"] >= -1.0 for r in zero_hit_rows)
         bench8_no_loss = by_class["bench_8"]["delta_vs_mtp_k1_pct"] >= -1.0
@@ -200,13 +315,15 @@ def main() -> None:
             "git_commit": git_commit,
             "runtime_info": runtime_info,
             "per_class_tok_s": by_class,
+            "lookup_by_ngram_summary": ngram_summary,
+            "mtp_hole_fill_eval": hole_eval,
             "zero_hit_no_loss_1pct": zero_hit_no_loss,
             "bench8_no_loss_1pct": bench8_no_loss,
             "code_edit_lookup_active": code_lookup_active,
             "all_pass": all_pass,
             "rows": exact_rows,
         }
-        out_path = Path("/home/ttuser/work/nemochonk-n5/raw/n5_lookup_card_gate.json")
+        out_path = Path(__file__).resolve().parents[2] / "raw" / "n5_lookup_card_gate.json"
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(out_obj, indent=2))
         print(f"N5 CARD GATE DONE all_pass={all_pass} per_class={json.dumps(by_class)} saved={out_path}", flush=True)

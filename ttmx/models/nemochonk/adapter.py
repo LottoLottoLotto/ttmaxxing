@@ -16,7 +16,7 @@ import torch
 import ttnn
 
 from ttmx.core.kv_pool import size_kv_pool_from_free_dram
-from ttmx.blocks.spec_dispatch import execute_spec_decode_step
+from ttmx.blocks.spec_dispatch import execute_spec_decode_step, feed_prompt_to_drafter
 from ttmx.core.lookup_drafter import (
     DraftDepthPolicy,
     DraftStats,
@@ -135,6 +135,7 @@ class NemoChonkAdapter(TTModelAdapter):
             enable_lookup_draft = env_lk not in ("0", "false", "no", "off")
         env_mtp_pol = os.environ.get("NEMOCHONK_MTP_POLICY", "fixed_k1").strip().lower()
         adaptive_mtp = env_mtp_pol == "adaptive"
+        self._fill_mtp_holes = os.environ.get("NEMOCHONK_FILL_MTP_HOLES", "0").strip().lower() in ("1", "true", "yes", "on")
         self._draft_policy = DraftDepthPolicy(
             default_mtp_k=(3 if adaptive_mtp else 1),
             max_lookup_k=3,
@@ -756,9 +757,15 @@ class NemoChonkAdapter(TTModelAdapter):
             )
             cur_tok = _sampling.sample_position_keyed(p0, seed=sampling.seed, abs_pos=len(prompt_ids) - 1)
 
-        # Prime host-side suffix lookup drafter with full prompt + first emitted token
-        st.drafter.feed(prompt_ids)
-        st.drafter.feed([cur_tok])
+        # Prime host-side suffix lookup drafter with FULL prompt (incl. chunked & cached-prefix) + first emitted token
+        feed_prompt_to_drafter(
+            st.drafter,
+            token_ids=token_ids,
+            start_pos=start_pos,
+            is_final=is_final,
+            full_prompt_ids=full_prompt_ids,
+            first_emitted=cur_tok,
+        )
 
         return cur_tok, {
             "prefill_path": prefill_path,
@@ -834,6 +841,7 @@ class NemoChonkAdapter(TTModelAdapter):
             adaptive_k=st.adaptive_k,
             ema_acc=st.ema_acc,
             mtp_h_primed=st.mtp_h_primed,
+            fill_mtp_holes=self._fill_mtp_holes,
             eos_id=EOS_ID,
         )
         st.cur_k = next_k
