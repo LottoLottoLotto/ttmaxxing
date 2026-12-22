@@ -273,7 +273,7 @@ def main() -> int:
         }
         print(f"[3] 8-client: exact={exact_8}/8 steady={ss_tok_s:.2f} wall={tot_toks_8/wall_8:.2f} tok/s", flush=True)
 
-        # 4. 250K needle request while 4 other clients decode concurrently through emx!
+        # 4. 250K needle request while 4 other clients decode concurrently + 5 waiting requests through emx!
         started_dec = threading.Event()
         dec_seen = [0]
 
@@ -284,15 +284,23 @@ def main() -> int:
 
         def _run_needle() -> dict:
             started_dec.wait(timeout=15.0)
-            return stream_chat(gw_url, needle_text, max_tokens=32, tenant="t_needle", timeout=600)
+            return stream_chat(gw_url, needle_text, max_tokens=128, tenant="t_needle", timeout=600)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+        def _run_waiter(wi: int) -> dict:
+            started_dec.wait(timeout=15.0)
+            time.sleep(0.5 + 0.1 * wi)
+            return stream_chat(gw_url, PROMPTS_8[(4 + wi) % 8], max_tokens=64, tenant=f"wait{wi}", timeout=600)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
             f_decs = [ex.submit(stream_chat, gw_url, PROMPTS_8[i], 256, f"dec{i}", 600, _on_dec_tok) for i in range(4)]
             f_ndl = ex.submit(_run_needle)
+            f_waits = [ex.submit(_run_waiter, wi) for wi in range(5)]
             dec_res = [f.result() for f in f_decs]
             ndl_res = f_ndl.result()
+            wait_res = [f.result() for f in f_waits]
 
         dec_exact = sum(1 for i in range(4) if dec_res[i]["text"] == solo_refs[i]["text"])
+        wait_ok = sum(1 for r in wait_res if r["n_tokens"] >= 60)
         ndl_hit = needle_secret in ndl_res["text"]
         dec_itls = [x for r in dec_res for x in r["itls_ms"]]
         status_after = get_json(f"{backend_url}/admin/status")
@@ -301,15 +309,17 @@ def main() -> int:
             "prompt_tokens": needle_ntok,
             "needle_ttft_s": round(ndl_res["ttft_ms"] / 1000.0, 2),
             "needle_secret": needle_secret,
-            "needle_output": ndl_res["text"][:120],
+            "needle_output": ndl_res["text"][:160],
             "needle_hit": ndl_hit,
             "survivors_exact": f"{dec_exact}/4",
+            "waiters_completed": f"{wait_ok}/5",
+            "waiters_ttft_s": [round(r["ttft_ms"] / 1000.0, 2) for r in wait_res],
             "decoders_itl_p50_ms": round(_pct(dec_itls, 50), 2),
             "decoders_itl_p99_ms": round(_pct(dec_itls, 99), 2),
             "kv_blocks_leaked": leaked,
-            "passed": (ndl_hit and dec_exact == 4 and leaked == 0),
+            "passed": (ndl_hit and dec_exact == 4 and wait_ok == 5 and leaked == 0),
         }
-        print(f"[4] 250K needle + 4 decoders: hit={ndl_hit} surv={dec_exact}/4 ttft={ndl_res['ttft_ms']/1000:.1f}s leaked={leaked}", flush=True)
+        print(f"[4] 250K needle + 4 decoders + 5 waiters: hit={ndl_hit} surv={dec_exact}/4 wait={wait_ok}/5 ttft={ndl_res['ttft_ms']/1000:.1f}s leaked={leaked}", flush=True)
 
         # Capture container logs before stop to check allocator warnings
         dlogs = subprocess.check_output(["docker", "logs", container_name], stderr=subprocess.STDOUT, text=True)
