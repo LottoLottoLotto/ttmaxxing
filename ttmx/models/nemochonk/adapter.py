@@ -277,11 +277,14 @@ class NemoChonkAdapter(TTModelAdapter):
                 defer_trace_capture=True,
             )
             if warmup:
+                # Set block_table BEFORE prefill warmup so pooled copy_tiles_to_paged_kv
+                # (head_dim=256 and head_dim=128) warms before persistent batched traces go live!
+                self.runner.set_block_table(list(range(1, min(69, self._batched._blocks_per_slot + 1))))
                 # Minimal prepared-ladder warmup (zero duplicates, <=45s warm ready):
                 # 4196 = 4096 + 100->128 warms C=4096 (short+sparse), C=128 (padded+sparse), and MTP/logits;
-                # (2048, 1024, 512, 256) warm intermediate ladder shapes without redundant lm_head/MTP;
-                # 64 and 63 warm unpadded + padded short C=64 with logits/MTP.
-                for warm_L, do_lg in ((2048, True), (1024, True), (512, True), (256, True), (64, True), (63, True)):
+                # (2048, 1024, 512, 256) warm intermediate ladder shapes;
+                # 64, 63, and 32 warm unpadded + padded short C=64 with logits/MTP.
+                for warm_L, do_lg in ((2048, True), (1024, True), (512, True), (256, True), (64, True), (63, True), (32, True)):
                     if warm_L <= slot_ctx - 4:
                         self.runner.reset_states()
                         self.runner.prefill_chunked_suffix(
@@ -308,7 +311,7 @@ class NemoChonkAdapter(TTModelAdapter):
                     )
                 # Warm solo direct-offset=64 (block 1) short traces (both plain decode_m1_short AND
                 # spec verify_m2/m4_short) BEFORE persistent batched traces go live!
-                self.runner.set_block_table(list(range(1, min(65, self._batched._blocks_per_slot + 1))))
+                self.runner.set_block_table(list(range(1, min(69, self._batched._blocks_per_slot + 1))))
                 self.runner.reset_states()
                 self.runner.recapture_traces(
                     preserve_state=True,
