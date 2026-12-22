@@ -169,13 +169,13 @@ def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int
     pf_prompts = {L: _make_prompt_ids(L, 100 + L) for L in pf_lengths}
     pf_max_toks = 16
 
-    solo_dec: List[str] = []
+    solo_dec: List[Dict[str, Any]] = []
     for i, p in enumerate(dec_prompts):
         r = _stream_req(base_url, p, dec_max_toks, timeout_s=60.0)
         if r["error"]:
             raise RuntimeError(f"Solo decoder {i} failed: {r['error']}")
-        solo_dec.append(r["text"])
-    print(f"[S4-exact] 7 solo decoder refs collected ({dec_max_toks} tok each)", flush=True)
+        solo_dec.append(r)
+    print(f"[S4-exact] 7 solo decoder refs collected (chunks={[r['n_chunks'] for r in solo_dec]})", flush=True)
 
     solo_pf: Dict[int, Dict[str, Any]] = {}
     def _ensure_solo_pf(L: int) -> Dict[str, Any]:
@@ -208,12 +208,23 @@ def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int
         dec_errors = {f"dec_{i}": dec_res[i]["error"] for i in range(n_dec) if dec_res[i]["error"]}
         if pf_res["error"]:
             dec_errors["pf"] = pf_res["error"]
-        dec_exact = [
-            (dec_res[i]["error"] is None)
-            and (dec_res[i]["text"] == solo_dec[i][: len(dec_res[i]["text"])])
-            and (dec_res[i]["n_chunks"] == max_dec_toks)
-            for i in range(n_dec)
-        ]
+        dec_exact = []
+        dec_mismatches = {}
+        for i in range(n_dec):
+            s_txt = solo_dec[i]["text"]
+            d_txt = dec_res[i]["text"]
+            ok = (dec_res[i]["error"] is None) and (d_txt == s_txt) and (dec_res[i]["n_chunks"] == solo_dec[i]["n_chunks"])
+            dec_exact.append(ok)
+            if not ok and dec_res[i]["error"] is None:
+                diff_pos = next((k for k in range(min(len(s_txt), len(d_txt))) if s_txt[k] != d_txt[k]), min(len(s_txt), len(d_txt)))
+                dec_mismatches[f"dec_{i}"] = {
+                    "prompt_len": len(dec_prompts[i]),
+                    "n_chunks": dec_res[i]["n_chunks"],
+                    "solo_n_chunks": solo_dec[i]["n_chunks"],
+                    "diff_char": diff_pos,
+                    "actual_snip": d_txt[max(0, diff_pos - 20) : diff_pos + 40],
+                    "solo_snip": s_txt[max(0, diff_pos - 20) : diff_pos + 40],
+                }
         pf_exact = (pf_res["error"] is None) and (pf_res["text"] == solo_pf[L]["text"])
         row = {
             "scenario": name,
@@ -222,6 +233,7 @@ def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int
             "decoders_exact": f"{sum(dec_exact)}/{n_dec}",
             "pf_exact": pf_exact,
             "errors": dec_errors,
+            "mismatches": dec_mismatches,
             "pf_ttft_ms": pf_res["ttft_ms"],
             "solo_pf_ttft_ms": solo_pf[L]["ttft_ms"],
             "dec_tok_s_mean": round(sum(r["decode_tok_s"] for r in dec_res) / n_dec, 2),
@@ -278,8 +290,8 @@ def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int
         churn_checks = {
             "d0_early_finish_exact": (r_d0["error"] is None) and (r_d0["text"] == short_ref_d0),
             "d1_cancelled": r_d1["cancelled"],
-            "d2_survivor_exact": (r_d2["error"] is None) and (r_d2["text"] == solo_dec[2]),
-            "d3_survivor_exact": (r_d3["error"] is None) and (r_d3["text"] == solo_dec[3]),
+            "d2_survivor_exact": (r_d2["error"] is None) and (r_d2["text"] == solo_dec[2]["text"]),
+            "d3_survivor_exact": (r_d3["error"] is None) and (r_d3["text"] == solo_dec[3]["text"]),
             "d4_joiner_exact": (r_d4["error"] is None) and (r_d4["text"] == join_ref_d4),
             "pf_32k_exact": (r_pf["error"] is None) and (r_pf["text"] == solo_pf[32768]["text"]),
             "zero_kv_leaks": h1.get("kv_blocks_free") == h1.get("kv_blocks_total"),
