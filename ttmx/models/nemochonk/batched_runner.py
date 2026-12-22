@@ -53,6 +53,7 @@ class NemoChonkBatchedRunner:
         use_trace_arena: bool = True,
         trace_arena_shape: Tuple[int, int, int, int] = (1, 1, 4096, 4096),
         strict_yield_accounting: Optional[bool] = None,
+        defer_trace_capture: bool = False,
     ) -> None:
         import os
         self.model = model
@@ -63,6 +64,7 @@ class NemoChonkBatchedRunner:
         self.use_batched_paged_sdpa = bool(use_batched_paged_sdpa)
         self.use_lc1_sparse = not self.use_batched_paged_sdpa
         self.use_trace_arena = bool(use_trace_arena)
+        self._defer_trace_capture = bool(defer_trace_capture)
         strict_acc = (
             bool(strict_yield_accounting)
             if strict_yield_accounting is not None
@@ -77,8 +79,8 @@ class NemoChonkBatchedRunner:
         if self.use_batched_paged_sdpa:
             self.kv_tiers = (self.slot_ctx_len,)
         elif self.use_lc1_sparse:
-            # Step B-2: 3-tier ladder (2048 fast dense, 33024 mid sparse, slot_ctx_len full sparse)
-            tiers = [k for k in (2048, 33024) if k < self.slot_ctx_len]
+            # LC1 sparse decode has exactly 2 distinct graphs per B: <= 2048 (dense) and > 2048 (sparse).
+            tiers = [2048] if 2048 < self.slot_ctx_len else []
             tiers.append(self.slot_ctx_len)
             self.kv_tiers = tuple(tiers)
         else:
@@ -539,18 +541,46 @@ class NemoChonkBatchedRunner:
             for kv_lim in self.kv_tiers:
                 self._run_batched_graph(B, kv_lim)
                 ttnn.synchronize_device(self.md)
-        # 2. Capture fast_kv_len traces cleanly inside TraceScratchArena (which seals pre-capture DRAM holes)
-        for B in self.batch_buckets:
-            kv_lim = self.fast_kv_len
-            tname = f"m3a_batched_B{B}_K{kv_lim}"
-            self._capture_trace_entry(B, kv_lim, tname)
-            self._trace_names[(B, kv_lim)] = tname
-        ttnn.synchronize_device(self.md)
+        if not self._defer_trace_capture:
+            self.capture_persistent_traces()
         for s in range(self.max_slots):
             self.zero_slot(s)
         print(
-            f"[BatchedRunner] compiled traces {list(self.batch_buckets)} (fast_kv={self.fast_kv_len}, tiers={self.kv_tiers}, "
-            f"trace_arena={self.use_trace_arena}) in {time.perf_counter() - t0:.2f}s",
+            f"[BatchedRunner] warmed {list(self.batch_buckets)} (tiers={self.kv_tiers}, "
+            f"trace_arena={self.use_trace_arena}, deferred_capture={self._defer_trace_capture}) "
+            f"in {time.perf_counter() - t0:.2f}s",
+            flush=True,
+        )
+
+    def capture_persistent_traces(self) -> None:
+        """Capture ALL (B, kv_lim) batched traces ONCE into ONE shared DRAM arena and keep them
+        for the life of the server (zero serve-time recaptures, zero hole-plug growth)."""
+        t0 = time.perf_counter()
+        pairs = [(B, kv_lim) for B in self.batch_buckets for kv_lim in self.kv_tiers]
+        if self._trace_arena is not None:
+            items = []
+            for B, kv_lim in pairs:
+                tname = f"m3a_batched_B{B}_K{kv_lim}"
+                def _make_cap(b_val: int, k_val: int, tn: str):
+                    def _cap() -> None:
+                        with self.session.capture_trace(tn):
+                            self._run_batched_graph(b_val, k_val)
+                    return _cap
+                def _make_rel(tn: str):
+                    return lambda: self.session.release_trace(tn)
+                items.append((tname, _make_cap(B, kv_lim, tname), _make_rel(tname)))
+            self._trace_arena.capture_batch_into_shared_arena(items, rep_mapper=self.rep)
+            for B, kv_lim in pairs:
+                self._trace_names[(B, kv_lim)] = f"m3a_batched_B{B}_K{kv_lim}"
+        else:
+            for B, kv_lim in pairs:
+                tname = f"m3a_batched_B{B}_K{kv_lim}"
+                with self.session.capture_trace(tname):
+                    self._run_batched_graph(B, kv_lim)
+                self._trace_names[(B, kv_lim)] = tname
+        ttnn.synchronize_device(self.md)
+        print(
+            f"[BatchedRunner] captured {len(pairs)} persistent traces into shared arena in {time.perf_counter() - t0:.2f}s",
             flush=True,
         )
 

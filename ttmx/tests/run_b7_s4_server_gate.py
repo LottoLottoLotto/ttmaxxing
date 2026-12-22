@@ -87,30 +87,40 @@ def _stream_req(
     tok_times: List[float] = []
     texts: List[str] = []
     cancelled = False
+    error_text: Optional[str] = None
+    finish_reason: Optional[str] = None
     try:
         conn.request("POST", "/v1/completions", body=body, headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
         if resp.status != 200:
             err = resp.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"HTTP {resp.status}: {err}")
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data: "):
-                continue
-            payload = line[6:]
-            if payload == "[DONE]":
-                break
-            obj = json.loads(payload)
-            if "error" in obj:
-                raise RuntimeError(f"SSE error: {obj['error']}")
-            ch = (obj.get("choices") or [{}])[0]
-            txt = ch.get("text", "")
-            if txt != "" or ch.get("finish_reason") is None:
-                tok_times.append(time.perf_counter())
-                texts.append(txt)
-                if cancel_after_tokens is not None and len(texts) >= cancel_after_tokens:
-                    cancelled = True
+            error_text = f"HTTP {resp.status}: {err}"
+        else:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data: "):
+                    continue
+                payload = line[6:]
+                if payload == "[DONE]":
                     break
+                obj = json.loads(payload)
+                if "error" in obj:
+                    error_text = f"SSE error: {obj['error']}"
+                    break
+                ch = (obj.get("choices") or [{}])[0]
+                if ch.get("finish_reason") is not None:
+                    finish_reason = str(ch["finish_reason"])
+                txt = ch.get("text", "")
+                if txt != "" or ch.get("finish_reason") is None:
+                    tok_times.append(time.perf_counter())
+                    texts.append(txt)
+                    if cancel_after_tokens is not None and len(texts) >= cancel_after_tokens:
+                        cancelled = True
+                        break
+            if error_text is None and not cancelled and finish_reason is None and len(texts) < max_tokens:
+                error_text = f"premature SSE EOF after {len(texts)}/{max_tokens} chunks (no finish_reason)"
+    except Exception as exc:
+        error_text = f"{type(exc).__name__}: {exc}"
     finally:
         conn.close()
 
@@ -129,6 +139,8 @@ def _stream_req(
         "text": "".join(texts),
         "n_chunks": len(texts),
         "cancelled": cancelled,
+        "finish_reason": finish_reason,
+        "error": error_text,
         "ttft_ms": round(ttft_ms, 2),
         "wall_ms": round((t_end - t0) * 1000.0, 2),
         "decode_tok_s": round(dec_tok_s, 2),
@@ -150,7 +162,7 @@ def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int
           f"share_target={health_start.get('concurrent_decode_share_target')} "
           f"strict={((health_start.get('trace_arena') or {}).get('strict_accounting'))}", flush=True)
 
-    # 1. Build prompts and collect SOLO references sequentially (1 client at a time)
+    # 1. Build prompts and collect SOLO references lazily (8K rows run FIRST; stop at first failure!)
     dec_prompts = [_make_prompt_ids(32 + i * 5, i + 1) for i in range(7)]
     dec_max_toks = 128
     pf_lengths = [8192, 32768] + ([] if skip_239k else [239000])
@@ -160,19 +172,26 @@ def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int
     solo_dec: List[str] = []
     for i, p in enumerate(dec_prompts):
         r = _stream_req(base_url, p, dec_max_toks, timeout_s=60.0)
+        if r["error"]:
+            raise RuntimeError(f"Solo decoder {i} failed: {r['error']}")
         solo_dec.append(r["text"])
     print(f"[S4-exact] 7 solo decoder refs collected ({dec_max_toks} tok each)", flush=True)
 
     solo_pf: Dict[int, Dict[str, Any]] = {}
-    for L in pf_lengths:
-        to_s = 600.0 if L >= 100000 else 120.0
-        r = _stream_req(base_url, pf_prompts[L], pf_max_toks, timeout_s=to_s)
-        solo_pf[L] = r
-        print(f"[S4-exact] solo L={L}: ttft={r['ttft_ms']}ms wall={r['wall_ms']}ms", flush=True)
+    def _ensure_solo_pf(L: int) -> Dict[str, Any]:
+        if L not in solo_pf:
+            to_s = 600.0 if L >= 100000 else 120.0
+            r = _stream_req(base_url, pf_prompts[L], pf_max_toks, timeout_s=to_s)
+            if r["error"]:
+                raise RuntimeError(f"Solo prefill L={L} failed: {r['error']}")
+            solo_pf[L] = r
+            print(f"[S4-exact] solo L={L}: ttft={r['ttft_ms']}ms wall={r['wall_ms']}ms", flush=True)
+        return solo_pf[L]
 
     scenarios: List[Dict[str, Any]] = []
 
     def _run_dec_plus_pf(name: str, n_dec: int, L: int, max_dec_toks: int = dec_max_toks) -> Dict[str, Any]:
+        _ensure_solo_pf(L)
         h0 = _http_get_json(base_url, "/health")
         to_pf = 900.0 if L >= 100000 else 180.0
         to_dec = 900.0 if L >= 100000 else 180.0
@@ -186,14 +205,23 @@ def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int
             pf_res = pf_fut.result(timeout=to_pf + 30.0)
             dec_res = [f.result(timeout=to_dec + 30.0) for f in dec_futs]
         h1 = _http_get_json(base_url, "/health")
-        dec_exact = [dec_res[i]["text"] == solo_dec[i][: len(dec_res[i]["text"])] and dec_res[i]["n_chunks"] == max_dec_toks for i in range(n_dec)]
-        pf_exact = (pf_res["text"] == solo_pf[L]["text"])
+        dec_errors = {f"dec_{i}": dec_res[i]["error"] for i in range(n_dec) if dec_res[i]["error"]}
+        if pf_res["error"]:
+            dec_errors["pf"] = pf_res["error"]
+        dec_exact = [
+            (dec_res[i]["error"] is None)
+            and (dec_res[i]["text"] == solo_dec[i][: len(dec_res[i]["text"])])
+            and (dec_res[i]["n_chunks"] == max_dec_toks)
+            for i in range(n_dec)
+        ]
+        pf_exact = (pf_res["error"] is None) and (pf_res["text"] == solo_pf[L]["text"])
         row = {
             "scenario": name,
             "n_decoders": n_dec,
             "prompt_len": L,
             "decoders_exact": f"{sum(dec_exact)}/{n_dec}",
             "pf_exact": pf_exact,
+            "errors": dec_errors,
             "pf_ttft_ms": pf_res["ttft_ms"],
             "solo_pf_ttft_ms": solo_pf[L]["ttft_ms"],
             "dec_tok_s_mean": round(sum(r["decode_tok_s"] for r in dec_res) / n_dec, 2),
@@ -201,60 +229,78 @@ def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int
             "dec_itl_p99_ms": max(r["itl_p99_ms"] for r in dec_res),
             "dec_itl_max_ms": max(r["itl_max_ms"] for r in dec_res),
             "fallbacks_delta": int(h1.get("mid_prefill_untraced_fallbacks", 0)) - int(h0.get("mid_prefill_untraced_fallbacks", 0)),
+            "hole_plug_count": (h1.get("trace_arena") or {}).get("hole_plug_count"),
             "kv_free_after": h1.get("kv_blocks_free"),
             "kv_total": h1.get("kv_blocks_total"),
-            "passed": all(dec_exact) and pf_exact and (h1.get("kv_blocks_free") == h1.get("kv_blocks_total")),
+            "passed": (not dec_errors) and all(dec_exact) and pf_exact and (h1.get("kv_blocks_free") == h1.get("kv_blocks_total")),
         }
         print(f"[S4-exact] {json.dumps(row)}", flush=True)
         return row
 
-    # 2. 4 decoders + 8K, 32K, (239K)
-    for L in pf_lengths:
-        scenarios.append(_run_dec_plus_pf(f"4dec_{L}", 4, L))
+    # 2. Run 8K rows FIRST, then 32K + churn, then 239K — stop at the FIRST failure!
+    stopped_early = False
+    for name, n_dec, L in [("4dec_8192", 4, 8192), ("7dec_8192", 7, 8192), ("4dec_32768", 4, 32768)]:
+        row = _run_dec_plus_pf(name, n_dec, L)
+        scenarios.append(row)
+        if not row["passed"]:
+            stopped_early = True
+            print(f"[S4-exact] FAIL-FAST: stopping after first failing row '{name}'", flush=True)
+            break
 
-    # 3. 7 decoders + 8K
-    scenarios.append(_run_dec_plus_pf("7dec_8192", 7, 8192))
+    # 3. Mid-prefill churn (32K) if all prior rows passed
+    if not stopped_early:
+        _ensure_solo_pf(32768)
+        h0 = _http_get_json(base_url, "/health")
+        short_ref_d0 = _stream_req(base_url, dec_prompts[0], 20, timeout_s=60.0)["text"]
+        join_ref_d4 = _stream_req(base_url, dec_prompts[4], 48, timeout_s=60.0)["text"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            f_d0 = ex.submit(_stream_req, base_url, dec_prompts[0], 20, timeout_s=180.0)
+            f_d1 = ex.submit(_stream_req, base_url, dec_prompts[1], 128, timeout_s=180.0, cancel_after_tokens=8)
+            f_d2 = ex.submit(_stream_req, base_url, dec_prompts[2], 128, timeout_s=180.0)
+            f_d3 = ex.submit(_stream_req, base_url, dec_prompts[3], 128, timeout_s=180.0)
+            time.sleep(0.4)
+            f_pf = ex.submit(_stream_req, base_url, pf_prompts[32768], pf_max_toks, timeout_s=240.0)
+            time.sleep(1.5)
+            f_d4 = ex.submit(_stream_req, base_url, dec_prompts[4], 48, timeout_s=180.0)
+            r_d0 = f_d0.result(timeout=200.0)
+            r_d1 = f_d1.result(timeout=200.0)
+            r_d2 = f_d2.result(timeout=200.0)
+            r_d3 = f_d3.result(timeout=200.0)
+            r_d4 = f_d4.result(timeout=200.0)
+            r_pf = f_pf.result(timeout=260.0)
+        time.sleep(0.5)
+        h1 = _http_get_json(base_url, "/health")
+        churn_errors = {
+            k: r["error"]
+            for k, r in (("d0", r_d0), ("d1", r_d1), ("d2", r_d2), ("d3", r_d3), ("d4", r_d4), ("pf", r_pf))
+            if r["error"]
+        }
+        churn_checks = {
+            "d0_early_finish_exact": (r_d0["error"] is None) and (r_d0["text"] == short_ref_d0),
+            "d1_cancelled": r_d1["cancelled"],
+            "d2_survivor_exact": (r_d2["error"] is None) and (r_d2["text"] == solo_dec[2]),
+            "d3_survivor_exact": (r_d3["error"] is None) and (r_d3["text"] == solo_dec[3]),
+            "d4_joiner_exact": (r_d4["error"] is None) and (r_d4["text"] == join_ref_d4),
+            "pf_32k_exact": (r_pf["error"] is None) and (r_pf["text"] == solo_pf[32768]["text"]),
+            "zero_kv_leaks": h1.get("kv_blocks_free") == h1.get("kv_blocks_total"),
+        }
+        churn_row = {
+            "scenario": "churn_finish_cancel_join_32k",
+            "checks": churn_checks,
+            "errors": churn_errors,
+            "fallbacks_delta": int(h1.get("mid_prefill_untraced_fallbacks", 0)) - int(h0.get("mid_prefill_untraced_fallbacks", 0)),
+            "pf_ttft_ms": r_pf["ttft_ms"],
+            "passed": (not churn_errors) and all(churn_checks.values()),
+        }
+        scenarios.append(churn_row)
+        print(f"[S4-exact] {json.dumps(churn_row)}", flush=True)
+        if not churn_row["passed"]:
+            stopped_early = True
 
-    # 4. Mid-prefill churn: during 32K prefill, d0 finishes early (20 tok), d1 cancels after 8 tok,
-    #    d2 & d3 survive full 128 tok, and d4 joins 1.5s after prefill starts!
-    h0 = _http_get_json(base_url, "/health")
-    short_ref_d0 = _stream_req(base_url, dec_prompts[0], 20, timeout_s=60.0)["text"]
-    join_ref_d4 = _stream_req(base_url, dec_prompts[4], 48, timeout_s=60.0)["text"]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-        f_d0 = ex.submit(_stream_req, base_url, dec_prompts[0], 20, timeout_s=180.0)
-        f_d1 = ex.submit(_stream_req, base_url, dec_prompts[1], 128, timeout_s=180.0, cancel_after_tokens=8)
-        f_d2 = ex.submit(_stream_req, base_url, dec_prompts[2], 128, timeout_s=180.0)
-        f_d3 = ex.submit(_stream_req, base_url, dec_prompts[3], 128, timeout_s=180.0)
-        time.sleep(0.4)
-        f_pf = ex.submit(_stream_req, base_url, pf_prompts[32768], pf_max_toks, timeout_s=240.0)
-        time.sleep(1.5)
-        f_d4 = ex.submit(_stream_req, base_url, dec_prompts[4], 48, timeout_s=180.0)
-        r_d0 = f_d0.result(timeout=200.0)
-        r_d1 = f_d1.result(timeout=200.0)
-        r_d2 = f_d2.result(timeout=200.0)
-        r_d3 = f_d3.result(timeout=200.0)
-        r_d4 = f_d4.result(timeout=200.0)
-        r_pf = f_pf.result(timeout=260.0)
-    time.sleep(0.5)
-    h1 = _http_get_json(base_url, "/health")
-    churn_checks = {
-        "d0_early_finish_exact": r_d0["text"] == short_ref_d0,
-        "d1_cancelled": r_d1["cancelled"],
-        "d2_survivor_exact": r_d2["text"] == solo_dec[2],
-        "d3_survivor_exact": r_d3["text"] == solo_dec[3],
-        "d4_joiner_exact": r_d4["text"] == join_ref_d4,
-        "pf_32k_exact": r_pf["text"] == solo_pf[32768]["text"],
-        "zero_kv_leaks": h1.get("kv_blocks_free") == h1.get("kv_blocks_total"),
-    }
-    churn_row = {
-        "scenario": "churn_finish_cancel_join_32k",
-        "checks": churn_checks,
-        "fallbacks_delta": int(h1.get("mid_prefill_untraced_fallbacks", 0)) - int(h0.get("mid_prefill_untraced_fallbacks", 0)),
-        "pf_ttft_ms": r_pf["ttft_ms"],
-        "passed": all(churn_checks.values()),
-    }
-    scenarios.append(churn_row)
-    print(f"[S4-exact] {json.dumps(churn_row)}", flush=True)
+    # 4. 239K row LAST (only if all 8K, 32K, and churn rows passed!)
+    if not stopped_early and (not skip_239k):
+        row_239k = _run_dec_plus_pf("4dec_239000", 4, 239000)
+        scenarios.append(row_239k)
 
     health_end = _http_get_json(base_url, "/health")
     load_end = _host_load_snapshot()
@@ -262,9 +308,13 @@ def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int
         ["git", "-c", "safe.directory=*", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--short", "HEAD"],
         text=True,
     ).strip()
+    plugs_start = (health_start.get("trace_arena") or {}).get("hole_plug_count")
+    plugs_end = (health_end.get("trace_arena") or {}).get("hole_plug_count")
     all_pass = (
-        all(s["passed"] for s in scenarios)
+        (not stopped_early)
+        and all(s["passed"] for s in scenarios)
         and (health_end.get("kv_blocks_free") == health_end.get("kv_blocks_total"))
+        and (plugs_start == plugs_end)
         and bool((health_end.get("prog_cache_guard") or {}).get("active"))
     )
     out_obj = {

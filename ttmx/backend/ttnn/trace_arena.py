@@ -192,6 +192,9 @@ class TraceScratchArena:
         self.strict_accounting = bool(strict_accounting)
         self.entries: Dict[str, CapturedArenaEntry] = {}
         self._hole_plugs: List[Tuple[Any, int]] = []  # [(tensor, bytes_per_bank), ...]
+        self._holes_sealed: bool = False
+        self._shared_placeholder: Any = None
+        self._shared_arena_per_chip: Optional[List[Tuple[int, int]]] = None
         self._verified_shapes: Dict[str, set] = {}
         self._capture_timings_ms: Dict[str, Dict[str, float]] = {}
         self._mem_view_calls: int = 0
@@ -199,8 +202,13 @@ class TraceScratchArena:
 
     def _arena_owned_dram_per_bank(self) -> int:
         total = sum(bpb for _, bpb in self._hole_plugs)
+        seen_ph_ids = set()
+        if self._shared_placeholder is not None and self._shared_arena_per_chip:
+            seen_ph_ids.add(id(self._shared_placeholder))
+            total += int(self._shared_arena_per_chip[0][1])
         for e in self.entries.values():
-            if e.arena_ranges_per_chip:
+            if e.placeholder is not None and id(e.placeholder) not in seen_ph_ids and e.arena_ranges_per_chip:
+                seen_ph_ids.add(id(e.placeholder))
                 total += int(e.arena_ranges_per_chip[0][1])
         return total
 
@@ -353,6 +361,96 @@ class TraceScratchArena:
         entry.capture_dram_per_bank = cap_dram - self._arena_owned_dram_per_bank()
         return entry
 
+    def capture_batch_into_shared_arena(
+        self,
+        capture_items: Sequence[Tuple[str, Callable[[], None], Optional[Callable[[], None]]]],
+        *,
+        rep_mapper: Any = None,
+    ) -> List[CapturedArenaEntry]:
+        """Seal holes ONCE -> reserve ONE shared DRAM arena -> capture all traces back-to-back
+        with no placeholder held and no prefill tensors alive -> verify every trace's real DRAM
+        scratch lands strictly inside the shared arena -> lock ONE shared placeholder for server life."""
+        if not capture_items:
+            return []
+        if self._shared_placeholder is not None:
+            raise RuntimeError("capture_batch_into_shared_arena called while shared placeholder is already locked")
+
+        t_seal0 = time.perf_counter()
+        if not self._holes_sealed and hasattr(self._ttnn, "ROW_MAJOR_LAYOUT") and hasattr(self._ttnn, "zeros"):
+            with corruptible_allocation_scope(self.md, self._ttnn):
+                self.seal_dram_holes(rep_mapper=rep_mapper)
+            self._holes_sealed = True
+        seal_ms = (time.perf_counter() - t_seal0) * 1000.0
+
+        arena = self._alloc_arena_tensor(rep_mapper)
+        arena_per_chip = tensor_dram_ranges_per_chip(arena, num_dram_banks=self.num_dram_banks, ttnn_mod=self._ttnn)
+        arena.deallocate(True)
+
+        captured_meta: List[Tuple[str, List[Tuple[int, int]], List[Tuple[int, int]], float]] = []
+        for idx, (trace_name, capture_fn, release_on_fail) in enumerate(capture_items):
+            t_cap0 = time.perf_counter()
+            self._ttnn.graph.begin_graph_capture(self._ttnn.graph.RunMode.NORMAL)
+            try:
+                capture_fn()
+            finally:
+                g_nodes = self._ttnn.graph.end_graph_capture()
+            cap_ms = (time.perf_counter() - t_cap0) * 1000.0
+            dram_ranges, l1_ranges = extract_graph_allocs(g_nodes, num_dram_banks=self.num_dram_banks)
+
+            for chip_i, (alo, asz) in enumerate(arena_per_chip):
+                ahi = alo + asz
+                for s0, s_sz in dram_ranges:
+                    if not (s0 >= alo and s0 + s_sz <= ahi):
+                        if release_on_fail is not None:
+                            release_on_fail()
+                        raise RuntimeError(
+                            f"CAPTURE FAIL ({trace_name}, chip={chip_i}): recorded DRAM scratch "
+                            f"[{s0:#x}, {s0 + s_sz:#x}) landed outside shared arena [{alo:#x}, {ahi:#x})!"
+                        )
+            captured_meta.append((trace_name, dram_ranges, l1_ranges, cap_ms))
+
+        t_ph0 = time.perf_counter()
+        with corruptible_allocation_scope(self.md, self._ttnn):
+            shared_ph = self._alloc_arena_tensor(rep_mapper)
+        ph_ms = (time.perf_counter() - t_ph0) * 1000.0
+        ph_per_chip = tensor_dram_ranges_per_chip(shared_ph, num_dram_banks=self.num_dram_banks, ttnn_mod=self._ttnn)
+        if ph_per_chip != arena_per_chip:
+            shared_ph.deallocate(True)
+            for _, _, rel_fn in capture_items:
+                if rel_fn is not None:
+                    rel_fn()
+            raise RuntimeError(
+                f"CAPTURE FAIL (shared_arena): placeholder ranges {ph_per_chip} != arena {arena_per_chip}!"
+            )
+
+        self._shared_placeholder = shared_ph
+        self._shared_arena_per_chip = arena_per_chip
+        cap_dram = get_dram_allocated_per_bank(self.md, ttnn_mod=self._ttnn)
+        cap_l1 = get_l1_allocated_per_bank(self.md, ttnn_mod=self._ttnn)
+        cap_dram_excl = cap_dram - self._arena_owned_dram_per_bank()
+
+        out_entries: List[CapturedArenaEntry] = []
+        for idx, (trace_name, dram_ranges, l1_ranges, cap_ms) in enumerate(captured_meta):
+            entry = CapturedArenaEntry(
+                trace_name=trace_name,
+                arena_ranges_per_chip=arena_per_chip,
+                dram_scratch_ranges=dram_ranges,
+                l1_scratch_ranges=l1_ranges,
+                placeholder=shared_ph,
+                capture_dram_per_bank=cap_dram_excl,
+                capture_l1_per_bank=cap_l1,
+            )
+            self.entries[trace_name] = entry
+            self._verified_shapes[trace_name] = set()
+            self._capture_timings_ms[trace_name] = {
+                "seal_ms": round(seal_ms if idx == 0 else 0.0, 2),
+                "capture_graph_ms": round(cap_ms, 2),
+                "placeholder_ms": round(ph_ms if idx == 0 else 0.0, 2),
+                "total_ms": round(cap_ms + (seal_ms + ph_ms if idx == 0 else 0.0), 2),
+            }
+            out_entries.append(entry)
+        return out_entries
+
     def assert_live_disjoint(
         self,
         trace_name: str,
@@ -482,13 +580,19 @@ class TraceScratchArena:
     def stats(self) -> Dict[str, Any]:
         avg_us = (self._mem_view_ns / self._mem_view_calls / 1000.0) if self._mem_view_calls > 0 else 0.0
         plug_bytes = sum(bpb for _, bpb in self._hole_plugs) * self.num_dram_banks
-        arena_bytes = (
-            sum(e.arena_ranges_per_chip[0][1] for e in self.entries.values() if e.arena_ranges_per_chip)
-            * self.num_dram_banks
-        )
+        seen_ph_ids = set()
+        arena_bytes = 0
+        if self._shared_placeholder is not None and self._shared_arena_per_chip:
+            seen_ph_ids.add(id(self._shared_placeholder))
+            arena_bytes += int(self._shared_arena_per_chip[0][1]) * self.num_dram_banks
+        for e in self.entries.values():
+            if e.placeholder is not None and id(e.placeholder) not in seen_ph_ids and e.arena_ranges_per_chip:
+                seen_ph_ids.add(id(e.placeholder))
+                arena_bytes += int(e.arena_ranges_per_chip[0][1]) * self.num_dram_banks
         return {
             "active_traces": sorted(self.entries.keys()),
             "arena_shape": list(self.arena_shape),
+            "shared_arena_active": self._shared_placeholder is not None,
             "strict_accounting": self.strict_accounting,
             "scratch_range_counts": {k: len(v.dram_scratch_ranges) for k, v in self.entries.items()},
             "hole_plug_count": len(self._hole_plugs),
@@ -504,7 +608,15 @@ class TraceScratchArena:
         self._verified_shapes.pop(trace_name, None)
         entry = self.entries.pop(trace_name, None)
         if entry is not None and entry.placeholder is not None:
-            entry.placeholder.deallocate(True)
+            if entry.placeholder is self._shared_placeholder:
+                # Only deallocate shared placeholder when the last trace using it is released
+                if not any(e.placeholder is self._shared_placeholder for e in self.entries.values()):
+                    ph = self._shared_placeholder
+                    self._shared_placeholder = None
+                    self._shared_arena_per_chip = None
+                    ph.deallocate(True)
+            else:
+                entry.placeholder.deallocate(True)
 
     def release_all(self) -> None:
         for name in list(self.entries.keys()):

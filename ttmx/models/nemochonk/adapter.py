@@ -196,7 +196,8 @@ class NemoChonkAdapter(TTModelAdapter):
 
         t0 = time.perf_counter()
         prev_sigterm = signal.getsignal(signal.SIGTERM)
-        self.sess = DeviceSession(trace_region_size=128 * 1024 * 1024, deadline_s=None)
+        trace_mb = 192 if self.max_slots > 1 else 128
+        self.sess = DeviceSession(trace_region_size=trace_mb * 1024 * 1024, deadline_s=None)
         self.sess.__enter__()
         signal.signal(signal.SIGTERM, prev_sigterm)
 
@@ -260,12 +261,12 @@ class NemoChonkAdapter(TTModelAdapter):
                 pool_blocks=self._kv_pool_blocks_cap,
                 auto_size_reserve_bytes=scratch_and_margin_bytes,
                 bytes_per_block=mem_plan.kv_bytes_per_block_per_chip,
+                defer_trace_capture=True,
             )
             self.kv_pool_blocks = int(self._batched.usable_pool_blocks)
             self.kv_pool_sizing_info = dict(self._batched.kv_pool_sizing_info)
             # B7-2: Share slot 0's DSA KV pool with NemoChonkSpecRunner (0 extra KV!)
             # so a lone client on an 8-slot server runs the exact same adaptive-MTP path as 1-slot!
-            self._batched.release_all_traces()
             self.runner = NemoChonkSpecRunner(
                 self.model,
                 self.mtp,
@@ -307,6 +308,9 @@ class NemoChonkAdapter(TTModelAdapter):
                     )
                 self.sess.release_all_traces()
                 self.runner.reset_states()
+            # Capture ALL 6 persistent batched traces ONCE into ONE shared 32 MiB DRAM arena
+            # AFTER BatchedRunner + SpecRunner + prefill ladder warmups (zero serve-time recaptures!).
+            self._batched.capture_persistent_traces()
             self._slot_state: Dict[int, _SlotDecodeState] = {s: _SlotDecodeState() for s in range(self.max_slots)}
         else:
             self.mtp = MTPHeadTT(
@@ -470,14 +474,19 @@ class NemoChonkAdapter(TTModelAdapter):
                     st.S.deallocate(True)
                     st.conv_packed.deallocate(True)
 
-    def _release_dangling_solo_traces(self) -> None:
-        """Ensure no solo spec_runner trace (decode_m1 / verify_m*) remains live when entering batched mode."""
+    def _release_solo_traces_only(self) -> None:
+        """Release ONLY solo spec_runner traces, leaving persistent batched traces + shared arena intact."""
         if self._batched is None:
+            self.sess.release_all_traces()
             return
         batched_names = set(self._batched._trace_names.values())
-        if any(name not in batched_names for name in self.sess._captured_traces):
-            self._batched.release_all_traces()
-            self.sess.release_all_traces()
+        for name in list(self.sess._captured_traces.keys()):
+            if name not in batched_names:
+                self.sess.release_trace(name)
+
+    def _release_dangling_solo_traces(self) -> None:
+        """Ensure no solo spec_runner trace (decode_m1 / verify_m*) remains live when entering batched mode."""
+        self._release_solo_traces_only()
 
     @property
     def supports_solo_spec(self) -> bool:
@@ -494,7 +503,7 @@ class NemoChonkAdapter(TTModelAdapter):
         """Hand off an active lone request on slot 0 from NemoChonkSpecRunner to NemoChonkBatchedRunner (~0.4 ms)."""
         if not self._solo_active or self._batched is None or self.runner is None:
             return
-        self.sess.release_all_traces()
+        self._release_solo_traces_only()
         self._batched.load_slot_from_states(0, self.runner.states, copy_dsa=False)
         self._solo_active = False
 
@@ -537,7 +546,6 @@ class NemoChonkAdapter(TTModelAdapter):
 
     def ensure_short_traces(self) -> None:
         if self.runner._short_kv_len is not None and "decode_m1_short" not in self.sess._captured_traces:
-            self.sess.release_all_traces()
             self.runner.recapture_traces(preserve_state=True, need_short=True, cur_end=0)
 
     def capture_state(
@@ -599,7 +607,7 @@ class NemoChonkAdapter(TTModelAdapter):
     ) -> Tuple[int, Dict[str, Any]]:
         if self._batched is not None and use_solo_spec and slot == 0 and self.runner is not None:
             if not self._solo_active:
-                self._batched.release_all_traces()
+                self._release_solo_traces_only()
                 self.runner.reset_states()
                 self._solo_active = True
             if block_table:
@@ -647,8 +655,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 }
 
             keep_live_traces = (
-                block_yield_cb is not None
-                and self.supports_traced_yield
+                self.supports_traced_yield
                 and bool(self._batched._trace_names)
             )
             if not keep_live_traces:

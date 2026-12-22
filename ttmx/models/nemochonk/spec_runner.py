@@ -10,6 +10,7 @@ under active traces:
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import struct
 import os
@@ -26,6 +27,7 @@ from ttmx.kernels.k1_moe import NemoChonkFusedRouter
 from ttmx.blocks.dsa import alloc_lc1_scratch_bufs
 from ttmx.blocks.gdp import GDPStateTT
 from ttmx.backend.ttnn.lifecycle import TraceAllocationAuditor
+from ttmx.backend.ttnn.trace_arena import corruptible_allocation_scope
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.moe import ShortcutMoETT
 from ttmx.blocks.mtp import MTPHeadTT
@@ -798,6 +800,12 @@ class NemoChonkSpecRunner:
             return None
         return r0
 
+    def _release_own_traces(self) -> None:
+        """Release ONLY solo spec_runner traces, leaving persistent m3a_batched_* traces untouched."""
+        for name in list(self.sess._captured_traces.keys()):
+            if not name.startswith("m3a_batched_"):
+                self.sess.release_trace(name)
+
     def set_block_table(self, block_table: Sequence[int]) -> None:
         """Bind a real physical block_table from KVBlockPool into solo M=1, verify M, and prefill states.
 
@@ -827,7 +835,7 @@ class NemoChonkSpecRunner:
         ):
             new_off = self._direct_row_offset_for_short(self._short_kv_len)
             if new_off != cap_off:
-                self.sess.release_all_traces()
+                self._release_own_traces()
                 self._captured_direct_row_offset = None
 
     def reset_states(self):
@@ -1070,26 +1078,29 @@ class NemoChonkSpecRunner:
         """
         from ttmx.models.nemochonk.prefill import prefill_chunked
 
-        self.sess.release_all_traces()
+        self._release_own_traces()
+        has_batched_live = any(k.startswith("m3a_batched_") for k in self.sess._captured_traces)
+        pf_scope = corruptible_allocation_scope(self.md, ttnn) if has_batched_live else contextlib.nullcontext()
         try:
-            res = prefill_chunked(
-                self.model,
-                token_ids,
-                self.states,
-                chunk_size=chunk_size,
-                session=self.sess,
-                sync_final_device_state=True,
-                use_k3=True,
-                aligned_wy_split=aligned_wy_split,
-                mtp_head=self.mtp if mtp_next_tokens is not None else None,
-                mtp_next_tokens=mtp_next_tokens,
-                return_last_h_norm=return_last_h_norm,
-                compute_logits=compute_logits,
-                timers=timers,
-                use_prepared_ladder=use_prepared_ladder,
-                pad_to_prepared_ladder=pad_to_prepared_ladder,
-                moe_shape_log=moe_shape_log,
-            )
+            with pf_scope:
+                res = prefill_chunked(
+                    self.model,
+                    token_ids,
+                    self.states,
+                    chunk_size=chunk_size,
+                    session=self.sess,
+                    sync_final_device_state=True,
+                    use_k3=True,
+                    aligned_wy_split=aligned_wy_split,
+                    mtp_head=self.mtp if mtp_next_tokens is not None else None,
+                    mtp_next_tokens=mtp_next_tokens,
+                    return_last_h_norm=return_last_h_norm,
+                    compute_logits=compute_logits,
+                    timers=timers,
+                    use_prepared_ladder=use_prepared_ladder,
+                    pad_to_prepared_ladder=pad_to_prepared_ladder,
+                    moe_shape_log=moe_shape_log,
+                )
             if return_last_h_norm:
                 last_logits, last_h_norm_pt = res
             else:
@@ -1143,7 +1154,7 @@ class NemoChonkSpecRunner:
                     t_name = f"decode_m1_b{b}"
                     break
         if t_name not in self.sess._captured_traces:
-            self.sess.release_all_traces()
+            self._release_own_traces()
             need_s = (self._short_kv_len is not None) and (pos < self._short_kv_len - 128)
             self.recapture_traces(preserve_state=True, need_short=need_s, cur_end=pos, capture_spec=False)
             ttnn.copy_host_to_device_tensor(th, self.tok_m1)
@@ -1223,7 +1234,7 @@ class NemoChonkSpecRunner:
                     t_name = f"verify_m{M}_b{b}"
                     break
         if t_name not in self.sess._captured_traces:
-            self.sess.release_all_traces()
+            self._release_own_traces()
             need_s = (self._short_kv_len is not None) and (start_pos + M <= self._short_kv_len - 128)
             self.recapture_traces(
                 preserve_state=True, need_short=need_s, cur_end=start_pos,
@@ -1325,7 +1336,7 @@ class NemoChonkSpecRunner:
                 tname = f"mtp_step_b{b}"
                 break
         if tname not in self.sess._captured_traces:
-            self.sess.release_all_traces()
+            self._release_own_traces()
             need_s = (self._short_kv_len is not None) and (mtp_pos < self._short_kv_len - 128)
             self.recapture_traces(preserve_state=True, need_short=need_s, cur_end=mtp_pos)
             ttnn.copy_host_to_device_tensor(th, self.mtp_tok)
@@ -1478,7 +1489,7 @@ class NemoChonkSpecRunner:
         }
 
     def close(self):
-        self.sess.release_all_traces()
+        self._release_own_traces()
         for t in (self.tok_m1, self.pos_m1, self.pos_f_m1, self._arange_m1, self.mask_m1, self.h_norm_m1, self.logits_m1, self.am_idx_m1, self.am_val_m1, self.am_out_m1, self.minp_out_m1):
             t.deallocate(True)
         if self._arange_m1_short is not None:

@@ -448,8 +448,37 @@ def test_mutations_catch_guard_removals() -> None:
     print("  [mutations] 4/4 guard-removal mutations CAUGHT (unlisted-tensor, chip3-only, L1-capture, containment)", flush=True)
 
 
+def test_shared_single_arena_6_persistent_traces() -> None:
+    """All 6 batched traces share ONE 32 MiB placeholder, 0 plug growth, exact accounting."""
+    arena, fake_ttnn = _make_clean_arena()
+    names = [f"m3a_batched_B{B}_K{K}" for B in (2, 4, 8) for K in (2048, 262144)]
+    items = [(n, lambda: None, None) for n in names]
+    entries = arena.capture_batch_into_shared_arena(items)
+    assert len(entries) == 6
+    st = arena.stats()
+    assert st["shared_arena_active"] is True
+    assert len(st["active_traces"]) == 6
+    # Single shared 32 MiB placeholder (4 MiB/bank * 8 banks), NOT 6x!
+    assert st["arena_placeholder_bytes_per_chip"] == 4_194_304 * 8
+
+    # Accounting works identically for ANY of the 6 traces
+    live_ok = [("streams[0]", _FakeMultiChipTensor([_FakeDeviceTensor(0x700000, 8, 2048) for _ in range(4)]))]
+    fake_ttnn.dram_bytes_per_bank = 10_000_000 + 2048
+    for n in names:
+        arena.assert_yield_accounting(n, live_ok, shape_key=(2048, 2048))
+    # Releasing 5 of 6 keeps shared placeholder alive; releasing 6th deallocates it
+    shared_ph = arena._shared_placeholder
+    for n in names[:-1]:
+        arena.release(n)
+        assert not shared_ph.deallocated
+    arena.release(names[-1])
+    assert shared_ph.deallocated
+    assert arena._shared_placeholder is None
+
+
 def main() -> int:
     test_arena_capture_and_complete_accounting()
+    test_shared_single_arena_6_persistent_traces()
     test_unlisted_live_tensor_raises_accounting_mismatch()
     test_l1_alloc_between_capture_and_prefill_raises()
     test_scratch_outside_arena_fails_capture()
