@@ -171,15 +171,17 @@ def main():
         md = sess.mesh_device
         rep = ttnn.ReplicateTensorToMesh(md)
         rows = []
-        # 1. Pack + combine across full prepared ladder C in {64..4096} with varying valid_len & G
+        # 1. Pack + combine across full prepared ladder: small->large AND large->small in one process
         for name, C, vlen in [
-            ("c64_v40", 64, 40),
+            ("c64_v40_s1", 64, 40),
             ("c128_v100", 128, 100),
             ("c256_v199", 256, 199),
             ("c512_v413", 512, 413),
             ("c1024_v1000", 1024, 1000),
             ("c2048_v2000", 2048, 2000),
-            ("c4096_v4096", 4096, 4096),
+            ("c4096_v4096_large", 4096, 4096),
+            ("c64_v40_after_large", 64, 40),
+            ("c4096_v3500_after_small", 4096, 3500),
         ]:
             rows.append(test_pack_combine_stage(md, rep, name, C, vlen))
 
@@ -201,10 +203,13 @@ def main():
         w1_cpu = w1_all[:32].float()
         w2_cpu = w2_all[:32].float()
 
+        # Small -> large -> small G order in one process on NemoChonkGroupedExperts
         for name, C, vlen in [
-            ("experts_c64_v40", 64, 40),
+            ("experts_c64_v40_small1", 64, 40),
+            ("experts_c512_v413_large1", 512, 413),
+            ("experts_c64_v40_small2", 64, 40),
             ("experts_c128_v100", 128, 100),
-            ("experts_c512_v413", 512, 413),
+            ("experts_c512_v413_large2", 512, 413),
         ]:
             rows.append(test_experts_stage(md, rep, ge, w1_cpu, w2_cpu, name, C, vlen))
 

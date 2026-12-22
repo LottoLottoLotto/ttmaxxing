@@ -83,21 +83,21 @@ def _count_log_matches(log_path: Path, start_offset: int) -> tuple[int, int, int
 
 
 def _build_prompt_of_exact_tokens(target_tokens: int, tokenizer) -> tuple[str, int]:
-    # Exact token length for /v1/completions (encode adds BOS)
-    seed_text = "The quick brown fox jumps over the lazy dog in bright morning light. "
-    text = seed_text * ((target_tokens // 12) + 4)
+    # Distinct prefix per target_tokens so prefix caching from prior lengths never skews cold TTFT
+    seed_text = f"[Benchmark length {target_tokens}] The quick brown fox jumps over the lazy dog in bright morning light. "
+    text = f"Prompt-{target_tokens}: " + seed_text * ((target_tokens // 12) + 4)
     ids = tokenizer.encode_text(text)
     if len(ids) > target_tokens:
         ids = ids[:target_tokens]
     text = tokenizer.decode(ids)
-    cur = len(tokenizer.encode(text, add_bos=True))
+    cur = 1 + len(tokenizer.encode_text(text))
     while cur > target_tokens and len(ids) > 1:
         ids = ids[:-1]
         text = tokenizer.decode(ids)
-        cur = len(tokenizer.encode(text, add_bos=True))
+        cur = 1 + len(tokenizer.encode_text(text))
     while cur < target_tokens:
         text = text + " a"
-        cur = len(tokenizer.encode(text, add_bos=True))
+        cur = 1 + len(tokenizer.encode_text(text))
     return text, cur
 
 

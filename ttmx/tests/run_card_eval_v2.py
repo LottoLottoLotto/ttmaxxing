@@ -33,7 +33,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-sys.path.insert(0, "/home/ttuser/work/nemochonk")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ttmx.backend.ttnn.lifecycle import DeviceSession
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.models.nemochonk.prefill import prefill_chunked
@@ -119,6 +119,7 @@ def main():
     ap.add_argument("--save-ref", type=str, default="")
     ap.add_argument("--compare-ref", type=str, default="")
     ap.add_argument("--out", type=str, default="")
+    ap.add_argument("--pad-to-prepared-ladder", action="store_true")
     args = ap.parse_args()
 
     raw_bytes = EVAL_V2_PATH.read_bytes()
@@ -174,9 +175,10 @@ def main():
 
             states = model.init_states(max_seq_len=512)
             lgs = prefill_chunked(
-                model, tids, states, chunk_size=256, session=sess,
+                model, tids, states, chunk_size=(2048 if args.pad_to_prepared_ladder else 256), session=sess,
                 sync_final_device_state=False, routing_log_by_layer=rlog,
                 use_k3=True, return_all_logits=True,
+                pad_to_prepared_ladder=args.pad_to_prepared_ladder,
             )  # [n_t, 262144] FP32
             model.free_states(states)
 

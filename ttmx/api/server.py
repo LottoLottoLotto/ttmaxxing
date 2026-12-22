@@ -486,22 +486,24 @@ class InProcessEngine:
                             self._finish_batched_req(req, done_reason)
                     continue
 
-            # B7-1: Co-batch any prefill with < 64 tokens remaining (short prompts OR <64 tails of long prompts)
-            # directly inside the B-row traced decode step -> ZERO serve-time compiles, ZERO ITL pause!
+            # Align short-prompt co-batching threshold (17) with NemoChonkAdapter PREFILL_CHUNKED_CROSSOVER
+            # so solo and batched lanes ALWAYS execute the exact same prefill path (0.0 bit-identity)!
+            _SHORT_COBATCH_LIMIT = 17
+
             def _is_tail_cobatch(r: ScheduledRequest) -> bool:
                 return (
                     r.is_prefilling
                     and not r.cancelled
                     and not r.finished
                     and not r.pending_wipe_blocks
-                    and (len(r.prompt_ids) - r.prefill_pos) < 64
+                    and (len(r.prompt_ids) - r.prefill_pos) < _SHORT_COBATCH_LIMIT
                 )
 
             if kind == "prefill" and _is_tail_cobatch(batch[0]):
                 with self._sched_cond:
                     long_pf = [
                         r for r in self._sched.active.values()
-                        if r.is_prefilling and not r.cancelled and not r.finished and not r.pending_wipe_blocks and (len(r.prompt_ids) - r.prefill_pos) >= 64
+                        if r.is_prefilling and not r.cancelled and not r.finished and not r.pending_wipe_blocks and (len(r.prompt_ids) - r.prefill_pos) >= _SHORT_COBATCH_LIMIT
                     ]
                     if long_pf:
                         batch = [long_pf[0]]
@@ -539,7 +541,7 @@ class InProcessEngine:
                 chunk = req.prompt_ids[req.prefill_pos : req.prefill_pos + c_sz]
                 rem_after = rem_toks - len(chunk)
                 is_final = (rem_after <= 0)
-                finalize_to_decode = (rem_after < 64)
+                finalize_to_decode = (rem_after < _SHORT_COBATCH_LIMIT)
 
                 def _yield_to_decoders() -> None:
                     with self._sched_cond:

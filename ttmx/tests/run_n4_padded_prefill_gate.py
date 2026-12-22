@@ -52,7 +52,8 @@ def _read_dsa_kv_tail(runner: NemoChonkSpecRunner, mi: int, valid_len: int):
     n_blk = (v_tiles + bs - 1) // bs
     k_h = ttnn.to_torch(ttnn.get_device_tensors(st.k_cache_paged)[0])[:n_blk, 0].reshape(-1, 256)[:v_tiles].float()
     v_h = ttnn.to_torch(ttnn.get_device_tensors(st.v_cache_paged)[0])[:n_blk, 0].reshape(-1, 256)[:v_tiles].float()
-    ik_h = ttnn.to_torch(ttnn.get_device_tensors(st.idx_k_cache_paged)[0])[:n_blk, 0].reshape(-1, 64)[:v_tiles].float()
+    ik_dim = int(st.idx_k_cache_paged.shape[-1])
+    ik_h = ttnn.to_torch(ttnn.get_device_tensors(st.idx_k_cache_paged)[0])[:n_blk, 0].reshape(-1, ik_dim)[:v_tiles].float()
     k_tail, v_tail, ik_tail = 0.0, 0.0, 0.0
     if valid_len < v_tiles:
         k_tail = float(k_h[valid_len:v_tiles].abs().max().item())
@@ -175,6 +176,8 @@ def main():
             top1_match = (int(lg_pad.argmax().item()) == int(lg_ex.argmax().item()))
             cont_exact = sum(1 for a, b in zip(cont_pad, cont_ex) if a == b)
 
+            top2_pad = torch.topk(lg_pad.float().reshape(-1), 2).values
+            top2_ex = torch.topk(lg_ex.float().reshape(-1), 2).values
             row = {
                 "L": L,
                 "prefill_plus_recap_ms": round(t_pad_ms, 1),
@@ -183,6 +186,8 @@ def main():
                 "top1_pad": int(lg_pad.argmax().item()),
                 "top1_exact": int(lg_ex.argmax().item()),
                 "top1_match": top1_match,
+                "top2_margin_pad": round(float((top2_pad[0] - top2_pad[1]).item()), 6),
+                "top2_margin_exact": round(float((top2_ex[0] - top2_ex[1]).item()), 6),
                 "logits_pcc": round(pcc_lg, 6),
                 "logits_max_abs": round(max_abs_lg, 6),
                 "gdp_S_max_abs": round(float((S_pad - S_ex).abs().max().item()), 6),

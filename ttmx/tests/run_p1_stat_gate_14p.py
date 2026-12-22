@@ -17,7 +17,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-sys.path.insert(0, "/home/ttuser/work/nemochonk")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ttmx.backend.ttnn.lifecycle import DeviceSession
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.models.nemochonk.prefill import prefill_chunked
@@ -128,6 +128,7 @@ def main() -> int:
     ap.add_argument("--out", type=str, required=True)
     ap.add_argument("--bfp8-classes", type=str, default="")
     ap.add_argument("--q4-weights", type=str, default="")
+    ap.add_argument("--pad-to-prepared-ladder", action="store_true")
     args = ap.parse_args()
     bfp8_set = {c.strip() for c in args.bfp8_classes.split(",") if c.strip()} if args.bfp8_classes.strip() else None
     q4_path = args.q4_weights.strip() or None
@@ -151,9 +152,10 @@ def main() -> int:
             st = model.init_states(max_seq_len=1024)
             rlog = {}
             lg_all = prefill_chunked(
-                model, tids, st, chunk_size=256, session=sess,
+                model, tids, st, chunk_size=(2048 if args.pad_to_prepared_ladder else 256), session=sess,
                 sync_final_device_state=False, return_all_logits=True,
                 routing_log_by_layer=rlog, use_k3=True, aligned_wy_split=True,
+                pad_to_prepared_ladder=args.pad_to_prepared_ladder,
             )
             card_data[pid] = {
                 "logits": lg_all.to(torch.float16).cpu(),

@@ -26,7 +26,7 @@ from typing import Dict, List, Optional
 
 import torch
 
-sys.path.insert(0, "/home/ttuser/work/nemochonk")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 MODEL_DIR = Path("/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
 STOCK_CACHE = os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache")
@@ -80,6 +80,7 @@ def run_card_sweep(
     q4_weights: Optional[str],
     cpu_ref_path: Optional[Path],
     out_path: Path,
+    pad_to_prepared_ladder: bool = False,
 ):
     import ttnn
     from ttmx.backend.ttnn.lifecycle import DeviceSession
@@ -143,11 +144,11 @@ def run_card_sweep(
         for L in PREFIX_LENGTHS:
             sess.check_health(f"pref1_{L}")
             rlog = {fi: [] for fi in moe_layers} if L <= 130 else None
-            st = model.init_states(max_seq_len=max(512, ((L + 63) // 64) * 64))
+            st = model.init_states(max_seq_len=max(512, ((L + 63) // 64) * 64 + (64 if pad_to_prepared_ladder else 0)))
             lg = prefill_chunked(
                 model, seq_4097[:L], st, chunk_size=(4096 if L >= 4096 else 2048), session=sess,
                 sync_final_device_state=False, routing_log_by_layer=rlog, use_k3=True,
-                aligned_wy_split=True,
+                aligned_wy_split=True, pad_to_prepared_ladder=pad_to_prepared_ladder,
             )
             model.free_states(st)
             pass1_prefix_logits[L] = lg.clone()
@@ -183,10 +184,11 @@ def run_card_sweep(
         prefix_order_mismatches = []
         for L in shuf_prefix:
             sess.check_health(f"pref2_{L}")
-            st = model.init_states(max_seq_len=max(512, ((L + 63) // 64) * 64))
+            st = model.init_states(max_seq_len=max(512, ((L + 63) // 64) * 64 + (64 if pad_to_prepared_ladder else 0)))
             lg2 = prefill_chunked(
                 model, seq_4097[:L], st, chunk_size=(4096 if L >= 4096 else 2048), session=sess,
                 sync_final_device_state=False, use_k3=True, aligned_wy_split=True,
+                pad_to_prepared_ladder=pad_to_prepared_ladder,
             )
             model.free_states(st)
             max_diff = float((lg2 - pass1_prefix_logits[L]).abs().max().item())
@@ -198,10 +200,10 @@ def run_card_sweep(
 
         # 4. Suffix sweep: 1..130 after a 300-token cached prefix
         t0 = time.perf_counter()
-        st_base = model.init_states(max_seq_len=512)
+        st_base = model.init_states(max_seq_len=1024 if pad_to_prepared_ladder else 512)
         _ = prefill_chunked(
             model, seq_4097[:SUFFIX_PREFIX_LEN], st_base, chunk_size=2048, session=sess,
-            sync_final_device_state=True, use_k3=True,
+            sync_final_device_state=True, use_k3=True, pad_to_prepared_ladder=pad_to_prepared_ladder,
         )
         # Snapshot GDP states + DSA host caches at pos=300
         h_m = ttnn.ShardTensor2dMesh(md, md.shape, dims=(None, 1))
@@ -210,9 +212,12 @@ def run_card_sweep(
             st_g = st_base[mi]
             snap_S[mi] = torch.cat([ttnn.to_torch(d)[0].float() for d in ttnn.get_device_tensors(st_g.S)], dim=0).unsqueeze(0).contiguous()
             snap_cp[mi] = torch.cat([ttnn.to_torch(d)[0].float() for d in ttnn.get_device_tensors(st_g.conv_packed)], dim=0).unsqueeze(0).contiguous()
+        from ttmx.models.nemochonk.prefill import sync_paged_kv_to_host_for_tail
         snap_dsa = {}
         for mi in dsa_layers:
             st_d = st_base[mi]
+            if getattr(st_d, "_host_synced_len", 0) < SUFFIX_PREFIX_LEN:
+                sync_paged_kv_to_host_for_tail(st_d, model.mixers[mi].idx_head_dim, SUFFIX_PREFIX_LEN)
             snap_dsa[mi] = (
                 st_d.k_flat_host[:SUFFIX_PREFIX_LEN].clone(),
                 st_d.v_flat_host[:SUFFIX_PREFIX_LEN].clone(),
@@ -240,6 +245,7 @@ def run_card_sweep(
             for mi in dsa_layers:
                 st_d = st_base[mi]
                 st_d.cur_len = SUFFIX_PREFIX_LEN
+                st_d._host_synced_len = SUFFIX_PREFIX_LEN
                 k0, v0, ik0 = snap_dsa[mi]
                 st_d.k_flat_host[:SUFFIX_PREFIX_LEN] = k0
                 st_d.v_flat_host[:SUFFIX_PREFIX_LEN] = v0
@@ -254,6 +260,7 @@ def run_card_sweep(
                 model, seq_4097[SUFFIX_PREFIX_LEN : SUFFIX_PREFIX_LEN + S_len], st_base,
                 chunk_size=2048, session=sess, sync_final_device_state=False,
                 routing_log_by_layer=rlog, use_k3=True, aligned_wy_split=True,
+                pad_to_prepared_ladder=pad_to_prepared_ladder,
             )
             pass1_suffix_logits[S_len] = lg.clone()
             pass1_suffix_last_routing[S_len] = {fi: list(rlog[fi][-1]) for fi in moe_layers}
@@ -283,7 +290,7 @@ def run_card_sweep(
             lg2 = prefill_chunked(
                 model, seq_4097[SUFFIX_PREFIX_LEN : SUFFIX_PREFIX_LEN + S_len], st_base,
                 chunk_size=2048, session=sess, sync_final_device_state=False,
-                use_k3=True, aligned_wy_split=True,
+                use_k3=True, aligned_wy_split=True, pad_to_prepared_ladder=pad_to_prepared_ladder,
             )
             max_diff = float((lg2 - pass1_suffix_logits[S_len]).abs().max().item())
             if max_diff != 0.0:
@@ -473,6 +480,7 @@ def run_card_sweep(
     out_obj = {
         "gate": "prefill_length_and_suffix_sweep_with_randomized_order",
         "git_commit": git_commit,
+        "pad_to_prepared_ladder": bool(pad_to_prepared_ladder),
         "bfp8_classes": sorted(bfp8_classes) if bfp8_classes else [],
         "q4_weights": q4_weights,
         "all_pass": all_pass,
@@ -518,13 +526,14 @@ def main():
     ap.add_argument("--q4-weights", type=str, default="")
     ap.add_argument("--cpu-ref", type=str, default=str(CPU_REF_PATH))
     ap.add_argument("--out", type=str, default="/home/ttuser/work/nemochonk/raw/prefill_length_sweep_release.json")
+    ap.add_argument("--pad-to-prepared-ladder", action="store_true", help="Run sweep with valid-length padded prepared ladder")
     args = ap.parse_args()
     if args.build_cpu_ref:
         build_cpu_ref(Path(args.cpu_ref))
     else:
         bfp8 = {c.strip() for c in args.classes.split(",") if c.strip()} if args.classes.strip() else None
         q4w = args.q4_weights.strip() or None
-        run_card_sweep(bfp8, q4w, Path(args.cpu_ref) if args.cpu_ref else None, Path(args.out))
+        run_card_sweep(bfp8, q4w, Path(args.cpu_ref) if args.cpu_ref else None, Path(args.out), pad_to_prepared_ladder=args.pad_to_prepared_ladder)
 
 
 if __name__ == "__main__":

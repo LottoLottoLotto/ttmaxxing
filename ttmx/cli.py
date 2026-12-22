@@ -153,6 +153,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("step_a_serving", [sys.executable, str(root / "ttmx/tests/test_step_a_serving_fixes.py")]),
             ("step_b1_page_tables", [sys.executable, str(root / "ttmx/tests/test_step_b1_page_tables_cpu.py")]),
             ("step_b2_shared_262k", [sys.executable, str(root / "ttmx/tests/test_step_b2_shared_262k_cpu.py")]),
+            ("padded_prefill", [sys.executable, str(root / "ttmx/tests/test_padded_prefill_cpu.py")]),
             ("preflight_check", [sys.executable, str(root / "preflight_check.py")]),
         ]
         for name, cmd in suites:

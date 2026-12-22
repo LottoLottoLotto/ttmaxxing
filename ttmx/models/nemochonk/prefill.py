@@ -737,7 +737,7 @@ def _dsa_chunk_prefill(
         else:
             active_pt = state_tt.page_table
         ik_bf16_tail = ttnn.typecast(ik_tt, ttnn.bfloat16) if (ik_tt is not None and getattr(state_tt, "idx_k_cache_paged", None) is not None) else None
-        for r_i in range(C):
+        for r_i in range(vlen):
             k_row = ttnn.slice(k_tt, [0, 0, r_i, 0], [1, 1, r_i + 1, 256])
             v_row = ttnn.slice(v_tt, [0, 0, r_i, 0], [1, 1, r_i + 1, 256])
             k_sh = ttnn.to_memory_config(k_row, dsa_layer.kv_sh_mem)
@@ -772,51 +772,56 @@ def _dsa_chunk_prefill(
             for ikc in state_tt._ik_dev_chunks:
                 ikc.deallocate(True)
             state_tt._ik_dev_chunks = []
-        # Gather Q shards [C, 16, 256] and compute exact causal dense/sparse MQA on CPU (tiny unaligned tail)
-        q_h = torch.cat([ttnn.to_torch(d)[0, 0, :C, :].float() for d in ttnn.get_device_tensors(q_tt)], dim=-1).view(C, 16, 256)
+        # Gather Q shards [vlen, 16, 256] and compute exact causal dense/sparse MQA on CPU (unaligned suffix/tail)
+        q_h = torch.cat([ttnn.to_torch(d)[0, 0, :vlen, :].float() for d in ttnn.get_device_tensors(q_tt)], dim=-1).view(vlen, 16, 256)
         q_tt.deallocate(True)
 
-        if pos1 <= dsa_layer.topk:
-            kf = state_tt.k_flat_host[:pos1].float()
-            vf = state_tt.v_flat_host[:pos1].float()
+        if pos1_valid <= dsa_layer.topk:
+            kf = state_tt.k_flat_host[:pos1_valid].float()
+            vf = state_tt.v_flat_host[:pos1_valid].float()
             scores = torch.einsum("chd,sd->hcs", q_h, kf) * dsa_layer.scale
-            q_pos = torch.arange(pos0, pos1).unsqueeze(1)
-            k_pos = torch.arange(0, pos1).unsqueeze(0)
+            q_pos = torch.arange(pos0, pos1_valid).unsqueeze(1)
+            k_pos = torch.arange(0, pos1_valid).unsqueeze(0)
             scores = scores.masked_fill((k_pos > q_pos).unsqueeze(0), float("-inf"))
             probs = torch.softmax(scores, dim=-1)
-            o_h = torch.einsum("hcs,sd->chd", probs, vf).reshape(1, 1, C, 4096)
+            o_valid = torch.einsum("hcs,sd->chd", probs, vf).reshape(vlen, 4096)
         else:
             qn_tt = ttnn.linear(x_bf16, dsa_layer.idx_w_proj, dtype=ttnn.float32, compute_kernel_config=cfg)
-            iw_h = ttnn.to_torch(ttnn.get_device_tensors(qn_tt)[0])[0, 0, :C, :4].float()
+            iw_h = ttnn.to_torch(ttnn.get_device_tensors(qn_tt)[0])[0, 0, :vlen, :4].float()
             qn_tt.deallocate(True)
             from ttmx.blocks.ops import exact_layernorm
             q_in_n = exact_layernorm(x_bf16, dsa_layer.idx_q_norm_w, dsa_layer.idx_q_norm_b, dsa_layer.idx_norm_eps, out_dtype=ttnn.bfloat16)
             iq_tt = ttnn.linear(q_in_n, dsa_layer.idx_wq_b, dtype=ttnn.float32, compute_kernel_config=cfg)
             q_in_n.deallocate(True)
-            iq_h = ttnn.to_torch(ttnn.get_device_tensors(iq_tt)[0])[0, 0, :C, :].float().view(C, 4, dsa_layer.idx_head_dim)
+            iq_h = ttnn.to_torch(ttnn.get_device_tensors(iq_tt)[0])[0, 0, :vlen, :].float().view(vlen, 4, dsa_layer.idx_head_dim)
             iq_tt.deallocate(True)
-            ik_all = state_tt.idx_k_cache[:pos1]
+            ik_all = state_tt.idx_k_cache[:pos1_valid]
             isc = F.relu(torch.einsum("chd,sd->chs", iq_h, ik_all))
             tot_sc = torch.einsum("ch,chs->cs", iw_h, isc)
-            q_pos = torch.arange(pos0, pos1).unsqueeze(1)
-            k_pos = torch.arange(0, pos1).unsqueeze(0)
+            q_pos = torch.arange(pos0, pos1_valid).unsqueeze(1)
+            k_pos = torch.arange(0, pos1_valid).unsqueeze(0)
             tot_sc = tot_sc.masked_fill(k_pos > q_pos, float("-inf"))
-            kf = state_tt.k_flat_host[:pos1].float()
-            vf = state_tt.v_flat_host[:pos1].float()
+            kf = state_tt.k_flat_host[:pos1_valid].float()
+            vf = state_tt.v_flat_host[:pos1_valid].float()
             o_list = []
-            for i in range(C):
-                valid_len = pos0 + i + 1
-                if valid_len <= dsa_layer.topk:
-                    ks = kf[:valid_len]
-                    vs = vf[:valid_len]
+            for i in range(vlen):
+                valid_i = pos0 + i + 1
+                if valid_i <= dsa_layer.topk:
+                    ks = kf[:valid_i]
+                    vs = vf[:valid_i]
                 else:
-                    sel_i = torch.topk(tot_sc[i, :valid_len], k=dsa_layer.topk, dim=-1).indices
+                    sel_i = torch.topk(tot_sc[i, :valid_i], k=dsa_layer.topk, dim=-1).indices
                     ks = kf[sel_i]
                     vs = vf[sel_i]
                 sc_i = torch.einsum("hd,sd->hs", q_h[i], ks) * dsa_layer.scale
                 pr_i = torch.softmax(sc_i, dim=-1)
                 o_list.append(torch.einsum("hs,sd->hd", pr_i, vs).reshape(4096))
-            o_h = torch.stack(o_list, dim=0).reshape(1, 1, C, 4096)
+            o_valid = torch.stack(o_list, dim=0)
+        if vlen < C:
+            o_h = torch.zeros((1, 1, C, 4096), dtype=torch.float32)
+            o_h[0, 0, :vlen, :] = o_valid
+        else:
+            o_h = o_valid.reshape(1, 1, C, 4096)
         col_m = ttnn.ShardTensor2dMesh(dsa_layer.md, dsa_layer.md.shape, dims=(None, -1))
         o_tt = ttnn.from_torch(o_h.to(torch.bfloat16), device=dsa_layer.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_m)
 
@@ -1177,8 +1182,12 @@ def prefill_chunked(
             dsa_valid_mask_bf16 = ttnn.from_torch(
                 mv_dsa, device=md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep
             )
+            idx_hd = next(
+                (model.mixers[b.mixer_idx].idx_head_dim for b in model.blocks if b.mixer_type == "S"),
+                128,
+            )
             dsa_valid_mask_ik_bf16 = ttnn.from_torch(
-                mv_dsa.expand(1, 1, C, 64).contiguous(), device=md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep
+                mv_dsa.expand(1, 1, C, idx_hd).contiguous(), device=md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep
             )
 
         t0 = time.perf_counter()

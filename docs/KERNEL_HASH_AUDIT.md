@@ -144,3 +144,18 @@ Every custom kernel was audited for any loop bound, count, index, or DMA offset 
 7. **`ttnn.all_reduce` `L1_SMALL` semaphore caching per distinct logical shape (v0.86.0, `raw/q2c_l1small_repro.log`)**:
    - On `v0.86.0` (`33a2dc1c`), `ttnn.all_reduce` caches `128 B/bank` of `GlobalSemaphore` buffers in `L1_SMALL` for **every distinct logical shape** `(B, C, M, D)` (`0 -> 128 B` on first call, stays `128 B` for repeated calls of the same shape, grows `+128 B` for each new `M` = `33, 34, 35, 36, 37 -> 256..768 B`). With `l1_small_size = 65,536 B`, a process hits `L1_SMALL OOM` after `512` distinct shapes (~170 distinct prefill lengths).
    - **Fix (`nemochonk_tt/ops.py::all_reduce_tp`):** On `v0.86.0+`, untraced prefill heights (`M > 4, M % 32 != 0`) are padded to tile multiples (`M_pad = ceil(M/32)*32`) before `ttnn.all_reduce` and sliced back to `M`. This reduces distinct CCL shapes by 32× (`< 32 KB` `L1_SMALL` forever across arbitrary prompt lengths) and is 100% bit-exact.
+
+
+---
+
+## 6. Circular-Buffer Size Audit for Runtime-Arg Grouped-MoE Kernels (N4)
+
+None of the circular buffers in `grouped_pack`, `grouped_combine`, or `NemoChonkGroupedExperts` depend on runtime-arg `G` (`max_groups`), `tokens`, `max_packed_rows`, or `metadata_bytes`, so a program-cache hit with a larger `G` or `tokens` than the first call can **never** overrun a CB:
+
+| Kernel | CBs Allocated | Size Formula | Depends on `G` / `tokens` / `metadata`? | Program-Cache Hit Behavior (Small -> Large) |
+|---|---|---|---|---|
+| **`grouped_pack`** | `cb 0` (`cb_rows`), `cb 1` (`cb_tiles`), `cb 2` (`cb_count`), `cb 3` (`cb_map`), `cb 4` (`cb_weight`) | `2*width_tiles*2048 B`, `width_tiles*2048 B`, `2048 B`, `2048 B`, `4096 B` | **NO** (compile-time `width_tiles` + fixed single-group scratch only) | Streams 1 group at a time; `core_ranges` is hashed in TT-Metal's program key; fixed CBs never overrun. |
+| **`grouped_combine`** | `cb 0` (`cb_in`), `cb 1` (`cb_inverse`), `cb 2` (`cb_sum`), `cb 16` (`cb_out`) | `2*selected*chunk*4096 B`, `4096 B`, `chunk*2048 B`, `2*chunk*2048 B` | **NO** (compile-time `selected`, `chunk` + fixed 32-row inverse page only) | Streams 1 `(tile_row, chunk)` item at a time; `core_ranges` is hashed; fixed CBs never overrun. |
+| **`NemoChonkGroupedExperts`** | `cb 0` (`cb_x`), `cb 1` (`cb_w`), `cb 2` (`cb_count`), `cb 3` (`cb_index`), `cb 4` (`cb_out`), `cb 5` (`cb_route`, fused) | `kt*2048 B`, `3*subblock_k*weight_bytes`, `64 B`, `64 B`, `2*output_bytes`, `2048 B` | **NO** (compile-time `kt`, `subblock_k`, `out.dtype` + fixed 64 B metadata header/index chunks only) | Streams 1 group at a time, reading 16-entry (`64 B`) chunks of `experts_meta`; `_signatures` refreshes runtime args on any shape/addr change. |
+
+Verified on 4 chips in `ttmx/tests/test_grouped_moe_rt_4chip.py` with explicit small->large->small (`C=64 -> C=4096 -> C=64`, `G=128 -> G=1664 -> G=128`) ordering in a single process.

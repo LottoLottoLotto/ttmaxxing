@@ -194,21 +194,6 @@ class NemoChonkAdapter(TTModelAdapter):
             self.runner = None
             self.mtp = None
             slot_ctx = self.max_seq_len
-            if warmup:
-                # B7-1: Warm prepared chunk ladder C in {4096, 2048, 512, 256, 192, 128, 64}
-                # across BOTH short (<=2048) and sparse (>2048) positions BEFORE any trace capture
-                # so serve-time idle 8K AND concurrent prefill have ZERO cold JIT compiles!
-                st_w = self.model.init_states(max_seq_len=min(slot_ctx, 11264))
-                prefill_chunked(self.model, [1] * 4096, st_w, chunk_size=4096, session=self.sess, sync_final_device_state=False, compute_logits=False, aligned_wy_split=True)
-                prefill_chunked(self.model, [1] * 4096, st_w, chunk_size=4096, session=self.sess, sync_final_device_state=False, compute_logits=False, aligned_wy_split=True)
-                for c_w in (2048, 512, 256, 128, 64):
-                    prefill_chunked(self.model, [1] * c_w, st_w, chunk_size=c_w, session=self.sess, sync_final_device_state=(c_w == 64), compute_logits=(c_w == 64), aligned_wy_split=True)
-                self.model.free_states(st_w)
-                st_w2 = self.model.init_states(max_seq_len=min(slot_ctx, 3584))
-                prefill_chunked(self.model, [1] * 2048, st_w2, chunk_size=2048, session=self.sess, sync_final_device_state=False, compute_logits=False, aligned_wy_split=True)
-                for c_w in (512, 256, 128, 64):
-                    prefill_chunked(self.model, [1] * c_w, st_w2, chunk_size=c_w, session=self.sess, sync_final_device_state=(c_w == 64), compute_logits=(c_w == 64), aligned_wy_split=True)
-                self.model.free_states(st_w2)
             # Pre-allocate ONE reusable GDP prefill state pool (8.4 MB/chip) so concurrent prefill
             # never allocates/deallocates 32 GDPStateTTs per request!
             rep_m = ttnn.ReplicateTensorToMesh(md)
@@ -271,6 +256,7 @@ class NemoChonkAdapter(TTModelAdapter):
                             compute_logits=True,
                             aligned_wy_split=True,
                             pad_to_prepared_ladder=True,
+                            skip_recapture=True,
                         )
                 if 4196 <= slot_ctx - 4:
                     self.runner.reset_states()
@@ -282,6 +268,7 @@ class NemoChonkAdapter(TTModelAdapter):
                         compute_logits=True,
                         aligned_wy_split=True,
                         pad_to_prepared_ladder=True,
+                        skip_recapture=True,
                     )
                 self.sess.release_all_traces()
                 self.runner.reset_states()
@@ -321,6 +308,7 @@ class NemoChonkAdapter(TTModelAdapter):
                         compute_logits=True,
                         aligned_wy_split=True,
                         pad_to_prepared_ladder=True,
+                        skip_recapture=True,
                     )
             if 4196 <= self.max_seq_len - 4:
                 # Warm sparse continuation padded chunk (pos0=4096, C_pad=128, valid_len=100)
@@ -333,7 +321,10 @@ class NemoChonkAdapter(TTModelAdapter):
                     compute_logits=True,
                     aligned_wy_split=True,
                     pad_to_prepared_ladder=True,
+                    skip_recapture=False,
                 )
+            else:
+                self.runner.recapture_traces(preserve_state=False, need_short=True, cur_end=0)
             self.runner.reset_states()
 
         self.startup_s = round(time.perf_counter() - t0, 2)
@@ -532,7 +523,7 @@ class NemoChonkAdapter(TTModelAdapter):
             recap_ms = 0.0
             chunked_prefill_ms = 0.0
             full_len = len(full_prompt_ids) if full_prompt_ids is not None else (start_pos + len(toks_chunk))
-            if full_len <= 48:
+            if full_len < PREFILL_CHUNKED_CROSSOVER:
                 B_pre = select_batch_bucket(max(2, slot + 1), self._batched.batch_buckets)
                 recap_ms = self._batched.ensure_trace(B_pre) * 1000.0
                 if start_pos == 0:
@@ -590,11 +581,12 @@ class NemoChonkAdapter(TTModelAdapter):
             sync_dev = bool(is_final or finalize_to_decode)
             lg = prefill_chunked(
                 self.model, toks_chunk, st_pf,
-                chunk_size=min(len(toks_chunk), 4096),
+                chunk_size=self._choose_chunk_size(len(toks_chunk)),
                 session=self.sess,
                 sync_final_device_state=sync_dev,
                 compute_logits=is_final,
                 aligned_wy_split=True,
+                pad_to_prepared_ladder=True,
                 block_yield_cb=block_yield_cb,
                 block_yield_budget_s=block_yield_budget_s,
             )
@@ -651,7 +643,8 @@ class NemoChonkAdapter(TTModelAdapter):
 
         if full_suffix_len >= PREFILL_CHUNKED_CROSSOVER:
             prefill_path = "chunked"
-            mtp_next = prompt_ids[reused + 1 : len(prompt_ids)] if K > 0 else None
+            need_mtp = (K > 0) and not (adaptive_k and len(prompt_ids) >= 32768)
+            mtp_next = prompt_ids[reused + 1 : len(prompt_ids)] if need_mtp else None
             t_cp0 = time.perf_counter()
             last_lg, last_h_pt, recap_s = self.runner.prefill_chunked_suffix(
                 prompt_ids[reused:],
@@ -662,7 +655,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 aligned_wy_split=True,
                 snapshot_gdp=(snapshot_cb is not None),
                 pad_to_prepared_ladder=True,
-                capture_spec=(K > 0),
+                capture_spec=need_mtp,
             )
             cur_tok = int(last_lg.argmax().item())
             recap_ms = recap_s * 1000.0

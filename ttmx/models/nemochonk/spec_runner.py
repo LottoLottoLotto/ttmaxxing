@@ -936,17 +936,21 @@ class NemoChonkSpecRunner:
             ttnn.copy_host_to_device_tensor(pb_h, vb["pos_B"])
 
         # Only recapture the ONE active bucket reachable from cur_end (saves ~0.2-0.5s TTFT per prefill!)
+        # When capture_spec=True and cur_end is set (short/mid prompt), decode uses verify_m4 + mtp,
+        # not step_m1 (step_m1 lazily recaptures if ever invoked), saving ~35 ms on every short TTFT!
         active_sparse = [
             b for b in self._sparse_buckets
             if cur_end is None or cur_end < b - 64
         ]
         if cur_end is not None and active_sparse:
             active_sparse = [] if (self._short_kv_len is not None and need_short) else [active_sparse[0]]
-        need_full_m1 = (cur_end is None) or (not (self._short_kv_len is not None and need_short) and ((not active_sparse) or (cur_end >= active_sparse[-1] - 512)))
+        need_verify = capture_spec and ((cur_end is None) or (cur_end < self._verify_max_len - 64))
+        skip_eager_m1 = bool(capture_spec and need_verify and (cur_end is not None) and (cur_end < 16384))
+        need_full_m1 = (not skip_eager_m1) and ((cur_end is None) or (not (self._short_kv_len is not None and need_short) and ((not active_sparse) or (cur_end >= active_sparse[-1] - 512))))
         if need_full_m1:
             with self.sess.capture_trace("decode_m1", cq_id=0):
                 self._run_m1_graph()
-        if self._short_kv_len is not None and need_short:
+        if (not skip_eager_m1) and self._short_kv_len is not None and need_short:
             d_off_s = self._direct_row_offset_for_short(self._short_kv_len)
             if d_off_s is not None:
                 warm_set = getattr(self, "_warmed_direct_m1_offsets", None)
@@ -958,10 +962,10 @@ class NemoChonkSpecRunner:
                     warm_set.add(d_off_s)
             with self.sess.capture_trace("decode_m1_short", cq_id=0):
                 self._run_m1_graph(kv_len_limit=self._short_kv_len)
-        for b in active_sparse:
-            with self.sess.capture_trace(f"decode_m1_b{b}", cq_id=0):
-                self._run_m1_graph(kv_len_limit=b)
-        need_verify = capture_spec and ((cur_end is None) or (cur_end < self._verify_max_len - 64))
+        if not skip_eager_m1:
+            for b in active_sparse:
+                with self.sess.capture_trace(f"decode_m1_b{b}", cq_id=0):
+                    self._run_m1_graph(kv_len_limit=b)
         active_verify_widths = [
             M for M in self.verify_widths
             if (cur_end is None) or include_verify_m2 or (M == max(self.verify_widths))
@@ -1005,8 +1009,9 @@ class NemoChonkSpecRunner:
                 self._mtp_captured_buckets.append(b)
                 if cur_end is not None:
                     break
-            with self.sess.capture_trace("mtp_kv_only", cq_id=0):
-                self._run_mtp_kv_only_graph()
+            if cur_end is None:
+                with self.sess.capture_trace("mtp_kv_only", cq_id=0):
+                    self._run_mtp_kv_only_graph()
             with self.sess.capture_trace("set_mtp_h_m1", cq_id=0):
                 self._run_set_mtp_h_m1()
             for M in active_verify_widths:
@@ -1042,6 +1047,7 @@ class NemoChonkSpecRunner:
         pad_to_prepared_ladder: bool = False,
         moe_shape_log: Optional[List] = None,
         capture_spec: bool = True,
+        skip_recapture: bool = False,
     ):
         """Run untraced `prefill_chunked` into this runner's live states, then recapture traces.
 
@@ -1074,11 +1080,14 @@ class NemoChonkSpecRunner:
             if snapshot_gdp:
                 self.snapshot_gdp_on_device()
         finally:
-            cur_end = self.states[self.dsa_ids[0]].cur_len
-            need_short = (self._short_kv_len is not None) and (cur_end < self._short_kv_len - 128)
-            recap_s = self.recapture_traces(
-                preserve_state=True, need_short=need_short, cur_end=cur_end, capture_spec=capture_spec
-            )
+            if skip_recapture:
+                recap_s = 0.0
+            else:
+                cur_end = self.states[self.dsa_ids[0]].cur_len
+                need_short = (self._short_kv_len is not None) and (cur_end < self._short_kv_len - 128)
+                recap_s = self.recapture_traces(
+                    preserve_state=True, need_short=need_short, cur_end=cur_end, capture_spec=capture_spec
+                )
         if compute_logits:
             return last_logits, last_h_norm_pt, recap_s
         return last_h_norm_pt, recap_s
