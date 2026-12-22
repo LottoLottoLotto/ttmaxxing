@@ -1127,7 +1127,7 @@ class NemoChonkSpecRunner:
         if t_name not in self.sess._captured_traces:
             self.sess.release_all_traces()
             need_s = (self._short_kv_len is not None) and (pos < self._short_kv_len - 128)
-            self.recapture_traces(preserve_state=True, need_short=need_s, cur_end=pos)
+            self.recapture_traces(preserve_state=True, need_short=need_s, cur_end=pos, capture_spec=False)
             ttnn.copy_host_to_device_tensor(th, self.tok_m1)
             ttnn.copy_host_to_device_tensor(self._get_pos_h(pos), self.pos_m1)
             ttnn.copy_host_to_device_tensor(self._get_pos_f(pos), self.pos_f_m1)
