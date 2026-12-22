@@ -497,6 +497,16 @@ class NemoChonkAdapter(TTModelAdapter):
         self.runner.reset_states()
         self._slot_state[slot] = _SlotDecodeState()
 
+    def _release_dangling_solo_traces(self) -> None:
+        """Release any solo traces left live after a lone request finished (`reset_slot(0)` cleared
+        `_solo_active` without releasing traces so a subsequent lone request could reuse them).
+        Must run before entering batched mode so `ensure_trace(B)` never compiles while solo traces live."""
+        if self._batched is None or not self.sess._captured_traces:
+            return
+        batched_names = set(self._batched._trace_names.values())
+        if any(k not in batched_names for k in self.sess._captured_traces):
+            self.sess.release_all_traces()
+
     def ensure_short_traces(self) -> None:
         if self.runner._short_kv_len is not None and "decode_m1_short" not in self.sess._captured_traces:
             self.sess.release_all_traces()
@@ -569,6 +579,8 @@ class NemoChonkAdapter(TTModelAdapter):
         elif self._batched is not None:
             if self._solo_active:
                 self.demote_solo_spec_to_batched()
+            else:
+                self._release_dangling_solo_traces()
             t_pre0 = time.perf_counter()
             toks_chunk = list(token_ids)
             sampled = sampling.temperature > 0.0
@@ -808,6 +820,8 @@ class NemoChonkAdapter(TTModelAdapter):
         if self._batched is not None and not (self._solo_active and len(cmd.slot_ids) == 1 and cmd.slot_ids[0] == 0 and self.runner is not None):
             if self._solo_active:
                 self.demote_solo_spec_to_batched()
+            else:
+                self._release_dangling_solo_traces()
             t0 = time.perf_counter()
             max_slot_needed = max(cmd.slot_ids) + 1
             B = select_batch_bucket(max(2, max_slot_needed), self._batched.batch_buckets)
