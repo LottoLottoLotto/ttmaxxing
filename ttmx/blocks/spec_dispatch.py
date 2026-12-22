@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from ttmx.blocks import spec_sample as _sampling
 from ttmx.core.interfaces import SamplingConfig
@@ -56,8 +56,8 @@ def execute_spec_decode_step(
     adaptive_k: bool = True,
     ema_acc: float = 0.72,
     mtp_h_primed: bool = False,
-    fill_mtp_holes: bool = False,
     supported_verify_k: Sequence[int] = (1, 3),
+    ensure_m4_cb: Optional[Callable[[], None]] = None,
     eos_id: int = 2,
 ) -> Tuple[Tuple[int, ...], int, int, int, float, bool, str]:
     """Execute one solo decode cycle using DraftDepthPolicy (lookup -> MTP -> plain) + exact verify.
@@ -81,6 +81,7 @@ def execute_spec_decode_step(
             spec_k=sampling.spec_k,
             cur_mtp_k=cur_mtp_k,
             supported_verify_k=supported_verify_k,
+            allow_lazy_m4=(ensure_m4_cb is not None),
         )
 
     t_cyc0 = time.perf_counter()
@@ -118,9 +119,11 @@ def execute_spec_decode_step(
         return (int(nxt),), 0, 0, cur_mtp_k, ema_acc, False, "none"
 
     if dec.source == "lookup":
+        if (3 not in supported_verify_k) and (ensure_m4_cb is not None):
+            ensure_m4_cb()
         drafts = list(dec.draft_tokens)
         cur_K = len(drafts)
-        M = 2 if (cur_K == 1 and 1 in supported_verify_k) else 4
+        M = 4
     else:
         if not mtp_h_primed:
             runner._set_mtp_h_from_m1()
@@ -173,23 +176,6 @@ def execute_spec_decode_step(
 
     if n_acc < M - 1:
         runner.rollback_gdp(n_acc)
-
-    # Optional MTP KV-cache hole filling (~0.25 ms/hole via existing set_mtp_h_v{M}_{row} + mtp_kv_only)
-    if fill_mtp_holes and hasattr(runner, "step_mtp_kv_only"):
-        if dec.source == "lookup":
-            if not mtp_h_primed:
-                runner._set_mtp_h_from_m1()
-            if cur_pos >= 1:
-                runner.step_mtp_kv_only(cur_tok, cur_pos - 1)
-            for r_i in range(n_acc):
-                runner._set_mtp_h_from_verify(M, r_i)
-                runner.step_mtp_kv_only(committed[r_i], cur_pos + r_i)
-        elif dec.source == "mtp" and n_acc >= cur_K and cur_K > 0:
-            # step_mtp wrote cur_pos-1 .. cur_pos-1+cur_K-1; when all cur_K drafts accepted,
-            # position cur_pos+cur_K-1 (hidden state from verify row cur_K-1) was skipped.
-            r_hole = cur_K - 1
-            runner._set_mtp_h_from_verify(M, r_hole)
-            runner.step_mtp_kv_only(committed[r_hole], cur_pos + r_hole)
 
     runner._mtp_mask_pt[0, 0, 0, cur_pos + n_acc :] = -1e9
     runner._set_mtp_h_from_verify(M, n_acc)

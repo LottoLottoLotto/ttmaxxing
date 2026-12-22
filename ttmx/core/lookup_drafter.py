@@ -16,26 +16,6 @@ from dataclasses import dataclass
 from typing import Dict, List, Sequence, Tuple
 
 
-def prompt_has_repetition(tokens: Sequence[int], *, ngram: int = 3, min_repeats: int = 2, max_scan: int = 8192) -> bool:
-    """Fast O(N) host check (< 0.1 ms) for repeated n-grams in the prompt (guides conditional M=4 capture)."""
-    n = int(ngram)
-    m = len(tokens)
-    if m < n + 1:
-        return False
-    tail = tokens[-max_scan:] if m > max_scan else tokens
-    seen = set()
-    repeats = 0
-    for i in range(len(tail) - n + 1):
-        g = tuple(tail[i : i + n])
-        if g in seen:
-            repeats += 1
-            if repeats >= min_repeats:
-                return True
-        else:
-            seen.add(g)
-    return False
-
-
 class SuffixLookupDrafter:
     """Per-request O(1) rolling-window suffix n-gram index over prompt + generated tokens.
 
@@ -46,7 +26,7 @@ class SuffixLookupDrafter:
     prior match still resident in the ring buffer.
     """
 
-    def __init__(self, min_ngram: int = 2, max_ngram: int = 5, max_window: int = 8192) -> None:
+    def __init__(self, min_ngram: int = 4, max_ngram: int = 5, max_window: int = 8192) -> None:
         if min_ngram < 1 or max_ngram < min_ngram:
             raise ValueError(f"Invalid ngram bounds: min={min_ngram}, max={max_ngram}")
         if max_window < max_ngram + 2:
@@ -259,8 +239,8 @@ class DraftDepthPolicy:
         *,
         default_mtp_k: int = 1,
         max_lookup_k: int = 3,
-        min_lookup_match: int = 2,
-        min_lookup_match_long: int = 3,
+        min_lookup_match: int = 4,
+        min_lookup_match_long: int = 4,
         mtp_k1_cap_pos: int = 16384,
         mtp_disable_pos: int = 32768,
         enable_lookup: bool = True,
@@ -284,11 +264,14 @@ class DraftDepthPolicy:
         spec_k: int = -1,
         cur_mtp_k: int | None = None,
         supported_verify_k: Sequence[int] = (1, 3),
+        allow_lazy_m4: bool = False,
     ) -> DraftDecision:
         if spec_k == 0 or remaining_budget <= 1:
             return DraftDecision(source="none", mtp_k=0)
 
         max_supported = max(supported_verify_k) if supported_verify_k else 0
+        if allow_lazy_m4 and max_supported > 0:
+            max_supported = max(max_supported, 3)
         cap_k = min(max_supported, remaining_budget - 1)
         if cap_k <= 0:
             return DraftDecision(source="none", mtp_k=0)
@@ -298,21 +281,19 @@ class DraftDepthPolicy:
             k_eff = min(int(spec_k), cap_k)
             return DraftDecision(source="mtp", mtp_k=k_eff)
 
-        # Auto policy (spec_k < 0): try zero-cost host lookup first
-        if self.enable_lookup:
+        # Auto policy (spec_k < 0): try zero-cost host lookup first (K=3 / M=4 only, min match >= 4)
+        can_m4 = (3 in supported_verify_k) or (allow_lazy_m4 and bool(supported_verify_k))
+        if self.enable_lookup and can_m4 and cap_k >= 3:
             lk_cap = min(self.max_lookup_k, cap_k)
             cand, mlen = drafter.draft(lk_cap)
             req_match = self.min_lookup_match_long if cur_pos >= self.mtp_disable_pos else self.min_lookup_match
-            if mlen >= req_match and cand:
-                valid_ks = [k for k in supported_verify_k if k <= len(cand) and k <= cap_k]
-                if valid_ks:
-                    k_use = max(valid_ks)
-                    return DraftDecision(
-                        source="lookup",
-                        draft_tokens=tuple(cand[:k_use]),
-                        mtp_k=0,
-                        matched_ngram=mlen,
-                    )
+            if mlen >= req_match and len(cand) >= 3:
+                return DraftDecision(
+                    source="lookup",
+                    draft_tokens=tuple(cand[:3]),
+                    mtp_k=0,
+                    matched_ngram=mlen,
+                )
 
         # Fallback to on-device MTP (disabled beyond long-context crossover)
         eff_mtp_k = self.default_mtp_k if (cur_mtp_k is None or not self.adaptive_mtp) else int(cur_mtp_k)

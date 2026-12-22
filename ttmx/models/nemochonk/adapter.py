@@ -21,7 +21,6 @@ from ttmx.core.lookup_drafter import (
     DraftDepthPolicy,
     DraftStats,
     SuffixLookupDrafter,
-    prompt_has_repetition,
 )
 from ttmx.core.scheduler import select_batch_bucket
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
@@ -137,13 +136,12 @@ class NemoChonkAdapter(TTModelAdapter):
             enable_lookup_draft = env_lk not in ("0", "false", "no", "off")
         env_mtp_pol = os.environ.get("NEMOCHONK_MTP_POLICY", "fixed_k1").strip().lower()
         adaptive_mtp = env_mtp_pol == "adaptive"
-        self._fill_mtp_holes = os.environ.get("NEMOCHONK_FILL_MTP_HOLES", "0").strip().lower() in ("1", "true", "yes", "on")
-        self._m4_capture_mode = os.environ.get("NEMOCHONK_LOOKUP_M4_MODE", "conditional").strip().lower()
+        self._m4_capture_mode = os.environ.get("NEMOCHONK_LOOKUP_M4_MODE", "len100").strip().lower()
         self._draft_policy = DraftDepthPolicy(
             default_mtp_k=(3 if adaptive_mtp else 1),
             max_lookup_k=3,
-            min_lookup_match=2,
-            min_lookup_match_long=3,
+            min_lookup_match=4,
+            min_lookup_match_long=4,
             mtp_k1_cap_pos=16384,
             mtp_disable_pos=32768,
             enable_lookup=bool(enable_lookup_draft),
@@ -707,18 +705,11 @@ class NemoChonkAdapter(TTModelAdapter):
             req_verify_widths = (2,) if K == 1 else (4,)
             st.supported_verify_k = (1,) if K == 1 else (3,)
         elif lookup_on:
-            want_m4 = (
-                self._m4_capture_mode == "always"
-                or (
-                    self._m4_capture_mode == "conditional"
-                    and (len(prompt_ids) >= 256 or prompt_has_repetition(prompt_ids))
-                )
-            )
+            want_m4_upfront = (self._m4_capture_mode == "len100" and len(prompt_ids) >= 100)
             if not need_mtp:
-                # >= 32K: MTP disabled; only capture verify_m4 if lookup M=4 is enabled, else M=2
-                req_verify_widths = (4,) if want_m4 else (2,)
-                st.supported_verify_k = (3,) if want_m4 else (1,)
-            elif want_m4:
+                req_verify_widths = (4,) if want_m4_upfront else ()
+                st.supported_verify_k = (3,) if want_m4_upfront else ()
+            elif want_m4_upfront:
                 req_verify_widths = (2, 4)
                 st.supported_verify_k = (1, 3)
             else:
@@ -743,7 +734,6 @@ class NemoChonkAdapter(TTModelAdapter):
                 pad_to_prepared_ladder=True,
                 capture_spec=(need_mtp or bool(req_verify_widths)),
                 verify_widths_override=req_verify_widths,
-                capture_mtp_kv_only=self._fill_mtp_holes,
             )
             cur_tok = int(last_lg.argmax().item())
             recap_ms = recap_s * 1000.0
@@ -857,6 +847,24 @@ class NemoChonkAdapter(TTModelAdapter):
         sampled = sampling.temperature > 0.0
 
         eff_verify_k = st.supported_verify_k if cur_pos < (self.runner._verify_max_len - 64) else ()
+        ensure_m4_cb = None
+        if (
+            self._m4_capture_mode == "on_first_hit"
+            and cur_pos < (self.runner._verify_max_len - 64)
+            and eff_verify_k
+            and (3 not in eff_verify_k)
+        ):
+            def _ensure_m4_once() -> None:
+                need_s = (self.runner._short_kv_len is not None) and (cur_pos < self.runner._short_kv_len - 128)
+                self.runner.recapture_traces(
+                    preserve_state=True,
+                    need_short=need_s,
+                    cur_end=cur_pos,
+                    capture_spec=True,
+                    verify_widths_override=(2, 4),
+                )
+                st.supported_verify_k = (1, 3)
+            ensure_m4_cb = _ensure_m4_once
         t0 = time.perf_counter()
         committed, cur_K, n_acc, next_k, next_ema, primed, _src = execute_spec_decode_step(
             self.runner,
@@ -872,8 +880,8 @@ class NemoChonkAdapter(TTModelAdapter):
             adaptive_k=st.adaptive_k,
             ema_acc=st.ema_acc,
             mtp_h_primed=st.mtp_h_primed,
-            fill_mtp_holes=self._fill_mtp_holes,
             supported_verify_k=eff_verify_k,
+            ensure_m4_cb=ensure_m4_cb,
             eos_id=EOS_ID,
         )
         st.cur_k = next_k

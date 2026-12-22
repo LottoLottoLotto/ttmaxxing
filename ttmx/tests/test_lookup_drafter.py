@@ -21,7 +21,6 @@ from ttmx.core.lookup_drafter import (
     DraftDepthPolicy,
     DraftStats,
     SuffixLookupDrafter,
-    prompt_has_repetition,
 )
 
 
@@ -195,22 +194,27 @@ def test_draft_depth_policy_and_crossover() -> None:
     pol = DraftDepthPolicy(
         default_mtp_k=1,
         max_lookup_k=3,
-        min_lookup_match=2,
-        min_lookup_match_long=3,
+        min_lookup_match=4,
+        min_lookup_match_long=4,
         mtp_k1_cap_pos=16384,
         mtp_disable_pos=32768,
         enable_lookup=True,
         adaptive_mtp=True,
     )
-    d = SuffixLookupDrafter()
-    d.feed([10, 20, 30, 40, 50, 60, 10, 20, 30])
+    d = SuffixLookupDrafter(min_ngram=4, max_ngram=5)
+    d.feed([10, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30])
 
-    # Lookup hit -> uses lookup (0 ms card draft)
+    # 3-gram match MUST NOT fire lookup (min_lookup_match=4 everywhere) -> falls back to MTP
+    dec_3 = pol.decide(d, cur_pos=100, remaining_budget=50, spec_k=-1, cur_mtp_k=1, supported_verify_k=(1, 3))
+    assert dec_3.source == "mtp" and dec_3.mtp_k == 1, f"3-gram must not trigger lookup: {dec_3}"
+
+    # 4-gram match -> fires lookup K=3 (M=4)
+    d.feed([40])
     dec = pol.decide(d, cur_pos=100, remaining_budget=50, spec_k=-1, cur_mtp_k=3, supported_verify_k=(1, 3))
-    assert dec.source == "lookup" and dec.draft_tokens == (40, 50, 60) and dec.mtp_k == 0
+    assert dec.source == "lookup" and dec.draft_tokens == (50, 60, 70) and dec.mtp_k == 0 and dec.matched_ngram == 4
 
     # Lookup miss at short context -> falls back to MTP
-    d.feed([901, 902, 903])
+    d.feed([901, 902, 903, 904])
     dec2 = pol.decide(d, cur_pos=100, remaining_budget=50, spec_k=-1, cur_mtp_k=3, supported_verify_k=(1, 3))
     assert dec2.source == "mtp" and dec2.mtp_k == 3
 
@@ -222,13 +226,13 @@ def test_draft_depth_policy_and_crossover() -> None:
     dec3 = pol.decide(d, cur_pos=35000, remaining_budget=50, spec_k=-1, cur_mtp_k=3, supported_verify_k=(1, 3))
     assert dec3.source == "none" and dec3.mtp_k == 0
 
-    # >=32K requires min_lookup_match_long=3: 2-gram match rejected, 3-gram match accepted
-    d.feed([10, 20])
-    dec_l2 = pol.decide(d, cur_pos=35000, remaining_budget=50, spec_k=-1, cur_mtp_k=1, supported_verify_k=(1, 3))
-    assert dec_l2.source == "none", f"2-gram should not fire >=32K, got {dec_l2}"
-    d.feed([30])
+    # >=32K requires min_lookup_match_long=4
+    d.feed([10, 20, 30])
     dec_l3 = pol.decide(d, cur_pos=35000, remaining_budget=50, spec_k=-1, cur_mtp_k=1, supported_verify_k=(1, 3))
-    assert dec_l3.source == "lookup" and dec_l3.draft_tokens == (901, 902, 903) and dec_l3.matched_ngram == 3
+    assert dec_l3.source == "none", f"3-gram should not fire >=32K, got {dec_l3}"
+    d.feed([40])
+    dec_l4 = pol.decide(d, cur_pos=35000, remaining_budget=50, spec_k=-1, cur_mtp_k=1, supported_verify_k=(1, 3))
+    assert dec_l4.source == "lookup" and dec_l4.draft_tokens == (901, 902, 903) and dec_l4.matched_ngram == 4
 
     # Explicit spec_k=0 disables everything even on lookup hit
     dec4 = pol.decide(d, cur_pos=100, remaining_budget=50, spec_k=0, supported_verify_k=(1, 3))
@@ -238,9 +242,12 @@ def test_draft_depth_policy_and_crossover() -> None:
     dec5 = pol.decide(d, cur_pos=100, remaining_budget=50, spec_k=3, supported_verify_k=(1, 3))
     assert dec5.source == "mtp" and dec5.mtp_k == 3
 
-    # remaining_budget=2 caps K to 1
-    dec6 = pol.decide(d, cur_pos=100, remaining_budget=2, spec_k=-1, supported_verify_k=(1, 3))
-    assert dec6.source == "lookup" and len(dec6.draft_tokens) == 1
+    # M=2-only lookup is removed: supported_verify_k=(1,) without lazy M=4 falls back to MTP K=1
+    dec_no_m4 = pol.decide(d, cur_pos=100, remaining_budget=50, spec_k=-1, cur_mtp_k=1, supported_verify_k=(1,), allow_lazy_m4=False)
+    assert dec_no_m4.source == "mtp" and dec_no_m4.mtp_k == 1
+    # With allow_lazy_m4=True, triggers lookup K=3 so caller lazily recaptures M=4 once
+    dec_lazy = pol.decide(d, cur_pos=100, remaining_budget=50, spec_k=-1, cur_mtp_k=1, supported_verify_k=(1,), allow_lazy_m4=True)
+    assert dec_lazy.source == "lookup" and len(dec_lazy.draft_tokens) == 3
 
 
 def _run_mock_generation(
@@ -299,7 +306,7 @@ def test_execute_spec_decode_step_greedy_and_sampled_bit_exact() -> None:
     scripted = prompt + [0] + prompt[16:80] + [(70 + i) % 128 for i in range(32)] + prompt[32:96]
     first_tok = prompt[16]
     n_gen = 128
-    pol = DraftDepthPolicy(default_mtp_k=1, max_lookup_k=3, min_lookup_match=2, enable_lookup=True)
+    pol = DraftDepthPolicy(default_mtp_k=1, max_lookup_k=3, min_lookup_match=4, min_lookup_match_long=4, enable_lookup=True)
 
     # 1. Greedy: auto (lookup+MTP), fixed K=1, fixed K=3 MUST all equal plain bit-for-bit
     plain_g, plain_hist, st_plain, r_plain = _run_mock_generation(
@@ -383,10 +390,10 @@ def test_mutations_caught() -> None:
     # Mutant 3: ignore spec_k=0 in DraftDepthPolicy.decide
     orig_decide = DraftDepthPolicy.decide
     try:
-        def _bad_decide(self, drafter, *, cur_pos, remaining_budget, spec_k=-1, cur_mtp_k=None, supported_verify_k=(1, 3)):
+        def _bad_decide(self, drafter, *, cur_pos, remaining_budget, spec_k=-1, cur_mtp_k=None, supported_verify_k=(1, 3), **kw):
             return orig_decide(
                 self, drafter, cur_pos=cur_pos, remaining_budget=remaining_budget,
-                spec_k=(-1 if spec_k == 0 else spec_k), cur_mtp_k=cur_mtp_k, supported_verify_k=supported_verify_k,
+                spec_k=(-1 if spec_k == 0 else spec_k), cur_mtp_k=cur_mtp_k, supported_verify_k=supported_verify_k, **kw,
             )
         DraftDepthPolicy.decide = _bad_decide  # type: ignore[method-assign]
         caught_m3 = False
@@ -462,31 +469,30 @@ def test_chunked_and_cached_prefix_full_prompt_feed() -> None:
     print("  [PASS] drafter receives full prompt across chunked prefill and cached-prefix restore")
 
 
-def test_per_ngram_stats_and_mtp_hole_filling() -> None:
-    """Items 1 & 2: per-match-length stats (2,3,4,5) and optional fill_mtp_holes trace calls."""
+def test_per_ngram_stats_and_lazy_m4_trigger() -> None:
+    """Per-match-length stats (4,5) and on_first_hit lazy M=4 recapture callback."""
     runner = _MockSpecRunner(vocab_size=128)
-    prompt = [1, 2, 10, 20, 30, 40, 50, 60, 10, 20, 30]
+    prompt = [1, 2, 10, 20, 30, 40, 50, 60, 70, 10, 20, 30, 40]
     runner.reset(prompt)
-    drafter = SuffixLookupDrafter(min_ngram=2, max_ngram=5)
+    drafter = SuffixLookupDrafter(min_ngram=4, max_ngram=5)
     drafter.feed(prompt)
-    pol = DraftDepthPolicy(default_mtp_k=1, max_lookup_k=3, min_lookup_match=2, enable_lookup=True)
+    pol = DraftDepthPolicy(default_mtp_k=1, max_lookup_k=3, min_lookup_match=4, min_lookup_match_long=4, enable_lookup=True)
     stats = DraftStats()
     sc = SamplingConfig(temperature=0.0, spec_k=-1)
+
+    recap_calls = [0]
+    def _ensure_m4():
+        recap_calls[0] += 1
 
     emitted, dr, acc, _, _, primed, src = execute_spec_decode_step(
         runner, drafter, pol, stats,
         cur_tok=40, cur_pos=len(prompt), max_seq_len=1024, sampling=sc,
-        mode="spec", mtp_h_primed=True, fill_mtp_holes=True,
+        mode="spec", mtp_h_primed=True, supported_verify_k=(1,), ensure_m4_cb=_ensure_m4,
     )
-    assert src == "lookup" and dr == 3
+    assert src == "lookup" and dr == 3 and recap_calls[0] == 1
     sd = stats.as_dict()
-    assert "3" in sd["lookup_by_ngram"], f"Expected match_len=3 bucket in stats: {sd}"
-    assert sd["lookup_by_ngram"]["3"]["cycles"] == 1
-    # fill_mtp_holes=True must fill cur_pos-1 + acc holes
-    assert len(runner.mtp_kv_only_calls) == 1 + acc, (
-        f"Expected {1 + acc} mtp_kv_only hole fills, got {runner.mtp_kv_only_calls}"
-    )
-    print(f"  [PASS] per-ngram stats ({sd['lookup_by_ngram']}) & fill_mtp_holes ({len(runner.mtp_kv_only_calls)} fills)")
+    assert "4" in sd["lookup_by_ngram"] and sd["lookup_by_ngram"]["4"]["cycles"] == 1
+    print(f"  [PASS] per-ngram stats ({sd['lookup_by_ngram']}) & on_first_hit lazy M=4 trigger (calls={recap_calls[0]})")
 
 
 def test_lookup_1tok_draft_uses_m4_when_only_m4_captured() -> None:
@@ -520,7 +526,7 @@ if __name__ == "__main__":
     test_execute_spec_decode_step_greedy_and_sampled_bit_exact()
     test_plain_step_clears_mtp_h_primed_and_re_primes()
     test_chunked_and_cached_prefix_full_prompt_feed()
-    test_per_ngram_stats_and_mtp_hole_filling()
+    test_per_ngram_stats_and_lazy_m4_trigger()
     test_lookup_1tok_draft_uses_m4_when_only_m4_captured()
     test_mutations_caught()
     print("ALL N5 LOOKUP DRAFTER + DRAFT-DEPTH POLICY CPU TESTS PASSED")
