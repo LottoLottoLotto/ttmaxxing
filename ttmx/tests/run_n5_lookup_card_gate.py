@@ -100,6 +100,7 @@ def _run_one(
     cur_pos = len(prompt_ids)
     t_prev = t_first
     max_gap_ms = 0.0
+    max_gap_pos = cur_pos
 
     # Track thinking vs answer phase using actual Tekken special token IDs (34=[THINK], 35=[/THINK])
     in_think = (cur_tok == think_start_id)
@@ -123,6 +124,7 @@ def _run_one(
         gap_ms = (t_now - t_prev) * 1000.0
         if gap_ms > max_gap_ms:
             max_gap_ms = gap_ms
+            max_gap_pos = cur_pos
         t_prev = t_now
 
         emitted = res.emitted_tokens[0]
@@ -175,6 +177,7 @@ def _run_one(
         "ttft_ms": ttft_ms,
         "total_ms": total_ms,
         "max_gap_ms": max_gap_ms,
+        "max_gap_pos": float(max_gap_pos),
     }
     return out, timings, adapter.slot_draft_stats(0)
 
@@ -438,11 +441,13 @@ def main() -> None:
             if not c_rows:
                 continue
             cls_arms = {}
+            th_rows = [r for r in c_rows if r["think_tokens"] > 0]
+            ans_rows = [r for r in c_rows if r["answer_tokens"] > 0]
             for an in arm_names:
                 cls_arms[an] = {
                     "tok_s": round(sum(r["arms"][an]["tok_s"]["median"] for r in c_rows) / len(c_rows), 2),
-                    "thinking_tok_s": round(sum(r["arms"][an]["thinking_tok_s"]["median"] for r in c_rows) / len(c_rows), 2),
-                    "answer_tok_s": round(sum(r["arms"][an]["answer_tok_s"]["median"] for r in c_rows) / len(c_rows), 2),
+                    "thinking_tok_s": round(sum(r["arms"][an]["thinking_tok_s"]["median"] for r in th_rows) / len(th_rows), 2) if th_rows else None,
+                    "answer_tok_s": round(sum(r["arms"][an]["answer_tok_s"]["median"] for r in ans_rows) / len(ans_rows), 2) if ans_rows else None,
                     "ttft_ms": round(sum(r["arms"][an]["ttft_ms"]["median"] for r in c_rows) / len(c_rows), 2),
                     "total_ms": round(sum(r["arms"][an]["total_ms"]["median"] for r in c_rows) / len(c_rows), 2),
                     "max_gap_ms": round(max(r["arms"][an]["max_gap_ms"]["median"] for r in c_rows), 2),

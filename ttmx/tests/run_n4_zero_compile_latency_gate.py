@@ -122,8 +122,9 @@ def main():
 
     targets = [
         (64, 300.0, 330.0),
-        (100, 300.0, 330.0),
-        (1000, 800.0, None),
+        # Reviewer limit update (+60 ms for N5 upfront verify_m4 capture at prompt >= 100 tokens)
+        (100, 360.0, 390.0),
+        (1000, 860.0, None),
         (4111, None, None),
         (8175, 3700.0, None),
         (8187, None, None),
