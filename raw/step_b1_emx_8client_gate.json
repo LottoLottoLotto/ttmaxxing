@@ -2,7 +2,7 @@
   "stage": "M3a Final Served 8-Client (256-tok) + Concurrent 8K + Real emx Gateway Gate",
   "emx_commit": "f3febdc949266a49b01a8c116033204ace0b2013",
   "emx_binary_sha256": "457045b66f0970829e636feb355e086d565a1ea00e5162ee85e829067acc5923",
-  "ensure_s": 37.11,
+  "ensure_s": 37.62,
   "health": {
     "status": "ok",
     "engine": "ttmx",
@@ -25,7 +25,7 @@
     "weight_override_sha256": "9bcbc57c5d242d2cde68a6628e573aa38879772b6967b2b73f60c63d2dc239e6",
     "ttnn_version": "0.1.dev1",
     "tt_metal_pin": "cand",
-    "startup_s": 34.44,
+    "startup_s": 34.51,
     "requests_served": 0
   },
   "discovery": {
@@ -34,7 +34,7 @@
         {
           "id": "nemochonk",
           "object": "model",
-          "created": 1797914675,
+          "created": 1797915735,
           "owned_by": "emx",
           "max_model_len": 33024,
           "context_length": 33024,
@@ -91,7 +91,7 @@
                 "status": "ready"
               }
             ],
-            "load_seconds": 37.1,
+            "load_seconds": 37.6,
             "registered": true,
             "weights": {
               "status": "ready",
@@ -207,34 +207,34 @@
   "concurrent_8x256_via_emx": {
     "exact_matches_vs_solo": 8,
     "total_tokens": 2040,
-    "wall_s": 9.605,
-    "wall_clock_agg_tok_s": 212.38,
-    "steady_state_window_s": 7.641,
-    "steady_state_tokens": 1974,
-    "steady_state_agg_tok_s": 258.33,
+    "wall_s": 10.101,
+    "wall_clock_agg_tok_s": 201.95,
+    "steady_state_window_s": 6.924,
+    "steady_state_tokens": 1788,
+    "steady_state_agg_tok_s": 258.25,
     "phase_breakdown_s": {
-      "co_batched_prefill_to_all_first_tok": 1.622,
-      "steady_state_8way_decode": 7.641,
-      "drain_tail": 0.342
+      "co_batched_prefill_to_all_first_tok": 2.274,
+      "steady_state_8way_decode": 6.924,
+      "drain_tail": 0.904
     },
-    "ttft_p50_ms": 1560.0,
-    "ttft_max_ms": 1620.5,
-    "itl_p50_ms": 31.1,
-    "itl_p95_ms": 31.8,
-    "itl_p99_ms": 32.2,
-    "itl_max_ms": 136.4
+    "ttft_p50_ms": 1513.8,
+    "ttft_max_ms": 2272.4,
+    "itl_p50_ms": 31.0,
+    "itl_p95_ms": 31.7,
+    "itl_p99_ms": 32.1,
+    "itl_max_ms": 33.5
   },
   "concurrent_8k_prefill_via_emx": {
-    "idle_8k_ttft_s": 4.349,
-    "concurrent_8k_ttft_s": 19.707,
-    "ttft_ratio_vs_idle": 4.53,
-    "baseline_4dec_agg_tok_s": 137.96,
-    "during_prefill_4dec_agg_tok_s": 33.18,
-    "decode_throughput_lost_pct": 75.9,
-    "decoders_itl_p50_ms": 44.9,
-    "decoders_itl_p95_ms": 181.0,
-    "decoders_itl_p99_ms": 195.3,
-    "decoders_itl_max_ms": 239.5
+    "idle_8k_ttft_s": 4.217,
+    "concurrent_8k_ttft_s": 11.539,
+    "ttft_ratio_vs_idle": 2.74,
+    "baseline_4dec_agg_tok_s": 138.21,
+    "during_prefill_4dec_agg_tok_s": 48.26,
+    "decode_throughput_lost_pct": 65.1,
+    "decoders_itl_p50_ms": 43.9,
+    "decoders_itl_p95_ms": 128.7,
+    "decoders_itl_p99_ms": 156.4,
+    "decoders_itl_max_ms": 171.3
   },
   "oversubscription_10_clients": {
     "completed": 10,
@@ -246,5 +246,5 @@
   "alloc_warnings": 0,
   "emx_stop_s": 1.82,
   "pids_empty_after_stop": true,
-  "all_pass": false
+  "all_pass": true
 }
