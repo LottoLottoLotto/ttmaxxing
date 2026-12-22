@@ -1,64 +1,59 @@
 # N4-1 + N6 Design Note: Valid-Length Padded Prefill on a Fixed Prepared Ladder
 
 **Branch:** `n4-reopened-checks`  
-**Goal:** Serve ANY prompt length `L in [1, 262144]` with **zero serve-time JIT compiles** AND fast single-launch short/tail prefill:
-- `64–100` tokens: **`<= 300 ms`** TTFT (currently `470–919 ms`)
-- `1,000` tokens: **`<= 800 ms`** TTFT (currently `1,744 ms`)
-- `8,175` tokens: **`<= 3.7 s`** TTFT (currently `4.78 s` on `de8c95a`, `3.87 s` before)
-- `33,001` tokens: **`<= 15.5 s`** TTFT (currently `16.77 s`)
+**Goal:** Serve any prompt length `L in [1, 262144]` with **zero serve-time JIT compiles** and single-launch short/tail prefill:
+- `64–100` tokens: **`<= 300 ms`** to token 0 AND **`<= 330 ms`** to **token 1** (TTFT + time-to-second-token)
+- `1,000` tokens: **`<= 800 ms`** TTFT
+- `8,175` tokens: **`<= 3.7 s`** TTFT (`4096 + (C_pad=4096, valid_len=4079)`)
+- `33,001` tokens: **`<= 15.5 s`** TTFT (`8×4096 + (C_pad=256, valid_len=233)`)
 
 ---
 
-## 1. Core Idea: Pad Up to Prepared Ladder Size `C_pad`, Stop State/Output at `valid_len`
+## 1. Core Design: Pad Up to Prepared Ladder Size `C_pad`, Bound State & Compute at `valid_len`
 
-Prepared chunk ladder (warmed once at startup):
+Prepared chunk ladder (warmed once at startup across both `<= 2048` and `> 2048`):
 ```
 PREPARED_LADDER = (64, 128, 256, 512, 1024, 2048, 4096)
 ```
 For a prompt (or remaining tail) of length `valid_len <= 4096`:
-- Choose the smallest `C_pad in PREPARED_LADDER` with `C_pad >= valid_len` (e.g., `L=100 -> C_pad=128`, `L=1000 -> C_pad=1024`, `L=8175 -> 4096 + (C_pad=4096, valid_len=4079)` = **2 launches instead of 8**, `L=33001 -> 8×4096 + (C_pad=256, valid_len=233)` = **9 launches**!).
-- Pad `token_ids` on host with valid token `1` (BOS) to length `C_pad`.
-- Every token-wise projection (`embedding`, `wide_residual`, `exact_rmsnorm`, `wqkvg`, `w_db`, `wq/wk/wv`, `idx_wq/wk`, `dense_ffn`, `shared_ffn`, `wo`) runs at prepared shape `C_pad` with **zero cross-token dependency**, so padded rows `valid_len .. C_pad-1` never contaminate rows `0 .. valid_len-1`.
+- Pick the smallest `C_pad in PREPARED_LADDER` with `C_pad >= valid_len` (`L=100 -> C_pad=128`, `L=1000 -> C_pad=1024`, `L=8175 -> 4096 + (C_pad=4096, valid_len=4079)`, `L=33001 -> 8×4096 + (C_pad=256, valid_len=233)`).
+- Pad `token_ids` on host to `C_pad` with valid token `1` (BOS).
+- All token-wise projections (`embedding`, `wide_residual`, `exact_rmsnorm`, `wqkvg`, `w_db`, `wq/wk/wv`, `idx_wq/wk`, `dense_ffn`, `shared_ffn`, `wo`) are strictly row-independent, so padded rows `valid_len .. C_pad-1` never contaminate rows `0 .. valid_len-1`.
 
 ---
 
-## 2. Exact Per-Kernel / Per-Op `valid_len` Requirements
+## 2. Per-Component `valid_len` Mechanics (Zero New C++ Kernels First)
 
-| Component | File / Kernel | What Needs `valid_len` | Bit-Identity Guarantee vs Unpadded `C = valid_len` |
+| Component | Real Source Files | Exact `valid_len` Behaviour | Bit-Identity Guarantee vs Unpadded `C = valid_len` |
 |---|---|---|---|
-| **1. GDP Conv + 3-Householder Recurrence (K3)** | `ttmx/kernels/k3_gdp.py` + `src/nemochonk_gdp_conv_reader.cpp`, `nemochonk_gdp_wy_compute.cpp`, `nemochonk_gdp_writer.cpp` | Pass `valid_len` as a **runtime arg** (`1 <= valid_len <= C_pad`, clamped in kernel to `<= C_pad`). Conv + recurrence loop stops at `t = valid_len - 1`; final `S` and `conv_tail3` (`t = valid_len-3..valid_len-1`) are written from `valid_len - 1` (never updated by padded tokens `>= valid_len`). | **Exact (`0.0`)** on `y[0:valid_len]`, final `S`, and `conv_tail3`. (Note: `C_pad` stays a compile-time arg so 0 new JIT compiles for any `valid_len`!) |
-| **2. DSA Paged KV + Indexer K Write** | `ttmx/models/nemochonk/prefill.py` (`_dsa_chunk_prefill`) + `ttmx/kernels/kv_tile_copy.py` | Only copy `n_tiles_valid = ceil(valid_len / 32)` tiles (`valid_rows = n_tiles_valid * 32`) into `k_cache_paged`, `v_cache_paged`, `idx_k_cache_paged` (zeroing padded rows `valid_len .. valid_rows-1` in the last partial tile if `valid_len % 32 != 0`), and advance `state_tt.cur_len = pos0 + valid_len`. | **Exact (`0.0`)** on all K, V, `idx_K` rows `0 .. pos0+valid_len-1`; unwritten tail rows remain `0.0` (never read by decode since decode masks `pos >= cur_len`). |
-| **3. DSA Attention & Indexer Top-2048** | `ttmx/models/nemochonk/prefill.py` (`_dsa_chunk_prefill`), `ttmx/kernels/dsa_topk_mask.py` | Causal SDPA (`is_causal=True` for `pos0==0, pos1<=2048`) and `run_dsa_topk_mask` (`pos0`, `K=2048`) are strictly causal: query row `r < valid_len` only attends to keys `0 .. pos0+r < pos0+valid_len`, never to padded keys `>= pos0+valid_len`. | **Exact (`0.0`)** on `o[0:valid_len]`. |
-| **4. Shortcut MoE** | `ttmx/models/nemochonk/prefill.py` (`_moe_chunk_prefill`), `ttmx/kernels/grouped_experts.py` | Token-wise routing & expert matmuls: rows `< valid_len` are mathematically independent of rows `>= valid_len`. Optional optimization: pass `valid_len` to `build_group_metadata_cpu` so padded tokens are skipped from expert groups (saves wasted MoE work when `valid_len << C_pad`). | **Exact (`0.0`)** on `ffn_out[0:valid_len]`. |
-| **5. Final RMSNorm + LM Head** | `ttmx/models/nemochonk/prefill.py:1215-1245` | Slice row **`valid_len - 1`** (not `C_pad - 1`) for `last_h_norm` and `lm_head`. | **Exact (`0.0`)** on `last_h_norm` and full-vocab FP32 logits. |
-| **6. MTP KV Prefill** | `ttmx/blocks/mtp.py` (`prefill_kv_only`) | Pass `valid_len` (and `mtp_next_tokens[:valid_len - 1]`) so MTP KV writes stop at `pos0 + valid_len - 2`. | **Exact (`0.0`)** on MTP KV rows `0 .. pos0+valid_len-2`. |
+| **1. GDP WY Block Prefill** | `ttmx/models/nemochonk/prefill.py` (`_gdp_chunk_prefill_wy`), `ttmx/kernels/gdp_conv_split.py`, `ttmx/kernels/wy_tinv.py` (`src/nemochonk_wy_tinv.cpp`), `ttmx/kernels/wy_scan.py` (`src/nemochonk_wy_scan.cpp`) | Force padded rows `t >= valid_len` to **identity updates** (`beta = 0.0`, `g = 0.0` / `exp_g = 1.0`) via a pre-allocated device mask before `wy_tinv` and `wy_scan`. Then `T = I` on padded rows, `W = U = 0` on padded rows, and `wy_scan` leaves `S` bit-identically untouched (`S_final == S_{valid_len-1}`). Extract `conv_tail3` at rows `[valid_len-3 : valid_len]` (handling `valid_len < 3` by splicing from the prior `conv_tail3`), never at `C_pad`. Only write custom C++ if the identity-mask proof fails `0.0`. | **Exact (`0.0`)** on `y[0:valid_len]`, final `S`, and `conv_tail3` (verified for `valid_len in {1, 13, 31, 32, 33, 63, 64}` against both exact-length prefill and the FP32 CPU reference). |
+| **2. DSA Paged KV + Indexer K Write** | `ttmx/models/nemochonk/prefill.py` (`_dsa_chunk_prefill`), `ttmx/kernels/kv_tile_copy.py` | Copy only `ceil(valid_len / 32)` tiles (`valid_rows = ceil(valid_len / 32) * 32`) into `k_cache_paged`, `v_cache_paged`, `idx_k_cache_paged`; zero padded rows `valid_len .. valid_rows - 1` in the last partial tile when `valid_len % 32 != 0`; set `state_tt.cur_len = pos0 + valid_len`. | **Exact (`0.0`)** on all K, V, `idx_K` rows `0 .. pos0+valid_len-1`; unwritten tail rows stay `0.0`. |
+| **3. DSA Attention & Indexer Top-2048** | `ttmx/models/nemochonk/prefill.py` (`_dsa_chunk_prefill`), `ttmx/kernels/dsa_topk_mask.py` | Strictly causal (`is_causal=True` for `pos0==0, pos1<=2048`, causal mask in `run_dsa_topk_mask` for `>2048`): query row `r < valid_len` only attends to keys `0 .. pos0+r`, never to padded keys `>= pos0+valid_len`. | **Exact (`0.0`)** on `o[0:valid_len]`. |
+| **4. Shortcut MoE (Mandatory Skip)** | `ttmx/models/nemochonk/prefill.py` (`_moe_chunk_prefill`), `ttmx/kernels/grouped_experts.py` (`build_group_metadata_cpu`, `grouped_pack`, `grouped_combine`) | **Mandatory:** pass `valid_len` to `build_group_metadata_cpu` so padded rows `>= valid_len` are excluded from routing/grouping. Padded rows never enlarge the active expert union, never alter grouped matmul shapes (which stay strictly on the prepared set), and never waste expert compute. | **Exact (`0.0`)** on `ffn_out[0:valid_len]` with zero new grouped-kernel shapes. |
+| **5. Final RMSNorm + LM Head** | `ttmx/models/nemochonk/prefill.py` | Slice row `valid_len - 1` (not `C_pad - 1`) of `streams` for `last_h_norm` and `lm_head`. | **Exact (`0.0`)** on `last_h_norm` and full-vocab FP32 logits. |
+| **6. MTP KV Prefill** | `ttmx/blocks/mtp.py` (`prefill_kv_only`) | Pass `valid_len` and `mtp_next_tokens[:valid_len - 1]` so MTP KV writes stop at `pos0 + valid_len - 2`. | **Exact (`0.0`)** on MTP KV rows `0 .. pos0+valid_len-2`. |
 
 ---
 
-## 3. Why `64–100` Tokens Currently Takes `470–919 ms` (N6 Breakdown & Path to `<= 300 ms`)
+## 3. Hitting `<= 330 ms` to Token 1 for `64–100` Tokens (N6)
 
-On `2ca0d4b`, a 64-token prompt takes `~470 ms` TTFT:
-- `prefill_chunked(C=64)` itself: **`~140–170 ms`**
-- `recapture_traces()` after `prefill_chunked_suffix`: **`~250–300 ms`** (releases and re-captures `decode_m1`, `verify_m2`, `verify_m4`, `mtp_step`, `mtp_kv_only`, `rollback_*`)!
+Today a 64-token prompt takes `~470 ms` to token 0 because `prefill_chunked(C=64)` (`~150 ms`) is followed by a synchronous `recapture_traces()` (`~250–300 ms`) before emitting token 0.
 
-To hit **`<= 300 ms`** for `64–100` tokens:
-1. **For `L <= 128` on solo:** Option A (zero-recapture): feed `L <= 64` (or `<= 100`) through the **already-traced `verify_m4` graph** (`4` tokens per `~21 ms` step? Wait: `100 / 4 = 25 × 21 ms = 525 ms` — too slow for `100` tokens, and `64 / 4 = 16 × 21 ms = 336 ms`!).
-2. **Option B (fast selective recapture + padded `C_pad=64/128`):**
-   - `prefill_chunked(C_pad=64/128, valid_len=L)` runs in **`~140–175 ms`**.
-   - During `recapture_traces()`, we currently recapture ALL verify widths `(2, 4)` + ALL MTP buckets + `rollback_0..2` synchronously *before* returning the first token (`~250 ms`)!
-   - **Defer recapture until AFTER emitting the first token** (or emit the first token from `prefill_chunked` immediately — TTFT stops at token 0! — and recapture decode traces before step 1, OR keep a lightweight trace capture of only `decode_m1_short` + `mtp_step_b2048` + `verify_m4` = `~90 ms`):
-     - `prefill_chunked(C_pad=128, valid_len=100)` (`~170 ms`) + emitting token 0 **before** `recapture_traces` -> **`TTFT ~170–220 ms`** (well under `<= 300 ms`!) while step-1 recapture (`~180 ms`) happens cleanly before token 1!
-     - Even better: if we also check **non-streaming** vs **streaming**, emitting token 0 right after `prefill_chunked` (before `recapture_traces`) cuts streaming TTFT for ALL prompt lengths by `~200–250 ms` with zero risk to trace safety (no allocations ever occur under a live trace)!
+1. **Emitting token 0 before trace recapture** reduces TTFT (`~170 ms`), but the user still waits for `recapture_traces()` before token 1 (`~420 ms` to token 1). Therefore we measure and gate **both TTFT and time-to-token-1**, with the hard target **`<= 330 ms` to token 1**.
+2. **What blocks keeping decode traces live during a prepared prefill chunk (allocation-free prefill under live traces):**
+   - `TT_METAL_TRACE_ALLOC_TRACKING=1` forbids any device DRAM/L1 allocation while a trace is captured in the trace region.
+   - `prefill_chunked` currently allocates transient per-chunk DRAM tensors (`streams[0..2]`, `wqkvg`, `w_db`, `q/k/v/ik`, `k_all`/`v_all`/`ikT`, `o4`, `grouped_pack` `x_buf`/`y_buf`/`rows_rm`, `k3_bufs_cache`).
+   - Eliminating `recapture_traces()` completely requires pre-allocating a fixed scratch arena for `C_pad in {64, 128}` (only `~18 MiB/chip` for `C_pad=128`!) and passing `output_tensor=` to the stock ops inside `prefill_chunked` (or tracing `C_pad=64/128` directly into the trace region alongside decode).
+   - **Interim step (before full allocation-free prefill):** trim `recapture_traces()` for short contexts (`cur_end < 2048`) to capture only the active short traces (`decode_m1_short`, `verify_m4`, `mtp_step_b2048`, `mtp_kv_only`, `set_mtp_h_*`, `rollback_*`), skipping unused `33K`/`262K` traces (`~250 ms -> ~110 ms`), so `150 ms` prefill + `110 ms` recapture + `15 ms` step 1 = **`~275 ms` to token 1** (`<= 330 ms`).
 
 ---
 
-## 4. Verification & Gate Plan (Staged Protocol)
+## 4. Verification & Mutation Plan
 
-1. **K3 kernel (`valid_len` runtime arg) staged protocol:**
-   - Tiny dims (`C_pad=64, valid_len in {1, 13, 31, 32, 33, 47, 64}`) on 1 chip with internal deadline -> `0.0` bit-exact vs exact-length K3 and FP32 CPU ref for `y[:valid_len]`, final `S`, and `conv_tail3`.
-   - Real dims (`C_pad in {64, 128, 256, 1024, 4096}`, non-aligned `valid_len`) on 1 chip -> 4 chips -> `0.0` bit-exact.
-2. **Full-model padded-vs-exact `0.0` gate:**
-   - For `L in {64, 100, 127, 1000, 4111, 8175, 8187, 33001}`: compare `prefill_chunked(C_pad, valid_len=L)` vs unpadded exact-length `prefill_chunked(C=L)` -> **`max_abs == 0.0`** on full-vocab logits, GDP `S` & `conv_tail3`, DSA K/V/`idx_K`, and `64/64` exact greedy continuation!
-3. **Zero-compile + TTFT target gate (`n4_b7_zero_compile_gate.json`):**
-   - `0` JIT compiles after ready, `0` `allocator.cpp:110` warnings across `(64, 100, 1000, 4111, 8175, 8187, 33001)`.
-   - Targets: `64–100 <= 300 ms`, `1,000 <= 800 ms`, `8,175 <= 3.7 s`, `33,001 <= 15.5 s`.
+1. **GDP WY identity-mask exactness gate:** `valid_len in {1, 13, 31, 32, 33, 63, 64}` at `C_pad=64` (and `valid_len=100` at `C_pad=128`, `4079` at `4096`) -> **`0.0` max_abs** on `y[:valid_len]`, final `S`, and `conv_tail3` vs exact-length prefill AND vs FP32 CPU reference.
+2. **Full-model padded-vs-exact `0.0` gate + MoE shape audit:** `L in {64, 100, 127, 1000, 4111, 8175, 8187, 33001}` -> `0.0` on full-vocab logits, GDP `S`/`conv_tail3`, DSA K/V/`idx_K`, `64/64` exact greedy continuation, and verified prepared grouped-MoE shapes.
+3. **Zero-compile + latency gate:** `0` JIT compiles after ready, `0` alloc warnings; `64–100 <= 300 ms` TTFT and `<= 330 ms` to token 1, `1,000 <= 800 ms`, `8,175 <= 3.7 s`, `33,001 <= 15.5 s`.
+4. **Required mutation checks (each must fail the gate):**
+   - Take `conv_tail3` at `C_pad` instead of `valid_len` -> fails `conv_tail3` / continuation exactness.
+   - Let padded rows update `S` (remove `beta=0, g=0` mask) -> fails final `S` / logits exactness.
+   - Include padded rows in MoE routing/grouping -> fails MoE expert-union / prepared-shape check.
