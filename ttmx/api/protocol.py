@@ -82,7 +82,20 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out) -> int:
     threading.Thread(target=_reader, name="ttmx-proto-reader", daemon=True).start()
 
     startup_s = getattr(adapter, "startup_s", 0.0)
-    _emit(f"INFO engine={__version__} model={info.model_id} startup_s={startup_s:.2f} spec_max={info.max_draft_k}")
+    rt_fn = getattr(adapter, "loaded_runtime_info", None)
+    rt = rt_fn() if callable(rt_fn) else {}
+    rt_prec = str(rt.get("precision", getattr(adapter, "precision", "unknown")))
+    rt_cls = ",".join(str(c) for c in rt.get("bfp8_classes", [])) or "none"
+    rt_sha = str(rt.get("weight_override_sha256") or "none")
+    rt_slots = int(rt.get("total_slots", 1))
+    rt_ver = str(rt.get("ttnn_version", "unknown"))
+    rt_pin = str(rt.get("tt_metal_pin", "unknown"))
+    _emit(
+        f"INFO engine={__version__} model={info.model_id} startup_s={startup_s:.2f} "
+        f"spec_max={info.max_draft_k} precision={rt_prec} bfp8_classes={rt_cls} "
+        f"weight_override_sha256={rt_sha} total_slots={rt_slots} "
+        f"ttnn_version={rt_ver} tt_metal_pin={rt_pin}"
+    )
     _emit(f"READY {max_ctx} stop")
 
     req_counter = 0

@@ -202,7 +202,11 @@ def main() -> int:
         assert backend_port is not None, f"Could not find emx backend port in: {ps_out}"
         backend_url = f"http://127.0.0.1:{backend_port}"
 
-        # 1. Inspect /v1/models (through emx gateway) and /props + /admin/status (backend)
+        # 1. Inspect /v1/models (through emx gateway) and /health + /props + /admin/status (backend)
+        health_be = get_json(f"{backend_url}/health")
+        assert health_be.get("status") == "ok", f"backend /health not ok: {health_be}"
+        assert int(health_be.get("total_slots", 0)) == 8, f"backend /health total_slots != 8: {health_be}"
+        results["health"] = health_be
         models_gw = get_json(f"{gw_url}/v1/models")
         models_be = get_json(f"{backend_url}/v1/models")
         props_be = get_json(f"{backend_url}/props")

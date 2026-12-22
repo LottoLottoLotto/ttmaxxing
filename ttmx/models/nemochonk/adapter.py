@@ -3,6 +3,7 @@
 """Canonical TTModelAdapter for NemoChonk-Nano-95B-A7B-Preview on 4x Blackhole (TP=4)."""
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import signal
@@ -64,6 +65,37 @@ class _SlotDecodeState:
     sampling: SamplingConfig = SamplingConfig()
 
 
+def _detect_loaded_ttnn_pin() -> Tuple[str, str]:
+    """Derive (ttnn_version, tt_metal_pin) strictly from the imported ttnn module (never env vars)."""
+    ver = getattr(ttnn, "__version__", None)
+    if not ver:
+        try:
+            import importlib.metadata as _imd
+            ver = _imd.version("ttnn")
+        except Exception:
+            ver = "unknown"
+    ver_s = str(ver)
+    if "0.73" in ver_s:
+        pin = "pinned"
+    elif any(k in ver_s for k in ("0.85", "0.86", "0.87")):
+        pin = "cand"
+    else:
+        # Wheel-built v0.86+ containers report importlib metadata "0.1.dev1" with
+        # bundled headers under site-packages/ttnn/tt_metal/hw/inc/api/compute/
+        # and removed copy_tile_to_dst_init_short from tile_move_copy.h.
+        ttnn_file = getattr(ttnn, "__file__", None)
+        is_v86_wheel = False
+        if ttnn_file:
+            hdr = Path(ttnn_file).resolve().parent / "tt_metal/hw/inc/api/compute/tile_move_copy.h"
+            if hdr.is_file():
+                try:
+                    is_v86_wheel = "copy_tile_to_dst_init_short" not in hdr.read_text(errors="ignore")
+                except Exception:
+                    is_v86_wheel = False
+        pin = "cand" if is_v86_wheel else f"other:{ver_s}"
+    return ver_s, pin
+
+
 class NemoChonkAdapter(TTModelAdapter):
     """Wraps our verified NemoChonk runtime behind TTModelAdapter (single source of truth)."""
 
@@ -85,7 +117,6 @@ class NemoChonkAdapter(TTModelAdapter):
         eff_prec = (precision or os.environ.get("NEMOCHONK_PRECISION", "bfp8")).strip().lower()
         if eff_prec not in ("bfp8", "release"):
             raise ValueError(f"Unsupported NemoChonk precision {eff_prec!r}; expected 'bfp8' or 'release'")
-        self.precision = eff_prec
 
         if bfp8_classes is None:
             env_bfp8 = os.environ.get("NEMOCHONK_BFP8_CLASSES", "").strip()
@@ -106,6 +137,18 @@ class NemoChonkAdapter(TTModelAdapter):
             env_slots = os.environ.get("NEMOCHONK_MAX_SLOTS", "").strip()
             if env_slots.isdigit() and int(env_slots) > 1:
                 max_slots = int(env_slots)
+
+        self._weight_override_sha256: Optional[str] = None
+        if q4_weights_path is not None and Path(q4_weights_path).is_file():
+            h_sha = hashlib.sha256()
+            with open(q4_weights_path, "rb") as fq:
+                for chunk in iter(lambda: fq.read(1 << 20), b""):
+                    h_sha.update(chunk)
+            self._weight_override_sha256 = h_sha.hexdigest()
+        self._loaded_bfp8_classes = sorted(bfp8_classes) if bfp8_classes else []
+        self._loaded_precision = "bfp8" if (self._loaded_bfp8_classes or self._weight_override_sha256) else "release"
+        self._loaded_ttnn_version, self._loaded_tt_metal_pin = _detect_loaded_ttnn_pin()
+        self.precision = self._loaded_precision
 
         self.model_dir = Path(model_dir)
         self.stock_cache = stock_cache
@@ -252,6 +295,19 @@ class NemoChonkAdapter(TTModelAdapter):
         if suffix_len >= PREFILL_LARGE_CHUNK_SIZE and self.max_seq_len >= PREFILL_LARGE_CHUNK_SIZE:
             return PREFILL_LARGE_CHUNK_SIZE
         return PREFILL_CHUNK_SIZE
+
+    def loaded_runtime_info(self) -> Dict[str, Any]:
+        """Return actual LOADED runtime configuration (never CLI flags or env vars)."""
+        actual_slots = self._batched.max_slots if self._batched is not None else 1
+        return {
+            "precision": self._loaded_precision,
+            "bfp8_classes": list(self._loaded_bfp8_classes),
+            "weight_override_sha256": self._weight_override_sha256,
+            "total_slots": int(actual_slots),
+            "max_ctx": int(self.max_seq_len),
+            "ttnn_version": self._loaded_ttnn_version,
+            "tt_metal_pin": self._loaded_tt_metal_pin,
+        }
 
     def describe(self) -> ModelInfo:
         return ModelInfo(

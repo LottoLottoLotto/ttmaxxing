@@ -62,6 +62,7 @@ def check_pids_empty() -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pin", choices=("pinned", "cand"), default="cand")
+    ap.add_argument("--precision", choices=("bfp8", "release"), default="bfp8")
     ap.add_argument("--bfp8-classes", type=str, default="")
     ap.add_argument("--q4-weights", type=str, default="")
     ap.add_argument("--out", type=str, default="")
@@ -88,6 +89,7 @@ def main() -> int:
             "-m", "ttmx.cli", "serve",
             "--model", "nemochonk",
             "--tt-metal-pin", args.pin,
+            "--precision", args.precision,
             "--port", str(port),
             "--max-seq-len", str(args.max_seq_len),
             "--max-num-seqs", str(args.max_num_seqs),
@@ -104,6 +106,15 @@ def main() -> int:
                 h = get_json(f"{base_url}/health", timeout=2.0)
                 if h.get("status") == "ok":
                     res["startup_s"] = round(time.perf_counter() - t_start, 2)
+                    res["health"] = h
+                    if h.get("tt_metal_pin") != args.pin:
+                        raise RuntimeError(f"/health tt_metal_pin={h.get('tt_metal_pin')!r} != requested {args.pin!r}")
+                    if int(h.get("max_seq_len", 0)) != int(args.max_seq_len):
+                        raise RuntimeError(f"/health max_seq_len={h.get('max_seq_len')} != requested {args.max_seq_len}")
+                    if int(h.get("total_slots", 0)) != int(args.max_num_seqs):
+                        raise RuntimeError(f"/health total_slots={h.get('total_slots')} != requested {args.max_num_seqs}")
+                    if args.precision and h.get("precision") != args.precision:
+                        raise RuntimeError(f"/health precision={h.get('precision')!r} != requested {args.precision!r}")
                     break
             except Exception:
                 time.sleep(1.0)

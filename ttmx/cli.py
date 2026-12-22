@@ -27,7 +27,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp.add_argument("--served-model-name", default="")
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--port", type=int, default=8010)
-    sp.add_argument("--max-seq-len", type=int, default=262144)
+    sp.add_argument("--max-seq-len", type=int, default=None)
     sp.add_argument("--max-num-seqs", type=int, default=1)
     sp.add_argument("--tp", type=int, default=4)
     sp.add_argument("--backend", choices=("ttnn", "fake"), default="ttnn")
@@ -121,24 +121,41 @@ def main(argv: Optional[List[str]] = None) -> int:
         tok_cls = reg.load_tokenizer_cls(manifest.name)
         tok = tok_cls(model_dir)
 
+        eff_max_seq_len = int(args.max_seq_len) if args.max_seq_len is not None else (33024 if args.max_num_seqs > 1 else 262144)
+        exp_max_ctx = int(args.max_seq_len) if args.max_seq_len is not None else None
         if args.in_process:
             adapter_cls = reg.load_adapter_cls(manifest.name)
             adapter = adapter_cls(
                 model_dir=model_dir,
                 stock_cache=args.stock_cache,
                 k1_cache=args.k1_cache,
-                max_seq_len=args.max_seq_len,
+                max_seq_len=eff_max_seq_len,
                 lock_mode=args.lock_mode,
                 warmup=not args.no_warmup,
                 max_slots=args.max_num_seqs,
                 precision=args.precision,
             )
             return serve_in_process(
-                args.host, args.port, adapter, tok, model_name=served_name, total_slots=args.max_num_seqs, api_key=api_key
+                args.host,
+                args.port,
+                adapter,
+                tok,
+                model_name=served_name,
+                total_slots=args.max_num_seqs,
+                api_key=api_key,
+                expected_precision=args.precision,
+                expected_max_ctx=exp_max_ctx,
+                expected_pin=args.tt_metal_pin,
+            )
+
+        if args.max_num_seqs > 1:
+            raise SystemExit(
+                f"ERROR: --max-num-seqs {args.max_num_seqs} is not supported without --in-process "
+                "(the subprocess stdio protocol serves 1 slot at a time). Pass --in-process for multi-slot."
             )
 
         env = os.environ.copy()
-        env["NEMOCHONK_MAX_SEQ_LEN"] = str(args.max_seq_len)
+        env["NEMOCHONK_MAX_SEQ_LEN"] = str(eff_max_seq_len)
         env["NEMOCHONK_MAX_SLOTS"] = str(args.max_num_seqs)
         env["NEMOCHONK_MODEL_DIR"] = str(model_dir)
         env["TTMX_LOCK_MODE"] = args.lock_mode
@@ -146,7 +163,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         env["TTMX_TT_METAL_PIN"] = args.tt_metal_pin
         script = Path(__file__).resolve().parent / "scripts" / "ttmx_engine.sh"
         return serve_subprocess(
-            args.host, args.port, [str(script)], tok, model_name=served_name, env=env, api_key=api_key
+            args.host,
+            args.port,
+            [str(script)],
+            tok,
+            model_name=served_name,
+            env=env,
+            api_key=api_key,
+            expected_precision=args.precision,
+            expected_slots=args.max_num_seqs,
+            expected_max_ctx=exp_max_ctx,
+            expected_pin=args.tt_metal_pin,
         )
     return 0
 

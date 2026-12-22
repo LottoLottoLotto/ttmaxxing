@@ -291,6 +291,13 @@ class NemoChonkSpecRunner:
             for mi in self.gdp_ids
         }
         self._snap_has_tail3 = False
+        # Pre-warm CopyDeviceOperation program-cache entries before trace capture so
+        # snapshot_gdp_on_device / restore_gdp_on_device never allocate under live traces.
+        _mi0 = self.gdp_ids[0]
+        ttnn.copy(self.states[_mi0].S, self._snap_S[_mi0])
+        if self.states[_mi0].conv_packed is not None:
+            ttnn.copy(self.states[_mi0].conv_packed, self._snap_cp[_mi0])
+        ttnn.copy(self._snap_tail3[_mi0], self._snap_tail3[self.gdp_ids[-1]])
         self._recap_S = {mi: ttnn.clone(self.states[mi].S) for mi in self.gdp_ids}
         self._recap_cp = {mi: ttnn.clone(self.states[mi].conv_packed) for mi in self.gdp_ids}
 
@@ -782,7 +789,8 @@ class NemoChonkSpecRunner:
             if st.conv_packed is not None:
                 ttnn.copy(st.conv_packed, self._snap_cp[mi])
             if getattr(st, "conv_tail3_rm", None) is not None:
-                ttnn.copy(st.conv_tail3_rm, self._snap_tail3[mi])
+                if st.conv_tail3_rm is not self._snap_tail3[mi]:
+                    ttnn.copy(st.conv_tail3_rm, self._snap_tail3[mi])
             else:
                 has_tail3 = False
         self._snap_has_tail3 = has_tail3

@@ -724,9 +724,83 @@ def test_a3_a4_a5_a6_a7_http_all_dialects_and_batched() -> None:
         eng_b.close()
 
 
+def test_loaded_runtime_info_and_flag_mismatch_fails_startup() -> None:
+    """/health + /props report loaded state; verify_loaded_config fails startup on any mismatch; CLI refuses multi-slot subprocess."""
+    from ttmx.api.server import verify_loaded_config
+    from ttmx.cli import main as cli_main
+
+    class _LoadedInfoAdapter(_ScriptedSpecAdapter):
+        def loaded_runtime_info(self) -> Dict[str, Any]:
+            return {
+                "precision": "bfp8",
+                "bfp8_classes": ["gdn_in_proj", "lm_head"],
+                "weight_override_sha256": "deadbeef" * 8,
+                "total_slots": 4,
+                "max_ctx": 33024,
+                "ttnn_version": "0.86.0-dev20261221",
+                "tt_metal_pin": "cand",
+            }
+
+    ad = _LoadedInfoAdapter([10, 11], batch_emit=1)
+    eng = InProcessEngine(ad, total_slots=4)
+    srv = TTMXHTTPServer(("127.0.0.1", 0), eng, _ScriptedTokenizer(), model_name="fake-model")
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        for ep in ("/health", "/props"):
+            with urllib.request.urlopen(f"{base}{ep}", timeout=5) as r:
+                body = json.loads(r.read().decode("utf-8"))
+            assert body["precision"] == "bfp8", f"{ep}: {body}"
+            assert body["bfp8_classes"] == ["gdn_in_proj", "lm_head"], f"{ep}: {body}"
+            assert body["weight_override_sha256"] == "deadbeef" * 8, f"{ep}: {body}"
+            assert body["total_slots"] == 4, f"{ep}: {body}"
+            if ep == "/health":
+                assert body["max_seq_len"] == 33024, f"{ep}: {body}"
+            else:
+                assert body["default_generation_settings"]["n_ctx"] == 33024, f"{ep}: {body}"
+            assert body["ttnn_version"] == "0.86.0-dev20261221", f"{ep}: {body}"
+            assert body["tt_metal_pin"] == "cand", f"{ep}: {body}"
+
+        # Matching expected config succeeds
+        verify_loaded_config(
+            eng,
+            expected_precision="bfp8",
+            expected_slots=4,
+            expected_max_ctx=33024,
+            expected_pin="cand",
+        )
+        # Mismatch on each field raises RuntimeError
+        for kw in (
+            {"expected_precision": "release"},
+            {"expected_slots": 8},
+            {"expected_max_ctx": 262144},
+            {"expected_pin": "pinned"},
+        ):
+            failed = False
+            try:
+                verify_loaded_config(eng, **kw)  # type: ignore[arg-type]
+            except RuntimeError:
+                failed = True
+            assert failed, f"verify_loaded_config should have failed for {kw}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        eng.close()
+
+    # CLI must refuse --max-num-seqs > 1 without --in-process
+    refused = False
+    try:
+        cli_main(["serve", "--max-num-seqs", "8"])
+    except SystemExit as exc:
+        refused = "--in-process" in str(exc)
+    assert refused, "CLI must refuse --max-num-seqs > 1 without --in-process"
+
+
 if __name__ == "__main__":
     test_a7_stop_matcher_and_utf8_holdback()
     test_a1_batched_worker_loop_planted_corruption()
     test_a2_verify_span_allocation_and_bounds()
     test_a3_a4_a5_a6_a7_http_all_dialects_and_batched()
-    print("ALL STEP A SERVING-CORRECTNESS TESTS PASSED (A1-A7)")
+    test_loaded_runtime_info_and_flag_mismatch_fails_startup()
+    print("ALL STEP A SERVING-CORRECTNESS TESTS PASSED (A1-A7 + RUNTIME-INFO)")

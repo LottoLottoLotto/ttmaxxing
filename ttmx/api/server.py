@@ -135,6 +135,19 @@ class EngineDriver(Protocol):
     lock: threading.Lock
 
     def generate(self, prompt_ids: List[int], max_new: int, **kwargs: Any) -> Iterator[Tuple[str, Any]]: ...
+    def loaded_runtime_info(self) -> Dict[str, Any]:
+        """Return actual LOADED runtime configuration from the adapter (never CLI flags)."""
+        rt_fn = getattr(self.adapter, "loaded_runtime_info", None)
+        rt = dict(rt_fn()) if callable(rt_fn) else {}
+        rt.setdefault("precision", str(getattr(self.adapter, "precision", "fake")))
+        rt.setdefault("bfp8_classes", [])
+        rt.setdefault("weight_override_sha256", None)
+        rt.setdefault("total_slots", int(self.total_slots))
+        rt.setdefault("max_ctx", int(self.max_ctx))
+        rt.setdefault("ttnn_version", "fake")
+        rt.setdefault("tt_metal_pin", "fake")
+        return rt
+
     def evict_tenant(self, tenant_id: str) -> Tuple[int, int]: ...
     def close(self) -> None: ...
 
@@ -821,6 +834,19 @@ class InProcessEngine:
             finally:
                 self._kv_pool.release_blocks(all_blocks, req_id)
 
+    def loaded_runtime_info(self) -> Dict[str, Any]:
+        """Return actual LOADED runtime configuration from the adapter (never CLI flags)."""
+        rt_fn = getattr(self.adapter, "loaded_runtime_info", None)
+        rt = dict(rt_fn()) if callable(rt_fn) else {}
+        rt.setdefault("precision", str(getattr(self.adapter, "precision", "fake")))
+        rt.setdefault("bfp8_classes", [])
+        rt.setdefault("weight_override_sha256", None)
+        rt.setdefault("total_slots", int(self.total_slots))
+        rt.setdefault("max_ctx", int(self.max_ctx))
+        rt.setdefault("ttnn_version", "fake")
+        rt.setdefault("tt_metal_pin", "fake")
+        return rt
+
     def evict_tenant(self, tenant_id: str) -> Tuple[int, int]:
         with self.lock:
             n_s = self._snaps.evict_tenant(tenant_id)
@@ -879,9 +905,25 @@ class EngineClient:
                 self.startup_s = float(self.info.get("startup_s", "0.0"))
             elif s.startswith("READY "):
                 self.max_ctx = int(s.split()[1])
+                if "total_slots" in self.info:
+                    self.total_slots = int(self.info["total_slots"])
                 self.ready = True
                 return
         raise TimeoutError(f"ttmx.engine did not emit READY within {timeout_s}s")
+
+    def loaded_runtime_info(self) -> Dict[str, Any]:
+        sha_raw = self.info.get("weight_override_sha256", "none")
+        cls_raw = self.info.get("bfp8_classes", "none")
+        cls_list = [] if cls_raw in ("", "none", "None") else [c for c in cls_raw.split(",") if c]
+        return {
+            "precision": self.info.get("precision", "unknown"),
+            "bfp8_classes": cls_list,
+            "weight_override_sha256": None if sha_raw in ("", "none", "None") else sha_raw,
+            "total_slots": int(self.info.get("total_slots", self.total_slots)),
+            "max_ctx": int(self.max_ctx),
+            "ttnn_version": self.info.get("ttnn_version", "unknown"),
+            "tt_metal_pin": self.info.get("tt_metal_pin", "unknown"),
+        }
 
     def generate(
         self,
@@ -1018,6 +1060,7 @@ class _Handler(BaseHTTPRequestHandler):
             if not srv.engine.ready:
                 self._send_json(503, {"status": "starting"})
                 return
+            rt = srv.engine.loaded_runtime_info()
             self._send_json(
                 200,
                 {
@@ -1025,19 +1068,31 @@ class _Handler(BaseHTTPRequestHandler):
                     "engine": "ttmx",
                     "version": __version__,
                     "model": srv.model_name,
-                    "max_seq_len": srv.engine.max_ctx,
+                    "max_seq_len": rt["max_ctx"],
+                    "total_slots": rt["total_slots"],
+                    "precision": rt["precision"],
+                    "bfp8_classes": rt["bfp8_classes"],
+                    "weight_override_sha256": rt["weight_override_sha256"],
+                    "ttnn_version": rt["ttnn_version"],
+                    "tt_metal_pin": rt["tt_metal_pin"],
                     "startup_s": srv.engine.startup_s,
                     "requests_served": srv.engine.requests_served,
                 },
             )
             return
         if path == "/props":
+            rt = srv.engine.loaded_runtime_info()
             self._send_json(
                 200,
                 {
-                    "total_slots": srv.engine.total_slots,
+                    "total_slots": rt["total_slots"],
+                    "precision": rt["precision"],
+                    "bfp8_classes": rt["bfp8_classes"],
+                    "weight_override_sha256": rt["weight_override_sha256"],
+                    "ttnn_version": rt["ttnn_version"],
+                    "tt_metal_pin": rt["tt_metal_pin"],
                     "modalities": {"vision": srv.engine.has_vision},
-                    "default_generation_settings": {"n_ctx": srv.engine.max_ctx},
+                    "default_generation_settings": {"n_ctx": rt["max_ctx"]},
                 },
             )
             return
@@ -1766,6 +1821,30 @@ def _run_http(httpd: TTMXHTTPServer, engine: EngineDriver, host: str, port: int,
     return 0
 
 
+def verify_loaded_config(
+    engine: EngineDriver,
+    *,
+    expected_precision: Optional[str] = None,
+    expected_slots: Optional[int] = None,
+    expected_max_ctx: Optional[int] = None,
+    expected_pin: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fail startup loudly if any requested CLI flag did not take effect in the loaded engine."""
+    rt = engine.loaded_runtime_info()
+    mismatches: List[str] = []
+    if expected_precision is not None and rt.get("precision") != expected_precision:
+        mismatches.append(f"precision: requested={expected_precision!r} loaded={rt.get('precision')!r}")
+    if expected_slots is not None and int(rt.get("total_slots", 0)) != int(expected_slots):
+        mismatches.append(f"total_slots: requested={expected_slots} loaded={rt.get('total_slots')}")
+    if expected_max_ctx is not None and int(rt.get("max_ctx", 0)) != int(expected_max_ctx):
+        mismatches.append(f"max_ctx: requested={expected_max_ctx} loaded={rt.get('max_ctx')}")
+    if expected_pin is not None and rt.get("tt_metal_pin") != expected_pin:
+        mismatches.append(f"tt_metal_pin: requested={expected_pin!r} loaded={rt.get('tt_metal_pin')!r}")
+    if mismatches:
+        raise RuntimeError("Startup config mismatch (flag did not reach engine): " + "; ".join(mismatches))
+    return rt
+
+
 def serve_in_process(
     host: str,
     port: int,
@@ -1774,8 +1853,22 @@ def serve_in_process(
     model_name: str,
     total_slots: int = 1,
     api_key: str = "",
+    expected_precision: Optional[str] = None,
+    expected_max_ctx: Optional[int] = None,
+    expected_pin: Optional[str] = None,
 ) -> int:
     engine = InProcessEngine(adapter, total_slots=total_slots)
+    try:
+        verify_loaded_config(
+            engine,
+            expected_precision=expected_precision,
+            expected_slots=total_slots,
+            expected_max_ctx=expected_max_ctx,
+            expected_pin=expected_pin,
+        )
+    except Exception:
+        engine.close()
+        raise
     httpd = TTMXHTTPServer((host, port), engine, tok, model_name=model_name, api_key=api_key)
     return _run_http(httpd, engine, host, port, model_name)
 
@@ -1788,7 +1881,22 @@ def serve_subprocess(
     model_name: str,
     env: Optional[Dict[str, str]] = None,
     api_key: str = "",
+    expected_precision: Optional[str] = None,
+    expected_slots: Optional[int] = None,
+    expected_max_ctx: Optional[int] = None,
+    expected_pin: Optional[str] = None,
 ) -> int:
     engine = EngineClient(engine_cmd, env=env)
+    try:
+        verify_loaded_config(
+            engine,
+            expected_precision=expected_precision,
+            expected_slots=expected_slots,
+            expected_max_ctx=expected_max_ctx,
+            expected_pin=expected_pin,
+        )
+    except Exception:
+        engine.close()
+        raise
     httpd = TTMXHTTPServer((host, port), engine, tok, model_name=model_name, api_key=api_key)
     return _run_http(httpd, engine, host, port, model_name)
