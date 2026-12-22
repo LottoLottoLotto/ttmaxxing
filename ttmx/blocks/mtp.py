@@ -359,20 +359,32 @@ class MTPHeadTT:
 
         from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
 
+        h_rows = int(h_in_bf16.shape[2])
         h_src = h_in_bf16
         own_h = False
-        if int(h_in_bf16.shape[2]) > C:
-            h_src = ttnn.slice(h_in_bf16, [0, 0, 0, 0], [1, 1, C, 3072])
-            own_h = True
+        # Pad tok_ids_next up to h_rows when h_rows is already on the prepared ladder (>= C)
+        # so MTP prefill never triggers serve-time JIT compiles on awkward lengths (e.g. C=99 -> 128).
+        if h_rows >= C and (h_rows % 32 == 0):
+            C_run = h_rows
+            if C_run > C:
+                tok_ids_run = list(tok_ids_next) + [1] * (C_run - C)
+            else:
+                tok_ids_run = tok_ids_next
+        else:
+            C_run = C
+            tok_ids_run = tok_ids_next
+            if h_rows > C:
+                h_src = ttnn.slice(h_in_bf16, [0, 0, 0, 0], [1, 1, C, 3072])
+                own_h = True
 
         cfg = self.cfgs["hifi4_fp32"]
         ids_tt = ttnn.from_torch(
-            torch.tensor([tok_ids_next], dtype=torch.int32),
+            torch.tensor([tok_ids_run], dtype=torch.int32),
             device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep,
         )
         emb_sh = ttnn.embedding(ids_tt, self.emb_w, layout=ttnn.TILE_LAYOUT)
         ids_tt.deallocate(True)
-        emb_4d = ttnn.reshape(emb_sh, (1, 1, C, 768)); emb_sh.deallocate(False)
+        emb_4d = ttnn.reshape(emb_sh, (1, 1, C_run, 768)); emb_sh.deallocate(False)
         emb_bf16 = all_gather_tp(emb_4d, dim=3)
         e_norm = exact_rmsnorm(emb_bf16, self.norm_e_w, self.eps, out_dtype=ttnn.bfloat16)
         emb_bf16.deallocate(True)

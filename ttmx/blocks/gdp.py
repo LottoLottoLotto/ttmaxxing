@@ -773,6 +773,8 @@ class GDPLayerTT:
         snaps_conv=None,
         gdp_wo_hook=None,
         debug_hook=None,
+        valid_len: Optional[int] = None,
+        valid_masks: Optional[dict] = None,
     ):
         """Unified K2 (M=1 decode, M=2/4 verify) & K3 (M=C prefill) fused FP32 GDP forward.
         Uses NemoChonkGDPConv + NemoChonkGDPRecurrence (100% on device, zero per-row Python loop,
@@ -780,6 +782,11 @@ class GDPLayerTT:
         bufs must contain pre-allocated FP32 TILE tensors: q_c [1,6,M,128], k_c [1,6,M*3,128],
         v_c [1,6,M*3,64], k2_out [1,6,M,64].
         """
+        vlen = M if valid_len is None else int(valid_len)
+        if not (1 <= vlen <= M):
+            raise ValueError(f"GDPLayerTT.forward_k2_k3_inplace: invalid valid_len={vlen} for M={M}")
+        is_padded = vlen < M
+
         cfg = self.cfgs["hifi4_fp32"]
         is_small = M <= 32
         pc_qkvg = self.pc_qkvg if is_small else None
@@ -807,17 +814,13 @@ class GDPLayerTT:
                     [ttnn.repeat(self.qkv_conv_4[k], (1, 1, 32, 1)) for k in range(4)], dim=2
                 )
                 self._zero_prev_tile = ttnn.zeros((1, 1, 32, 4224), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md)
+                self._zero_gate32 = ttnn.zeros((1, 1, 32, 384), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md)
             prev_tile = self._zero_prev_tile if state.conv_tail3_rm is None else state.conv_tail3_rm
             q_c_t = ttnn.empty((1, self.H, M, self.Dk), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md)
             k_c_t = ttnn.empty((1, self.H, M * self.Nh, self.Dk), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md)
             v_c_t = ttnn.empty((1, self.H, M * self.Nh, self.Dv), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md)
             run_gdp_conv_silu_split(qkvg, prev_tile, self._conv_w_4tile, q_c_t, k_c_t, v_c_t, M=M)
-            if state.conv_tail3_rm is not None and not getattr(state, "_tail3_borrowed", False):
-                state.conv_tail3_rm.deallocate(False)
-            state._tail3_borrowed = False
-            state.conv_tail3_rm = ttnn.slice(qkvg, [0, 0, M - 32, 0], [1, 1, M, 4224])
 
-            # Sync state.conv_packed from last 32 rows of qkvg so post-prefill decode/verify is bit-exact!
             if self._conv32_dummy is None:
                 rep = ttnn.ReplicateTensorToMesh(self.md)
                 self._conv32_dummy = (
@@ -825,7 +828,55 @@ class GDPLayerTT:
                     ttnn.from_torch(torch.zeros((1, self.H, 96, self.Dk), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
                     ttnn.from_torch(torch.zeros((1, self.H, 96, self.Dv), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
                 )
-            qkvg_tail32_b = ttnn.slice(qkvg, [0, 0, M - 32, 0], [1, 1, M, 4608])
+
+            if not is_padded:
+                new_tail3_rm = ttnn.slice(qkvg, [0, 0, M - 32, 0], [1, 1, M, 4224])
+                qkvg_tail32_b = ttnn.slice(qkvg, [0, 0, M - 32, 0], [1, 1, M, 4608])
+            elif vlen >= 32 and (vlen % 32 == 0):
+                new_tail3_rm = ttnn.slice(qkvg, [0, 0, vlen - 32, 0], [1, 1, vlen, 4224])
+                qkvg_tail32_b = ttnn.slice(qkvg, [0, 0, vlen - 32, 0], [1, 1, vlen, 4608])
+            else:
+                # Fixed-shape [1, 1, 32, 64] @ [1, 1, 64, 4224] one-hot selection (0 serve-time compiles, bit-exact):
+                # extracts rows [vlen-3, vlen-2, vlen-1] into rows [29, 30, 31] (splicing prev_tile when vlen < 3).
+                if vlen < 32:
+                    q_first32 = ttnn.slice(qkvg, [0, 0, 0, 0], [1, 1, 32, 4224])
+                    win64 = ttnn.concat([prev_tile, q_first32], dim=2)
+                    q_first32.deallocate(True)
+                else:
+                    t0 = ((vlen - 3) // 32) * 32
+                    if t0 + 64 > M:
+                        t0 = M - 64
+                    win64 = ttnn.slice(qkvg, [0, 0, t0, 0], [1, 1, t0 + 64, 4224])
+                own_sel = False
+                if valid_masks is not None and valid_masks.get("tail_sel") is not None:
+                    tail_sel = valid_masks["tail_sel"]
+                else:
+                    sel_pt = torch.zeros((1, 1, 32, 64), dtype=torch.bfloat16)
+                    if vlen < 32:
+                        base_r = 32 + vlen - 3
+                    else:
+                        t0_c = min(((vlen - 3) // 32) * 32, M - 64)
+                        base_r = vlen - 3 - t0_c
+                    sel_pt[0, 0, 29, base_r] = 1.0
+                    sel_pt[0, 0, 30, base_r + 1] = 1.0
+                    sel_pt[0, 0, 31, base_r + 2] = 1.0
+                    tail_sel = ttnn.from_torch(
+                        sel_pt, device=self.md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(self.md),
+                    )
+                    own_sel = True
+                new_tail3_rm = ttnn.matmul(tail_sel, win64, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+                win64.deallocate(True)
+                if own_sel:
+                    tail_sel.deallocate(True)
+                qkvg_tail32_b = ttnn.concat([new_tail3_rm, self._zero_gate32], dim=3)
+
+            if state.conv_tail3_rm is not None and not getattr(state, "_tail3_borrowed", False):
+                state.conv_tail3_rm.deallocate(False)
+            state._tail3_borrowed = False
+            state.conv_tail3_rm = new_tail3_rm
+
+            # Sync state.conv_packed from the 3-row tail at valid_len so post-prefill decode/verify is bit-exact!
             qkvg_tail32 = ttnn.typecast(qkvg_tail32_b, ttnn.float32); qkvg_tail32_b.deallocate(True)
             self.get_k2_conv(32, save_snaps=False).run(
                 qkvg_tail32, self.conv_w_k2, state.conv_packed,
@@ -877,6 +928,24 @@ class GDPLayerTT:
 
         # 4. Fused FP32 3-Householder recurrence + readout (or Chunked WY Parallel for M >= 64!)
         if (not save_snaps) and M >= 64 and (M % 32 == 0):
+            if is_padded:
+                # Force padded rows t >= vlen to identity updates (g = 0 -> exp(0) = 1, beta = 0)
+                # so T = I, W = U = 0 on padded rows and wy_scan leaves state.S bit-identically untouched!
+                own_gm = False
+                if valid_masks is not None and valid_masks.get("mask_g") is not None and valid_masks.get("mask_b") is not None:
+                    mask_g = valid_masks["mask_g"]
+                    mask_b = valid_masks["mask_b"]
+                else:
+                    m_vec = torch.zeros((1, 1, M, 1), dtype=torch.float32)
+                    m_vec[0, 0, :vlen, 0] = 1.0
+                    rep_m = ttnn.ReplicateTensorToMesh(self.md)
+                    mask_g = ttnn.from_torch(m_vec, device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep_m)
+                    mask_b = ttnn.from_torch(m_vec.expand(1, 1, M, self.Nh).contiguous(), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep_m)
+                    own_gm = True
+                g_m_masked = ttnn.mul(g_m, mask_g); g_m.deallocate(True); g_m = g_m_masked
+                b_hm3_masked = ttnn.mul(b_hm3, mask_b); b_hm3.deallocate(True); b_hm3 = b_hm3_masked
+                if own_gm:
+                    mask_g.deallocate(True); mask_b.deallocate(True)
             from ttmx.blocks.gdp_wy_prefill import gdp_wy_recurrence_pure_device
             import os as _os
             _wy_b_env = int(_os.environ.get("NEMOCHONK_WY_B", "64"))
@@ -926,14 +995,14 @@ class GDPLayerTT:
         n_h = ttnn.transpose(n_hm, 1, 2); n_hm.deallocate(False)
         normed_all = safe_reshape_tile(n_h, (1, 1, M, self.H * self.Dv)); n_h.deallocate(False)
         if gdp_wo_hook is not None:
-            shards = [ttnn.to_torch(d)[0, 0, :M, :].float() for d in ttnn.get_device_tensors(normed_all)]
+            shards = [ttnn.to_torch(d)[0, 0, :vlen, :].float() for d in ttnn.get_device_tensors(normed_all)]
             gdp_wo_hook("gdp_wo", self.idx, torch.cat(shards, dim=-1))
         yp = ttnn.linear(normed_all, self.wo, dtype=ttnn.float32, program_config=pc_wo, memory_config=mem_act, compute_kernel_config=cfg)
         if debug_hook is not None:
             debug_hook("g0_normed", normed_all)
             debug_hook("g0_yp", yp)
         normed_all.deallocate(False)
-        state.pos += M
+        state.pos += vlen
         ar_out = all_reduce_tp(yp, memory_config=mem_act, consume_input=True)
         if debug_hook is not None:
             debug_hook("g0_ar", ar_out)
@@ -1029,3 +1098,35 @@ class GDPLayerTT:
         for lst in (self.q_conv, self.k_conv, self.v_conv):
             for t in lst:
                 t.deallocate(True)
+
+
+def build_gdp_valid_masks(md, M: int, valid_len: int, rep_mapper=None, Nh: int = 3) -> dict:
+    """Build shared device masks (mask_g, mask_b, tail_sel) once per padded chunk for all 32 GDP layers."""
+    if valid_len >= M:
+        return {}
+    rep = ttnn.ReplicateTensorToMesh(md) if rep_mapper is None else rep_mapper
+    m_vec = torch.zeros((1, 1, M, 1), dtype=torch.float32)
+    m_vec[0, 0, :valid_len, 0] = 1.0
+    mask_g = ttnn.from_torch(m_vec, device=md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
+    mask_b = ttnn.from_torch(m_vec.expand(1, 1, M, Nh).contiguous(), device=md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
+    tail_sel = None
+    if valid_len < 32 or (valid_len % 32 != 0):
+        sel_pt = torch.zeros((1, 1, 32, 64), dtype=torch.bfloat16)
+        if valid_len < 32:
+            base_r = 32 + valid_len - 3
+        else:
+            t0 = min(((valid_len - 3) // 32) * 32, M - 64)
+            base_r = valid_len - 3 - t0
+        sel_pt[0, 0, 29, base_r] = 1.0
+        sel_pt[0, 0, 30, base_r + 1] = 1.0
+        sel_pt[0, 0, 31, base_r + 2] = 1.0
+        tail_sel = ttnn.from_torch(sel_pt, device=md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
+    return {"mask_g": mask_g, "mask_b": mask_b, "tail_sel": tail_sel}
+
+
+def free_gdp_valid_masks(valid_masks: Optional[dict]) -> None:
+    if not valid_masks:
+        return
+    for t in valid_masks.values():
+        if t is not None:
+            t.deallocate(True)

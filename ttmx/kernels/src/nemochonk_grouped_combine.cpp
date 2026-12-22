@@ -21,15 +21,20 @@
 constexpr uint32_t cb_in = 0, cb_inverse = 1, cb_sum = 2, cb_out = 16;
 
 void kernel_main() {
-    constexpr uint32_t tokens = get_named_compile_time_arg_val("tokens");
     constexpr uint32_t width_tiles = get_named_compile_time_arg_val("width_tiles");
     constexpr uint32_t selected = get_named_compile_time_arg_val("selected");
     constexpr uint32_t chunk = get_named_compile_time_arg_val("chunk");
+    constexpr uint32_t max_packed_rows_ct = get_named_compile_time_arg_val("max_packed_rows_ct");
+    constexpr uint32_t max_tokens_ct = get_named_compile_time_arg_val("max_tokens_ct");
     constexpr uint32_t chunks = width_tiles / chunk;
-    constexpr uint32_t items = ((tokens + 31) / 32) * chunks;
     static_assert(width_tiles % chunk == 0);
     const uint32_t worker = get_arg_val<uint32_t>(3);
     const uint32_t workers = get_arg_val<uint32_t>(4);
+    const uint32_t rt_max_packed_rows = get_arg_val<uint32_t>(5);
+    const uint32_t rt_tokens = get_arg_val<uint32_t>(6);
+    const uint32_t max_packed_rows = rt_max_packed_rows <= max_packed_rows_ct ? rt_max_packed_rows : max_packed_rows_ct;
+    const uint32_t tokens = rt_tokens <= max_tokens_ct ? rt_tokens : max_tokens_ct;
+    const uint32_t items = ((tokens + 31) / 32) * chunks;
     // Contiguous item ranges: a worker mostly stays within one tile row.
     const uint32_t begin = worker * items / workers, end = (worker + 1) * items / workers;
 #if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
@@ -38,7 +43,6 @@ void kernel_main() {
     constexpr auto out_args = TensorAccessorArgs<inverse_args.next_compile_time_args_offset()>();
 #endif
 #if defined(COMPILE_FOR_NCRISC)
-    constexpr uint32_t max_packed_rows = get_named_compile_time_arg_val("max_packed_rows");
     constexpr uint32_t segment = chunk * 32 * 4;  // one token's FP32 columns in the block
     const auto packed = TensorAccessor(packed_args, get_arg_val<uint32_t>(0), width_tiles * 32 * 4);
     const auto inverse = TensorAccessor(inverse_args, get_arg_val<uint32_t>(1), 128);

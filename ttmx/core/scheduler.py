@@ -22,7 +22,35 @@ class StepPlan:
     next_prefill_rr_cursor: int = 0
 
 
-PREPARED_CHUNK_LADDER: Tuple[int, ...] = (4096, 2048, 512, 256, 128, 64)
+PREPARED_CHUNK_LADDER: Tuple[int, ...] = (4096, 2048, 1024, 512, 256, 128, 64)
+
+
+def select_padded_prepared_chunk_size(
+    remaining: int,
+    cap: int,
+    ladder: Tuple[int, ...] = PREPARED_CHUNK_LADDER,
+) -> Tuple[int, int]:
+    """Return `(valid_len, C_pad)` for a prepared ladder chunk.
+
+    - If `remaining >= cap`, returns `(c, c)` where `c` is the largest ladder size <= `cap`.
+    - If `remaining < cap`, returns `(remaining, C_pad)` where `C_pad` is the smallest ladder
+      size >= `remaining` (so short prompts and final tails execute in a single prepared launch
+      with zero serve-time JIT compiles).
+    """
+    rem = int(remaining)
+    lim = int(cap)
+    if rem <= 0:
+        return 0, 0
+    if rem >= lim:
+        c = select_prepared_chunk_size(rem, lim, ladder=ladder)
+        if c > 0:
+            return c, c
+    # Pick smallest ladder size >= min(rem, lim)
+    target = min(rem, lim)
+    for c in reversed(ladder):
+        if c >= target:
+            return target, c
+    return target, ladder[0]
 
 
 def select_prepared_chunk_size(

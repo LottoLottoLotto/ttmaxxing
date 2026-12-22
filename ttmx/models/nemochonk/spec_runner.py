@@ -896,7 +896,14 @@ class NemoChonkSpecRunner:
             if st.conv_packed is not None:
                 ttnn.copy(self._snap_cp[mi], st.conv_packed)
 
-    def recapture_traces(self, preserve_state: bool = True, need_short: bool = True, cur_end: Optional[int] = None) -> float:
+    def recapture_traces(
+        self,
+        preserve_state: bool = True,
+        need_short: bool = True,
+        cur_end: Optional[int] = None,
+        capture_spec: bool = True,
+        include_verify_m2: bool = False,
+    ) -> float:
         """Recapture all decode/verify/MTP/rollback traces after an untraced prefill_chunked call.
 
         When `preserve_state=True`:
@@ -954,8 +961,12 @@ class NemoChonkSpecRunner:
         for b in active_sparse:
             with self.sess.capture_trace(f"decode_m1_b{b}", cq_id=0):
                 self._run_m1_graph(kv_len_limit=b)
-        need_verify = (cur_end is None) or (cur_end < self._verify_max_len - 64)
-        for M in self.verify_widths:
+        need_verify = capture_spec and ((cur_end is None) or (cur_end < self._verify_max_len - 64))
+        active_verify_widths = [
+            M for M in self.verify_widths
+            if (cur_end is None) or include_verify_m2 or (M == max(self.verify_widths))
+        ]
+        for M in active_verify_widths:
             if need_verify:
                 if self._short_kv_len is not None and need_short:
                     d_off_v = self._direct_row_offset_for_short(self._short_kv_len)
@@ -980,30 +991,33 @@ class NemoChonkSpecRunner:
                         for b in v_sparse:
                             with self.sess.capture_trace(f"verify_m{M}_b{b}", cq_id=0):
                                 self._run_verify_M_graph(M, kv_len_limit=b)
-        need_full_mtp = (cur_end is None) or all(cur_end >= b - 64 for b in self._mtp_buckets)
-        if need_full_mtp:
-            with self.sess.capture_trace("mtp_step", cq_id=0):
-                self._run_mtp_graph()
-        self._mtp_captured_buckets = []
-        for b in self._mtp_buckets:
-            if cur_end is not None and cur_end >= b - 64:
-                continue
-            with self.sess.capture_trace(f"mtp_step_b{b}", cq_id=0):
-                self._run_mtp_graph(kv_len_limit=b)
-            self._mtp_captured_buckets.append(b)
-            if cur_end is not None:
-                break
-        with self.sess.capture_trace("mtp_kv_only", cq_id=0):
-            self._run_mtp_kv_only_graph()
-        with self.sess.capture_trace("set_mtp_h_m1", cq_id=0):
-            self._run_set_mtp_h_m1()
-        for M in self.verify_widths:
-            for r in range(M):
-                with self.sess.capture_trace(f"set_mtp_h_v{M}_{r}", cq_id=0):
-                    self._run_set_mtp_h_verify(M, r)
-        for r in range(max(self.max_M - 1, 1)):
-            with self.sess.capture_trace(f"rollback_{r}", cq_id=0):
-                self._run_rollback_graph(r)
+        if capture_spec:
+            need_full_mtp = (cur_end is None) or all(cur_end >= b - 64 for b in self._mtp_buckets)
+            if need_full_mtp:
+                with self.sess.capture_trace("mtp_step", cq_id=0):
+                    self._run_mtp_graph()
+            self._mtp_captured_buckets = []
+            for b in self._mtp_buckets:
+                if cur_end is not None and cur_end >= b - 64:
+                    continue
+                with self.sess.capture_trace(f"mtp_step_b{b}", cq_id=0):
+                    self._run_mtp_graph(kv_len_limit=b)
+                self._mtp_captured_buckets.append(b)
+                if cur_end is not None:
+                    break
+            with self.sess.capture_trace("mtp_kv_only", cq_id=0):
+                self._run_mtp_kv_only_graph()
+            with self.sess.capture_trace("set_mtp_h_m1", cq_id=0):
+                self._run_set_mtp_h_m1()
+            for M in active_verify_widths:
+                for r in range(M):
+                    with self.sess.capture_trace(f"set_mtp_h_v{M}_{r}", cq_id=0):
+                        self._run_set_mtp_h_verify(M, r)
+            for r in range(max(self.max_M - 1, 1)):
+                with self.sess.capture_trace(f"rollback_{r}", cq_id=0):
+                    self._run_rollback_graph(r)
+        else:
+            self._mtp_captured_buckets = []
 
         if preserve_state:
             for mi in self.gdp_ids:
@@ -1025,6 +1039,9 @@ class NemoChonkSpecRunner:
         timers: Optional[Dict[str, float]] = None,
         snapshot_gdp: bool = False,
         use_prepared_ladder: bool = False,
+        pad_to_prepared_ladder: bool = False,
+        moe_shape_log: Optional[List] = None,
+        capture_spec: bool = True,
     ):
         """Run untraced `prefill_chunked` into this runner's live states, then recapture traces.
 
@@ -1051,13 +1068,17 @@ class NemoChonkSpecRunner:
                 compute_logits=compute_logits,
                 timers=timers,
                 use_prepared_ladder=use_prepared_ladder,
+                pad_to_prepared_ladder=pad_to_prepared_ladder,
+                moe_shape_log=moe_shape_log,
             )
             if snapshot_gdp:
                 self.snapshot_gdp_on_device()
         finally:
             cur_end = self.states[self.dsa_ids[0]].cur_len
             need_short = (self._short_kv_len is not None) and (cur_end < self._short_kv_len - 128)
-            recap_s = self.recapture_traces(preserve_state=True, need_short=need_short, cur_end=cur_end)
+            recap_s = self.recapture_traces(
+                preserve_state=True, need_short=need_short, cur_end=cur_end, capture_spec=capture_spec
+            )
         if compute_logits:
             return last_logits, last_h_norm_pt, recap_s
         return last_h_norm_pt, recap_s
@@ -1173,7 +1194,10 @@ class NemoChonkSpecRunner:
         if t_name not in self.sess._captured_traces:
             self.sess.release_all_traces()
             need_s = (self._short_kv_len is not None) and (start_pos + M <= self._short_kv_len - 128)
-            self.recapture_traces(preserve_state=True, need_short=need_s, cur_end=start_pos)
+            self.recapture_traces(
+                preserve_state=True, need_short=need_s, cur_end=start_pos,
+                capture_spec=True, include_verify_m2=(M == 2),
+            )
             ttnn.copy_host_to_device_tensor(th, vb["toks"])
             ttnn.copy_host_to_device_tensor(self._get_pos_f(start_pos), vb["pos_f"])
             for r in range(M):

@@ -62,7 +62,9 @@ void kernel_main() {
     const uint32_t part = get_arg_val<uint32_t>(2);
     const uint64_t bank_base = get_noc_addr_from_bank_id<true>(
         get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(3));
-    constexpr uint32_t max_groups = get_named_compile_time_arg_val("max_groups");
+    constexpr uint32_t max_groups_ct = get_named_compile_time_arg_val("max_groups_ct");
+    const uint32_t rt_max_groups = get_arg_val<uint32_t>(4);
+    const uint32_t max_groups = rt_max_groups <= max_groups_ct ? rt_max_groups : max_groups_ct;
     constexpr uint32_t num_experts = get_named_compile_time_arg_val("num_experts");
     cb_wait_front(cb_count, 1);
     const uint32_t raw_count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_count))[0];
@@ -91,9 +93,15 @@ void kernel_main() {
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto experts_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<experts_args.next_compile_time_args_offset()>();
+    constexpr uint32_t max_groups_ct = get_named_compile_time_arg_val("max_groups_ct");
+    constexpr uint32_t max_metadata_bytes_ct = get_named_compile_time_arg_val("max_metadata_bytes_ct");
+    const uint32_t rt_max_groups = get_arg_val<uint32_t>(6);
+    const uint32_t rt_metadata_bytes = get_arg_val<uint32_t>(7);
+    const uint32_t max_groups = rt_max_groups <= max_groups_ct ? rt_max_groups : max_groups_ct;
+    const uint32_t metadata_bytes = rt_metadata_bytes <= max_metadata_bytes_ct ? rt_metadata_bytes : max_metadata_bytes_ct;
     const auto x = TensorAccessor(x_args, get_arg_val<uint32_t>(0), 2048);
     const auto experts = TensorAccessor(
-        experts_args, get_arg_val<uint32_t>(1), get_named_compile_time_arg_val("metadata_bytes"));
+        experts_args, get_arg_val<uint32_t>(1), metadata_bytes);
     const auto out = TensorAccessor(out_args, get_arg_val<uint32_t>(2), output_bytes);
     const uint32_t bank = get_arg_val<uint32_t>(4);
     const uint32_t part = get_arg_val<uint32_t>(5);
@@ -101,7 +109,6 @@ void kernel_main() {
     cb_reserve_back(cb_count, 1);
     noc_async_read(metadata, get_write_ptr(cb_count), 64);
     noc_async_read_barrier();
-    constexpr uint32_t max_groups = get_named_compile_time_arg_val("max_groups");
     const uint32_t raw_count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_count))[0];
     const uint32_t count = raw_count <= max_groups ? raw_count : max_groups;
     cb_push_back(cb_count, 1);
@@ -146,8 +153,10 @@ void kernel_main() {
         PACK(llk_math_eltwise_unary_sfpu_init<SfpuType::silu>(sfpu::silu_init<false>));
     }
     const uint32_t part = get_arg_val<uint32_t>(0);
+    constexpr uint32_t max_groups_ct = get_named_compile_time_arg_val("max_groups_ct");
+    const uint32_t rt_max_groups = get_arg_val<uint32_t>(1);
+    const uint32_t max_groups = rt_max_groups <= max_groups_ct ? rt_max_groups : max_groups_ct;
     cb_wait_front(cb_count, 1);
-    constexpr uint32_t max_groups = get_named_compile_time_arg_val("max_groups");
     const uint32_t raw_count = read_tile_value(cb_count, 0, 0);
     const uint32_t count = raw_count <= max_groups ? raw_count : max_groups;
     for (uint32_t group = part; group < count; group += splits) {

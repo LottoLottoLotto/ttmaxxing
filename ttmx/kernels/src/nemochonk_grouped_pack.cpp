@@ -14,10 +14,18 @@ constexpr uint32_t cb_rows = 0, cb_tiles = 1, cb_count = 2, cb_map = 3, cb_weigh
 
 void kernel_main() {
     constexpr uint32_t width_tiles = get_named_compile_time_arg_val("width_tiles");
-    constexpr uint32_t expert_width = get_named_compile_time_arg_val("expert_width");
+    constexpr uint32_t max_groups_ct = get_named_compile_time_arg_val("max_groups_ct");
+    constexpr uint32_t max_tokens_ct = get_named_compile_time_arg_val("max_tokens_ct");
+    constexpr uint32_t max_expert_width_ct = get_named_compile_time_arg_val("max_expert_width_ct");
     constexpr uint32_t row_bytes = width_tiles * 64;
     const uint32_t worker = get_arg_val<uint32_t>(5);
     const uint32_t workers = get_arg_val<uint32_t>(6);
+    const uint32_t rt_max_groups = get_arg_val<uint32_t>(7);
+    const uint32_t rt_num_tokens = get_arg_val<uint32_t>(8);
+    const uint32_t rt_expert_width = get_arg_val<uint32_t>(9);
+    const uint32_t max_groups = rt_max_groups <= max_groups_ct ? rt_max_groups : max_groups_ct;
+    const uint32_t num_tokens = rt_num_tokens <= max_tokens_ct ? rt_num_tokens : max_tokens_ct;
+    const uint32_t expert_width = rt_expert_width <= max_expert_width_ct ? rt_expert_width : max_expert_width_ct;
 #if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto map_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
@@ -28,8 +36,6 @@ void kernel_main() {
     const auto experts = TensorAccessor(experts_args, get_arg_val<uint32_t>(2), expert_width * 4);
 #endif
 #if defined(COMPILE_FOR_NCRISC)
-    constexpr uint32_t max_groups = get_named_compile_time_arg_val("max_groups");
-    constexpr uint32_t num_tokens = get_named_compile_time_arg_val("num_tokens");
     const auto x = TensorAccessor(x_args, get_arg_val<uint32_t>(0), row_bytes);
     cb_reserve_back(cb_count, 1);
     noc_async_read(get_noc_addr(0, experts), get_write_ptr(cb_count), 64);
@@ -65,7 +71,6 @@ void kernel_main() {
     const uint32_t weight_tile = weight_map + 128;
     noc_async_read(get_noc_addr(0, experts), weight_map, 64);
     noc_async_read_barrier();
-    constexpr uint32_t max_groups = get_named_compile_time_arg_val("max_groups");
     const uint32_t raw_count = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weight_map);
     const uint32_t count = raw_count <= max_groups ? raw_count : max_groups;
     auto* values = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weight_map);
@@ -95,7 +100,6 @@ void kernel_main() {
 #elif defined(COMPILE_FOR_TRISC)
     compute_kernel_hw_startup(cb_rows, cb_tiles);
     cb_wait_front(cb_count, 1);
-    constexpr uint32_t max_groups = get_named_compile_time_arg_val("max_groups");
     const uint32_t raw_count = read_tile_value(cb_count, 0, 0);
     const uint32_t count = raw_count <= max_groups ? raw_count : max_groups;
     const uint32_t mine = worker < count ? (count - worker + workers - 1) / workers : 0;

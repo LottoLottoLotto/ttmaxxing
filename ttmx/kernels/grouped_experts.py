@@ -6,7 +6,7 @@ Each group processes up to 32 tokens routed to the same expert, streaming that e
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 import torch
@@ -64,13 +64,28 @@ def build_group_metadata_cpu(
     topk_ids: torch.Tensor,
     topk_w: torch.Tensor,
     num_experts: int = 512,
+    valid_len: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
     """Build tiny UINT32 metadata tensors on CPU for device-side grouped pack & combine:
       - experts_meta [1, 1, 1, expert_width] uint32: [G, e_0, e_1, ..., e_{G-1}]
       - group_map    [1, 1, G, 64]           uint32: [32 token_ids (0xffffffff pad), 32 bf16_weight_bits]
-      - inverse_idx  [1, 1, C, 32]           uint32: inverse[tok, k] = g*32 + r (0xffffffff for k>=K)
+      - inverse_idx  [1, 1, C, 32]           uint32: inverse[tok, k] = g*32 + r (0xffffffff for k>=K or tok>=valid_len)
+
+    When `valid_len < C`: padded rows `valid_len .. C-1` are EXCLUDED from routing/grouping so they
+    never enlarge the active expert union or change grouped matmul shapes, and their `inverse_idx`
+    rows are filled with `-1` (`0xffffffffu`) so `grouped_combine` sums them to zero.
     """
     C, K = topk_ids.shape
+    vlen = C if valid_len is None else int(valid_len)
+    if not (1 <= vlen <= C):
+        raise ValueError(f"build_group_metadata_cpu: invalid valid_len={vlen} for C={C}")
+    if vlen < C:
+        meta_v, gmap_v, inv_v, G_buf = build_group_metadata_cpu(
+            topk_ids[:vlen], topk_w[:vlen], num_experts=num_experts, valid_len=None
+        )
+        inv_pad = torch.full((1, 1, C, 32), -1, dtype=torch.int32)
+        inv_pad[:, :, :vlen, :] = inv_v
+        return meta_v, gmap_v, inv_pad, G_buf
     if _MOE_META_LIB is not None and num_experts <= 1024:
         import ctypes as _ct
         ids_i32 = topk_ids.to(torch.int32).contiguous()
@@ -170,17 +185,26 @@ def grouped_pack(
     for t in tensors:
         args.extend(_accessor_args(t))
     addresses = [t.buffer_address() for t in tensors]
-    runtime = [(c, addresses + [i, len(cores)]) for i, c in enumerate(cores)]
     num_tokens = int(x_tile_bf16.shape[-2])
     if int(group_map_u32.shape[-2]) < G or int(group_map_u32.shape[-1]) != 64:
         raise ValueError(f"grouped_pack: group_map shape {tuple(group_map_u32.shape)} incompatible with G={G}")
     if int(experts_meta_u32.shape[-1]) < G:
         raise ValueError(f"grouped_pack: experts_meta width {int(experts_meta_u32.shape[-1])} < G ({G})")
+    max_groups = min(G, expert_width - 1)
+    max_groups_ct = 2048
+    max_tokens_ct = 4096
+    max_expert_width_ct = 4096
+    if max_groups > max_groups_ct or num_tokens > max_tokens_ct or expert_width > max_expert_width_ct:
+        raise ValueError(
+            f"grouped_pack bounds exceed CT max: G={max_groups}/{max_groups_ct}, "
+            f"tokens={num_tokens}/{max_tokens_ct}, ew={expert_width}/{max_expert_width_ct}"
+        )
+    runtime = [(c, addresses + [i, len(cores), max_groups, num_tokens, expert_width]) for i, c in enumerate(cores)]
     named = [
         ("width_tiles", width_tiles),
-        ("expert_width", expert_width),
-        ("max_groups", min(G, expert_width - 1)),
-        ("num_tokens", num_tokens),
+        ("max_groups_ct", max_groups_ct),
+        ("max_tokens_ct", max_tokens_ct),
+        ("max_expert_width_ct", max_expert_width_ct),
     ]
     kernel = UnifiedKernelDescriptor(
         kernel_source=str(_PACK_KERNEL),
@@ -230,16 +254,23 @@ def grouped_combine(
     for t in tensors:
         args.extend(_accessor_args(t))
     addresses = [t.buffer_address() for t in tensors]
-    runtime = [(c, addresses + [i, len(cores)]) for i, c in enumerate(cores)]
     max_packed_rows = int(packed_out_fp32.shape[-2])
+    max_packed_rows_ct = 2048 * 32
+    max_tokens_ct = 4096
     if int(inverse_u32.shape[-1]) != 32:
         raise ValueError(f"grouped_combine: inverse_u32 last dim {int(inverse_u32.shape[-1])} != 32")
+    if max_packed_rows > max_packed_rows_ct or int(tokens) > max_tokens_ct:
+        raise ValueError(
+            f"grouped_combine bounds exceed CT max: packed_rows={max_packed_rows}/{max_packed_rows_ct}, "
+            f"tokens={tokens}/{max_tokens_ct}"
+        )
+    runtime = [(c, addresses + [i, len(cores), max_packed_rows, int(tokens)]) for i, c in enumerate(cores)]
     named = [
-        ("tokens", tokens),
         ("width_tiles", width_tiles),
         ("selected", selected),
         ("chunk", chunk),
-        ("max_packed_rows", max_packed_rows),
+        ("max_packed_rows_ct", max_packed_rows_ct),
+        ("max_tokens_ct", max_tokens_ct),
     ]
 
     compute = ttnn.ComputeConfigDescriptor(
@@ -338,6 +369,14 @@ class NemoChonkGroupedExperts:
             cbs.append(_cb(cs, 5, ttnn.bfloat16, 2048, 1, tile))
 
         max_groups = min(int(x.shape[-2]) // 32, int(out.shape[-2]) // 32, max(int(experts.shape[-1]) - 1, 0))
+        metadata_bytes = int(experts.shape[-1]) * 4
+        max_groups_ct = 2048
+        max_metadata_bytes_ct = 4096 * 4
+        if max_groups > max_groups_ct or metadata_bytes > max_metadata_bytes_ct:
+            raise ValueError(
+                f"grouped_experts bounds exceed CT max: G={max_groups}/{max_groups_ct}, "
+                f"metadata_bytes={metadata_bytes}/{max_metadata_bytes_ct}"
+            )
         common = [
             ("num_tiles_k", kt),
             ("out_tiles", nt),
@@ -345,8 +384,8 @@ class NemoChonkGroupedExperts:
             ("subblock_k", subblock_k),
             ("fused_act", int(fused)),
             ("splits", self.splits),
-            ("max_groups", max_groups),
             ("num_experts", self.num_experts),
+            ("max_groups_ct", max_groups_ct),
         ]
         inputs = (x, experts, out, route_weights)
         runtime = [t.buffer_address() for t in inputs]
@@ -364,7 +403,7 @@ class NemoChonkGroupedExperts:
                 ("weight_pages", block_bytes // page),
             ],
             brisc_compile_time_args=brisc_ct,
-            brisc_named_compile_time_args=[*common, ("metadata_bytes", experts.shape[-1] * 4)],
+            brisc_named_compile_time_args=[*common, ("max_metadata_bytes_ct", max_metadata_bytes_ct)],
             trisc_named_compile_time_args=common,
             trisc_compute_config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.LoFi,
@@ -372,9 +411,9 @@ class NemoChonkGroupedExperts:
                 dst_full_sync_en=False,
             ),
             per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
-                ncrisc_args=[(core, [bank, vc, part, w_addr]) for core, bank, part, vc in workers],
-                brisc_args=[(core, [*runtime, bank, part]) for core, bank, part, _ in workers],
-                trisc_args=[(core, [part]) for core, _, part, _ in workers],
+                ncrisc_args=[(core, [bank, vc, part, w_addr, max_groups]) for core, bank, part, vc in workers],
+                brisc_args=[(core, [*runtime, bank, part, max_groups, metadata_bytes]) for core, bank, part, _ in workers],
+                trisc_args=[(core, [part, max_groups]) for core, _, part, _ in workers],
             ),
         )
         return ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, cbs=cbs, semaphores=[])
