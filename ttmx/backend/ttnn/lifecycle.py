@@ -93,6 +93,9 @@ class DeviceSession:
         self._capturing_trace_id: Optional[int] = None
         self._capturing_cq_id: int = 0
         self._captured_traces: Dict[str, int] = {}
+        self._trace_prog_cache_baseline: Optional[int] = None
+        self._prog_cache_check_calls: int = 0
+        self._prog_cache_check_ns: int = 0
 
     def _on_sigterm(self, signum, frame):
         self._sigterm_received = True
@@ -135,6 +138,38 @@ class DeviceSession:
                 f"{sorted(self._captured_traces.keys())} are active!"
             )
 
+    def _read_prog_cache_entries(self) -> Optional[int]:
+        md = self.mesh_device
+        if md is None:
+            return None
+        fn = getattr(md, "num_program_cache_entries", None)
+        if fn is None:
+            return None
+        return int(fn())
+
+    def _check_prog_cache_guard(self, stage: str) -> None:
+        if self._trace_prog_cache_baseline is None:
+            return
+        t0 = time.perf_counter_ns()
+        cur = self._read_prog_cache_entries()
+        self._prog_cache_check_ns += time.perf_counter_ns() - t0
+        self._prog_cache_check_calls += 1
+        if cur is not None and cur > self._trace_prog_cache_baseline:
+            raise RuntimeError(
+                f"HARD GUARD ({stage}): program cache grew while trace(s) "
+                f"{sorted(self._captured_traces.keys())} are live "
+                f"({self._trace_prog_cache_baseline} -> {cur})! "
+                "Compiling a program while traces are live can allocate persistent device "
+                "buffers that collide with active trace buffers."
+            )
+
+    def prog_cache_guard_stats(self) -> Dict[str, float]:
+        n = self._prog_cache_check_calls
+        return {
+            "checks": n,
+            "avg_us_per_check": round((self._prog_cache_check_ns / n) / 1000.0, 3) if n else 0.0,
+        }
+
     @contextmanager
     def capture_trace(self, name: str, cq_id: int = 0):
         assert self.mesh_device is not None, "DeviceSession not open"
@@ -142,6 +177,8 @@ class DeviceSession:
             raise RuntimeError(f"Nested trace capture attempted for '{name}'")
         if name in self._captured_traces:
             raise RuntimeError(f"Trace '{name}' already captured; release it first")
+        if self._captured_traces:
+            self._check_prog_cache_guard(f"capture_trace({name})")
 
         tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=cq_id)
         self._capturing_trace_id = tid
@@ -158,6 +195,10 @@ class DeviceSession:
             if succeeded:
                 ttnn.synchronize_device(self.mesh_device)
                 self._captured_traces[name] = tid
+                if self._trace_prog_cache_baseline is None:
+                    self._trace_prog_cache_baseline = self._read_prog_cache_entries()
+                else:
+                    self._check_prog_cache_guard(f"end_trace_capture({name})")
             else:
                 try:
                     ttnn.synchronize_device(self.mesh_device)
@@ -175,6 +216,7 @@ class DeviceSession:
         assert self.mesh_device is not None, "DeviceSession not open"
         if self._capturing_trace_id is not None:
             raise RuntimeError("HARD GUARD: execute_trace called while a trace capture is open!")
+        self._check_prog_cache_guard(f"execute_trace({name_or_id})")
         tid = self._captured_traces[name_or_id] if isinstance(name_or_id, str) else name_or_id
         ttnn.execute_trace(self.mesh_device, tid, cq_id=cq_id, blocking=blocking)
 
@@ -182,10 +224,13 @@ class DeviceSession:
         tid = self._captured_traces.pop(name, None)
         if tid is not None and self.mesh_device is not None:
             ttnn.release_trace(self.mesh_device, tid)
+        if not self._captured_traces:
+            self._trace_prog_cache_baseline = None
 
     def release_all_traces(self):
         if self.mesh_device is None:
             self._captured_traces.clear()
+            self._trace_prog_cache_baseline = None
             return
         if self._capturing_trace_id is not None:
             try:
@@ -199,6 +244,7 @@ class DeviceSession:
                 ttnn.release_trace(self.mesh_device, tid)
             except Exception:
                 pass
+        self._trace_prog_cache_baseline = None
 
     def close(self):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)

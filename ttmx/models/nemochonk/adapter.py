@@ -345,7 +345,7 @@ class NemoChonkAdapter(TTModelAdapter):
                         skip_recapture=True,
                     )
             if 4196 <= self.max_seq_len - 4:
-                # Warm C=4096 (short+sparse), C=128 (padded+sparse), logits/MTP, then capture traces ONCE
+                # Warm C=4096 (short+sparse), C=128 (padded+sparse), logits/MTP
                 self.runner.reset_states()
                 self.runner.prefill_chunked_suffix(
                     [1] * 4196,
@@ -355,10 +355,18 @@ class NemoChonkAdapter(TTModelAdapter):
                     compute_logits=True,
                     aligned_wy_split=True,
                     pad_to_prepared_ladder=True,
-                    skip_recapture=False,
+                    skip_recapture=True,
                 )
-            else:
-                self.runner.recapture_traces(preserve_state=False, need_short=True, cur_end=0)
+            # Capture short-prompt traces (verify_m2_short + verify_m4_short) at end of warmup
+            # so the first real request does not pay the one-time +31..45 ms first short capture.
+            self.runner.reset_states()
+            self.runner.recapture_traces(
+                preserve_state=False,
+                need_short=True,
+                cur_end=0,
+                capture_spec=True,
+                verify_widths_override=(2, 4),
+            )
             self.runner.reset_states()
 
         self.startup_s = round(time.perf_counter() - t0, 2)

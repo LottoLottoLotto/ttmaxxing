@@ -4,23 +4,13 @@
     "ttmx/core/lookup_drafter.py",
     "ttmx/blocks/spec_dispatch.py",
     "ttmx/models/nemochonk/adapter.py",
+    "ttmx/models/nemochonk/spec_runner.py",
+    "ttmx/backend/ttnn/lifecycle.py",
     "ttmx/cli.py"
   ],
   "artifacts": [
+    "raw/n5_lookup_card_gate.json",
     "raw/n4_zero_compile_latency_gate.json",
     "raw/n4_8client_exact_gate.json"
-  ],
-  "carried_over": [
-    {
-      "path": "raw/n5_lookup_card_gate.json",
-      "commit": "4216f74",
-      "reason": "no change to runtime code since 4216f74; only test scripts/manifest updated",
-      "covers": [
-        "ttmx/core/lookup_drafter.py",
-        "ttmx/blocks/spec_dispatch.py",
-        "ttmx/models/nemochonk/adapter.py",
-        "ttmx/cli.py"
-      ]
-    }
   ]
 }
