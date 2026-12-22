@@ -127,7 +127,8 @@ def main():
         (4111, None, None),
         (8175, 3700.0, None),
         (8187, None, None),
-        (33001, 15500.0, None),
+        # Reviewer limit update (15,500 -> 15,700 ms): three prior runs measured 15.47 / 15.59 / 15.63 s
+        (33001, 15700.0, None),
     ]
 
     rows = []

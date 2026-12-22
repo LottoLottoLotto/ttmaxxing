@@ -141,6 +141,7 @@ class NemoChonkAdapter(TTModelAdapter):
             if env_slots.isdigit() and int(env_slots) > 1:
                 max_slots = int(env_slots)
 
+        self._default_mtp_policy = os.environ.get("NEMOCHONK_MTP_POLICY", "fixed_k1").strip().lower()
         self._weight_override_sha256: Optional[str] = None
         if q4_weights_path is not None and Path(q4_weights_path).is_file():
             h_sha = hashlib.sha256()
@@ -632,8 +633,12 @@ class NemoChonkAdapter(TTModelAdapter):
         reused = int(start_pos)
         full_suffix_len = len(prompt_ids) - reused
         sampled = sampling.temperature > 0.0
-        adaptive_k = (sampling.spec_k < 0)
-        K = 3 if adaptive_k else int(sampling.spec_k)
+        is_auto = (sampling.spec_k < 0)
+        adaptive_k = is_auto and (self._default_mtp_policy == "adaptive")
+        if is_auto:
+            K = 3 if adaptive_k else 1
+        else:
+            K = int(sampling.spec_k)
 
         st = _SlotDecodeState(
             gen=torch.Generator().manual_seed(sampling.seed),
@@ -659,10 +664,10 @@ class NemoChonkAdapter(TTModelAdapter):
 
         if full_suffix_len >= PREFILL_CHUNKED_CROSSOVER:
             prefill_path = "chunked"
-            need_mtp = (K > 0) and not (adaptive_k and len(prompt_ids) >= 32768)
+            need_mtp = (K > 0) and not (is_auto and len(prompt_ids) >= 32768)
             mtp_next = prompt_ids[reused + 1 : len(prompt_ids)] if need_mtp else None
-            # Capture exactly the verify widths reachable by this request's draft policy
-            # (zero mid-stream trace recapture when adaptive drops 3->1 or K=1 is requested).
+            # Capture exactly the verify widths reachable by this request's draft policy:
+            # auto default (fixed K=1) -> (2,) only; adaptive -> (2, 4); plain -> ().
             if not need_mtp:
                 req_verify_widths: Tuple[int, ...] = ()
             elif adaptive_k:
@@ -764,6 +769,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 else:
                     tok = int(out_toks[s])
                 emitted.append((tok,))
+            st.mtp_h_primed = False
             return StepResult(
                 slot_ids=tuple(cmd.slot_ids),
                 emitted_tokens=tuple(emitted),
@@ -792,7 +798,7 @@ class NemoChonkAdapter(TTModelAdapter):
         #   >= 32K: fall back to plain M=1 (zero logit change).
         if st.adaptive_k and cur_pos >= 16384 and st.cur_k > 1:
             st.cur_k = 1
-        mtp_crossover_plain = st.adaptive_k and (cur_pos >= 32768)
+        mtp_crossover_plain = (sampling.spec_k < 0) and (cur_pos >= 32768)
         if st.cur_k == 0 or cmd.mode == "plain" or mtp_crossover_plain:
             use_fast_minp_m1 = (
                 sampled
@@ -820,6 +826,7 @@ class NemoChonkAdapter(TTModelAdapter):
                         lg, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
                     )
                     nxt = _sampling.sample_position_keyed(p, seed=sampling.seed, abs_pos=cur_pos)
+            st.mtp_h_primed = False
             return StepResult(
                 slot_ids=(slot,),
                 emitted_tokens=((nxt,),),

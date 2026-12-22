@@ -184,6 +184,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         head_short = head_full[:7]
         covers: Sequence[str] = ("ttmx/core", "ttmx/api", "ttmx/backend/ttnn", "ttmx/models", "ttmx/cli.py")
         art_paths: List[Path] = []
+        carried_over: List[dict] = []
         if args.manifest:
             mf = Path(args.manifest) if Path(args.manifest).is_absolute() else (root / args.manifest)
             if not mf.is_file():
@@ -192,6 +193,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             mdata = json.loads(mf.read_text(encoding="utf-8"))
             covers = tuple(mdata.get("covers", covers))
             art_paths.extend(Path(a) if Path(a).is_absolute() else (root / a) for a in mdata.get("artifacts", []))
+            carried_over = list(mdata.get("carried_over", []))
         art_paths.extend(Path(a) if Path(a).is_absolute() else (root / a) for a in args.artifact)
         failures = verify_premerge_artifacts(
             root,
@@ -200,12 +202,41 @@ def main(argv: Optional[List[str]] = None) -> int:
             covers=covers,
             require_commit=not args.no_require_commit,
         )
+        # Verify carried-over artifacts: commit matches entry.commit, all_pass=True, AND git diff on entry.covers is empty!
+        for co in carried_over:
+            co_p = Path(co["path"]) if Path(co["path"]).is_absolute() else (root / co["path"])
+            co_commit = str(co.get("commit", ""))
+            co_covers = list(co.get("covers", []))
+            if not co_p.is_file():
+                failures.append(f"missing carried-over artifact: {co_p}")
+                continue
+            try:
+                co_data = json.loads(co_p.read_text(encoding="utf-8"))
+            except Exception as exc:
+                failures.append(f"invalid carried-over JSON {co_p}: {exc}")
+                continue
+            if co_data.get("all_pass") is not True:
+                failures.append(f"{co_p.name} (carried_over): all_pass={co_data.get('all_pass')!r} (expected True)")
+            art_c = str(co_data.get("git_commit", ""))
+            if not co_commit or not (art_c.startswith(co_commit[:7]) or co_commit.startswith(art_c[:7])):
+                failures.append(f"{co_p.name} (carried_over): commit={art_c!r} != declared {co_commit!r}")
+            if co_covers:
+                diff_out = subprocess.check_output(
+                    ["git", "-C", str(root), "diff", "--name-only", f"{co_commit}..HEAD", "--", *co_covers],
+                    text=True,
+                ).strip()
+                if diff_out:
+                    failures.append(f"{co_p.name} (carried_over): covered files changed since {co_commit}: {diff_out.splitlines()}")
         if failures:
             print("PREMERGE FAILED:", flush=True)
             for f in failures:
                 print(f"  - {f}", flush=True)
             return 1
-        print(f"PREMERGE PASS (commit={head_short}, suites={n_suites}/{n_suites}, artifacts={len(art_paths)}/{len(art_paths)})", flush=True)
+        print(
+            f"PREMERGE PASS (commit={head_short}, suites={n_suites}/{n_suites}, "
+            f"artifacts={len(art_paths)}/{len(art_paths)}, carried_over={len(carried_over)}/{len(carried_over)})",
+            flush=True,
+        )
         return 0
 
     if args.cmd == "list-models":

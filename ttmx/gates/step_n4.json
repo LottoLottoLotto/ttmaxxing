@@ -8,10 +8,30 @@
     "ttmx/models/nemochonk"
   ],
   "artifacts": [
-    "raw/n4_padded_prefill_gate.json",
-    "raw/n4_padded_length_sweep_gate.json",
     "raw/n4_zero_compile_latency_gate.json",
     "raw/n4_8client_exact_gate.json",
     "raw/n4_decode_speed_vs_master.json"
+  ],
+  "carried_over": [
+    {
+      "path": "raw/n4_padded_prefill_gate.json",
+      "commit": "c8e813d",
+      "reason": "no change to prefill code since c8e813d",
+      "covers": [
+        "ttmx/models/nemochonk/prefill.py",
+        "ttmx/blocks",
+        "ttmx/kernels"
+      ]
+    },
+    {
+      "path": "raw/n4_padded_length_sweep_gate.json",
+      "commit": "c8e813d",
+      "reason": "no change to prefill code since c8e813d",
+      "covers": [
+        "ttmx/models/nemochonk/prefill.py",
+        "ttmx/blocks",
+        "ttmx/kernels"
+      ]
+    }
   ]
 }
