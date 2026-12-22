@@ -769,7 +769,6 @@ class NemoChonkAdapter(TTModelAdapter):
                 else:
                     tok = int(out_toks[s])
                 emitted.append((tok,))
-            st.mtp_h_primed = False
             return StepResult(
                 slot_ids=tuple(cmd.slot_ids),
                 emitted_tokens=tuple(emitted),
