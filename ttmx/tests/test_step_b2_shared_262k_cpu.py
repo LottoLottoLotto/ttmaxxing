@@ -98,23 +98,23 @@ class _SlicedWipeBlockAdapter(FakeModelAdapter):
 
 
 def test_startup_dram_sizing() -> None:
-    bpb = 8 * 64 * (256 + 256 + 64) * 2  # 589,824 B/block (supplied by adapter's plan_memory)
-    # 1. Live free DRAM 5.80 GiB, reserve 0.78 GiB -> auto-sizes to ~9,144 blocks (~585K tokens)
+    bpb = 8 * 64 * (256 + 256 + 128) * 2  # 655,360 B/block (supplied by adapter's plan_memory)
+    # 1. Live free DRAM 5.80 GiB, reserve 1.70 GiB -> auto-sizes to ~6,716 blocks (~429K tokens)
     r = size_kv_pool_from_free_dram(
-        int(5.80 * 1024**3), bpb, 262144, block_size=64, reserve_bytes=int(0.78 * 1024**3)
+        int(5.80 * 1024**3), bpb, 262144, block_size=64, reserve_bytes=int(1.70 * 1024**3)
     )
-    assert r["pool_blocks"] >= 8500 and r["pool_tokens"] >= 544000, f"Unexpected auto sizing: {r}"
+    assert r["pool_blocks"] >= 6500 and r["pool_tokens"] >= 416000, f"Unexpected auto sizing: {r}"
 
     # 2. Optional cap (--kv-pool-blocks) shrinks pool cleanly when <= max_fit_blocks
     r_cap = size_kv_pool_from_free_dram(
-        int(5.80 * 1024**3), bpb, 262144, block_size=64, reserve_bytes=int(0.78 * 1024**3), max_blocks_cap=6144
+        int(5.80 * 1024**3), bpb, 262144, block_size=64, reserve_bytes=int(1.70 * 1024**3), max_blocks_cap=6144
     )
     assert r_cap["pool_blocks"] == 6144
 
     # 3. Cap exceeding live free DRAM -> RuntimeError
     try:
         size_kv_pool_from_free_dram(
-            int(3.60 * 1024**3), bpb, 262144, block_size=64, reserve_bytes=int(0.78 * 1024**3), max_blocks_cap=6144
+            int(3.60 * 1024**3), bpb, 262144, block_size=64, reserve_bytes=int(1.70 * 1024**3), max_blocks_cap=6144
         )
         raise AssertionError("Expected RuntimeError when cap exceeds live free DRAM")
     except RuntimeError as exc:
@@ -426,8 +426,25 @@ def test_premerge_verification() -> None:
     print("  [PASS] premerge: manifest-driven, commit ON by default, stale artifact rejected")
 
 
+def test_plan_memory_bpb_and_post_alloc_tolerance() -> None:
+    from ttmx.core.kv_pool import verify_measured_kv_pool_bytes
+
+    # 1. Post-allocation DRAM verification: within 1% passes, > 1% raises RuntimeError
+    expected_bpb = 8 * 64 * (256 + 256 + 128) * 2  # 655,360 B/block (idx_head_dim=128)
+    planned = 6200 * expected_bpb
+    rel_ok = verify_measured_kv_pool_bytes(int(planned * 1.005), planned)
+    assert rel_ok <= 0.01
+    try:
+        verify_measured_kv_pool_bytes(int(planned * 1.111), planned)  # old 64-vs-128 bug (~11.1%)
+        raise AssertionError("Expected RuntimeError on >1% measured-vs-planned KV pool DRAM delta")
+    except RuntimeError as exc:
+        assert "planned" in str(exc).lower()
+    print(f"  [PASS] post-alloc KV DRAM check: bpb={expected_bpb} B/blk (idx_head_dim=128), >1% mismatch raises")
+
+
 def main() -> int:
     test_startup_dram_sizing()
+    test_plan_memory_bpb_and_post_alloc_tolerance()
     test_sliced_wipe_interleaving_and_isolation()
     test_admission_bypass_and_antistarvation()
     test_7_running_plus_big_plus_5_waiting_and_two_big()

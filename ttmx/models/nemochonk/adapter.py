@@ -216,9 +216,11 @@ class NemoChonkAdapter(TTModelAdapter):
                 use_bfp8=bool(bfp8_classes and "mtp_head" in bfp8_classes),
             )
             # Live startup DRAM sizing: NemoChonkBatchedRunner allocates lc1_bufs + GDP pools first,
-            # then reads GetMemoryView(DRAM) and sizes the shared DSA KV pool with peak scratch + margin reserve.
+            # then reads GetMemoryView(DRAM) and sizes the shared DSA KV pool from true layer dims
+            # (655,360 B/block: K=256 + V=256 + idx_K=128 BF16 x 64 x 8 layers).
+            # Measured peak scratch at 250K prefill + 7 decoders is ~1.00 GiB; reserve 1.70 GiB (+0.70 GiB margin).
             mem_plan = self.plan_memory(self.device_group, self.max_slots, slot_ctx)
-            scratch_and_margin_bytes = int(2.15 * (1024 ** 3))
+            scratch_and_margin_bytes = int(1.70 * (1024 ** 3))
             buckets = tuple(b for b in (2, 4, 8) if b <= max(2, self.max_slots))
             self._batched = NemoChonkBatchedRunner(
                 self.model,
@@ -245,15 +247,19 @@ class NemoChonkAdapter(TTModelAdapter):
                 defer_trace_capture=True,
             )
             if warmup:
-                for warm_L in (4096, 2048, 1024, 512, 256, 128, 64, 63):
+                # Minimal prepared-ladder warmup (zero duplicates, <=45s warm ready):
+                # 4196 = 4096 + 100->128 warms C=4096 (short+sparse), C=128 (padded+sparse), and MTP/logits;
+                # (2048, 1024, 512, 256) warm intermediate ladder shapes without redundant lm_head/MTP;
+                # 64 and 63 warm unpadded + padded short C=64 with logits/MTP.
+                for warm_L, do_lg in ((2048, False), (1024, False), (512, False), (256, False), (64, True), (63, True)):
                     if warm_L <= slot_ctx - 4:
                         self.runner.reset_states()
                         self.runner.prefill_chunked_suffix(
                             [1] * warm_L,
-                            mtp_next_tokens=[1] * (warm_L - 1),
+                            mtp_next_tokens=([1] * (warm_L - 1) if do_lg else None),
                             chunk_size=self._choose_chunk_size(warm_L),
-                            return_last_h_norm=True,
-                            compute_logits=True,
+                            return_last_h_norm=do_lg,
+                            compute_logits=do_lg,
                             aligned_wy_split=True,
                             pad_to_prepared_ladder=True,
                             skip_recapture=True,
@@ -292,26 +298,27 @@ class NemoChonkAdapter(TTModelAdapter):
                 self.sess,
                 max_seq_len=self.max_seq_len,
                 verify_widths=(2, 4),
+                defer_trace_capture=bool(warmup),
             )
             self._slot_state = {0: _SlotDecodeState()}
         self._closed = False
 
         if warmup and self._batched is None:
-            for warm_L in (4096, 2048, 1024, 512, 256, 128, 64, 63):
+            for warm_L, do_lg in ((2048, False), (1024, False), (512, False), (256, False), (64, True), (63, True)):
                 if warm_L <= self.max_seq_len - 4:
                     self.runner.reset_states()
                     self.runner.prefill_chunked_suffix(
                         [1] * warm_L,
-                        mtp_next_tokens=[1] * (warm_L - 1),
+                        mtp_next_tokens=([1] * (warm_L - 1) if do_lg else None),
                         chunk_size=self._choose_chunk_size(warm_L),
-                        return_last_h_norm=True,
-                        compute_logits=True,
+                        return_last_h_norm=do_lg,
+                        compute_logits=do_lg,
                         aligned_wy_split=True,
                         pad_to_prepared_ladder=True,
                         skip_recapture=True,
                     )
             if 4196 <= self.max_seq_len - 4:
-                # Warm sparse continuation padded chunk (pos0=4096, C_pad=128, valid_len=100)
+                # Warm C=4096 (short+sparse), C=128 (padded+sparse), logits/MTP, then capture traces ONCE
                 self.runner.reset_states()
                 self.runner.prefill_chunked_suffix(
                     [1] * 4196,
@@ -337,7 +344,7 @@ class NemoChonkAdapter(TTModelAdapter):
     def loaded_runtime_info(self) -> Dict[str, Any]:
         """Return actual LOADED runtime configuration (never CLI flags or env vars)."""
         actual_slots = self._batched.max_slots if self._batched is not None else 1
-        return {
+        info: Dict[str, Any] = {
             "precision": self._loaded_precision,
             "bfp8_classes": list(self._loaded_bfp8_classes),
             "weight_override_sha256": self._weight_override_sha256,
@@ -346,6 +353,9 @@ class NemoChonkAdapter(TTModelAdapter):
             "ttnn_version": self._loaded_ttnn_version,
             "tt_metal_pin": self._loaded_tt_metal_pin,
         }
+        if self._batched is not None and getattr(self._batched, "kv_pool_sizing_info", None):
+            info["kv_pool_sizing"] = dict(self._batched.kv_pool_sizing_info)
+        return info
 
     def describe(self) -> ModelInfo:
         return ModelInfo(
@@ -365,7 +375,13 @@ class NemoChonkAdapter(TTModelAdapter):
         n = device_group.n_chips
         weights_per_chip = int(99.6 * (1024**3)) // n
         state_per_slot = int(49.5 * (1024**2))
-        kv_per_block = 8 * 64 * (256 + 256 + 64) * 2  # 589,824 B/block (8 DSA layers, K+V+idx_K BF16)
+        # Derive exact KV bytes/block directly from loaded DSA layers when available
+        # (8 layers x 64 tok x (K=256 + V=256 + idx_K=128) x 2 B BF16 = 655,360 B/block).
+        if getattr(self, "model", None) is not None:
+            dsa_mixers = [self.model.mixers[b.mixer_idx] for b in self.model.blocks if b.mixer_type == "S"]
+            kv_per_block = sum(64 * (2 * int(mx.head_dim) + int(mx.idx_head_dim)) * 2 for mx in dsa_mixers)
+        else:
+            kv_per_block = 8 * 64 * (256 + 256 + 128) * 2  # 655,360 B/block
         trace_bytes = 512 * (1024**2)
         num_blocks = max(64, (max_ctx + 63) // 64 + max_seqs)
         used = weights_per_chip + max_seqs * state_per_slot + num_blocks * kv_per_block + trace_bytes

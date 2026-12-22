@@ -1059,7 +1059,7 @@ class NemoChonkSpecRunner:
 
         self.sess.release_all_traces()
         try:
-            last_logits, last_h_norm_pt = prefill_chunked(
+            res = prefill_chunked(
                 self.model,
                 token_ids,
                 self.states,
@@ -1077,6 +1077,10 @@ class NemoChonkSpecRunner:
                 pad_to_prepared_ladder=pad_to_prepared_ladder,
                 moe_shape_log=moe_shape_log,
             )
+            if return_last_h_norm:
+                last_logits, last_h_norm_pt = res
+            else:
+                last_logits, last_h_norm_pt = res, None
             if snapshot_gdp:
                 self.snapshot_gdp_on_device()
         finally:

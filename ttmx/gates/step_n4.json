@@ -1,0 +1,16 @@
+{
+  "step": "step_n4",
+  "covers": [
+    "ttmx/core",
+    "ttmx/blocks",
+    "ttmx/kernels",
+    "ttmx/api",
+    "ttmx/models/nemochonk"
+  ],
+  "artifacts": [
+    "raw/n4_padded_prefill_gate.json",
+    "raw/n4_padded_length_sweep_gate.json",
+    "raw/n4_zero_compile_latency_gate.json",
+    "raw/n4_8client_exact_gate.json"
+  ]
+}

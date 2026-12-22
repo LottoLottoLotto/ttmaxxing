@@ -131,11 +131,15 @@ class NemoChonkBatchedRunner:
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
 
-        # 1b. If auto-sizing from live GetMemoryView(DRAM), compute pool_blocks right here
+        # 1b. If auto-sizing from live GetMemoryView(DRAM), compute pool_blocks from actual layer dims
+        layer_bpb = sum(
+            64 * (2 * int(model.mixers[mi].head_dim) + (int(model.mixers[mi].idx_head_dim) if self.use_lc1_sparse else 0)) * 2
+            for mi in self.dsa_ids
+        )
         if self._use_shared_dsa_pool and self._auto_size_reserve_bytes is not None:
-            bpb = int(self._bytes_per_block_arg) if self._bytes_per_block_arg is not None else (
-                len(self.dsa_ids) * 64 * (256 + 256 + 64) * 2
-            )
+            bpb = int(self._bytes_per_block_arg) if self._bytes_per_block_arg is not None else layer_bpb
+            if bpb != layer_bpb:
+                raise ValueError(f"bytes_per_block mismatch: caller passed {bpb}, layer dims require {layer_bpb}")
             free_dram = get_free_dram_bytes(self.md)
             sizing = size_kv_pool_from_free_dram(
                 free_dram,
@@ -150,6 +154,7 @@ class NemoChonkBatchedRunner:
             self.kv_pool_sizing_info = dict(sizing)
 
         # 1c. Allocate shared DSA KV + idx_K pools directly on device (ttnn.zeros: 0 transient copy!)
+        free_before_kv = get_free_dram_bytes(self.md) if self._use_shared_dsa_pool else 0
         for blk in model.blocks:
             mi = blk.mixer_idx
             if blk.mixer_type != "M":
@@ -189,6 +194,16 @@ class NemoChonkBatchedRunner:
                 else:
                     for s in range(self.max_slots):
                         self.dsa_states[s][mi] = mx.init_state(max_seq_len=self.slot_ctx_len)
+
+        if self._use_shared_dsa_pool and free_before_kv > 0:
+            free_after_kv = get_free_dram_bytes(self.md)
+            from ttmx.core.kv_pool import verify_measured_kv_pool_bytes
+            measured_kv_bytes = free_before_kv - free_after_kv
+            planned_kv_bytes = self._total_pool_blocks * layer_bpb
+            rel_err = verify_measured_kv_pool_bytes(measured_kv_bytes, planned_kv_bytes, max_rel_err=0.01)
+            self.kv_pool_sizing_info["measured_kv_pool_bytes"] = int(measured_kv_bytes)
+            self.kv_pool_sizing_info["planned_kv_pool_bytes"] = int(planned_kv_bytes)
+            self.kv_pool_sizing_info["measured_vs_planned_rel_err"] = round(rel_err, 6)
 
         # Reusable dummy source for pre-warming pool_slot_op mode=1 before trace capture
         self._warm_S_src = ttnn.from_torch(

@@ -11,6 +11,22 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+def verify_measured_kv_pool_bytes(
+    measured_bytes: int,
+    planned_bytes: int,
+    *,
+    max_rel_err: float = 0.01,
+) -> float:
+    """Assert measured device DRAM drop for KV pool allocation matches planned bytes within max_rel_err."""
+    rel_err = abs(int(measured_bytes) - int(planned_bytes)) / max(int(planned_bytes), 1)
+    if rel_err > float(max_rel_err):
+        raise RuntimeError(
+            f"KV pool DRAM mismatch > {max_rel_err * 100:.1f}%: measured={measured_bytes} B vs "
+            f"planned={planned_bytes} B (rel_err={rel_err * 100:.2f}%)"
+        )
+    return float(rel_err)
+
+
 def size_kv_pool_from_free_dram(
     free_dram_bytes: int,
     bytes_per_block: int,
