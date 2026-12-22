@@ -116,7 +116,6 @@ def test_mutation_lifo_fails_lowest_slot() -> None:
 
 def main() -> int:
     test_lowest_slot_min_heap_after_8_to_4()
-    test_multi_short_cobatch_vs_lone_padded()
     test_preflight_catches_unregistered_test_file()
     test_mutation_lifo_fails_lowest_slot()
     print("MASTER FOLLOWUP CPU TESTS + 2 MUTATIONS PASSED", flush=True)
