@@ -482,6 +482,83 @@ def main() -> int:
         }
         print(f"[B2-GATE] Slot 3 reuse: {res['checks']['slot3_reuse_after_250k']}", flush=True)
 
+        # Direct-offset trace test (reviewer requirement):
+        # 1. Lone request A at block 1 (bt=[1,2], r0=64) -> exact vs solo, captured once.
+        # 2. Release A, hold blocks 1..4 (simulating snapshot/other request), allocate lone request B
+        #    at block 5 (bt=[5,6], r0=320) -> trace released on offset change, recaptured ONCE, exact vs solo!
+        br.release_all_traces()
+        sr_dir = NemoChonkSpecRunner(
+            m, mtp, sess, max_seq_len=262144, verify_widths=(2, 4),
+            external_dsa_states=br.dsa_states[0], defer_trace_capture=True,
+        )
+        recap_count = [0]
+        orig_recap = sr_dir.recapture_traces
+        def _counted_recap(*args, **kwargs):
+            recap_count[0] += 1
+            return orig_recap(*args, **kwargs)
+        sr_dir.recapture_traces = _counted_recap
+
+        bt_a = kv_pool.alloc_blocks(2, "t_dir_a", "r_dir_a")
+        br.prepare_blocks(bt_a)
+        sr_dir.reset_states()
+        sr_dir.set_block_table(bt_a)
+        toks_a: List[int] = []
+        for pos_i, tid_i in enumerate(short_pids[0]):
+            t_a, _ = sr_dir.step_m1(tid_i, pos_i, return_logits=False)
+        toks_a.append(int(t_a))
+        for step_i in range(1, 33):
+            t_a, _ = sr_dir.step_m1(toks_a[-1], len(short_pids[0]) + step_i - 1, return_logits=False)
+            toks_a.append(int(t_a))
+        off_a = sr_dir._captured_direct_row_offset
+        recaps_after_a = recap_count[0]
+        kv_pool.release_blocks(bt_a, "r_dir_a")
+
+        # Hold blocks 1..4 so request B is placed at offset block 5 (r0=320)
+        bt_hold = kv_pool.alloc_blocks(4, "t_snap_hold", "r_snap_hold")
+        bt_b = kv_pool.alloc_blocks(2, "t_dir_b", "r_dir_b")
+        br.prepare_blocks(bt_b)
+        sr_dir.reset_states()
+        sr_dir.set_block_table(bt_b)
+        traces_cleared_on_shift = ("decode_m1_short" not in sess._captured_traces)
+        toks_b: List[int] = []
+        for pos_i, tid_i in enumerate(short_pids[1]):
+            t_b, _ = sr_dir.step_m1(tid_i, pos_i, return_logits=False)
+        toks_b.append(int(t_b))
+        for step_i in range(1, 33):
+            t_b, _ = sr_dir.step_m1(toks_b[-1], len(short_pids[1]) + step_i - 1, return_logits=False)
+            toks_b.append(int(t_b))
+        off_b = sr_dir._captured_direct_row_offset
+        recaps_after_b = recap_count[0]
+        kv_pool.release_blocks(bt_b, "r_dir_b")
+        kv_pool.release_blocks(bt_hold, "r_snap_hold")
+
+        dir_pass = (
+            bt_a == [1, 2]
+            and bt_b == [5, 6]
+            and off_a == 64
+            and off_b == 320
+            and traces_cleared_on_shift
+            and recaps_after_a == 1
+            and (recaps_after_b - recaps_after_a) == 1
+            and toks_a == solo_toks[0][:33]
+            and toks_b == solo_toks[1][:33]
+            and kv_pool.num_free_blocks == pool_blocks
+        )
+        res["checks"]["direct_offset_trace_shift"] = {
+            "bt_a": bt_a,
+            "bt_b": bt_b,
+            "offset_a": off_a,
+            "offset_b": off_b,
+            "traces_cleared_on_shift": traces_cleared_on_shift,
+            "recaps_a": recaps_after_a,
+            "recaps_b_delta": recaps_after_b - recaps_after_a,
+            "tok_a_exact_33": toks_a == solo_toks[0][:33],
+            "tok_b_exact_33": toks_b == solo_toks[1][:33],
+            "kv_blocks_leaked": pool_blocks - kv_pool.num_free_blocks,
+            "passed": dir_pass,
+        }
+        print(f"[B2-GATE] Direct-offset trace shift: {res['checks']['direct_offset_trace_shift']}", flush=True)
+
         res["all_pass"] = all(bool(c.get("passed")) for c in res["checks"].values())
         sess.release_all_traces()
 
