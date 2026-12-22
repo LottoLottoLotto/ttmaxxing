@@ -206,7 +206,15 @@ class InProcessEngine:
                 else float(os.environ.get("TTMX_CONCURRENT_DECODE_SHARE", "0.50")),
             ),
         )
+        self._last_decode_step_ms: float = 30.0
+        self._yield_budget_override_s: Optional[float] = (
+            float(os.environ["TTMX_PREFILL_YIELD_MS"]) / 1000.0
+            if ("TTMX_PREFILL_YIELD_MS" in os.environ and concurrent_decode_share is None)
+            else None
+        )
         self._decode_steps_per_yield = 1
+        self.concurrent_decode_time_s: float = 0.0
+        self.concurrent_prefill_time_s: float = 0.0
         self.lock = threading.Lock()
         self._eos = set(info.eos_token_ids)
         self._compat_hash = make_compat_hash(info.model_id, quant_mode=str(getattr(adapter, "precision", "bfp8")))
@@ -247,12 +255,12 @@ class InProcessEngine:
         if self.total_slots > 1:
             c_chunk = int(os.environ.get("TTMX_CONCURRENT_CHUNK", "2048"))
             d_quant = int(os.environ.get("TTMX_DECODE_QUANTUM", "1"))
-            if "TTMX_PREFILL_YIELD_MS" in os.environ and concurrent_decode_share is None:
-                self._block_yield_budget_s = float(os.environ["TTMX_PREFILL_YIELD_MS"]) / 1000.0
+            if self._yield_budget_override_s is not None:
+                self._block_yield_budget_s = self._yield_budget_override_s
                 self._decode_steps_per_yield = 1
             else:
                 self._block_yield_budget_s, self._decode_steps_per_yield = compute_yield_policy(
-                    self._concurrent_decode_share
+                    self._concurrent_decode_share, self._last_decode_step_ms
                 )
             self._sched = HybridScheduler(
                 max_slots=self.total_slots,
@@ -566,9 +574,22 @@ class InProcessEngine:
                 is_final = (rem_after <= 0)
                 finalize_to_decode = (rem_after < _SHORT_COBATCH_LIMIT)
 
-                def _yield_to_decoders() -> None:
+                yield_dec_s = [0.0]
+
+                if self._yield_budget_override_s is not None:
+                    cur_yield_budget_s = self._yield_budget_override_s
+                    cur_steps_per_yield = 1
+                else:
+                    cur_yield_budget_s, cur_steps_per_yield = compute_yield_policy(
+                        self._concurrent_decode_share, self._last_decode_step_ms
+                    )
+                self._block_yield_budget_s = cur_yield_budget_s
+                self._decode_steps_per_yield = cur_steps_per_yield
+
+                def _yield_to_decoders(live_tensors_named: Any = None) -> None:
                     use_traced_yield = bool(getattr(self.adapter, "supports_traced_yield", False))
-                    for _ in range(self._decode_steps_per_yield):
+                    t_yd0 = time.perf_counter()
+                    for _ in range(cur_steps_per_yield):
                         with self._sched_cond:
                             decs = [
                                 r for r in self._sched.active.values()
@@ -579,12 +600,13 @@ class InProcessEngine:
                                 and (not r.is_prefilling or _is_tail_cobatch(r))
                             ]
                         if not decs:
-                            return
+                            break
                         self._execute_batched_decode_turn(
                             decs,
                             force_untraced=(not use_traced_yield),
                             yield_traced=use_traced_yield,
                         )
+                    yield_dec_s[0] += time.perf_counter() - t_yd0
 
                 with self._sched_cond:
                     has_other_decoders = any(
@@ -593,6 +615,7 @@ class InProcessEngine:
                     )
                 try:
                     self._assert_batched_prefill_blocks(req, req.prefill_pos, len(chunk))
+                    t_chunk_wall0 = time.perf_counter()
                     first_tok, _ = self.adapter.prefill_chunk(
                         req.slot,
                         chunk,
@@ -602,9 +625,13 @@ class InProcessEngine:
                         is_final=is_final,
                         finalize_to_decode=finalize_to_decode,
                         block_yield_cb=(_yield_to_decoders if has_other_decoders else None),
-                        block_yield_budget_s=self._block_yield_budget_s,
+                        block_yield_budget_s=cur_yield_budget_s,
                         full_prompt_ids=req.prompt_ids,
                     )
+                    if has_other_decoders:
+                        chunk_wall_s = time.perf_counter() - t_chunk_wall0
+                        self.concurrent_decode_time_s += yield_dec_s[0]
+                        self.concurrent_prefill_time_s += max(0.0, chunk_wall_s - yield_dec_s[0])
                 except Exception as exc:
                     if meta is not None:
                         meta["out_q"].put(("error", exc))
@@ -724,7 +751,11 @@ class InProcessEngine:
         try:
             if len(live) > 1:
                 self._assert_batched_decode_blocks(live, spec_mode=solo_spec_mode)
+            t_dec_call0 = time.perf_counter()
             res = self.adapter.decode_step(cmd)
+            step_ms_meas = res.device_ms if res.device_ms > 0.0 else (time.perf_counter() - t_dec_call0) * 1000.0
+            if step_ms_meas > 0.0:
+                self._last_decode_step_ms = float(step_ms_meas)
             if step_mode == "plain_yield_traced" and getattr(self.adapter, "last_step_traced", True) is False:
                 self.mid_prefill_untraced_fallbacks += 1
         except Exception as exc:
@@ -1282,6 +1313,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(503, {"status": "starting"})
                 return
             rt = srv.engine.loaded_runtime_info()
+            c_dec = float(getattr(srv.engine, "concurrent_decode_time_s", 0.0))
+            c_pf = float(getattr(srv.engine, "concurrent_prefill_time_s", 0.0))
+            c_tot = c_dec + c_pf
+            achieved_share = round(c_dec / c_tot, 4) if c_tot > 0.0 else None
             self._send_json(
                 200,
                 {
@@ -1299,6 +1334,11 @@ class _Handler(BaseHTTPRequestHandler):
                     "ttnn_version": rt["ttnn_version"],
                     "tt_metal_pin": rt["tt_metal_pin"],
                     "prog_cache_guard": rt.get("prog_cache_guard"),
+                    "trace_arena": rt.get("trace_arena"),
+                    "concurrent_decode_share_target": getattr(srv.engine, "_concurrent_decode_share", None),
+                    "concurrent_decode_share_achieved": achieved_share,
+                    "last_decode_step_ms": round(float(getattr(srv.engine, "_last_decode_step_ms", 0.0)), 3),
+                    "mid_prefill_untraced_fallbacks": int(getattr(srv.engine, "mid_prefill_untraced_fallbacks", 0)),
                     "startup_s": srv.engine.startup_s,
                     "requests_served": srv.engine.requests_served,
                 },

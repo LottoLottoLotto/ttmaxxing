@@ -330,7 +330,7 @@ def main() -> int:
         prefill_yield_itls_ms: List[float] = []
         last_dec_t = time.perf_counter()
 
-        def _yield_cb() -> None:
+        def _yield_cb(live_tensors_named=None) -> None:
             nonlocal cur_step, peak_alloc_bytes, min_free_bytes, last_dec_t
             st_d_now = _dram_stats(md)
             if st_d_now["alloc_bytes"] > peak_alloc_bytes:

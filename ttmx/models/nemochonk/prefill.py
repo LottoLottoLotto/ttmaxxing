@@ -1110,10 +1110,11 @@ def _collect_yield_live_tensors(
     for mi, st in states.items():
         if st is None:
             continue
-        for attr in ("S", "conv_packed", "conv_tail3_rm", "k_cache_paged", "v_cache_paged", "idx_k_cache_paged", "page_table"):
-            t = getattr(st, attr, None)
-            if t is not None and hasattr(t, "buffer_address"):
-                out.append((f"states[{mi}].{attr}", t))
+        # Only include tensors allocated dynamically during prefill (conv_tail3_rm when not borrowed);
+        # persistent pool states (S, conv_packed, paged KV) are pre-allocated before trace capture.
+        t_tail = getattr(st, "conv_tail3_rm", None)
+        if t_tail is not None and not getattr(st, "_tail3_borrowed", False) and hasattr(t_tail, "buffer_address"):
+            out.append((f"states[{mi}].conv_tail3_rm", t_tail))
     return out
 
 
@@ -1212,14 +1213,6 @@ def prefill_chunked(
     if timers is not None:
         for _tk in ("embed", "wide_norm", "gdp_32", "dsa_8", "dense_4", "moe_28", "lm_head", "write_paged_kv", "mtp_prefill"):
             timers.setdefault(_tk, 0.0)
-    _yield_cb_wants_live = False
-    if block_yield_cb is not None:
-        import inspect
-        try:
-            _sig = inspect.signature(block_yield_cb)
-            _yield_cb_wants_live = len(_sig.parameters) >= 1
-        except (TypeError, ValueError):
-            _yield_cb_wants_live = False
     try:
       for start, end, C_pad in spans:
         if session is not None:
@@ -1370,15 +1363,12 @@ def prefill_chunked(
                     timers["wide_norm"] += time.perf_counter() - tw3
             if block_yield_cb is not None and (blk_i + 1) < len(model.blocks):
                 if (time.perf_counter() - t_last_yield) >= block_yield_budget_s:
-                    if _yield_cb_wants_live:
-                        live_named = _collect_yield_live_tensors(
-                            streams, k3_bufs_cache, k1_prefill_bufs,
-                            gdp_valid_masks, dsa_valid_mask_bf16, dsa_valid_mask_ik_bf16,
-                            states,
-                        )
-                        block_yield_cb(live_named)
-                    else:
-                        block_yield_cb()
+                    live_named = _collect_yield_live_tensors(
+                        streams, k3_bufs_cache, k1_prefill_bufs,
+                        gdp_valid_masks, dsa_valid_mask_bf16, dsa_valid_mask_ik_bf16,
+                        states,
+                    )
+                    block_yield_cb(live_named)
                     t_last_yield = time.perf_counter()
 
         if is_padded:

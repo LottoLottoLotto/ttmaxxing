@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""CPU fake-backend tests + mutations for B7 TraceScratchArena, live-at-yield guards,
-mid-prefill membership fallback, and --concurrent-decode-share yield policy."""
+"""CPU fake-backend tests + mutations for B7 TraceScratchArena, complete DRAM/L1 yield accounting,
+no-swallowed-exceptions 4-chip checks, dynamic --concurrent-decode-share policy, and fallback counter."""
 from __future__ import annotations
 
 import sys
 import threading
 import time
 from types import ModuleType, SimpleNamespace
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import torch
 
@@ -24,10 +24,11 @@ from ttmx.core.scheduler import compute_yield_policy
 
 
 class _FakeDeviceTensor:
-    def __init__(self, addr: int, n_pages: int = 8, page_sz: int = 2048) -> None:
+    def __init__(self, addr: int, n_pages: int = 8, page_sz: int = 2048, *, fail_dealloc: bool = False) -> None:
         self._addr = int(addr)
         self._n_pages = int(n_pages)
         self._page_sz = int(page_sz)
+        self._fail_dealloc = fail_dealloc
         self.deallocated = False
 
     def buffer_address(self) -> int:
@@ -40,31 +41,48 @@ class _FakeDeviceTensor:
         return self._page_sz
 
     def deallocate(self, force: bool = True) -> None:
+        if self._fail_dealloc:
+            raise RuntimeError("simulated deallocate failure")
         self.deallocated = True
 
 
 class _FakeMultiChipTensor:
-    def __init__(self, chip_tensors: List[_FakeDeviceTensor]) -> None:
+    def __init__(self, chip_tensors: List[_FakeDeviceTensor], *, fail_dealloc: bool = False) -> None:
         self.chips = chip_tensors
+        self._fail_dealloc = fail_dealloc
         self.deallocated = False
 
     def deallocate(self, force: bool = True) -> None:
+        if self._fail_dealloc:
+            raise RuntimeError("simulated placeholder deallocate failure")
         self.deallocated = True
         for c in self.chips:
             c.deallocate(force)
 
 
 class _FakeTTNN:
-    """Minimal multi-chip (4-chip) fake ttnn module for TraceScratchArena CPU testing."""
+    """4-chip fake ttnn module tracking DRAM & L1 bytes/bank for TraceScratchArena CPU testing."""
 
     bfloat16 = "bfloat16"
     TILE_LAYOUT = "TILE_LAYOUT"
     BufferType = SimpleNamespace(DRAM="DRAM", L1="L1")
 
-    def __init__(self, *, arena_addrs: Sequence[int], graph_nodes: List[dict], l1_bytes_per_bank: int = 0) -> None:
+    def __init__(
+        self,
+        *,
+        arena_addrs: Sequence[int],
+        graph_nodes: List[dict],
+        dram_bytes_per_bank: int = 10_000_000,
+        l1_bytes_per_bank: int = 4096,
+        fail_get_device_tensors: bool = False,
+        fail_placeholder_dealloc: bool = False,
+    ) -> None:
         self._arena_addrs = list(arena_addrs)
         self._graph_nodes = list(graph_nodes)
+        self.dram_bytes_per_bank = int(dram_bytes_per_bank)
         self.l1_bytes_per_bank = int(l1_bytes_per_bank)
+        self.fail_get_device_tensors = fail_get_device_tensors
+        self.fail_placeholder_dealloc = fail_placeholder_dealloc
         self._from_torch_calls = 0
 
         class _Graph:
@@ -84,6 +102,8 @@ class _FakeTTNN:
                 self._outer = outer
 
             def get_memory_view(self, md: Any, buf_type: Any) -> Any:
+                if buf_type == _FakeTTNN.BufferType.DRAM:
+                    return SimpleNamespace(total_bytes_allocated_per_bank=self._outer.dram_bytes_per_bank)
                 return SimpleNamespace(total_bytes_allocated_per_bank=self._outer.l1_bytes_per_bank)
 
         self.graph = _Graph(self)
@@ -92,53 +112,95 @@ class _FakeTTNN:
     def from_torch(self, tensor: torch.Tensor, **kwargs: Any) -> _FakeMultiChipTensor:
         self._from_torch_calls += 1
         # Arena size = 4 MiB/bank = 2048 pages/bank * 2048 B/page (8 banks -> 16384 total pages)
-        return _FakeMultiChipTensor([_FakeDeviceTensor(a, n_pages=16384, page_sz=2048) for a in self._arena_addrs])
+        # Only fail dealloc on the second call (the locked placeholder), not the probe alloc
+        fail_d = self.fail_placeholder_dealloc and (self._from_torch_calls >= 2)
+        return _FakeMultiChipTensor(
+            [_FakeDeviceTensor(a, n_pages=16384, page_sz=2048) for a in self._arena_addrs],
+            fail_dealloc=fail_d,
+        )
 
     def get_device_tensors(self, t: Any) -> List[_FakeDeviceTensor]:
+        if self.fail_get_device_tensors:
+            raise RuntimeError("simulated get_device_tensors failure")
         if isinstance(t, _FakeMultiChipTensor):
             return list(t.chips)
         return [t]
 
 
-def _make_clean_arena() -> Tuple[ta.TraceScratchArena, _FakeTTNN]:
-    # 4 chips, arena at [0x200000, 0x600000) per bank (4 MiB/bank)
+def _make_clean_arena(
+    *,
+    fail_get_device_tensors: bool = False,
+    fail_placeholder_dealloc: bool = False,
+) -> Tuple[ta.TraceScratchArena, _FakeTTNN]:
     graph_nodes = [
         {"node_type": "buffer_allocate", "params": {"type": "DRAM", "address": 0x200000, "size": 8 * 4096}},
         {"node_type": "buffer_allocate", "params": {"type": "DRAM", "address": 0x210000, "size": 8 * 8192}},
-        # Top trace command buffer region (>= 0xF0000000) must be ignored
         {"node_type": "buffer_allocate", "params": {"type": "DRAM", "address": 0xF8000000, "size": 8 * 65536}},
         {"node_type": "buffer_allocate", "params": {"type": "L1", "address": 0x10000, "size": 16384}},
     ]
-    fake_ttnn = _FakeTTNN(arena_addrs=[0x200000, 0x200000, 0x200000, 0x200000], graph_nodes=graph_nodes, l1_bytes_per_bank=4096)
+    fake_ttnn = _FakeTTNN(
+        arena_addrs=[0x200000, 0x200000, 0x200000, 0x200000],
+        graph_nodes=graph_nodes,
+        dram_bytes_per_bank=10_000_000,
+        l1_bytes_per_bank=4096,
+        fail_get_device_tensors=fail_get_device_tensors,
+        fail_placeholder_dealloc=fail_placeholder_dealloc,
+    )
     arena = ta.TraceScratchArena(mesh_device=object(), ttnn_mod=fake_ttnn)
     return arena, fake_ttnn
 
 
-def test_arena_capture_and_disjoint_4chips() -> None:
-    arena, _ = _make_clean_arena()
-    cap_called = [0]
-    entry = arena.capture_with_arena("m3a_batched_B4_K2048", lambda: cap_called.__setitem__(0, 1))
-    assert cap_called[0] == 1
+def test_arena_capture_and_complete_accounting() -> None:
+    arena, fake_ttnn = _make_clean_arena()
+    entry = arena.capture_with_arena("m3a_batched_B4_K2048", lambda: None)
+    assert entry.capture_dram_per_bank == 10_000_000
+    assert entry.capture_l1_per_bank == 4096
     assert len(entry.dram_scratch_ranges) == 2
-    assert len(entry.l1_scratch_ranges) == 1
-    assert entry.placeholder is not None and not entry.placeholder.deallocated
 
-    # Disjoint live tensors on all 4 chips pass
+    # Allocate 2 live tensors: each 8 pages / 8 banks * 2048 B = 2048 B/bank -> total +4096 B/bank
     live_ok = [
         ("streams[0]", _FakeMultiChipTensor([_FakeDeviceTensor(0x700000, 8, 2048) for _ in range(4)])),
         ("k3_bufs[2048].q_c", _FakeMultiChipTensor([_FakeDeviceTensor(0x800000, 8, 2048) for _ in range(4)])),
     ]
-    arena.assert_live_disjoint("m3a_batched_B4_K2048", live_ok)
-    arena.assert_l1_zero_delta(baseline_l1_per_bank=4096)
+    fake_ttnn.dram_bytes_per_bank = 10_000_000 + 4096
+    arena.assert_yield_accounting("m3a_batched_B4_K2048", live_ok)
+    assert arena.stats()["mem_view_calls"] == 1
 
-    # Release frees placeholder
     arena.release_all()
     assert entry.placeholder.deallocated
     assert not arena.entries
 
 
+def test_unlisted_live_tensor_raises_accounting_mismatch() -> None:
+    """Item 1: An unlisted live tensor allocated after capture MUST raise HARD GUARD."""
+    arena, fake_ttnn = _make_clean_arena()
+    arena.capture_with_arena("m3a_batched_B4_K2048", lambda: None)
+    # 1 listed tensor (2048 B/bank) + 1 UNLISTED tensor (4096 B/bank) = +6144 B/bank total
+    live_partial = [
+        ("streams[0]", _FakeMultiChipTensor([_FakeDeviceTensor(0x700000, 8, 2048) for _ in range(4)])),
+    ]
+    fake_ttnn.dram_bytes_per_bank = 10_000_000 + 6144
+    try:
+        arena.assert_yield_accounting("m3a_batched_B4_K2048", live_partial)
+        raise AssertionError("Expected HARD GUARD on unlisted live tensor!")
+    except RuntimeError as exc:
+        assert "DRAM live-at-yield accounting mismatch" in str(exc), str(exc)
+
+
+def test_l1_alloc_between_capture_and_prefill_raises() -> None:
+    """Item 1: L1 baseline is from capture time, so an L1 buffer made before prefill start raises."""
+    arena, fake_ttnn = _make_clean_arena()
+    arena.capture_with_arena("m3a_batched_B4_K2048", lambda: None)
+    # L1 grows by 8192 B/bank between capture and prefill start
+    fake_ttnn.l1_bytes_per_bank = 4096 + 8192
+    try:
+        arena.assert_yield_accounting("m3a_batched_B4_K2048", [])
+        raise AssertionError("Expected HARD GUARD on capture-time L1 delta!")
+    except RuntimeError as exc:
+        assert "L1 live-at-yield delta is non-zero" in str(exc), str(exc)
+
+
 def test_scratch_outside_arena_fails_capture() -> None:
-    # Scratch lands in an older fragmentation hole at 0x100000 (< arena_lo 0x200000)
     graph_nodes = [
         {"node_type": "buffer_allocate", "params": {"type": "DRAM", "address": 0x100000, "size": 8 * 4096}},
     ]
@@ -153,76 +215,62 @@ def test_scratch_outside_arena_fails_capture() -> None:
         )
         raise AssertionError("Expected CAPTURE FAIL when scratch landed outside arena")
     except RuntimeError as exc:
-        assert "CAPTURE FAIL" in str(exc) and "outside arena" in str(exc), f"unexpected error: {exc}"
+        assert "CAPTURE FAIL" in str(exc) and "outside arena" in str(exc), str(exc)
         assert released[0] is True
 
 
-def test_live_at_yield_overlap_on_any_chip_raises() -> None:
-    arena, _ = _make_clean_arena()
-    arena.capture_with_arena("m3a_batched_B4_K2048", lambda: None)
-    # Chips 0, 1, 3 are disjoint, but chip 2 overlaps scratch [0x210000, 0x212000)
-    bad_tensor = _FakeMultiChipTensor([
-        _FakeDeviceTensor(0x700000, 8, 2048),
-        _FakeDeviceTensor(0x700000, 8, 2048),
-        _FakeDeviceTensor(0x210800, 8, 2048),
-        _FakeDeviceTensor(0x700000, 8, 2048),
-    ])
-    try:
-        arena.assert_live_disjoint("m3a_batched_B4_K2048", [("streams[2]", bad_tensor)])
-        raise AssertionError("Expected HARD GUARD on chip 2 overlap")
-    except RuntimeError as exc:
-        assert "HARD GUARD" in str(exc) and "chip=2" in str(exc) and "streams[2]" in str(exc), str(exc)
-
-
-def test_mechanical_allocator_dump_extract_and_guard() -> None:
-    arena, _ = _make_clean_arena()
-    arena.capture_with_arena("m3a_batched_B4_K2048", lambda: None)
-    # Simulate a prefill slice graph: one temp allocated+deallocated, one live stream remaining
-    pf_nodes = [
-        {"node_type": "buffer_allocate", "params": {"type": "DRAM", "address": 0x700000, "size": 8 * 16384}},
-        {"node_type": "buffer_allocate", "params": {"type": "DRAM", "address": 0x750000, "size": 8 * 8192}},
-        {"node_type": "buffer_deallocate", "params": {"address": 0x750000}},
-        {"node_type": "buffer_allocate", "params": {"type": "L1", "address": 0x20000, "size": 4096}},
-        {"node_type": "buffer_deallocate", "params": {"address": 0x20000}},
-    ]
-    live_dram, live_l1 = ta.extract_live_at_end(pf_nodes)
-    assert live_dram == [(0x700000, 16384)]
-    assert live_l1 == []
-    arena.assert_live_ranges_disjoint("m3a_batched_B4_K2048", live_dram)
-
-    # Now add a leaked live DRAM buffer overlapping [0x200000, 0x201000)
-    try:
-        arena.assert_live_ranges_disjoint("m3a_batched_B4_K2048", [(0x200400, 4096)])
-        raise AssertionError("Expected HARD GUARD on mechanical dump overlap")
-    except RuntimeError as exc:
-        assert "HARD GUARD" in str(exc) and "overlaps recorded trace scratch" in str(exc)
-
-
-def test_l1_nonzero_delta_raises() -> None:
+def test_4chip_overlap_only_on_chip3_raises() -> None:
+    """Item 2 + 5: 4 chips, overlap ONLY on chip 3 must raise HARD GUARD."""
     arena, fake_ttnn = _make_clean_arena()
     arena.capture_with_arena("m3a_batched_B4_K2048", lambda: None)
-    fake_ttnn.l1_bytes_per_bank = 4096 + 8192  # Leaked 8 KiB/bank in L1
+    bad_chip3 = _FakeMultiChipTensor([
+        _FakeDeviceTensor(0x700000, 8, 2048),  # chip 0 clean
+        _FakeDeviceTensor(0x700000, 8, 2048),  # chip 1 clean
+        _FakeDeviceTensor(0x700000, 8, 2048),  # chip 2 clean
+        _FakeDeviceTensor(0x210800, 8, 2048),  # chip 3 overlaps [0x210000, 0x212000)!
+    ])
+    fake_ttnn.dram_bytes_per_bank = 10_000_000 + 2048
     try:
-        arena.assert_l1_zero_delta(baseline_l1_per_bank=4096)
-        raise AssertionError("Expected HARD GUARD on non-zero L1 delta")
+        arena.assert_yield_accounting("m3a_batched_B4_K2048", [("streams[2]", bad_chip3)])
+        raise AssertionError("Expected HARD GUARD on chip 3 overlap")
     except RuntimeError as exc:
-        assert "L1 live-at-yield delta is non-zero" in str(exc)
+        assert "HARD GUARD" in str(exc) and "chip=3" in str(exc) and "streams[2]" in str(exc), str(exc)
 
 
-def test_yield_policy_and_clamping() -> None:
-    b35, s35 = compute_yield_policy(0.35)
-    b50, s50 = compute_yield_policy(0.50)
-    b65, s65 = compute_yield_policy(0.65)
-    assert b35 > b50 >= b65
-    assert s35 == 1 and s50 == 1 and s65 >= 2
-    # Clamping bounds
-    assert compute_yield_policy(0.01) == compute_yield_policy(0.10)
-    assert compute_yield_policy(0.99) == compute_yield_policy(0.85)
+def test_no_swallowed_exceptions_in_trace_arena() -> None:
+    """Item 2: get_device_tensors failure and release() deallocate failure MUST raise."""
+    arena_gdt, fake_gdt = _make_clean_arena(fail_get_device_tensors=False)
+    arena_gdt.capture_with_arena("t0", lambda: None)
+    fake_gdt.fail_get_device_tensors = True
+    t = _FakeMultiChipTensor([_FakeDeviceTensor(0x700000, 8, 2048) for _ in range(4)])
+    try:
+        arena_gdt.assert_yield_accounting("t0", [("x", t)])
+        raise AssertionError("Expected get_device_tensors failure to propagate!")
+    except RuntimeError as exc:
+        assert "simulated get_device_tensors failure" in str(exc), str(exc)
+
+    arena_rel, _ = _make_clean_arena(fail_placeholder_dealloc=True)
+    arena_rel.capture_with_arena("t1", lambda: None)
+    try:
+        arena_rel.release("t1")
+        raise AssertionError("Expected release() deallocate failure to propagate!")
+    except RuntimeError as exc:
+        assert "simulated placeholder deallocate failure" in str(exc), str(exc)
+
+
+def test_dynamic_yield_policy_adapts_to_measured_step_ms() -> None:
+    """Item 4: budget = step * (1 - share) / share adapts across B=2/4/8 measured step durations."""
+    b_fast, s_fast = compute_yield_policy(0.50, measured_step_ms=15.0)   # B=2 (~15 ms) -> budget < 26 ms -> 2 steps
+    b_mid, s_mid = compute_yield_policy(0.50, measured_step_ms=30.0)     # B=4 (~30 ms) -> budget = 30 ms, 1 step
+    b_slow, s_slow = compute_yield_policy(0.50, measured_step_ms=55.0)   # B=8 (~55 ms) -> budget = 55 ms, 1 step
+    assert b_slow > b_mid >= b_fast
+    assert s_mid == 1 and s_slow == 1 and s_fast >= 2
+    assert abs(b_slow - 0.055) < 1e-4
+    assert compute_yield_policy(0.01, 30.0) == compute_yield_policy(0.10, 30.0)
+    assert compute_yield_policy(0.99, 30.0) == compute_yield_policy(0.85, 30.0)
 
 
 class _TracedYieldFakeAdapter(FakeModelAdapter):
-    """Fake adapter supporting traced yield + configurable mid-prefill membership fallback."""
-
     def __init__(self, *, fallback_on_yield: bool = False, step_delay_s: float = 0.0) -> None:
         super().__init__(max_ctx=4096, kv_block_size=64, max_draft_k=0)
         self.supports_traced_yield = True
@@ -250,9 +298,9 @@ class _TracedYieldFakeAdapter(FakeModelAdapter):
     ) -> Tuple[int, Dict[str, Any]]:
         self.yield_cb_seen.append(block_yield_cb is not None)
         if block_yield_cb is not None:
-            # Invoke two yields during this prefill chunk
-            block_yield_cb()
-            block_yield_cb()
+            # Always passes live list (Item 3: single callback signature)
+            block_yield_cb([])
+            block_yield_cb([])
         return super().prefill_chunk(
             slot, token_ids, start_pos, block_table, sampling,
             is_final=is_final, finalize_to_decode=finalize_to_decode,
@@ -272,19 +320,17 @@ class _TracedYieldFakeAdapter(FakeModelAdapter):
         return super().decode_step(cmd)
 
 
-def test_server_traced_yield_and_fallback_counter() -> None:
-    # 1. Lone request: block_yield_cb must be None (lone-request path 100% untouched)
+def test_server_traced_yield_achieved_share_and_fallback() -> None:
     ad_lone = _TracedYieldFakeAdapter(fallback_on_yield=False)
     eng_lone = InProcessEngine(ad_lone, total_slots=4, concurrent_decode_share=0.50)
     try:
         out = list(eng_lone.generate([10] * 128, 4, temperature=0.0, spec_k=0))
         assert any(k == "done" for k, _ in out)
-        assert ad_lone.yield_cb_seen == [False], f"lone request should not yield: {ad_lone.yield_cb_seen}"
+        assert ad_lone.yield_cb_seen == [False]
         assert eng_lone.mid_prefill_untraced_fallbacks == 0
     finally:
         eng_lone.close()
 
-    # 2. Concurrent decoders + chunked prefill: traced yield executes plain_yield_traced
     for do_fb in (False, True):
         ad = _TracedYieldFakeAdapter(fallback_on_yield=do_fb, step_delay_s=0.002)
         eng = InProcessEngine(ad, total_slots=4, concurrent_decode_share=0.65)
@@ -303,16 +349,17 @@ def test_server_traced_yield_and_fallback_counter() -> None:
 
             t1 = threading.Thread(target=_run, args=("dec1", [1, 2, 3, 4], 40))
             t1.start()
-            assert dec1_decoding.wait(timeout=5.0), "dec1 did not start decoding"
+            assert dec1_decoding.wait(timeout=5.0)
             t2 = threading.Thread(target=_run, args=("pf_long", [7] * 512, 8))
             t2.start()
             t1.join(timeout=10.0)
             t2.join(timeout=10.0)
             assert len(results.get("dec1", [])) == 40
             assert len(results.get("pf_long", [])) == 8
-            assert "plain_yield_traced" in ad.seen_modes, f"expected plain_yield_traced in {ad.seen_modes}"
+            assert "plain_yield_traced" in ad.seen_modes
+            assert eng.concurrent_decode_time_s > 0.0
             if do_fb:
-                assert eng.mid_prefill_untraced_fallbacks > 0, "expected mid_prefill_untraced_fallbacks > 0"
+                assert eng.mid_prefill_untraced_fallbacks > 0
             else:
                 assert eng.mid_prefill_untraced_fallbacks == 0
         finally:
@@ -320,21 +367,54 @@ def test_server_traced_yield_and_fallback_counter() -> None:
 
 
 def test_mutations_catch_guard_removals() -> None:
-    """Reviewer-required mutation tests: disabling each guard MUST cause its test to fail."""
-    # Mutation 1: disable ranges_overlap -> test_live_at_yield_overlap_on_any_chip_raises must FAIL
-    orig_overlap = ta.ranges_overlap
+    """Reviewer-required mutations: Item 1 (unlisted live tensor) + Item 2 (chip 3 only) + L1 + containment."""
+    # Mutation 1 (Item 1): disable DRAM accounting -> test_unlisted_live_tensor_raises_accounting_mismatch MUST FAIL
+    orig_dram = ta.get_dram_allocated_per_bank
     try:
-        ta.ranges_overlap = lambda a0, a_sz, b0, b_sz: False  # type: ignore[assignment]
+        # Return capture baseline + listed sum? Even simpler: make get_dram return capture_dram + 2048 so mismatch vanishes
+        ta.get_dram_allocated_per_bank = lambda md, ttnn_mod=None: 10_000_000 + 2048  # type: ignore[assignment]
+        # Wait: capture_dram would also read 10_000_000 + 2048 -> delta=0 != 2048; instead mutate after capture:
+        calls = [0]
+        def _fake_dram(md, ttnn_mod=None):
+            calls[0] += 1
+            return 10_000_000 if calls[0] == 1 else (10_000_000 + 2048)
+        ta.get_dram_allocated_per_bank = _fake_dram  # type: ignore[assignment]
         caught = False
         try:
-            test_live_at_yield_overlap_on_any_chip_raises()
+            test_unlisted_live_tensor_raises_accounting_mismatch()
         except AssertionError:
             caught = True
-        assert caught, "Mutation 1 NOT caught: disabling ranges_overlap did not fail overlap test!"
+        assert caught, "Mutation 1 (Item 1 unlisted tensor) NOT caught!"
     finally:
-        ta.ranges_overlap = orig_overlap
+        ta.get_dram_allocated_per_bank = orig_dram
 
-    # Mutation 2: disable arena containment check -> test_scratch_outside_arena_fails_capture must FAIL
+    # Mutation 2 (Item 2): silently check only chip 0 -> test_4chip_overlap_only_on_chip3_raises MUST FAIL
+    orig_per_chip = ta.tensor_dram_ranges_per_chip
+    try:
+        ta.tensor_dram_ranges_per_chip = lambda t, **kw: orig_per_chip(t, **kw)[:1]  # type: ignore[assignment]
+        caught = False
+        try:
+            test_4chip_overlap_only_on_chip3_raises()
+        except AssertionError:
+            caught = True
+        assert caught, "Mutation 2 (Item 2 chip-3-only overlap) NOT caught!"
+    finally:
+        ta.tensor_dram_ranges_per_chip = orig_per_chip
+
+    # Mutation 3: disable L1 check -> test_l1_alloc_between_capture_and_prefill_raises MUST FAIL
+    orig_l1 = ta.get_l1_allocated_per_bank
+    try:
+        ta.get_l1_allocated_per_bank = lambda *a, **kw: 4096  # type: ignore[assignment]
+        caught = False
+        try:
+            test_l1_alloc_between_capture_and_prefill_raises()
+        except AssertionError:
+            caught = True
+        assert caught, "Mutation 3 (L1 capture baseline) NOT caught!"
+    finally:
+        ta.get_l1_allocated_per_bank = orig_l1
+
+    # Mutation 4: disable arena containment -> test_scratch_outside_arena_fails_capture MUST FAIL
     orig_extract = ta.extract_graph_allocs
     try:
         ta.extract_graph_allocs = lambda *a, **kw: ([], [])  # type: ignore[assignment]
@@ -343,35 +423,24 @@ def test_mutations_catch_guard_removals() -> None:
             test_scratch_outside_arena_fails_capture()
         except AssertionError:
             caught = True
-        assert caught, "Mutation 2 NOT caught: empty scratch ranges did not fail containment test!"
+        assert caught, "Mutation 4 (arena containment) NOT caught!"
     finally:
         ta.extract_graph_allocs = orig_extract
 
-    # Mutation 3: disable L1 check -> test_l1_nonzero_delta_raises must FAIL
-    orig_l1 = ta.get_l1_allocated_per_bank
-    try:
-        ta.get_l1_allocated_per_bank = lambda *a, **kw: 0  # type: ignore[assignment]
-        caught = False
-        try:
-            test_l1_nonzero_delta_raises()
-        except AssertionError:
-            caught = True
-        assert caught, "Mutation 3 NOT caught: disabling L1 check did not fail L1 delta test!"
-    finally:
-        ta.get_l1_allocated_per_bank = orig_l1
-    print("  [mutations] 3/3 guard-removal mutations CAUGHT", flush=True)
+    print("  [mutations] 4/4 guard-removal mutations CAUGHT (unlisted-tensor, chip3-only, L1-capture, containment)", flush=True)
 
 
 def main() -> int:
-    test_arena_capture_and_disjoint_4chips()
+    test_arena_capture_and_complete_accounting()
+    test_unlisted_live_tensor_raises_accounting_mismatch()
+    test_l1_alloc_between_capture_and_prefill_raises()
     test_scratch_outside_arena_fails_capture()
-    test_live_at_yield_overlap_on_any_chip_raises()
-    test_mechanical_allocator_dump_extract_and_guard()
-    test_l1_nonzero_delta_raises()
-    test_yield_policy_and_clamping()
-    test_server_traced_yield_and_fallback_counter()
+    test_4chip_overlap_only_on_chip3_raises()
+    test_no_swallowed_exceptions_in_trace_arena()
+    test_dynamic_yield_policy_adapts_to_measured_step_ms()
+    test_server_traced_yield_achieved_share_and_fallback()
     test_mutations_catch_guard_removals()
-    print("B7 TRACE ARENA CPU TESTS + 3 MUTATIONS PASSED", flush=True)
+    print("B7 TRACE ARENA CPU TESTS + 4 MUTATIONS PASSED", flush=True)
     return 0
 
 

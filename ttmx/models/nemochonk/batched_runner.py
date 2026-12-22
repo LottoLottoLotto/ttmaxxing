@@ -564,16 +564,19 @@ class NemoChonkBatchedRunner:
         B: int,
         kv_lim: int,
         live_tensors_named: Sequence[Tuple[str, Any]],
-        baseline_l1_per_bank: int,
     ) -> None:
-        """Hard guard before replaying a live batched trace at a prefill yield point."""
+        """Hard guard before replaying a live batched trace at a prefill yield point.
+
+        Enforces all-chip disjointness against REAL recorded scratch ranges, complete DRAM
+        accounting `(cur_dram - capture_dram) == sum(listed live tensors)`, and zero L1
+        delta against the capture-time L1 baseline.
+        """
         if self._trace_arena is None:
             raise RuntimeError("HARD GUARD: traced yield requested without active TraceScratchArena")
         tname = self._trace_names.get((int(B), int(kv_lim)))
         if tname is None:
             raise RuntimeError(f"HARD GUARD: no live trace for (B={B}, kv_lim={kv_lim})")
-        self._trace_arena.assert_live_disjoint(tname, live_tensors_named)
-        self._trace_arena.assert_l1_zero_delta(baseline_l1_per_bank)
+        self._trace_arena.assert_yield_accounting(tname, live_tensors_named)
 
     def kv_tier_for_pos(self, max_pos: int) -> int:
         for k in self.kv_tiers:

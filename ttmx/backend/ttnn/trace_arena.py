@@ -17,6 +17,7 @@ allocation-free prefill:
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -27,13 +28,15 @@ from ttmx.core.scheduler import compute_yield_policy  # noqa: F401 (re-exported)
 
 @dataclass
 class CapturedArenaEntry:
-    """Recorded real scratch ranges + held DRAM placeholder for one live trace."""
+    """Recorded real scratch ranges + held DRAM placeholder + capture-time memory baselines."""
 
     trace_name: str
     arena_ranges_per_chip: List[Tuple[int, int]]  # [(lo, size_per_bank), ...]
     dram_scratch_ranges: List[Tuple[int, int]]    # Real recorded [(addr, size_per_bank), ...]
     l1_scratch_ranges: List[Tuple[int, int]]      # Real recorded [(addr, size), ...]
     placeholder: Any                              # Held device tensor covering arena
+    capture_dram_per_bank: int = 0                # DRAM bytes/bank allocated at END of capture (incl. placeholder)
+    capture_l1_per_bank: int = 0                  # L1 bytes/bank allocated at END of capture
 
 
 def extract_graph_allocs(
@@ -108,6 +111,15 @@ def extract_live_at_end(
     return sorted(live_dram.items()), sorted(live_l1.items())
 
 
+def get_dram_allocated_per_bank(mesh_device: Any, *, ttnn_mod: Any = None) -> int:
+    """Return current DRAM bytes allocated per bank from `ttnn.device.get_memory_view`."""
+    if ttnn_mod is None:
+        import ttnn as _ttnn
+        ttnn_mod = _ttnn
+    mv_d = ttnn_mod.device.get_memory_view(mesh_device, ttnn_mod.BufferType.DRAM)
+    return int(mv_d.total_bytes_allocated_per_bank)
+
+
 def get_l1_allocated_per_bank(mesh_device: Any, *, ttnn_mod: Any = None) -> int:
     """Return current L1 bytes allocated per bank from `ttnn.device.get_memory_view`."""
     if ttnn_mod is None:
@@ -118,12 +130,15 @@ def get_l1_allocated_per_bank(mesh_device: Any, *, ttnn_mod: Any = None) -> int:
 
 
 def tensor_dram_ranges_per_chip(t: Any, *, num_dram_banks: int = 8, ttnn_mod: Any = None) -> List[Tuple[int, int]]:
-    """Return `[(addr, per_bank_size), ...]` across all chips holding shards/replicas of `t`."""
+    """Return `[(addr, per_bank_size), ...]` across ALL chips holding shards/replicas of `t`.
+
+    NEVER swallows `get_device_tensors` errors (silently falling back to 1 chip would hide
+    overlaps on chips 1..N-1).
+    """
     if ttnn_mod is not None and hasattr(ttnn_mod, "get_device_tensors"):
-        try:
-            devs = list(ttnn_mod.get_device_tensors(t))
-        except Exception:
-            devs = [t]
+        devs = list(ttnn_mod.get_device_tensors(t))
+        if not devs:
+            raise RuntimeError("HARD GUARD: ttnn.get_device_tensors() returned empty list")
     else:
         devs = [t]
     out: List[Tuple[int, int]] = []
@@ -159,6 +174,8 @@ class TraceScratchArena:
             ttnn_mod = _ttnn
         self._ttnn = ttnn_mod
         self.entries: Dict[str, CapturedArenaEntry] = {}
+        self._mem_view_calls: int = 0
+        self._mem_view_ns: int = 0
 
     def _alloc_arena_tensor(self, rep_mapper: Any) -> Any:
         kw: Dict[str, Any] = {
@@ -213,12 +230,16 @@ class TraceScratchArena:
                 f"CAPTURE FAIL ({trace_name}): placeholder ranges {ph_per_chip} != arena {arena_per_chip}!"
             )
 
+        cap_dram = get_dram_allocated_per_bank(self.md, ttnn_mod=self._ttnn)
+        cap_l1 = get_l1_allocated_per_bank(self.md, ttnn_mod=self._ttnn)
         entry = CapturedArenaEntry(
             trace_name=trace_name,
             arena_ranges_per_chip=arena_per_chip,
             dram_scratch_ranges=dram_ranges,
             l1_scratch_ranges=l1_ranges,
             placeholder=placeholder,
+            capture_dram_per_bank=cap_dram,
+            capture_l1_per_bank=cap_l1,
         )
         self.entries[trace_name] = entry
         return entry
@@ -265,29 +286,89 @@ class TraceScratchArena:
                         f"[{s0:#x}, {s0 + s_sz:#x})!"
                     )
 
+    def assert_yield_accounting(
+        self,
+        trace_name: str,
+        live_tensors_named: Sequence[Tuple[str, Any]],
+    ) -> None:
+        """Complete live-list accounting + disjointness + capture-time L1 baseline guard.
+
+        1. Verifies EVERY listed live tensor on ALL chips is disjoint from REAL recorded
+           trace scratch ranges.
+        2. Reads live DRAM & L1 allocated bytes/bank via `get_memory_view` (timed for reporting)
+           and requires:
+             - `(cur_dram - capture_dram) == sum(unique listed live tensors' per-bank DRAM sizes)`
+               (catches any unlisted live tensor allocated since capture!)
+             - `cur_l1 == capture_l1` (capture-time baseline, catching any L1 buffer allocated
+               between capture and yield!).
+        """
+        entry = self.entries.get(trace_name)
+        if entry is None:
+            raise RuntimeError(f"HARD GUARD: no arena entry recorded for live trace '{trace_name}'")
+
+        # 1. Disjointness on ALL chips + sum unique per-bank DRAM sizes (chip 0 canonical)
+        seen_addrs_c0: Dict[int, int] = {}
+        for tname, t in live_tensors_named:
+            if t is None:
+                continue
+            per_chip = tensor_dram_ranges_per_chip(t, num_dram_banks=self.num_dram_banks, ttnn_mod=self._ttnn)
+            for chip_i, (t0, t_sz) in enumerate(per_chip):
+                for s0, s_sz in entry.dram_scratch_ranges:
+                    if ranges_overlap(t0, t_sz, s0, s_sz):
+                        raise RuntimeError(
+                            f"HARD GUARD ({trace_name}, chip={chip_i}): live-at-yield tensor '{tname}' "
+                            f"DRAM [{t0:#x}, {t0 + t_sz:#x}) overlaps recorded trace scratch "
+                            f"[{s0:#x}, {s0 + s_sz:#x})!"
+                        )
+            c0_addr, c0_sz = per_chip[0]
+            if c0_addr not in seen_addrs_c0:
+                seen_addrs_c0[c0_addr] = c0_sz
+
+        listed_dram_sum = sum(seen_addrs_c0.values())
+
+        # 2. Mechanical DRAM & L1 accounting against CAPTURE-TIME baselines
+        t0 = time.perf_counter_ns()
+        cur_dram = get_dram_allocated_per_bank(self.md, ttnn_mod=self._ttnn)
+        cur_l1 = get_l1_allocated_per_bank(self.md, ttnn_mod=self._ttnn)
+        self._mem_view_ns += time.perf_counter_ns() - t0
+        self._mem_view_calls += 1
+
+        actual_dram_delta = cur_dram - entry.capture_dram_per_bank
+        if actual_dram_delta != listed_dram_sum:
+            raise RuntimeError(
+                f"HARD GUARD ({trace_name}): DRAM live-at-yield accounting mismatch! "
+                f"actual_delta={actual_dram_delta} B/bank (cur={cur_dram}, capture={entry.capture_dram_per_bank}) "
+                f"!= listed_live_sum={listed_dram_sum} B/bank ({len(seen_addrs_c0)} unique listed tensors)"
+            )
+        if cur_l1 > entry.capture_l1_per_bank:
+            raise RuntimeError(
+                f"HARD GUARD ({trace_name}): L1 live-at-yield delta is non-zero "
+                f"({cur_l1 - entry.capture_l1_per_bank} B/bank above capture baseline {entry.capture_l1_per_bank} B/bank)!"
+            )
+
     def assert_l1_zero_delta(self, baseline_l1_per_bank: int) -> None:
-        """Mechanically verify zero L1 bytes are newly allocated & live at the yield point."""
+        """Mechanically verify zero L1 bytes are newly allocated & live above baseline."""
         cur_l1 = get_l1_allocated_per_bank(self.md, ttnn_mod=self._ttnn)
         if cur_l1 > baseline_l1_per_bank:
             raise RuntimeError(
                 f"HARD GUARD: L1 live-at-yield delta is non-zero ({cur_l1 - baseline_l1_per_bank} B/bank "
-                f"above pre-yield baseline {baseline_l1_per_bank} B/bank)!"
+                f"above baseline {baseline_l1_per_bank} B/bank)!"
             )
 
     def stats(self) -> Dict[str, Any]:
+        avg_us = (self._mem_view_ns / self._mem_view_calls / 1000.0) if self._mem_view_calls > 0 else 0.0
         return {
             "active_traces": sorted(self.entries.keys()),
             "arena_shape": list(self.arena_shape),
             "scratch_range_counts": {k: len(v.dram_scratch_ranges) for k, v in self.entries.items()},
+            "mem_view_calls": self._mem_view_calls,
+            "mem_view_avg_us": round(avg_us, 2),
         }
 
     def release(self, trace_name: str) -> None:
         entry = self.entries.pop(trace_name, None)
         if entry is not None and entry.placeholder is not None:
-            try:
-                entry.placeholder.deallocate(True)
-            except Exception:
-                pass
+            entry.placeholder.deallocate(True)
 
     def release_all(self) -> None:
         for name in list(self.entries.keys()):

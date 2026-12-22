@@ -84,16 +84,18 @@ def select_batch_bucket(n_active: int, buckets: Tuple[int, ...] = (1, 2, 4, 8)) 
 
 def compute_yield_policy(
     decode_share: float,
-    traced_step_ms: float = 30.0,
+    measured_step_ms: float = 30.0,
     block_ms: float = 26.0,
 ) -> Tuple[float, int]:
-    """Compute `(block_yield_budget_s, decode_steps_per_yield)` from `decode_share` in [0.10, 0.85].
+    """Compute `(block_yield_budget_s, decode_steps_per_yield)` from `decode_share` in [0.10, 0.85]
+    and the measured duration of the previous decode step (`measured_step_ms`).
 
-    Only applies when concurrent decoders are active during a chunked prefill;
-    lone requests bypass yielding completely.
+    `budget = step * (1 - share) / share`, so B=2, 4, and 8 each receive their promised share.
+    Only applies when concurrent decoders are active during a chunked prefill; lone requests
+    bypass yielding completely.
     """
     share = max(0.10, min(0.85, float(decode_share)))
-    step_ms = max(1.0, float(traced_step_ms))
+    step_ms = max(0.5, float(measured_step_ms))
     blk_ms = max(1.0, float(block_ms))
     target_pf_ms = step_ms * (1.0 - share) / share
     if target_pf_ms >= blk_ms:

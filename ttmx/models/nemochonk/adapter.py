@@ -30,7 +30,6 @@ from ttmx.models.nemochonk.prefill import prefill_chunked
 from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
 from ttmx.backend.ttnn import ChipLockManager, DeviceSession
 from ttmx.backend.ttnn.lifecycle import get_free_dram_bytes
-from ttmx.backend.ttnn.trace_arena import get_l1_allocated_per_bank
 from ttmx.blocks import sampling as _sampling
 from ttmx.core.interfaces import (
     DeviceGroup,
@@ -331,7 +330,7 @@ class NemoChonkAdapter(TTModelAdapter):
             self._slot_state = {0: _SlotDecodeState()}
         self._closed = False
         self._yield_live_tensors: Optional[Sequence[Tuple[str, Any]]] = None
-        self._yield_baseline_l1: Optional[int] = None
+        self._slot_extra_live: Dict[int, List[Tuple[str, Any]]] = {}
         self.last_step_traced: bool = False
 
         if warmup and self._batched is None:
@@ -638,21 +637,31 @@ class NemoChonkAdapter(TTModelAdapter):
             t_cp0 = time.perf_counter()
             if start_pos == 0 or slot not in self._slot_prefill_states:
                 self._slot_prefill_states.pop(slot, None)
+                self._slot_extra_live.pop(slot, None)
                 self._batched.zero_slot(slot)
                 # Reuse pre-allocated GDP pool + slot's persistent DSA KV cache directly in-place!
                 reuse_pool = (len(self._slot_prefill_states) == 0 and bool(self._pf_gdp_pool))
                 if reuse_pool:
                     self._zero_pf_gdp_pool()
                 st_new: Dict[int, object] = {}
+                extra_live: List[Tuple[str, Any]] = []
                 for blk in self.model.blocks:
                     mi = blk.mixer_idx
                     if blk.mixer_type == "M":
-                        st_new[mi] = self._pf_gdp_pool[mi] if reuse_pool else self.model.mixers[mi].init_state()
+                        if reuse_pool:
+                            st_new[mi] = self._pf_gdp_pool[mi]
+                        else:
+                            st_m = self.model.mixers[mi].init_state()
+                            st_new[mi] = st_m
+                            extra_live.append((f"non_pool_gdp[{mi}].S", st_m.S))
+                            extra_live.append((f"non_pool_gdp[{mi}].conv_packed", st_m.conv_packed))
                     else:
                         dsa_st = self._batched.dsa_states[slot][mi]
                         dsa_st.block_table = tuple(int(x) for x in block_table) if block_table else None
                         st_new[mi] = dsa_st
                 self._slot_prefill_states[slot] = st_new
+                if extra_live:
+                    self._slot_extra_live[slot] = extra_live
             st_pf = self._slot_prefill_states[slot]
             if block_table:
                 bt_tup = tuple(int(x) for x in block_table)
@@ -661,12 +670,14 @@ class NemoChonkAdapter(TTModelAdapter):
             sync_dev = bool(is_final or finalize_to_decode)
             eff_yield_cb = block_yield_cb
             if keep_live_traces and block_yield_cb is not None:
-                self._yield_baseline_l1 = get_l1_allocated_per_bank(self.model.md)
+                extra_all: List[Tuple[str, Any]] = []
+                for ex in self._slot_extra_live.values():
+                    extra_all.extend(ex)
 
                 def _arena_guarded_yield(live_tensors_named: Sequence[Tuple[str, Any]]) -> None:
-                    self._yield_live_tensors = live_tensors_named
+                    self._yield_live_tensors = list(live_tensors_named) + extra_all
                     try:
-                        block_yield_cb()
+                        block_yield_cb(self._yield_live_tensors)
                     finally:
                         self._yield_live_tensors = None
 
@@ -685,13 +696,13 @@ class NemoChonkAdapter(TTModelAdapter):
                 )
             finally:
                 self._yield_live_tensors = None
-                self._yield_baseline_l1 = None
             chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0
             cur_tok = -1
             if sync_dev:
                 self._batched.load_slot_from_states(slot, st_pf, copy_dsa=False)
                 self._free_gdp_only_states(st_pf)
                 self._slot_prefill_states.pop(slot, None)
+                self._slot_extra_live.pop(slot, None)
             if is_final:
                 if sampled:
                     p0 = _sampling.filter_logits_to_probs(lg.float(), temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p)
@@ -875,9 +886,8 @@ class NemoChonkAdapter(TTModelAdapter):
                 if (
                     self._batched.has_live_trace(B, kv_lim)
                     and self._yield_live_tensors is not None
-                    and self._yield_baseline_l1 is not None
                 ):
-                    self._batched.assert_yield_safe(B, kv_lim, self._yield_live_tensors, self._yield_baseline_l1)
+                    self._batched.assert_yield_safe(B, kv_lim, self._yield_live_tensors)
                     out_toks, lgs = self._batched.step_batched(
                         B, sids, tids, poss, block_tables=bt_rows, return_logits=any_sampled,
                         skip_trace=False, allow_capture=False,

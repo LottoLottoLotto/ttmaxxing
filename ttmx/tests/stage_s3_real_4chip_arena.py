@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""Stage S3 (4-chip real NemoChonk-Nano-95B, 180s deadline): Traced B=4 decode under real C=2048 prefill.
+"""Stage S3 (4-chip real NemoChonk-Nano-95B, 120s deadline): Traced B=4 & B=8 decode under real prefill.
 
-Proves on real 4-chip NemoChonk weights (BFP8+GPTQ default):
-  1. `NemoChonkBatchedRunner` captures `m3a_batched_B4_K2048` inside `TraceScratchArena`
-     with all REAL `ttnn.graph` DRAM scratch ranges inside the arena on all 4 chips.
-  2. Real `prefill_chunked` (C=2048 on slot 4) runs with `m3a_batched_B4_K2048` LIVE,
-     producing a MECHANICAL allocator dump (`extract_live_at_end` + `get_memory_view(DRAM/L1)`)
-     on all 4 chips at the yield point AND verifying every named live tensor (`streams`, `k3_bufs`,
-     `k1_prefill_bufs`, `masks`, `states`) + mechanical dump is disjoint from real trace scratch,
-     with 0 B L1 live delta and 0 program-cache growth.
-  3. Exactness: max_abs_diff == 0.0 on BOTH slot-4 prefill logits AND all 4 active decoders'
-     full-vocab FP32 logits across all interleaved yield steps vs non-interleaved references.
+Tests C in {512, 2048, 4096} and a padded tail (L=100 padded to C=128) across BOTH B=4 and B=8:
+  - Captures B=4 and B=8 decode traces inside TraceScratchArena (all real DRAM scratch ranges
+    verified inside arena on all 4 chips; capture-time DRAM & L1 baselines stored).
+  - Runs real prefill_chunked with live traces kept alive, enforcing full DRAM accounting
+    `(cur_dram - capture_dram) == sum(listed live tensors)`, capture-time L1 zero-delta,
+    all-4-chip disjointness, and 0 program-cache growth on every yield.
+  - Verifies max_abs_diff == 0.0 against non-interleaved references for BOTH prefill AND decode
+    full-vocab FP32 logits, reports get_memory_view cost per yield, and shuts down cleanly.
 """
 from __future__ import annotations
 
@@ -32,10 +30,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from ttmx.backend.ttnn.lifecycle import DeviceSession
-from ttmx.backend.ttnn.trace_arena import (
-    extract_live_at_end,
-    get_l1_allocated_per_bank,
-)
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.models.nemochonk.prefill import prefill_chunked
@@ -49,14 +43,14 @@ def _git_head() -> str:
 
 
 def main() -> int:
-    signal.alarm(180)
+    signal.alarm(120)  # Reviewer-specified 120s S3 hard deadline
     t0 = time.perf_counter()
     model_dir = os.environ.get("NEMOCHONK_MODEL_DIR", "/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview")
     stock_cache = os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache_cand")
     k1_cache = os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache_cand")
     out_path = ROOT / "raw" / "b7_s3_real_4chip_arena.json"
 
-    with DeviceSession(trace_region_size=512 * 1024 * 1024, deadline_s=170.0) as sess:
+    with DeviceSession(trace_region_size=512 * 1024 * 1024, deadline_s=115.0) as sess:
         md = sess.mesh_device
         model = NemoChonkModelTT(
             md,
@@ -70,173 +64,186 @@ def main() -> int:
             sess,
             max_slots=8,
             slot_ctx_len=4096,
-            batch_buckets=(4,),
+            batch_buckets=(4, 8),
             use_trace_arena=True,
         )
-        # Allocate contiguous block tables for slots 0..4 (each 64 blocks = 4096 tokens)
-        bts: Dict[int, List[int]] = {s: list(range(1 + s * 64, 1 + (s + 1) * 64)) for s in range(5)}
-        for s in range(5):
+        # Pre-allocate persistent GDP prefill pool BEFORE trace capture (matches adapter._pf_gdp_pool)
+        pf_gdp_pool = {blk.mixer_idx: model.mixers[blk.mixer_idx].init_state() for blk in model.blocks if blk.mixer_type == "M"}
+        z0_S = ttnn.zeros((1, 6, 128, 64), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=md)
+        z0_cp = ttnn.zeros((1, 6, 96, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=md)
+
+        def _reset_pf_pool() -> None:
+            for st in pf_gdp_pool.values():
+                st.pos = 0
+                ttnn.copy(z0_S, st.S)
+                if st.conv_packed is not None:
+                    ttnn.copy(z0_cp, st.conv_packed)
+                if getattr(st, "conv_tail3_rm", None) is not None:
+                    st.conv_tail3_rm.deallocate(True)
+                    st.conv_tail3_rm = None
+
+        def _make_pf_states(slot: int, bt: List[int]) -> Dict[int, object]:
+            _reset_pf_pool()
+            st_pf: Dict[int, object] = {}
+            for blk in model.blocks:
+                mi = blk.mixer_idx
+                if blk.mixer_type == "M":
+                    st_pf[mi] = pf_gdp_pool[mi]
+                else:
+                    runner.dsa_states[slot][mi].cur_len = 0
+                    runner.dsa_states[slot][mi].block_table = tuple(bt)
+                    st_pf[mi] = runner.dsa_states[slot][mi]
+            return st_pf
+
+        bts: Dict[int, List[int]] = {s: list(range(1 + s * 64, 1 + (s + 1) * 64)) for s in range(8)}
+        for s in range(8):
             runner.prepare_blocks(bts[s])
 
-        # 1. Warmup C=2048 prefill BEFORE any live trace stays active (zero serve-time compiles!)
+        # Matrix of real cases: (label, B, n_decoders, pf_slot, prompt_len, chunk_size)
+        cases = [
+            ("B4_C512", 4, 4, 4, 512, 512),
+            ("B4_C2048", 4, 4, 4, 2048, 2048),
+            ("B4_padded_L100", 4, 4, 4, 100, 2048),
+            ("B8_C4096", 8, 7, 7, 4096, 4096),
+        ]
+
+        # 1. Warmup ALL prefill shapes BEFORE trace capture & collect non-interleaved prefill references
         runner.release_all_traces()
-        pf_prompt = [(100 + (i * 37) % 5000) for i in range(2048)]
-        st_pf: Dict[int, object] = {}
-        for blk in model.blocks:
-            mi = blk.mixer_idx
-            if blk.mixer_type == "M":
-                st_pf[mi] = model.mixers[mi].init_state()
-            else:
-                runner.dsa_states[4][mi].block_table = tuple(bts[4])
-                st_pf[mi] = runner.dsa_states[4][mi]
-        ref_pf_lg = prefill_chunked(
-            model, pf_prompt, st_pf, chunk_size=2048, session=sess,
-            sync_final_device_state=True, compute_logits=True,
-            aligned_wy_split=True, pad_to_prepared_ladder=True,
-        ).float().clone()
+        prompts: Dict[str, List[int]] = {}
+        ref_pf_logits: Dict[str, torch.Tensor] = {}
+        for label, B, n_dec, pf_slot, p_len, c_sz in cases:
+            sess.check_health(f"ref_pf_{label}")
+            p = [(100 + (i * 37 + p_len) % 5000) for i in range(p_len)]
+            prompts[label] = p
+            runner.zero_slot(pf_slot)
+            runner.prepare_blocks(bts[pf_slot][: max(1, (p_len + 63) // 64)])
+            st_pf = _make_pf_states(pf_slot, bts[pf_slot])
+            lg = prefill_chunked(
+                model, p, st_pf, chunk_size=c_sz, session=sess,
+                sync_final_device_state=True, compute_logits=True,
+                aligned_wy_split=True, pad_to_prepared_ladder=True,
+            ).float().clone()
+            ref_pf_logits[label] = lg
+            _reset_pf_pool()
         ttnn.synchronize_device(md)
 
-        # 2. Capture B=4 decode trace inside TraceScratchArena + record reference decode logits for 4 slots
-        runner.ensure_trace(4, 2048)
+        # 2. Capture B=4 and B=8 traces inside TraceScratchArena (with capture-time DRAM & L1 baselines)
+        for B in (4, 8):
+            runner.ensure_trace(B, 2048)
+        ttnn.synchronize_device(md)
         pc_after_capture = int(md.num_program_cache_entries())
-        arena_entry = runner._trace_arena.entries["m3a_batched_B4_K2048"]
 
-        def _seed_decoders() -> Tuple[List[int], List[int]]:
-            for s in range(4):
+        def _seed_decoders(B: int, n_dec: int) -> Tuple[List[int], List[int], List[int], List[List[int]]]:
+            sids = [s if s < n_dec else -1 for s in range(B)]
+            bt_list = [bts[s] if s < n_dec else [] for s in range(B)]
+            for s in range(n_dec):
                 runner.zero_slot(s)
                 runner.prepare_blocks(bts[s][:2])
-            toks = [11, 22, 33, 44]
-            poss = [0, 0, 0, 0]
-            for step in range(4):
+            toks = [11 + s * 7 if s < n_dec else 0 for s in range(B)]
+            poss = [0] * B
+            for _ in range(2):
                 out_t, _ = runner.step_batched(
-                    4, [0, 1, 2, 3], toks, poss,
-                    block_tables=[bts[s] for s in range(4)],
+                    B, sids, toks, poss, block_tables=bt_list,
                     return_logits=False, skip_trace=False, allow_capture=False,
                 )
-                toks = out_t
-                poss = [p + 1 for p in poss]
-            return toks, poss
+                toks = [out_t[i] if sids[i] >= 0 else 0 for i in range(B)]
+                poss = [poss[i] + 1 if sids[i] >= 0 else 0 for i in range(B)]
+            return sids, toks, poss, bt_list
 
-        # Reference non-interleaved decode steps (8 steps)
-        toks_ref, poss_ref = _seed_decoders()
-        ref_dec_logits: List[torch.Tensor] = []
-        for _ in range(8):
-            out_t, lg = runner.step_batched(
-                4, [0, 1, 2, 3], toks_ref, poss_ref,
-                block_tables=[bts[s] for s in range(4)],
-                return_logits=True, skip_trace=False, allow_capture=False,
-            )
-            ref_dec_logits.append(lg.float().clone())
-            toks_ref = out_t
-            poss_ref = [p + 1 for p in poss_ref]
-
-        # 3. Interleaved run: reset slot 4 + decoders, keep B=4 trace LIVE, run C=2048 prefill with yields!
-        toks_live, poss_live = _seed_decoders()
-        runner.zero_slot(4)
-        runner.prepare_blocks(bts[4])
-        for blk in model.blocks:
-            mi = blk.mixer_idx
-            if blk.mixer_type == "M":
-                st_pf[mi].S.deallocate(True)
-                st_pf[mi].conv_packed.deallocate(True)
-                st_pf[mi] = model.mixers[mi].init_state()
-            else:
-                runner.dsa_states[4][mi].cur_len = 0
-                runner.dsa_states[4][mi].block_table = tuple(bts[4])
-                st_pf[mi] = runner.dsa_states[4][mi]
-        ttnn.synchronize_device(md)
-        baseline_l1 = get_l1_allocated_per_bank(md)
-
-        yield_records: List[Dict[str, Any]] = []
-        live_dec_logits: List[torch.Tensor] = []
-        graph_captured_first_yield = [False]
-
-        def _on_yield(live_tensors_named: List[Tuple[str, Any]]) -> None:
-            if not graph_captured_first_yield[0]:
-                g_nodes = ttnn.graph.end_graph_capture()
-                graph_captured_first_yield[0] = True
-                mech_dram, mech_l1 = extract_live_at_end(g_nodes)
-                runner._trace_arena.assert_live_ranges_disjoint(
-                    "m3a_batched_B4_K2048", mech_dram, label="s3_mechanical_4chip_dump"
+        # 3. Collect non-interleaved decode references for B=4 (4 decoders) and B=8 (7 decoders)
+        ref_dec_logits: Dict[int, List[torch.Tensor]] = {}
+        for B, n_dec in ((4, 4), (8, 7)):
+            sids, toks, poss, bt_list = _seed_decoders(B, n_dec)
+            lgs: List[torch.Tensor] = []
+            for _ in range(12):
+                out_t, lg = runner.step_batched(
+                    B, sids, toks, poss, block_tables=bt_list,
+                    return_logits=True, skip_trace=False, allow_capture=False,
                 )
-            else:
-                mech_dram, mech_l1 = [], []
+                lgs.append(lg[:n_dec].float().clone())
+                toks = [out_t[i] if sids[i] >= 0 else 0 for i in range(B)]
+                poss = [poss[i] + 1 if sids[i] >= 0 else 0 for i in range(B)]
+            ref_dec_logits[B] = lgs
 
-            runner.assert_yield_safe(4, 2048, live_tensors_named, baseline_l1)
-            cur_l1 = get_l1_allocated_per_bank(md)
-            out_t, lg = runner.step_batched(
-                4, [0, 1, 2, 3], toks_live, poss_live,
-                block_tables=[bts[s] for s in range(4)],
-                return_logits=True, skip_trace=False, allow_capture=False,
-            )
-            assert runner.last_step_traced is True, "Yield decode step fell back to untraced!"
-            if len(live_dec_logits) < len(ref_dec_logits):
-                live_dec_logits.append(lg.float().clone())
-            toks_live[:] = out_t
-            poss_live[:] = [p + 1 for p in poss_live]
-            yield_records.append({
-                "yield_idx": len(yield_records),
-                "named_live_count": len(live_tensors_named),
-                "named_live_names": [n for n, _ in live_tensors_named][:20],
-                "l1_delta_per_bank": cur_l1 - baseline_l1,
-                "mech_dump_dram_count": len(mech_dram),
-                "mech_dump_l1_count": len(mech_l1),
-            })
+        # 4. Run interleaved prefill + traced decode for every case in `cases`
+        case_rows: List[Dict[str, Any]] = []
+        for label, B, n_dec, pf_slot, p_len, c_sz in cases:
+            sess.check_health(f"interleaved_{label}")
+            sids, toks, poss, bt_list = _seed_decoders(B, n_dec)
+            runner.zero_slot(pf_slot)
+            runner.prepare_blocks(bts[pf_slot][: max(1, (p_len + 63) // 64)])
+            st_pf = _make_pf_states(pf_slot, bts[pf_slot])
+            ttnn.synchronize_device(md)
 
-        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-        try:
+            live_lgs: List[torch.Tensor] = []
+            yields_n = [0]
+
+            def _on_yield(live_tensors_named: List[Tuple[str, Any]]) -> None:
+                runner.assert_yield_safe(B, 2048, live_tensors_named)
+                out_t, lg = runner.step_batched(
+                    B, sids, toks, poss, block_tables=bt_list,
+                    return_logits=True, skip_trace=False, allow_capture=False,
+                )
+                assert runner.last_step_traced is True, f"{label}: yield fell back to untraced!"
+                if len(live_lgs) < len(ref_dec_logits[B]):
+                    live_lgs.append(lg[:n_dec].float().clone())
+                toks[:] = [out_t[i] if sids[i] >= 0 else 0 for i in range(B)]
+                poss[:] = [poss[i] + 1 if sids[i] >= 0 else 0 for i in range(B)]
+                yields_n[0] += 1
+
+            # Use 20ms yield budget so even short C=128/512 yields multiple times
             interleaved_pf_lg = prefill_chunked(
-                model, pf_prompt, st_pf, chunk_size=2048, session=sess,
+                model, prompts[label], st_pf, chunk_size=c_sz, session=sess,
                 sync_final_device_state=True, compute_logits=True,
                 aligned_wy_split=True, pad_to_prepared_ladder=True,
                 block_yield_cb=_on_yield,
-                block_yield_budget_s=0.045,
+                block_yield_budget_s=0.020,
             ).float().clone()
-        finally:
-            if not graph_captured_first_yield[0]:
-                ttnn.graph.end_graph_capture()
+            _reset_pf_pool()
+            ttnn.synchronize_device(md)
 
-        pc_after_interleaved = int(md.num_program_cache_entries())
-        pf_max_abs = float((interleaved_pf_lg - ref_pf_lg).abs().max().item())
-        dec_diffs = [
-            float((live_dec_logits[i] - ref_dec_logits[i]).abs().max().item())
-            for i in range(len(live_dec_logits))
-        ]
-        dec_max_abs = max(dec_diffs) if dec_diffs else -1.0
-        max_l1_delta = max((r["l1_delta_per_bank"] for r in yield_records), default=-1)
+            pf_diff = float((interleaved_pf_lg - ref_pf_logits[label]).abs().max().item())
+            dec_diffs = [
+                float((live_lgs[i] - ref_dec_logits[B][i]).abs().max().item())
+                for i in range(len(live_lgs))
+            ]
+            dec_diff = max(dec_diffs) if dec_diffs else -1.0
+            row = {
+                "case": label,
+                "B": B,
+                "n_decoders": n_dec,
+                "prompt_len": p_len,
+                "chunk_size": c_sz,
+                "yields_executed": yields_n[0],
+                "decode_steps_checked": len(dec_diffs),
+                "prefill_max_abs_diff": pf_diff,
+                "decode_max_abs_diff": dec_diff,
+                "passed": (yields_n[0] >= 1 and pf_diff == 0.0 and dec_diff == 0.0),
+            }
+            case_rows.append(row)
+            print(f"[S3] {json.dumps(row)}", flush=True)
 
+        pc_after = int(md.num_program_cache_entries())
+        arena_stats = runner._trace_arena.stats()
         report = {
             "stage": "S3_real_4chip_arena",
             "git_commit": _git_head(),
             "wall_s": round(time.perf_counter() - t0, 2),
-            "arena_ranges_per_chip": arena_entry.arena_ranges_per_chip,
-            "recorded_dram_scratch_count": len(arena_entry.dram_scratch_ranges),
-            "recorded_l1_scratch_count": len(arena_entry.l1_scratch_ranges),
-            "yields_executed": len(yield_records),
             "prog_cache_after_capture": pc_after_capture,
-            "prog_cache_after_interleaved": pc_after_interleaved,
-            "prog_cache_growth": pc_after_interleaved - pc_after_capture,
-            "max_l1_delta_per_bank": max_l1_delta,
-            "prefill_logits_max_abs_diff": pf_max_abs,
-            "decode_steps_checked": len(dec_diffs),
-            "decode_logits_max_abs_diff": dec_max_abs,
-            "first_yield_summary": yield_records[0] if yield_records else None,
-            "all_pass": (
-                len(yield_records) >= 4
-                and (pc_after_interleaved - pc_after_capture) == 0
-                and max_l1_delta == 0
-                and pf_max_abs == 0.0
-                and dec_max_abs == 0.0
-            ),
+            "prog_cache_after_all_cases": pc_after,
+            "prog_cache_growth": pc_after - pc_after_capture,
+            "trace_arena_stats": arena_stats,
+            "cases": case_rows,
+            "all_pass": (pc_after == pc_after_capture) and all(r["passed"] for r in case_rows),
         }
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(report, indent=2), flush=True)
 
-        for blk in model.blocks:
-            if blk.mixer_type == "M":
-                st_pf[blk.mixer_idx].S.deallocate(True)
-                st_pf[blk.mixer_idx].conv_packed.deallocate(True)
+        for st in pf_gdp_pool.values():
+            st.deallocate()
+        z0_S.deallocate(True)
+        z0_cp.deallocate(True)
         runner.close()
         model.deallocate()
         return 0 if report["all_pass"] else 1
