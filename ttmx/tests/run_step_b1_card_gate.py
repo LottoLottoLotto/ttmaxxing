@@ -31,8 +31,10 @@ import torch
 import ttnn
 
 from ttmx.core.kv_pool import KVBlockPool
+from ttmx.models.nemochonk.adapter import DEFAULT_BFP8_CLASSES, DEFAULT_Q4_WEIGHTS_CANDIDATES, _detect_loaded_ttnn_pin
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
+from ttmx.models.nemochonk.prefill import prefill_chunked
 from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
 from ttmx.models.nemochonk.mtp_head import MTPHeadTT
 from ttmx.models.nemochonk.tokenizer import FastTekkenV15
@@ -65,8 +67,23 @@ def main() -> int:
     ]
     pids = [tok.format_chat([{"role": "user", "content": p}]) for p in prompts_txt]
 
-    bfp8_classes = {"gdp_proj", "dsa_proj", "moe_shared", "lm_head", "mtp_head"} if precision == "bfp8" else None
-    res: Dict[str, Any] = {"precision": precision, "checks": {}, "all_pass": False}
+    bfp8_classes = set(DEFAULT_BFP8_CLASSES) if precision == "bfp8" else None
+    q4_path = None
+    if precision == "bfp8":
+        for cand in DEFAULT_Q4_WEIGHTS_CANDIDATES:
+            if Path(cand).is_file():
+                q4_path = cand
+                break
+    ttnn_ver, tt_pin = _detect_loaded_ttnn_pin()
+    res: Dict[str, Any] = {
+        "precision": precision,
+        "bfp8_classes": sorted(bfp8_classes) if bfp8_classes else [],
+        "q4_weights_path": q4_path,
+        "ttnn_version": ttnn_ver,
+        "tt_metal_pin": tt_pin,
+        "checks": {},
+        "all_pass": False,
+    }
     all_pass = True
 
     with DeviceSession(trace_region_size=128 * 1024 * 1024) as sess:
@@ -75,6 +92,7 @@ def main() -> int:
             md,
             model_dir="/home/ttuser/work/models/nemochonk",
             bfp8_classes=bfp8_classes,
+            q4_weights_path=q4_path,
             k1_cache_dir="/home/ttuser/work/scratch/nemochonk_k1_cache",
             tensor_cache_dir="/home/ttuser/work/scratch/nemochonk_tensor_cache_v86",
         )
@@ -165,6 +183,49 @@ def main() -> int:
         }
         all_pass = all_pass and ok_p1
         print(f"[Proof 1 wipe 4-chips] ok={ok_p1} 1blk={t_1blk_ms:.2f}ms 64blk={t_64blk_ms:.2f}ms 3907blk={t_3907_ms:.1f}ms", flush=True)
+
+        # --- Proof 2: Pre-allocated pt_tail_buf unaligned-tail prefill (<32 tok tail) into exact block_table ---
+        # Prefill 45 tokens (32-aligned chunk + 13-token unaligned tail) into non-contiguous blocks (30, 31)
+        # while verifying blocks 1..2 (slot 0's old range) remain 0.0 and block 31 receives the tail!
+        br.release_all_traces()
+        bt_tail = (30, 31)
+        br.prepare_blocks([1, 2, 30, 31])
+        br.zero_slot(0)
+        p2_states = {}
+        for blk in m.blocks:
+            mi = blk.mixer_idx
+            if blk.mixer_type == "M":
+                p2_states[mi] = m.mixers[mi].init_state()
+            else:
+                st = br.dsa_states[0][mi]
+                st.block_table = bt_tail
+                st.pos = 0
+                p2_states[mi] = st
+        prefill_chunked(
+            m,
+            pids[0][:45],
+            p2_states,
+            chunk_size=32,
+            session=sess,
+            aligned_wy_split=True,
+            compute_logits=False,
+        )
+        for blk in m.blocks:
+            if blk.mixer_type == "M":
+                p2_states[blk.mixer_idx].deallocate()
+        old_slot0_after_tail = _check_all_4_chips_zero(br.dsa_k_pool[first_dsa], [1, 2])
+        tail_blk31_nonzero = _check_all_4_chips_zero(br.dsa_k_pool[first_dsa], [31])
+        ok_p2 = (old_slot0_after_tail == 0.0 and tail_blk31_nonzero > 0.0)
+        res["checks"]["proof2_unaligned_tail_pt_tail_buf"] = {
+            "prompt_len": 45,
+            "block_table": list(bt_tail),
+            "old_slot0_blocks_1_2_max_abs": old_slot0_after_tail,
+            "tail_block_31_max_abs": tail_blk31_nonzero,
+            "preallocated_pt_tail_buf": True,
+            "pass": ok_p2,
+        }
+        all_pass = all_pass and ok_p2
+        print(f"[Proof 2 unaligned tail pt_tail_buf] ok={ok_p2} old_slot0={old_slot0_after_tail} blk31={tail_blk31_nonzero:.4f}", flush=True)
 
         # --- Proof 3a: Staggered finishes (208 tokens for survivor) + cancelled client -> 0.0 vs solo ---
         frag_bt0 = (10, 2, 14, 6, 18, 4, 22, 8)
