@@ -487,10 +487,7 @@ def main() -> int:
         # 2. Release A, hold blocks 1..4 (simulating snapshot/other request), allocate lone request B
         #    at block 5 (bt=[5,6], r0=320) -> trace released on offset change, recaptured ONCE, exact vs solo!
         br.release_all_traces()
-        sr_dir = NemoChonkSpecRunner(
-            m, mtp, sess, max_seq_len=262144, verify_widths=(2, 4),
-            external_dsa_states=br.dsa_states[0], defer_trace_capture=True,
-        )
+        sr_dir = sr
         recap_count = [0]
         orig_recap = sr_dir.recapture_traces
         def _counted_recap(*args, **kwargs):
