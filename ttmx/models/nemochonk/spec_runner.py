@@ -902,7 +902,9 @@ class NemoChonkSpecRunner:
         need_short: bool = True,
         cur_end: Optional[int] = None,
         capture_spec: bool = True,
-        include_verify_m2: bool = False,
+        include_verify_m2: bool = True,
+        verify_widths_override: Optional[Tuple[int, ...]] = None,
+        capture_mtp_kv_only: bool = False,
     ) -> float:
         """Recapture all decode/verify/MTP/rollback traces after an untraced prefill_chunked call.
 
@@ -966,10 +968,13 @@ class NemoChonkSpecRunner:
             for b in active_sparse:
                 with self.sess.capture_trace(f"decode_m1_b{b}", cq_id=0):
                     self._run_m1_graph(kv_len_limit=b)
-        active_verify_widths = [
-            M for M in self.verify_widths
-            if (cur_end is None) or include_verify_m2 or (M == max(self.verify_widths))
-        ]
+        if verify_widths_override is not None:
+            active_verify_widths = [M for M in self.verify_widths if M in verify_widths_override]
+        else:
+            active_verify_widths = [
+                M for M in self.verify_widths
+                if (cur_end is None) or include_verify_m2 or (M == max(self.verify_widths))
+            ]
         for M in active_verify_widths:
             if need_verify:
                 if self._short_kv_len is not None and need_short:
@@ -1009,7 +1014,7 @@ class NemoChonkSpecRunner:
                 self._mtp_captured_buckets.append(b)
                 if cur_end is not None:
                     break
-            if cur_end is None:
+            if cur_end is None or capture_mtp_kv_only:
                 with self.sess.capture_trace("mtp_kv_only", cq_id=0):
                     self._run_mtp_kv_only_graph()
             with self.sess.capture_trace("set_mtp_h_m1", cq_id=0):
@@ -1048,6 +1053,8 @@ class NemoChonkSpecRunner:
         moe_shape_log: Optional[List] = None,
         capture_spec: bool = True,
         skip_recapture: bool = False,
+        verify_widths_override: Optional[Tuple[int, ...]] = None,
+        capture_mtp_kv_only: bool = False,
     ):
         """Run untraced `prefill_chunked` into this runner's live states, then recapture traces.
 
@@ -1090,7 +1097,12 @@ class NemoChonkSpecRunner:
                 cur_end = self.states[self.dsa_ids[0]].cur_len
                 need_short = (self._short_kv_len is not None) and (cur_end < self._short_kv_len - 128)
                 recap_s = self.recapture_traces(
-                    preserve_state=True, need_short=need_short, cur_end=cur_end, capture_spec=capture_spec
+                    preserve_state=True,
+                    need_short=need_short,
+                    cur_end=cur_end,
+                    capture_spec=capture_spec,
+                    verify_widths_override=verify_widths_override,
+                    capture_mtp_kv_only=capture_mtp_kv_only,
                 )
         if compute_logits:
             return last_logits, last_h_norm_pt, recap_s

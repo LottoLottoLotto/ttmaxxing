@@ -11,6 +11,7 @@
     "raw/n4_padded_prefill_gate.json",
     "raw/n4_padded_length_sweep_gate.json",
     "raw/n4_zero_compile_latency_gate.json",
-    "raw/n4_8client_exact_gate.json"
+    "raw/n4_8client_exact_gate.json",
+    "raw/n4_decode_speed_vs_master.json"
   ]
 }

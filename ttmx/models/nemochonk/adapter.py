@@ -661,6 +661,16 @@ class NemoChonkAdapter(TTModelAdapter):
             prefill_path = "chunked"
             need_mtp = (K > 0) and not (adaptive_k and len(prompt_ids) >= 32768)
             mtp_next = prompt_ids[reused + 1 : len(prompt_ids)] if need_mtp else None
+            # Capture exactly the verify widths reachable by this request's draft policy
+            # (zero mid-stream trace recapture when adaptive drops 3->1 or K=1 is requested).
+            if not need_mtp:
+                req_verify_widths: Tuple[int, ...] = ()
+            elif adaptive_k:
+                req_verify_widths = (2, 4)
+            elif K == 1:
+                req_verify_widths = (2,)
+            else:
+                req_verify_widths = (4,)
             t_cp0 = time.perf_counter()
             last_lg, last_h_pt, recap_s = self.runner.prefill_chunked_suffix(
                 prompt_ids[reused:],
@@ -672,6 +682,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 snapshot_gdp=(snapshot_cb is not None),
                 pad_to_prepared_ladder=True,
                 capture_spec=need_mtp,
+                verify_widths_override=req_verify_widths,
             )
             cur_tok = int(last_lg.argmax().item())
             recap_ms = recap_s * 1000.0
