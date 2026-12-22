@@ -242,12 +242,9 @@ def test_draft_depth_policy_and_crossover() -> None:
     dec5 = pol.decide(d, cur_pos=100, remaining_budget=50, spec_k=3, supported_verify_k=(1, 3))
     assert dec5.source == "mtp" and dec5.mtp_k == 3
 
-    # M=2-only lookup is removed: supported_verify_k=(1,) without lazy M=4 falls back to MTP K=1
-    dec_no_m4 = pol.decide(d, cur_pos=100, remaining_budget=50, spec_k=-1, cur_mtp_k=1, supported_verify_k=(1,), allow_lazy_m4=False)
+    # M=2-only lookup is removed: supported_verify_k=(1,) falls back to MTP K=1
+    dec_no_m4 = pol.decide(d, cur_pos=100, remaining_budget=50, spec_k=-1, cur_mtp_k=1, supported_verify_k=(1,))
     assert dec_no_m4.source == "mtp" and dec_no_m4.mtp_k == 1
-    # With allow_lazy_m4=True, triggers lookup K=3 so caller lazily recaptures M=4 once
-    dec_lazy = pol.decide(d, cur_pos=100, remaining_budget=50, spec_k=-1, cur_mtp_k=1, supported_verify_k=(1,), allow_lazy_m4=True)
-    assert dec_lazy.source == "lookup" and len(dec_lazy.draft_tokens) == 3
 
 
 def _run_mock_generation(
@@ -469,8 +466,8 @@ def test_chunked_and_cached_prefix_full_prompt_feed() -> None:
     print("  [PASS] drafter receives full prompt across chunked prefill and cached-prefix restore")
 
 
-def test_per_ngram_stats_and_lazy_m4_trigger() -> None:
-    """Per-match-length stats (4,5) and on_first_hit lazy M=4 recapture callback."""
+def test_per_ngram_stats() -> None:
+    """Per-match-length stats (4,5) on lookup hit."""
     runner = _MockSpecRunner(vocab_size=128)
     prompt = [1, 2, 10, 20, 30, 40, 50, 60, 70, 10, 20, 30, 40]
     runner.reset(prompt)
@@ -480,19 +477,15 @@ def test_per_ngram_stats_and_lazy_m4_trigger() -> None:
     stats = DraftStats()
     sc = SamplingConfig(temperature=0.0, spec_k=-1)
 
-    recap_calls = [0]
-    def _ensure_m4():
-        recap_calls[0] += 1
-
     emitted, dr, acc, _, _, primed, src = execute_spec_decode_step(
         runner, drafter, pol, stats,
         cur_tok=40, cur_pos=len(prompt), max_seq_len=1024, sampling=sc,
-        mode="spec", mtp_h_primed=True, supported_verify_k=(1,), ensure_m4_cb=_ensure_m4,
+        mode="spec", mtp_h_primed=True, supported_verify_k=(1, 3),
     )
-    assert src == "lookup" and dr == 3 and recap_calls[0] == 1
+    assert src == "lookup" and dr == 3
     sd = stats.as_dict()
     assert "4" in sd["lookup_by_ngram"] and sd["lookup_by_ngram"]["4"]["cycles"] == 1
-    print(f"  [PASS] per-ngram stats ({sd['lookup_by_ngram']}) & on_first_hit lazy M=4 trigger (calls={recap_calls[0]})")
+    print(f"  [PASS] per-ngram stats ({sd['lookup_by_ngram']})")
 
 
 def test_lookup_1tok_draft_uses_m4_when_only_m4_captured() -> None:
@@ -526,7 +519,7 @@ if __name__ == "__main__":
     test_execute_spec_decode_step_greedy_and_sampled_bit_exact()
     test_plain_step_clears_mtp_h_primed_and_re_primes()
     test_chunked_and_cached_prefix_full_prompt_feed()
-    test_per_ngram_stats_and_lazy_m4_trigger()
+    test_per_ngram_stats()
     test_lookup_1tok_draft_uses_m4_when_only_m4_captured()
     test_mutations_caught()
     print("ALL N5 LOOKUP DRAFTER + DRAFT-DEPTH POLICY CPU TESTS PASSED")

@@ -136,7 +136,6 @@ class NemoChonkAdapter(TTModelAdapter):
             enable_lookup_draft = env_lk not in ("0", "false", "no", "off")
         env_mtp_pol = os.environ.get("NEMOCHONK_MTP_POLICY", "fixed_k1").strip().lower()
         adaptive_mtp = env_mtp_pol == "adaptive"
-        self._m4_capture_mode = os.environ.get("NEMOCHONK_LOOKUP_M4_MODE", "len100").strip().lower()
         self._draft_policy = DraftDepthPolicy(
             default_mtp_k=(3 if adaptive_mtp else 1),
             max_lookup_k=3,
@@ -705,7 +704,9 @@ class NemoChonkAdapter(TTModelAdapter):
             req_verify_widths = (2,) if K == 1 else (4,)
             st.supported_verify_k = (1,) if K == 1 else (3,)
         elif lookup_on:
-            want_m4_upfront = (self._m4_capture_mode == "len100" and len(prompt_ids) >= 100)
+            # Capture verify_m4 up front for prompts >= 100 tokens (avoids mid-stream recapture hitch
+            # and avoids M=4 TTFT tax on very short prompts).
+            want_m4_upfront = len(prompt_ids) >= 100
             if not need_mtp:
                 req_verify_widths = (4,) if want_m4_upfront else ()
                 st.supported_verify_k = (3,) if want_m4_upfront else ()
@@ -847,25 +848,6 @@ class NemoChonkAdapter(TTModelAdapter):
         sampled = sampling.temperature > 0.0
 
         eff_verify_k = st.supported_verify_k if cur_pos < (self.runner._verify_max_len - 64) else ()
-        ensure_m4_cb = None
-        if (
-            self._m4_capture_mode == "on_first_hit"
-            and cur_pos < (self.runner._verify_max_len - 64)
-            and eff_verify_k
-            and (3 not in eff_verify_k)
-        ):
-            def _ensure_m4_once() -> None:
-                need_s = (self.runner._short_kv_len is not None) and (cur_pos < self.runner._short_kv_len - 128)
-                self.runner.sess.release_all_traces()
-                self.runner.recapture_traces(
-                    preserve_state=True,
-                    need_short=need_s,
-                    cur_end=cur_pos,
-                    capture_spec=True,
-                    verify_widths_override=(2, 4),
-                )
-                st.supported_verify_k = (1, 3)
-            ensure_m4_cb = _ensure_m4_once
         t0 = time.perf_counter()
         committed, cur_K, n_acc, next_k, next_ema, primed, _src = execute_spec_decode_step(
             self.runner,
@@ -882,7 +864,6 @@ class NemoChonkAdapter(TTModelAdapter):
             ema_acc=st.ema_acc,
             mtp_h_primed=st.mtp_h_primed,
             supported_verify_k=eff_verify_k,
-            ensure_m4_cb=ensure_m4_cb,
             eos_id=EOS_ID,
         )
         st.cur_k = next_k

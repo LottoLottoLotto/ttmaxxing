@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 from ttmx.blocks import spec_sample as _sampling
 from ttmx.core.interfaces import SamplingConfig
@@ -57,7 +57,6 @@ def execute_spec_decode_step(
     ema_acc: float = 0.72,
     mtp_h_primed: bool = False,
     supported_verify_k: Sequence[int] = (1, 3),
-    ensure_m4_cb: Optional[Callable[[], None]] = None,
     eos_id: int = 2,
 ) -> Tuple[Tuple[int, ...], int, int, int, float, bool, str]:
     """Execute one solo decode cycle using DraftDepthPolicy (lookup -> MTP -> plain) + exact verify.
@@ -81,7 +80,6 @@ def execute_spec_decode_step(
             spec_k=sampling.spec_k,
             cur_mtp_k=cur_mtp_k,
             supported_verify_k=supported_verify_k,
-            allow_lazy_m4=(ensure_m4_cb is not None),
         )
 
     t_cyc0 = time.perf_counter()
@@ -119,8 +117,6 @@ def execute_spec_decode_step(
         return (int(nxt),), 0, 0, cur_mtp_k, ema_acc, False, "none"
 
     if dec.source == "lookup":
-        if (3 not in supported_verify_k) and (ensure_m4_cb is not None):
-            ensure_m4_cb()
         drafts = list(dec.draft_tokens)
         cur_K = len(drafts)
         M = 4

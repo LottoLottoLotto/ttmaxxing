@@ -264,14 +264,11 @@ class DraftDepthPolicy:
         spec_k: int = -1,
         cur_mtp_k: int | None = None,
         supported_verify_k: Sequence[int] = (1, 3),
-        allow_lazy_m4: bool = False,
     ) -> DraftDecision:
         if spec_k == 0 or remaining_budget <= 1:
             return DraftDecision(source="none", mtp_k=0)
 
         max_supported = max(supported_verify_k) if supported_verify_k else 0
-        if allow_lazy_m4 and max_supported > 0:
-            max_supported = max(max_supported, 3)
         cap_k = min(max_supported, remaining_budget - 1)
         if cap_k <= 0:
             return DraftDecision(source="none", mtp_k=0)
@@ -282,8 +279,7 @@ class DraftDepthPolicy:
             return DraftDecision(source="mtp", mtp_k=k_eff)
 
         # Auto policy (spec_k < 0): try zero-cost host lookup first (K=3 / M=4 only, min match >= 4)
-        can_m4 = (3 in supported_verify_k) or (allow_lazy_m4 and bool(supported_verify_k))
-        if self.enable_lookup and can_m4 and cap_k >= 3:
+        if self.enable_lookup and (3 in supported_verify_k) and cap_k >= 3:
             lk_cap = min(self.max_lookup_k, cap_k)
             cand, mlen = drafter.draft(lk_cap)
             req_match = self.min_lookup_match_long if cur_pos >= self.mtp_disable_pos else self.min_lookup_match
