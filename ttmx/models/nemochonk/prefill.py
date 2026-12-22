@@ -1274,9 +1274,7 @@ def prefill_chunked(
                 fi = blk.ffn_idx
                 tw2 = time.perf_counter()
                 f_read = wide_read_tt(streams, model.ffn_read_facs[fi])
-                # Dense FFN layers (esp. L69/L71) carry large outlier activations where stock
-                # ttnn.rms_norm loses precision before squared-ReLU; always use exact_rmsnorm there.
-                if C >= 64 and (C % 32 == 0) and blk.ffn_type != "-":
+                if C >= 64 and (C % 32 == 0):
                     fn_f = ttnn.rms_norm(f_read, epsilon=model.norm_eps, weight=model.ffn_norm_w[fi], compute_kernel_config=model.cfgs["hifi4_fp32"])
                     ffn_in = ttnn.typecast(fn_f, ttnn.bfloat16); fn_f.deallocate(True)
                 else:

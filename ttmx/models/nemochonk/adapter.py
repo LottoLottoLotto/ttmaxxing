@@ -378,7 +378,7 @@ class NemoChonkAdapter(TTModelAdapter):
         # Derive exact KV bytes/block directly from loaded DSA layers when available
         # (8 layers x 64 tok x (K=256 + V=256 + idx_K=128) x 2 B BF16 = 655,360 B/block).
         if getattr(self, "model", None) is not None:
-            dsa_mixers = [self.model.mixers[b.mixer_idx] for b in self.model.blocks if b.mixer_type == "S"]
+            dsa_mixers = [self.model.mixers[b.mixer_idx] for b in self.model.blocks if b.mixer_type != "M"]
             kv_per_block = sum(64 * (2 * int(mx.head_dim) + int(mx.idx_head_dim)) * 2 for mx in dsa_mixers)
         else:
             kv_per_block = 8 * 64 * (256 + 256 + 128) * 2  # 655,360 B/block
