@@ -213,3 +213,8 @@ Audited read-only from `~/work/bfp4-quant/upstream/tt-metal/models/demos/muse_gl
 5. **Collectives (`BFP8` + Persistent CCL Buffers):**
    - *Persistent CCL buffers (`MultichipDecoder.ccl_buffers`):* **`0.0` bit-exact**, removes per-op CCL buffer setup; safe for all `72` reductions.
    - *`BFP8_B` collectives:* Not bit-exact (needs accuracy gate). Lowest-risk targets are MoE `routed_lat` (immediately RMSNorm-ed) and FFN `w2` (`dense_ffn`/`shared_ffn`), mirroring Muse-Glimmer (`bfloat8_b` on `mlp.down_proj`, `bfloat16` on sensitive `sliding_attention`); keep `GDP wo` and `DSA wo` in `BF16/FP32` unless gated.
+6. **Additional QB2 Hybrid-Model Patterns (`qwen38_27b_qb2`, Apache-2.0):**
+   - *Fused comm+matmul (`S1` candidate):* `ttnn.experimental.all_gather_minimal_matmul_async` and `minimal_matmul_strided_reduce_scatter_async` (`decoder_tp.py _linear`) fuse communication + matmul with persistent buffers for `wqkvgdb`/`wo`/shared FFN (verify presence, precision, and fixed summation order in our image).
+   - *Recurrent traced-prefill retention (`P1` end state):* `_release_traces(keep_prefill=True)` keeps prefill traces of a recurrent model live while decode traces are swapped.
+   - *Device-side grammar mask (`JSON/tool calls` later):* in-sampler grammar masking (`tests/unit/test_device_grammar.py`) avoids host-side vocab masking overhead.
+   - *Batched padded short prefill (`P1` short-prompt wall throughput):* pack several waiting short prompts (`17–64` tokens) as independent rows of one padded chunk launch (same WY/SDPA math as lone padded prefill → `0.0` bit-identical regardless of load, recovering 8-client wall throughput `180.6 → ~210+ tok/s` without deviating from the lone path).
