@@ -1286,7 +1286,8 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/admin/status":
             busy = int(srv.engine.lock.locked())
             kv_free = getattr(getattr(srv.engine, "_kv_pool", None), "num_free_blocks", -1)
-            kv_total = getattr(getattr(srv.engine, "_kv_pool", None), "num_blocks", -1)
+            kv_raw = getattr(getattr(srv.engine, "_kv_pool", None), "num_blocks", 0)
+            kv_total = max(0, kv_raw - 1) if kv_raw > 0 else -1
             self._send_json(
                 200,
                 {
