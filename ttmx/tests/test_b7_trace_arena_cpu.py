@@ -153,7 +153,7 @@ def _make_clean_arena(
 def test_arena_capture_and_complete_accounting() -> None:
     arena, fake_ttnn = _make_clean_arena()
     entry = arena.capture_with_arena("m3a_batched_B4_K2048", lambda: None)
-    assert entry.capture_dram_per_bank == 10_000_000
+    assert entry.capture_dram_per_bank == 10_000_000 - 4_194_304
     assert entry.capture_l1_per_bank == 4096
     assert len(entry.dram_scratch_ranges) == 2
 

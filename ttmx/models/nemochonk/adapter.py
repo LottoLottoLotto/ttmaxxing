@@ -30,6 +30,7 @@ from ttmx.models.nemochonk.prefill import prefill_chunked
 from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
 from ttmx.backend.ttnn import ChipLockManager, DeviceSession
 from ttmx.backend.ttnn.lifecycle import get_free_dram_bytes
+from ttmx.backend.ttnn.trace_arena import corruptible_allocation_scope
 from ttmx.blocks import sampling as _sampling
 from ttmx.core.interfaces import (
     DeviceGroup,
@@ -683,17 +684,32 @@ class NemoChonkAdapter(TTModelAdapter):
 
                 eff_yield_cb = _arena_guarded_yield
             try:
-                lg = prefill_chunked(
-                    self.model, toks_chunk, st_pf,
-                    chunk_size=self._choose_chunk_size(len(toks_chunk)),
-                    session=self.sess,
-                    sync_final_device_state=sync_dev,
-                    compute_logits=is_final,
-                    aligned_wy_split=True,
-                    pad_to_prepared_ladder=True,
-                    block_yield_cb=eff_yield_cb,
-                    block_yield_budget_s=block_yield_budget_s,
-                )
+                pf_scope = corruptible_allocation_scope(self.model.md, ttnn) if keep_live_traces else None
+                if pf_scope is not None:
+                    with pf_scope:
+                        lg = prefill_chunked(
+                            self.model, toks_chunk, st_pf,
+                            chunk_size=self._choose_chunk_size(len(toks_chunk)),
+                            session=self.sess,
+                            sync_final_device_state=sync_dev,
+                            compute_logits=is_final,
+                            aligned_wy_split=True,
+                            pad_to_prepared_ladder=True,
+                            block_yield_cb=eff_yield_cb,
+                            block_yield_budget_s=block_yield_budget_s,
+                        )
+                else:
+                    lg = prefill_chunked(
+                        self.model, toks_chunk, st_pf,
+                        chunk_size=self._choose_chunk_size(len(toks_chunk)),
+                        session=self.sess,
+                        sync_final_device_state=sync_dev,
+                        compute_logits=is_final,
+                        aligned_wy_split=True,
+                        pad_to_prepared_ladder=True,
+                        block_yield_cb=eff_yield_cb,
+                        block_yield_budget_s=block_yield_budget_s,
+                    )
             finally:
                 self._yield_live_tensors = None
             chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0

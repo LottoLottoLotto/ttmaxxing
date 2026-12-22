@@ -531,7 +531,7 @@ class NemoChonkBatchedRunner:
             for kv_lim in self.kv_tiers:
                 self._run_batched_graph(B, kv_lim)
                 ttnn.synchronize_device(self.md)
-        # 2. Capture fast_kv_len traces cleanly (higher tiers captured on demand with warm cache!)
+        # 2. Capture fast_kv_len traces cleanly inside TraceScratchArena (which seals pre-capture DRAM holes)
         for B in self.batch_buckets:
             kv_lim = self.fast_kv_len
             tname = f"m3a_batched_B{B}_K{kv_lim}"
@@ -833,3 +833,5 @@ class NemoChonkBatchedRunner:
 
     def close(self) -> None:
         self.release_all_traces()
+        if self._trace_arena is not None:
+            self._trace_arena.release_hole_plugs()

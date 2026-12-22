@@ -1110,11 +1110,18 @@ def _collect_yield_live_tensors(
     for mi, st in states.items():
         if st is None:
             continue
-        # Only include tensors allocated dynamically during prefill (conv_tail3_rm when not borrowed);
-        # persistent pool states (S, conv_packed, paged KV) are pre-allocated before trace capture.
+        # Include tensors allocated dynamically during prefill (conv_tail3_rm when not borrowed,
+        # and DSA _ik_dev_chunks / _k_dev_chunks / _v_dev_chunks); persistent pool states
+        # (S, conv_packed, paged KV) are pre-allocated before trace capture.
         t_tail = getattr(st, "conv_tail3_rm", None)
         if t_tail is not None and not getattr(st, "_tail3_borrowed", False) and hasattr(t_tail, "buffer_address"):
             out.append((f"states[{mi}].conv_tail3_rm", t_tail))
+        for attr in ("_ik_dev_chunks", "_k_dev_chunks", "_v_dev_chunks"):
+            chunks = getattr(st, attr, None)
+            if chunks:
+                for ci, ct in enumerate(chunks):
+                    if ct is not None and hasattr(ct, "buffer_address"):
+                        out.append((f"states[{mi}].{attr}[{ci}]", ct))
     return out
 
 
@@ -1247,7 +1254,7 @@ def prefill_chunked(
         emb_sh = ttnn.embedding(ids_tt, model.emb_w, layout=ttnn.TILE_LAYOUT)
         ids_tt.deallocate(True)
         emb_4d = ttnn.reshape(emb_sh, (1, 1, C, 768)); emb_sh.deallocate(False)
-        emb_bf16 = all_gather_tp(emb_4d, dim=3)
+        emb_bf16 = all_gather_tp(emb_4d, dim=3); emb_4d.deallocate(True)
         emb_fp32 = ttnn.typecast(emb_bf16, ttnn.float32); emb_bf16.deallocate(True)
         streams = [emb_fp32, ttnn.clone(emb_fp32), ttnn.clone(emb_fp32)]
         if layer_hook is not None:

@@ -1,0 +1,77 @@
+{
+  "stage": "S3_real_4chip_arena",
+  "git_commit": "unknown",
+  "wall_s": 119.31,
+  "prog_cache_after_capture": 795,
+  "prog_cache_after_all_cases": 795,
+  "prog_cache_growth": 0,
+  "trace_arena_stats": {
+    "active_traces": [
+      "m3a_batched_B4_K2048",
+      "m3a_batched_B8_K2048"
+    ],
+    "arena_shape": [
+      1,
+      1,
+      4096,
+      4096
+    ],
+    "scratch_range_counts": {
+      "m3a_batched_B4_K2048": 85,
+      "m3a_batched_B8_K2048": 85
+    },
+    "mem_view_calls": 144,
+    "mem_view_avg_us": 16873.97
+  },
+  "cases": [
+    {
+      "case": "B4_C512",
+      "B": 4,
+      "n_decoders": 4,
+      "prompt_len": 512,
+      "chunk_size": 512,
+      "yields_executed": 36,
+      "decode_steps_checked": 12,
+      "prefill_max_abs_diff": 0.0,
+      "decode_max_abs_diff": 0.0,
+      "passed": true
+    },
+    {
+      "case": "B4_C2048",
+      "B": 4,
+      "n_decoders": 4,
+      "prompt_len": 2048,
+      "chunk_size": 2048,
+      "yields_executed": 38,
+      "decode_steps_checked": 12,
+      "prefill_max_abs_diff": 0.0,
+      "decode_max_abs_diff": 0.0,
+      "passed": true
+    },
+    {
+      "case": "B4_padded_L100",
+      "B": 4,
+      "n_decoders": 4,
+      "prompt_len": 100,
+      "chunk_size": 2048,
+      "yields_executed": 35,
+      "decode_steps_checked": 12,
+      "prefill_max_abs_diff": 0.0,
+      "decode_max_abs_diff": 0.0,
+      "passed": true
+    },
+    {
+      "case": "B8_C4096",
+      "B": 8,
+      "n_decoders": 7,
+      "prompt_len": 4096,
+      "chunk_size": 4096,
+      "yields_executed": 35,
+      "decode_steps_checked": 12,
+      "prefill_max_abs_diff": 0.0,
+      "decode_max_abs_diff": 0.0,
+      "passed": true
+    }
+  ],
+  "all_pass": true
+}

@@ -16,6 +16,7 @@ allocation-free prefill:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 from dataclasses import dataclass
@@ -24,6 +25,20 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 
 from ttmx.core.scheduler import compute_yield_policy  # noqa: F401 (re-exported)
+
+
+def corruptible_allocation_scope(mesh_device: Any, ttnn_mod: Any = None):
+    """Enter `ttnn.tools.trace_allocation_tracker.corruptible_allocation_scope(mesh_device)` when available."""
+    if ttnn_mod is None:
+        try:
+            import ttnn as _ttnn
+            ttnn_mod = _ttnn
+        except ImportError:
+            return contextlib.nullcontext()
+    tools = getattr(ttnn_mod, "tools", None)
+    tracker = getattr(tools, "trace_allocation_tracker", None) if tools is not None else None
+    fn = getattr(tracker, "corruptible_allocation_scope", None) if tracker is not None else None
+    return fn(mesh_device) if fn is not None else contextlib.nullcontext()
 
 
 @dataclass
@@ -174,10 +189,77 @@ class TraceScratchArena:
             ttnn_mod = _ttnn
         self._ttnn = ttnn_mod
         self.entries: Dict[str, CapturedArenaEntry] = {}
+        self._hole_plugs: List[Tuple[Any, int]] = []  # [(tensor, bytes_per_bank), ...]
         self._mem_view_calls: int = 0
         self._mem_view_ns: int = 0
 
+    def _arena_owned_dram_per_bank(self) -> int:
+        total = sum(bpb for _, bpb in self._hole_plugs)
+        for e in self.entries.values():
+            if e.arena_ranges_per_chip:
+                total += int(e.arena_ranges_per_chip[0][1])
+        return total
+
+    def seal_dram_holes(self, *, rep_mapper: Any = None, max_plugs: int = 2048) -> Tuple[int, int]:
+        """Plug pre-existing DRAM fragmentation holes below the arena frontier before trace capture.
+
+        TT-Metal's DRAM allocator is bottom-up first-fit; small holes left behind by weight
+        loading can attract tiny trace temporaries outside `[arena_lo, arena_hi)`. Sealing
+        them with descending-size buffers keeps 100% of trace scratch strictly inside the arena.
+        Returns `(num_plugs, total_bytes_per_bank_sealed)`.
+        """
+        probe_arena = self._alloc_arena_tensor(rep_mapper)
+        frontier = min(lo for lo, _ in tensor_dram_ranges_per_chip(probe_arena, num_dram_banks=self.num_dram_banks, ttnn_mod=self._ttnn))
+        probe_arena.deallocate(True)
+
+        plug_specs = (
+            (self.arena_shape, self._ttnn.TILE_LAYOUT),
+            ((1, 1, 1024, 4096), self._ttnn.TILE_LAYOUT),
+            ((1, 1, 256, 4096), self._ttnn.TILE_LAYOUT),
+            ((1, 1, 64, 4096), self._ttnn.TILE_LAYOUT),
+            ((1, 1, 32, 2048), self._ttnn.TILE_LAYOUT),
+            ((1, 1, 32, 512), self._ttnn.TILE_LAYOUT),
+            ((1, 1, 32, 256), self._ttnn.TILE_LAYOUT),
+            ((1, 1, 8, 512), self._ttnn.ROW_MAJOR_LAYOUT),
+            ((1, 1, 8, 128), self._ttnn.ROW_MAJOR_LAYOUT),
+            ((1, 1, 8, 32), self._ttnn.ROW_MAJOR_LAYOUT),
+        )
+        n_plugs = 0
+        total_bpb = 0
+        for shape, layout in plug_specs:
+            while len(self._hole_plugs) < max_plugs:
+                if hasattr(self._ttnn, "zeros"):
+                    t = self._ttnn.zeros(shape, dtype=self._ttnn.bfloat16, layout=layout, device=self.md)
+                else:
+                    kw: Dict[str, Any] = {"device": self.md, "dtype": self._ttnn.bfloat16, "layout": layout}
+                    if rep_mapper is not None:
+                        kw["mesh_mapper"] = rep_mapper
+                    t = self._ttnn.from_torch(torch.zeros(shape, dtype=torch.bfloat16), **kw)
+                ranges = tensor_dram_ranges_per_chip(t, num_dram_banks=self.num_dram_banks, ttnn_mod=self._ttnn)
+                if min(lo for lo, _ in ranges) < frontier:
+                    self._hole_plugs.append((t, int(ranges[0][1])))
+                    n_plugs += 1
+                    total_bpb += ranges[0][1]
+                else:
+                    t.deallocate(True)
+                    break
+        return n_plugs, total_bpb
+
+    def release_hole_plugs(self) -> None:
+        for t, _ in self._hole_plugs:
+            t.deallocate(True)
+        self._hole_plugs.clear()
+
     def _alloc_arena_tensor(self, rep_mapper: Any) -> Any:
+        # Use ttnn.zeros directly on device (zero temporary ROW_MAJOR staging buffer, so no
+        # hole is left underneath the arena!). Fall back to from_torch for CPU fake ttnn.
+        if hasattr(self._ttnn, "zeros"):
+            return self._ttnn.zeros(
+                self.arena_shape,
+                dtype=self._ttnn.bfloat16,
+                layout=self._ttnn.TILE_LAYOUT,
+                device=self.md,
+            )
         kw: Dict[str, Any] = {
             "device": self.md,
             "dtype": self._ttnn.bfloat16,
@@ -195,7 +277,11 @@ class TraceScratchArena:
         rep_mapper: Any = None,
         release_on_fail: Optional[Callable[[], None]] = None,
     ) -> CapturedArenaEntry:
-        """Reserve DRAM arena -> free -> capture with graph recording -> verify containment -> lock placeholder."""
+        """Seal pre-existing holes -> reserve DRAM arena -> free -> capture with graph recording
+        -> verify strict containment -> lock placeholder -> record capture-time DRAM & L1 baselines."""
+        if hasattr(self._ttnn, "ROW_MAJOR_LAYOUT") and hasattr(self._ttnn, "zeros"):
+            with corruptible_allocation_scope(self.md, self._ttnn):
+                self.seal_dram_holes(rep_mapper=rep_mapper)
         arena = self._alloc_arena_tensor(rep_mapper)
         arena_per_chip = tensor_dram_ranges_per_chip(arena, num_dram_banks=self.num_dram_banks, ttnn_mod=self._ttnn)
         arena.deallocate(True)
@@ -220,7 +306,8 @@ class TraceScratchArena:
                         f"[{s0:#x}, {s0 + s_sz:#x}) landed outside arena [{alo:#x}, {ahi:#x})!"
                     )
 
-        placeholder = self._alloc_arena_tensor(rep_mapper)
+        with corruptible_allocation_scope(self.md, self._ttnn):
+            placeholder = self._alloc_arena_tensor(rep_mapper)
         ph_per_chip = tensor_dram_ranges_per_chip(placeholder, num_dram_banks=self.num_dram_banks, ttnn_mod=self._ttnn)
         if ph_per_chip != arena_per_chip:
             placeholder.deallocate(True)
@@ -242,6 +329,9 @@ class TraceScratchArena:
             capture_l1_per_bank=cap_l1,
         )
         self.entries[trace_name] = entry
+        # Store baseline excluding arena-owned placeholders & hole plugs so capturing/releasing
+        # a sibling trace bucket (e.g. B=8 alongside B=4) never skews DRAM accounting.
+        entry.capture_dram_per_bank = cap_dram - self._arena_owned_dram_per_bank()
         return entry
 
     def assert_live_disjoint(
@@ -333,11 +423,12 @@ class TraceScratchArena:
         self._mem_view_ns += time.perf_counter_ns() - t0
         self._mem_view_calls += 1
 
-        actual_dram_delta = cur_dram - entry.capture_dram_per_bank
+        actual_dram_delta = (cur_dram - self._arena_owned_dram_per_bank()) - entry.capture_dram_per_bank
         if actual_dram_delta != listed_dram_sum:
             raise RuntimeError(
                 f"HARD GUARD ({trace_name}): DRAM live-at-yield accounting mismatch! "
-                f"actual_delta={actual_dram_delta} B/bank (cur={cur_dram}, capture={entry.capture_dram_per_bank}) "
+                f"actual_delta={actual_dram_delta} B/bank (cur_excl_arena={cur_dram - self._arena_owned_dram_per_bank()}, "
+                f"capture_excl_arena={entry.capture_dram_per_bank}) "
                 f"!= listed_live_sum={listed_dram_sum} B/bank ({len(seen_addrs_c0)} unique listed tensors)"
             )
         if cur_l1 > entry.capture_l1_per_bank:
