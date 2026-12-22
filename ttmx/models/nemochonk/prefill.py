@@ -570,8 +570,10 @@ def _dsa_chunk_prefill(
             pre_pt = getattr(state_tt, "pt_tail_buf", None)
             if pre_pt is not None:
                 n_blk_t = int(pre_pt.shape[1])
+                if len(bt) > n_blk_t:
+                    raise ValueError(f"Unaligned-tail block_table len {len(bt)} exceeds pt_tail_buf capacity {n_blk_t}")
                 pt_row_t = torch.zeros((1, n_blk_t), dtype=torch.int32)
-                for bi, bid in enumerate(bt[:n_blk_t]):
+                for bi, bid in enumerate(bt):
                     pt_row_t[0, bi] = int(bid)
                 rh = ttnn.from_torch(pt_row_t, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
                 ttnn.copy_host_to_device_tensor(rh, pre_pt)

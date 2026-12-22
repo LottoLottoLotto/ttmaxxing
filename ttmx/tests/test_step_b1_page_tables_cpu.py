@@ -358,13 +358,15 @@ def test_loaded_runtime_info_and_flag_mismatch_fails_startup() -> None:
         def loaded_runtime_info(self):
             return {
                 "precision": "bfp8",
+                "bfp8_classes": ["dsa_proj", "gdp_proj", "lm_head", "moe_shared", "mtp_head"],
                 "weight_override_sha256": "deadbeef1234",
                 "total_slots": 4,
-                "max_ctx": 8192,
+                "max_ctx": 33024,
+                "ttnn_version": "0.86.0",
                 "tt_metal_pin": "cand",
             }
 
-    ad = _LoadedAdapter(max_seq_len=8192)
+    ad = _LoadedAdapter(max_seq_len=33024)
     eng = InProcessEngine(ad, total_slots=4)
     srv = TTMXHTTPServer(("127.0.0.1", 0), eng, None, model_name="fake-model")  # type: ignore[arg-type]
     th = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -377,18 +379,21 @@ def test_loaded_runtime_info_and_flag_mismatch_fails_startup() -> None:
             p = json.loads(r.read().decode("utf-8"))
         for obj in (h, p):
             assert obj["precision"] == "bfp8"
+            assert obj["bfp8_classes"] == ["dsa_proj", "gdp_proj", "lm_head", "moe_shared", "mtp_head"]
             assert obj["weight_override_sha256"] == "deadbeef1234"
             assert obj["total_slots"] == 4
+            assert obj["ttnn_version"] == "0.86.0"
             assert obj["tt_metal_pin"] == "cand"
-        assert h["max_seq_len"] == 8192 and p["default_generation_settings"]["n_ctx"] == 8192
+        assert h["max_seq_len"] == 33024 and p["default_generation_settings"]["n_ctx"] == 33024
 
         # Exact match passes
-        verify_loaded_config(eng, expected_precision="bfp8", expected_slots=4, expected_pin="cand")
+        verify_loaded_config(eng, expected_precision="bfp8", expected_slots=4, expected_max_ctx=33024, expected_pin="cand")
 
-        # Flag that did not reach the engine MUST fail startup loudly!
+        # Flag that did not reach the engine (incl. max_ctx capped 262144 -> 33024!) MUST fail startup loudly!
         for kw in (
             {"expected_precision": "release"},
             {"expected_slots": 8},
+            {"expected_max_ctx": 262144},
             {"expected_pin": "pinned"},
         ):
             try:
