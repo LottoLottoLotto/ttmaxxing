@@ -182,18 +182,15 @@ def main() -> None:
             ]),
         ))
 
-        # Long-context row starting past 32K (> 32,768 tokens)
+        # Long-context row starting past 32K (> 32,768 tokens, <= 34,000 tokens)
         filler_para = (
             "The distributed inference engine schedules prefill chunks and batched decode steps across four Blackhole "
             "chips connected in a two-link ring topology while maintaining strict per-tenant KV block isolation. "
         )
-        long_text = (filler_para * 1350) + "\nNow summarize the main architectural guarantees mentioned above in one concise paragraph."
+        suffix_q = "\nNow summarize the main architectural guarantees mentioned above in one concise paragraph."
+        long_text = (filler_para * 950) + suffix_q
         long_ids = tok.format_chat([{"role": "user", "content": long_text}])
-        if len(long_ids) <= 32768:
-            # Pad deterministically to ~33,100 tokens
-            pad_unit = tok.encode(filler_para)
-            while len(long_ids) < 33100:
-                long_ids = long_ids[:16] + pad_unit + long_ids[16:]
+        assert 32768 < len(long_ids) < 36864, f"Unexpected long_ctx length: {len(long_ids)}"
         prompt_specs.append(("long_ctx_33k", "long_ctx_gt32k", long_ids))
 
         n_gen = 256
