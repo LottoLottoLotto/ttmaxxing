@@ -902,17 +902,27 @@ def _moe_chunk_prefill(
             grouped_combine,
             grouped_pack,
         )
+        router_topk = moe_layer.prefill_router_topk
+        if router_topk is not None and C not in router_topk.bias_tt:
+            router_topk = None  # not a prepared chunk size
         t_m0 = time.perf_counter()
         # Mandatory skip of padded rows: only read & route rows 0 .. vlen - 1!
-        r_logits = ttnn.to_torch(ttnn.get_device_tensors(rl_tt)[0])[0, 0, :vlen, :].float()
-        rl_tt.deallocate(True)
+        if router_topk is not None:
+            cand_ids, cand_logits = router_topk.read_candidates(rl_tt, vlen)
+        else:
+            r_logits = ttnn.to_torch(ttnn.get_device_tensors(rl_tt)[0])[0, 0, :vlen, :].float()
+            rl_tt.deallocate(True)
         t_m1 = time.perf_counter()
         # Lever P4: launch shared_expert on device IMMEDIATELY after rl_tt D2H so the 4 chips execute
         # sh_w1 -> clamped_relu2 -> sh_w2 -> all_reduce IN PARALLEL while host computes topk + metadata!
         shared_out = _launch_shared_expert()
-        topk_ids, topk_weights = sigmoid_bias_topk(
-            r_logits, moe_layer.router_biases, topk=moe_layer.topk, routed_scale=moe_layer.routed_scale
-        )
+        if router_topk is not None:
+            topk_ids, topk_weights = router_topk.select(cand_ids, cand_logits, rl_tt)
+            rl_tt.deallocate(True)
+        else:
+            topk_ids, topk_weights = sigmoid_bias_topk(
+                r_logits, moe_layer.router_biases, topk=moe_layer.topk, routed_scale=moe_layer.routed_scale
+            )
         if routing_log is not None:
             for r_i in range(vlen):
                 routing_log.append(topk_ids[r_i].tolist())

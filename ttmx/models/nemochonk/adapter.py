@@ -128,6 +128,7 @@ class NemoChonkAdapter(TTModelAdapter):
         precision: Optional[str] = None,
         kv_pool_blocks: Optional[int] = None,
         enable_lookup_draft: Optional[bool] = None,
+        moe_device_topk: Optional[bool] = None,
     ) -> None:
         eff_prec = (precision or os.environ.get("NEMOCHONK_PRECISION", "bfp8")).strip().lower()
         if eff_prec not in ("bfp8", "release"):
@@ -213,6 +214,7 @@ class NemoChonkAdapter(TTModelAdapter):
             bfp8_classes=bfp8_classes,
             rep_shared_bfp8=rep_shared_bfp8,
             q4_weights_path=q4_weights_path,
+            moe_device_topk=moe_device_topk,
         )
         self._batched: Optional[NemoChonkBatchedRunner] = None
         self._slot_prefill_states: Dict[int, dict] = {}
@@ -430,6 +432,7 @@ class NemoChonkAdapter(TTModelAdapter):
             "max_ctx": int(self.max_seq_len),
             "ttnn_version": self._loaded_ttnn_version,
             "tt_metal_pin": self._loaded_tt_metal_pin,
+            "moe_device_topk": self.model.moe_device_topk,
             "prog_cache_guard": self.sess.prog_cache_guard_stats(),
         }
         if self._batched is not None and getattr(self._batched, "kv_pool_sizing_info", None):

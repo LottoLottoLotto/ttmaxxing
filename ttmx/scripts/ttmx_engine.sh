@@ -65,6 +65,7 @@ exec docker run -i --rm --init --name "$CNAME" \
   -e NEMOCHONK_BFP8_CLASSES="${NEMOCHONK_BFP8_CLASSES:-}" \
   -e NEMOCHONK_REP_SHARED_BFP8="${NEMOCHONK_REP_SHARED_BFP8:-0}" \
   -e NEMOCHONK_Q4_WEIGHTS="${NEMOCHONK_Q4_WEIGHTS:-}" \
+  -e TTMX_MOE_DEVICE_TOPK="${TTMX_MOE_DEVICE_TOPK:-0}" \
   --entrypoint "$PY" \
   "$IMAGE" \
   -m ttmx.engine --adapter nemochonk --max-seq-len "${NEMOCHONK_MAX_SEQ_LEN:-32768}" "$@"

@@ -9,6 +9,7 @@ Layout A (text-only):
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -73,6 +74,7 @@ class NemoChonkModelTT:
         bfp8_classes: Optional[set] = None,
         rep_shared_bfp8: bool = False,
         q4_weights_path: Optional[str] = None,
+        moe_device_topk: Optional[bool] = None,
     ):
         self.md = mesh_device
         init_oneshot_ar_pool(mesh_device)
@@ -82,6 +84,9 @@ class NemoChonkModelTT:
         self.k1_cache_dir = k1_cache_dir
         self.bfp8_classes = set(bfp8_classes) if bfp8_classes else set()
         self.rep_shared_bfp8 = bool(rep_shared_bfp8)
+        if moe_device_topk is None:
+            moe_device_topk = os.environ.get("TTMX_MOE_DEVICE_TOPK", "0").strip().lower() in ("1", "true", "yes", "on")
+        self.moe_device_topk = bool(moe_device_topk) and use_k1
         self.q4_weights_path = q4_weights_path
         self.max_seq_len = max_seq_len
         self.params = json.loads((self.model_dir / "params.json").read_text())
@@ -183,6 +188,7 @@ class NemoChonkModelTT:
                         mesh_device, self.store, fi, self.params, self.cfgs,
                         cache_dir=cache_dir, use_k1=use_k1, k1_cache_dir=k1_cache_dir,
                         bfp8_classes=self.bfp8_classes, rep_shared_bfp8=self.rep_shared_bfp8,
+                        device_topk=self.moe_device_topk,
                     )
                     moe_loaded += 1
                     if moe_loaded % 4 == 0 or moe_loaded == 1 or moe_loaded == 28:

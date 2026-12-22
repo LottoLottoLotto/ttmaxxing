@@ -13,12 +13,14 @@ Exact architecture per mistral-nemochonk-vllm (mlp.py:32-109, moe.py:50-100, 424
 """
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from functools import lru_cache
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 import ttnn
 
 from nemochonk_ref import decode_mxfp4, sigmoid_bias_topk
+from ttmx.core.scheduler import PREPARED_CHUNK_LADDER
 from ttmx.kernels.k1_moe import (
     NemoChonkBatchedExperts,
     NemoChonkFusedRouter,
@@ -76,6 +78,107 @@ class DenseFFNTT:
         self.w2.deallocate(True)
 
 
+@lru_cache(maxsize=None)
+def _router_scratch(rows: int, num_experts: int) -> torch.Tensor:
+    """Host buffer for full-width router logits, shared by all layers (they route one at a time)."""
+    return torch.zeros((rows, num_experts), dtype=torch.float32)
+
+
+class PrefillRouterTopk:
+    """Prefill routing for one MoE layer that reads back 32 candidates per row instead of all 512 logits.
+
+    The device only proposes candidates: it ranks experts by its own sigmoid(logits) + bias and gathers the raw
+    logits of its top 32. The host recomputes the keys from those raw logits, so ids, id order and weights are
+    bit-identical to `sigmoid_bias_topk` on the full logits. Rows where 32 candidates cannot prove that are re-read
+    in full:
+      - equal keys within the top k+1: torch.topk's choice and order then depend on the whole row;
+      - rank-k key within device error of the weakest candidate: a better expert may have been left out.
+    """
+
+    CANDIDATES = 32  # a full tile column: same readback size as 10, and gather needs no index tile padding
+    # Bound on |device key - host key|. The op's FP32 sigmoid and bias add should stay within a few ULP;
+    # stage_moe_device_topk_1chip.py measures the real error against this bound.
+    KEY_ERR = 2.0 ** -16
+
+    def __init__(
+        self,
+        mesh_device,
+        router_biases: torch.Tensor,
+        topk: int,
+        routed_scale: float,
+        chunk_sizes: Sequence[int] = PREPARED_CHUNK_LADDER,
+    ):
+        self._grouped_topk = ttnn.experimental.deepseek_prefill.moe_grouped_topk
+        self.router_biases = router_biases
+        self.topk = topk
+        self.routed_scale = routed_scale
+        self.reread_rows = 0
+        num_experts = router_biases.shape[0]
+        max_c = max(chunk_sizes)
+        self._scratch = _router_scratch(max_c, num_experts)
+        # The op does not broadcast the bias. One buffer (8 MB per layer and chip) holds the largest chunk; smaller
+        # chunks are zero-copy views of it.
+        self._bias_full_tt = ttnn.from_torch(
+            router_biases.view(1, 1, 1, num_experts).expand(1, 1, max_c, num_experts).contiguous(),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=rep_mapper(mesh_device),
+        )
+        self.bias_tt = {c: ttnn.narrow(self._bias_full_tt, 2, 0, c) for c in chunk_sizes}
+
+    def launch_candidates(self, rl_tt):
+        """Enqueue the search on router logits [1, 1, C, E] FP32; return (ids UINT16, raw logits FP32) [1, 1, C, 32]."""
+        w_tt, ids_tt = self._grouped_topk(
+            rl_tt, self.bias_tt[rl_tt.shape[2]],
+            n_groups=1, summed_experts_per_group=1, topk_groups=1,
+            n_activated_experts=self.CANDIDATES, score_func="sigmoid",
+        )
+        w_tt.deallocate(True)
+        return ids_tt, ttnn.gather(rl_tt, -1, ids_tt)
+
+    def read_candidates(self, rl_tt, valid_len: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return host (ids int64, raw logits FP32), both [valid_len, 32]."""
+        ids_tt, logits_tt = self.launch_candidates(rl_tt)
+        ids = ttnn.to_torch(ttnn.get_device_tensors(ids_tt)[0])[0, 0, :valid_len, :].to(torch.int64)
+        logits = ttnn.to_torch(ttnn.get_device_tensors(logits_tt)[0])[0, 0, :valid_len, :].float()
+        ids_tt.deallocate(True)
+        logits_tt.deallocate(True)
+        return ids, logits
+
+    def select(self, cand_ids: torch.Tensor, cand_logits: torch.Tensor, rl_tt) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return (topk_ids, topk_weights) for the candidate rows; `rl_tt` is only read for unproven rows."""
+        k = self.topk
+        # The last bit of torch.sigmoid depends on the element's position (vector body or scalar tail of a thread's
+        # share), so evaluate it at the positions the full-logits path uses. Other entries are stale and never read.
+        logits = self._scratch[: cand_ids.shape[0]].scatter_(1, cand_ids, cand_logits)
+        scores = torch.sigmoid(logits)
+        keys = scores.gather(1, cand_ids) + self.router_biases[cand_ids]
+        top = torch.topk(keys, k + 1, dim=-1, sorted=True)
+        topk_ids = cand_ids.gather(1, top.indices[:, :k])
+
+        distinct = (top.values[:, :-1] > top.values[:, 1:]).all(dim=-1)
+        covered = top.values[:, k - 1] > keys.amin(dim=-1) + 2 * self.KEY_ERR
+        unproven = (~(distinct & covered)).nonzero().flatten()
+        if unproven.numel():
+            r0 = int(unproven[0]) // 32 * 32
+            r1 = (int(unproven[-1]) // 32 + 1) * 32
+            span_tt = ttnn.narrow(rl_tt, 2, r0, r1 - r0)  # view: no device program, nothing to free
+            span = ttnn.to_torch(ttnn.get_device_tensors(span_tt)[0])[0, 0].float()
+            logits[unproven] = span[unproven - r0]
+            scores = torch.sigmoid(logits)
+            topk_ids[unproven] = torch.topk(scores[unproven] + self.router_biases, k, dim=-1, sorted=True).indices
+            self.reread_rows += unproven.numel()
+
+        sel_scores = scores.gather(1, topk_ids)
+        return topk_ids, sel_scores / sel_scores.sum(dim=-1, keepdim=True) * self.routed_scale
+
+    def deallocate(self):
+        self.bias_tt.clear()
+        self._bias_full_tt.deallocate(True)
+
+
 class ShortcutMoETT:
     """Shortcut Latent MoE with 512 BFP8_B experts (TP=4) + BF16 shared expert + FP32 router."""
 
@@ -91,6 +194,7 @@ class ShortcutMoETT:
         k1_cache_dir: Optional[str] = None,
         bfp8_classes: Optional[set] = None,
         rep_shared_bfp8: bool = False,
+        device_topk: bool = False,
     ):
         self.md = mesh_device
         self.idx = layer_idx
@@ -177,8 +281,13 @@ class ShortcutMoETT:
         self.router_biases_tt = None
         self.k1_router = None
         self.k1_experts = None
+        self.prefill_router_topk: Optional[PrefillRouterTopk] = None
 
         if use_k1:
+            if device_topk:
+                self.prefill_router_topk = PrefillRouterTopk(
+                    mesh_device, self.router_biases, self.topk, self.routed_scale
+                )
             self.router_biases_tt = ttnn.from_torch(
                 self.router_biases.view(1, 1, 1, self.num_experts),
                 dtype=ttnn.float32,
@@ -505,3 +614,5 @@ class ShortcutMoETT:
         for t in (self.w1_bank, self.w2_bank, self.router_biases_tt, getattr(self, "router_biases_32_tt", None)):
             if t is not None:
                 t.deallocate(True)
+        if self.prefill_router_topk is not None:
+            self.prefill_router_topk.deallocate()
