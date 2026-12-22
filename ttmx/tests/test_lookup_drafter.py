@@ -126,10 +126,60 @@ def test_suffix_lookup_basic_and_recency() -> None:
     d.feed([777, 888, 999])
     assert d.draft(max_k=3) == ([], 0)
 
-    # History trim keeps recent matches working
-    d_small = SuffixLookupDrafter(min_ngram=2, max_ngram=4, max_history=20)
-    d_small.feed(list(range(25)))
-    assert d_small.length <= 20
+    # Rolling ring-buffer window: evicts expired keys in O(1), keeps recent matches working
+    d_small = SuffixLookupDrafter(min_ngram=2, max_ngram=4, max_window=16)
+    d_small.feed([100, 101, 102, 103, 104, 105])  # early tokens that will roll out
+    d_small.feed(list(range(200, 220)))  # 20 more tokens -> early 100..105 evicted
+    assert d_small.length == 16
+    d_small.feed([100, 101])
+    assert d_small.draft(max_k=3) == ([], 0), "Expired n-gram should be evicted!"
+    d_small.feed([215, 216])
+    toks_r, mlen_r = d_small.draft(max_k=3)
+    assert mlen_r == 2 and toks_r == [217, 218, 219], f"Recent rolling match failed: {(toks_r, mlen_r)}"
+
+
+def test_rolling_window_250k_prompt_and_zero_rebuild_stall() -> None:
+    """Measure 250K prompt feed latency (without tracemalloc overhead) + peak memory + 20K wrap stall."""
+    import tracemalloc
+
+    big_prompt = [(i * 2654435761) & 0xFFFF for i in range(250_000)]
+    # 1. Measure wall-clock feed latency cleanly (no tracemalloc slowdown)
+    d = SuffixLookupDrafter(min_ngram=2, max_ngram=5, max_window=8192)
+    t0 = time.perf_counter()
+    d.feed(big_prompt)
+    feed_250k_ms = (time.perf_counter() - t0) * 1000.0
+    assert d.length == 8192
+
+    # 2. Measure peak Python memory separately via tracemalloc
+    tracemalloc.start()
+    d_mem = SuffixLookupDrafter(min_ngram=2, max_ngram=5, max_window=8192)
+    d_mem.feed(big_prompt)
+    _cur_bytes, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert feed_250k_ms < 50.0, f"250K prompt feed too slow: {feed_250k_ms:.2f} ms (must be < 50 ms)"
+    assert peak_bytes < 16 * 1024 * 1024, f"250K prompt memory too high: {peak_bytes / (1024**2):.2f} MiB"
+
+    # Stream 20,000 more tokens past max_window (2.4x wrap-around) -> zero rebuild stall!
+    step_us: List[float] = []
+    for i in range(20_000):
+        ts = time.perf_counter()
+        d.feed([30000 + (i % 5000)])
+        d.draft(3)
+        step_us.append((time.perf_counter() - ts) * 1e6)
+    step_us.sort()
+    mean_us = sum(step_us) / len(step_us)
+    p999_us = step_us[int(0.999 * len(step_us))]
+    max_step_ms = step_us[-1] / 1000.0
+    total_entries = sum(len(tbl) for tbl in d._index.values())
+    assert total_entries <= 4 * 8192, f"Unbounded dict growth: {total_entries} entries"
+    assert p999_us < 100.0, f"Streaming wrap-around p99.9 too high: {p999_us:.2f} us"
+    assert max_step_ms < 20.0, f"Streaming wrap-around stall detected: max_step={max_step_ms:.3f} ms"
+    print(
+        f"  [PASS] Rolling window (W=8192): 250K prompt feed={feed_250k_ms:.2f} ms, "
+        f"peak_mem={peak_bytes / (1024**2):.2f} MiB, 20K wrap mean={mean_us:.2f} us / "
+        f"p99.9={p999_us:.2f} us / max={max_step_ms:.3f} ms, entries={total_entries}"
+    )
 
 
 def test_draft_depth_policy_and_crossover() -> None:
@@ -344,6 +394,7 @@ def test_mutations_caught() -> None:
 
 if __name__ == "__main__":
     test_suffix_lookup_basic_and_recency()
+    test_rolling_window_250k_prompt_and_zero_rebuild_stall()
     test_draft_depth_policy_and_crossover()
     test_execute_spec_decode_step_greedy_and_sampled_bit_exact()
     test_mutations_caught()

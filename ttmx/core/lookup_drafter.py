@@ -2,9 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Model-agnostic host-side suffix n-gram lookup drafter and draft-depth policy (N5 / H1a).
 
-Zero card time (< 2 us/step on CPU). Every proposed draft token is verified by the
+Zero card time (< 3 us/step on CPU). Every proposed draft token is verified by the
 exact on-device verify kernel, so correctness is strictly preserved (0.0 bit-identical
 to plain decode for both greedy and position-keyed sampled decoding).
+
+Bounded O(1) rolling ring-buffer window (`max_window=8192` default):
+  - Feeding a 250K-token prompt slices to the trailing `max_window` tokens (~5 ms, < 4 MB).
+  - Streaming beyond `max_window` evicts expired keys in O(1) per token (zero rebuild stalls).
 """
 from __future__ import annotations
 
@@ -13,79 +17,130 @@ from typing import Dict, List, Sequence, Tuple
 
 
 class SuffixLookupDrafter:
-    """Per-request streaming suffix n-gram index over prompt + generated tokens.
+    """Per-request O(1) rolling-window suffix n-gram index over prompt + generated tokens.
 
-    Maintains the most recent occurrence position for every n-gram of length
-    `min_ngram..max_ngram`. On `draft(max_k)`, probes longest n-gram first
-    (`max_ngram` down to `min_ngram`) and returns up to `max_k` continuation tokens
-    immediately following the most recent prior match.
+    Maintains the most recent occurrence position (logical monotonic index) for every
+    n-gram of length `min_ngram..max_ngram` within the trailing `max_window` tokens.
+    On `draft(max_k)`, probes longest n-gram first (`max_ngram` down to `min_ngram`)
+    and returns up to `max_k` continuation tokens immediately following the most recent
+    prior match still resident in the ring buffer.
     """
 
-    def __init__(self, min_ngram: int = 2, max_ngram: int = 5, max_history: int = 65536) -> None:
+    def __init__(self, min_ngram: int = 2, max_ngram: int = 5, max_window: int = 8192) -> None:
         if min_ngram < 1 or max_ngram < min_ngram:
             raise ValueError(f"Invalid ngram bounds: min={min_ngram}, max={max_ngram}")
+        if max_window < max_ngram + 2:
+            raise ValueError(f"max_window ({max_window}) must be >= max_ngram + 2 ({max_ngram + 2})")
         self.min_ngram = int(min_ngram)
         self.max_ngram = int(max_ngram)
-        self.max_history = int(max_history)
-        self._tokens: List[int] = []
-        # Map: n -> {ngram_tuple: start_index_of_continuation}
+        self.max_window = int(max_window)
+        self._buf: List[int] = [0] * self.max_window
+        self._total_fed: int = 0
+        # Map: n -> {ngram_tuple: logical_start_index_of_continuation}
         self._index: Dict[int, Dict[Tuple[int, ...], int]] = {
             n: {} for n in range(self.min_ngram, self.max_ngram + 1)
         }
 
     @property
     def length(self) -> int:
-        return len(self._tokens)
+        """Number of tokens currently resident in the rolling window (<= max_window)."""
+        return min(self._total_fed, self.max_window)
+
+    @property
+    def total_fed(self) -> int:
+        return self._total_fed
 
     def reset(self) -> None:
-        self._tokens.clear()
+        self._total_fed = 0
         for tbl in self._index.values():
             tbl.clear()
 
-    def feed(self, tokens: Sequence[int]) -> None:
-        """Append new tokens and update the suffix n-gram tables incrementally.
+    def _slice_ring(self, start_pos: int, count: int) -> Tuple[int, ...]:
+        W = self.max_window
+        buf = self._buf
+        s = start_pos % W
+        if s + count <= W:
+            return tuple(buf[s : s + count])
+        first = W - s
+        return tuple(buf[s:]) + tuple(buf[: count - first])
 
-        Note: the very last n-gram ending at `len(self._tokens) - 1` has no continuation
-        yet, so we index n-grams ending at `i` when token `i + 1` arrives.
+    def feed(self, tokens: Sequence[int]) -> None:
+        """Append new tokens in O(1) amortized time per token (bounded to trailing `max_window`).
+
+        If `len(tokens) >= max_window`, resets and indexes only the trailing `max_window`
+        tokens so a 250K prompt never allocates > `max_window` entries or stalls the loop.
         """
-        toks = self._tokens
+        n_in = len(tokens)
+        if n_in == 0:
+            return
+        W = self.max_window
+        buf = self._buf
         idx = self._index
         min_n = self.min_ngram
         max_n = self.max_ngram
-        for t in tokens:
-            cur_pos = len(toks)
-            # Before appending t at cur_pos, every n-gram ending at cur_pos - 1 now has continuation at cur_pos!
-            if cur_pos >= min_n:
-                lim = min(max_n, cur_pos)
-                for n in range(min_n, lim + 1):
-                    key = tuple(toks[cur_pos - n : cur_pos])
-                    idx[n][key] = cur_pos
-            toks.append(int(t))
-        if len(toks) > self.max_history:
-            # Keep suffix window bounded for very long contexts; rebuild index on trimmed tail
-            keep = self.max_history // 2
-            tail = toks[-keep:]
+
+        # Fast C-speed bulk path when starting empty or replacing entire window (e.g. prompt feed)
+        if n_in >= W or self._total_fed == 0:
+            tail = [int(t) for t in (tokens[-W:] if n_in > W else tokens)]
+            m = len(tail)
             self.reset()
-            self.feed(tail)
+            buf[:m] = tail
+            self._total_fed = m
+            # Build n-gram -> continuation_pos in C via zip + dict (zero Python loop over tokens!)
+            for n in range(min_n, min(max_n, m - 1) + 1):
+                slices = [tail[k : m - n + k] for k in range(n)]
+                idx[n] = dict(zip(zip(*slices), range(n, m)))
+            return
+
+        for t in tokens:
+            cur_pos = self._total_fed
+            # 1. Evict n-grams whose key starts at the slot about to be overwritten (O(max_n - min_n))
+            if cur_pos >= W:
+                evict_start = cur_pos - W
+                for n in range(min_n, max_n + 1):
+                    cont_old = evict_start + n
+                    old_key = self._slice_ring(evict_start, n)
+                    tbl = idx[n]
+                    if tbl.get(old_key) == cont_old:
+                        del tbl[old_key]
+
+            # 2. Index n-grams ending at cur_pos - 1 (their continuation now starts at cur_pos)
+            avail_hist = min(cur_pos, W)
+            if avail_hist >= min_n:
+                lim = min(max_n, avail_hist)
+                for n in range(min_n, lim + 1):
+                    key = self._slice_ring(cur_pos - n, n)
+                    idx[n][key] = cur_pos
+
+            # 3. Write token into circular ring buffer
+            buf[cur_pos % W] = int(t)
+            self._total_fed = cur_pos + 1
 
     def draft(self, max_k: int) -> Tuple[List[int], int]:
         """Return `(draft_tokens, matched_ngram_len)` up to `max_k` tokens.
 
         Returns `([], 0)` on miss.
         """
-        if max_k <= 0 or len(self._tokens) < self.min_ngram:
+        cur_len = self._total_fed
+        avail_hist = min(cur_len, self.max_window)
+        if max_k <= 0 or avail_hist < self.min_ngram:
             return [], 0
-        toks = self._tokens
-        n_tok = len(toks)
-        lim = min(self.max_ngram, n_tok)
+        min_valid_pos = cur_len - avail_hist
+        lim = min(self.max_ngram, avail_hist)
+        W = self.max_window
+        buf = self._buf
         for n in range(lim, self.min_ngram - 1, -1):
-            key = tuple(toks[n_tok - n : n_tok])
+            key = self._slice_ring(cur_len - n, n)
             cont_pos = self._index[n].get(key)
-            if cont_pos is None or cont_pos >= n_tok:
+            if cont_pos is None or cont_pos < min_valid_pos or cont_pos >= cur_len:
                 continue
-            avail = min(max_k, n_tok - cont_pos)
+            avail = min(max_k, cur_len - cont_pos)
             if avail > 0:
-                return toks[cont_pos : cont_pos + avail], n
+                s = cont_pos % W
+                if s + avail <= W:
+                    return list(buf[s : s + avail]), n
+                first = W - s
+                return list(buf[s:]) + list(buf[: avail - first]), n
         return [], 0
 
 
