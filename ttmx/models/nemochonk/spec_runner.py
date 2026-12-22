@@ -924,7 +924,11 @@ class NemoChonkSpecRunner:
           - Restores the 32 GDP (S, conv_packed) tensors back on device (zero allocation).
         """
         t0 = time.perf_counter()
-        self.sess.assert_no_active_trace("recapture_traces")
+        if self.sess._capturing_trace_id is not None:
+            raise RuntimeError("HARD GUARD: 'recapture_traces' called while trace capture is OPEN!")
+        solo_live = [k for k in self.sess._captured_traces if not k.startswith("m3a_batched_")]
+        if solo_live:
+            raise RuntimeError(f"HARD GUARD: 'recapture_traces' called while solo trace(s) {sorted(solo_live)} are active!")
         if preserve_state:
             for mi in self.gdp_ids:
                 st = self.states[mi]
