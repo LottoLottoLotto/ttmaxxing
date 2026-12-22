@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, "/home/ttuser/work/nemochonk")
-from nemochonk_ref import NemoChonkRef, WeightStore
+from nemochonk_ref import NemoChonkRef, WeightStore, rms_norm, wide_read, wide_write
 from ttmx.models.nemochonk.tekken_fast import FastTekkenV15
 
 
@@ -43,17 +43,59 @@ def dump_layer5_at_len(ref: NemoChonkRef, token_ids: torch.Tensor, n_check_rows:
     for the last `n_check_rows` positions of the sequence."""
     T = int(token_ids.shape[0])
     t0 = time.perf_counter()
-    # Embed + wide residual init
-    h = ref._embed(token_ids)
-    streams = ref._init_streams(h)
-    # Run sublayers 0..4 (GDP/FFN before first DSA layer at index 5)
-    dsa_idx = next(i for i, lt in enumerate(ref.layer_types) if lt == "A")
-    for idx in range(dsa_idx):
-        streams = ref._run_layer(idx, streams)
+    states = ref.init_states()
+    emb = ref.store.get("tok_embeddings.weight")[token_ids].float()
+    streams = emb.unsqueeze(1).repeat(1, ref.num_residuals, 1)
 
-    # Read input to DSA layer `dsa_idx`
-    x = ref._wide_read(streams, f"layers.{dsa_idx}.attention_connection")
-    x = ref._rmsnorm(x, f"layers.{dsa_idx}.attention_norm.weight")
+    dsa_idx = None
+    x = None
+    for blk in ref.blocks:
+        mi = blk.mixer_idx
+        attn_in = rms_norm(
+            wide_read(streams, ref.store.get(f"layers.{mi}.attention_connection.reader.read_logit")),
+            ref.store.get(f"layers.{mi}.attention_norm.weight"),
+            ref.norm_eps,
+        )
+        if blk.mixer_type != "M":
+            dsa_idx = mi
+            x = attn_in
+            break
+        shortcut_in = None
+        if blk.ffn_type == "E":
+            fi = blk.ffn_idx
+            shortcut_in = rms_norm(
+                wide_read(streams, ref.store.get(f"layers.{fi}.shortcut_moe_reader.read_logit")),
+                ref.store.get(f"layers.{fi}.shortcut_moe_pre_norm.weight"),
+                ref.norm_eps,
+            )
+        mixer_out = ref._gdp_forward(mi, attn_in, states[mi])
+        streams = wide_write(
+            streams,
+            mixer_out,
+            ref.store.get(f"layers.{mi}.attention_connection.writer.write_logit"),
+            ref.store.get(f"layers.{mi}.attention_connection.writer.discount.retention_logit"),
+            ref.max_forget,
+        )
+        if blk.ffn_idx is not None:
+            fi = blk.ffn_idx
+            ffn_in = rms_norm(
+                wide_read(streams, ref.store.get(f"layers.{fi}.ffn_connection.reader.read_logit")),
+                ref.store.get(f"layers.{fi}.ffn_norm.weight"),
+                ref.norm_eps,
+            )
+            if blk.ffn_type == "-":
+                ffn_out = ref._dense_ffn(fi, ffn_in)
+            else:
+                ffn_out = ref._shortcut_moe(fi, ffn_in, shortcut_in)
+            streams = wide_write(
+                streams,
+                ffn_out,
+                ref.store.get(f"layers.{fi}.ffn_connection.writer.write_logit"),
+                ref.store.get(f"layers.{fi}.ffn_connection.writer.discount.retention_logit"),
+                ref.max_forget,
+            )
+        print(f"[DUMP] T={T} finished GDP block mi={mi} fi={blk.ffn_idx} ({time.perf_counter()-t0:.1f}s)", flush=True)
+    assert dsa_idx is not None and x is not None, "No DSA block found"
 
     p = f"layers.{dsa_idx}.attention"
     ip = f"{p}.indexer"
