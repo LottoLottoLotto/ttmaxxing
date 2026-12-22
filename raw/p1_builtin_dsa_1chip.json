@@ -1,0 +1,97 @@
+{
+  "stage": "P1_builtin_dsa_1chip",
+  "ops_found": {
+    "indexer_score_dsa": "ttnn.experimental.indexer_score_dsa",
+    "topk_large_indices": "ttnn.experimental.topk_large_indices",
+    "sparse_sdpa": "ttnn.transformer.sparse_sdpa",
+    "moe_grouped_topk": "ttnn.experimental.deepseek_prefill.moe_grouped_topk",
+    "sparse_kv_format_attrs": [
+      "BF16",
+      "FP8_E4M3",
+      "SCALED_FP8"
+    ]
+  },
+  "depths": {
+    "32K": {
+      "pos1": 32768,
+      "C": 4096,
+      "q_sub": 1024,
+      "ms_1layer": {
+        "indexer_score_dsa": 8.14,
+        "topk_large_indices": 5.22,
+        "sparse_sdpa": 21.57,
+        "total": 34.94
+      },
+      "ms_8layers": {
+        "indexer_score_dsa": 65.1,
+        "topk_large_indices": 41.8,
+        "sparse_sdpa": 172.6,
+        "total": 279.5
+      },
+      "prog_cache_entries": 4,
+      "accuracy_32k": {
+        "n_rows_checked": 16,
+        "topk_overlap_min": 2029,
+        "topk_overlap_mean": 2034.62,
+        "out_pcc_vs_fp32_cpu": 0.993256,
+        "out_max_abs_vs_fp32_cpu": 0.00524
+      }
+    },
+    "122K": {
+      "pos1": 126976,
+      "C": 4096,
+      "q_sub": 1024,
+      "ms_1layer": {
+        "indexer_score_dsa": 7.48,
+        "topk_large_indices": 15.33,
+        "sparse_sdpa": 21.97,
+        "total": 44.78
+      },
+      "ms_8layers": {
+        "indexer_score_dsa": 59.8,
+        "topk_large_indices": 122.6,
+        "sparse_sdpa": 175.7,
+        "total": 358.2
+      },
+      "prog_cache_entries": 4,
+      "accuracy_32k": null
+    },
+    "250K": {
+      "pos1": 253952,
+      "C": 4096,
+      "q_sub": 1024,
+      "ms_1layer": {
+        "indexer_score_dsa": 11.47,
+        "topk_large_indices": 30.02,
+        "sparse_sdpa": 21.91,
+        "total": 63.4
+      },
+      "ms_8layers": {
+        "indexer_score_dsa": 91.8,
+        "topk_large_indices": 240.1,
+        "sparse_sdpa": 175.3,
+        "total": 507.2
+      },
+      "prog_cache_entries": 4,
+      "accuracy_32k": null
+    }
+  },
+  "moe_grouped_topk_e512_k10": {
+    "supported": true,
+    "ms_1layer_c4096": 0.356,
+    "ms_28layers_c4096": 9.97,
+    "w_shape": [
+      1,
+      1,
+      4096,
+      10
+    ],
+    "i_shape": [
+      1,
+      1,
+      4096,
+      10
+    ]
+  },
+  "prog_cache_invariant_across_depths": true
+}
