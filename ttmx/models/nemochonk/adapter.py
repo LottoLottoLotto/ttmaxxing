@@ -311,14 +311,14 @@ class NemoChonkAdapter(TTModelAdapter):
                 self.runner.set_block_table(list(range(1, min(65, self._batched._blocks_per_slot + 1))))
                 self.runner.reset_states()
                 self.runner.recapture_traces(
-                    preserve_state=False,
+                    preserve_state=True,
                     need_short=True,
                     cur_end=0,
                     capture_spec=False,
                 )
                 self.sess.release_all_traces()
                 self.runner.recapture_traces(
-                    preserve_state=False,
+                    preserve_state=True,
                     need_short=True,
                     cur_end=0,
                     capture_spec=True,
