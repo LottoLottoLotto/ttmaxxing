@@ -38,9 +38,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp.add_argument("--no-warmup", action="store_true")
     sp.add_argument("--precision", choices=("bfp8", "release"), default=os.environ.get("NEMOCHONK_PRECISION", "bfp8"))
     sp.add_argument("--tt-metal-pin", choices=("pinned", "cand"), default=os.environ.get("TTMX_TT_METAL_PIN", "cand"))
-    sp.add_argument("--kv-pool-blocks", type=int, default=None, help="Shared KV pool usable blocks (default: auto from measured DRAM)")
-    sp.add_argument("--max-queue-depth", type=int, default=None, help="Max waiting requests before HTTP 429 (default: 64)")
-    sp.add_argument("--queue-timeout-s", type=float, default=None, help="Max wait seconds in queue before HTTP 429 (default: 30.0)")
+    sp.add_argument("--kv-pool-blocks", type=int, default=None, help="Cap shared KV pool usable blocks (default: auto from live GetMemoryView DRAM)")
+    sp.add_argument("--max-queue-depth", type=int, default=64, help="Max waiting requests before HTTP 429 (default: 64)")
+    sp.add_argument("--queue-timeout-s", type=float, default=300.0, help="Max wait seconds in queue before HTTP 429 (default: 300.0)")
 
     cp = sub.add_parser("check-model", help="Run reusable conformance harness for a registered model")
     cp.add_argument("name", help="Registered model name (e.g. nemochonk)")
@@ -176,7 +176,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             adapter = FakeModelAdapter(max_seq_len=args.max_seq_len, model_id=served_name)
             tok = FakeTokenizer()
             return serve_in_process(
-                args.host, args.port, adapter, tok, model_name=served_name, total_slots=args.max_num_seqs, api_key=api_key
+                args.host,
+                args.port,
+                adapter,
+                tok,
+                model_name=served_name,
+                total_slots=args.max_num_seqs,
+                api_key=api_key,
+                max_queue_depth=args.max_queue_depth,
+                queue_timeout_s=args.queue_timeout_s,
             )
 
         # Resolve registered model plugin (or infer 'nemochonk' when a model dir is passed by emx)
@@ -192,12 +200,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         tok_cls = reg.load_tokenizer_cls(manifest.name)
         tok = tok_cls(model_dir)
 
-        if args.max_queue_depth is not None:
-            os.environ["TTMX_MAX_QUEUE_DEPTH"] = str(int(args.max_queue_depth))
-        if args.queue_timeout_s is not None:
-            os.environ["TTMX_QUEUE_TIMEOUT_S"] = str(float(args.queue_timeout_s))
-        if args.kv_pool_blocks is not None:
-            os.environ["TTMX_KV_POOL_BLOCKS"] = str(int(args.kv_pool_blocks))
         eff_max_seq_len = int(args.max_seq_len) if args.max_seq_len is not None else 262144
         exp_max_ctx = int(args.max_seq_len) if args.max_seq_len is not None else None
         if args.in_process:
@@ -224,6 +226,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 expected_precision=args.precision,
                 expected_max_ctx=exp_max_ctx,
                 expected_pin=args.tt_metal_pin,
+                max_queue_depth=args.max_queue_depth,
+                queue_timeout_s=args.queue_timeout_s,
             )
 
         if args.max_num_seqs > 1:

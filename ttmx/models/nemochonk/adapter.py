@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 import ttnn
 
-from ttmx.core.kv_pool import default_kv_pool_blocks, validate_kv_pool_budget
+from ttmx.core.kv_pool import size_kv_pool_from_free_dram
 from ttmx.core.scheduler import select_batch_bucket
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
@@ -23,6 +23,7 @@ from ttmx.blocks.mtp import MTPHeadTT
 from ttmx.models.nemochonk.prefill import prefill_chunked
 from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
 from ttmx.backend.ttnn import ChipLockManager, DeviceSession
+from ttmx.backend.ttnn.lifecycle import get_free_dram_bytes
 from ttmx.blocks import sampling as _sampling
 from ttmx.core.interfaces import (
     DeviceGroup,
@@ -157,13 +158,9 @@ class NemoChonkAdapter(TTModelAdapter):
         self.k1_cache = k1_cache
         self.max_seq_len = int(max_seq_len)
         self.max_slots = max(1, int(max_slots))
+        self._kv_pool_blocks_cap: Optional[int] = int(kv_pool_blocks) if kv_pool_blocks is not None else None
         self.kv_pool_blocks: Optional[int] = None
-        if self.max_slots > 1:
-            if kv_pool_blocks is None:
-                env_kb = os.environ.get("TTMX_KV_POOL_BLOCKS", "").strip()
-                kv_pool_blocks = int(env_kb) if env_kb.isdigit() and int(env_kb) > 0 else default_kv_pool_blocks(self._loaded_precision, self.max_seq_len)
-            validate_kv_pool_budget(self._loaded_precision, int(kv_pool_blocks), self.max_seq_len)
-            self.kv_pool_blocks = int(kv_pool_blocks)
+        self.kv_pool_sizing_info: Dict[str, Any] = {}
         self.device_group = device_group or DeviceGroup.p300x2()
         self._lock_mgr = ChipLockManager(self.device_group.chip_ids, lock_mode=lock_mode)  # type: ignore[arg-type]
         self._lock_mgr.acquire()
@@ -220,18 +217,7 @@ class NemoChonkAdapter(TTModelAdapter):
             for blk in self.model.blocks:
                 if blk.mixer_type == "M":
                     self._pf_gdp_pool[blk.mixer_idx] = self.model.mixers[blk.mixer_idx].init_state()
-            buckets = tuple(b for b in (2, 4, 8) if b <= max(2, self.max_slots))
-            self._batched = NemoChonkBatchedRunner(
-                self.model,
-                self.sess,
-                max_slots=self.max_slots,
-                slot_ctx_len=slot_ctx,
-                batch_buckets=buckets,
-                pool_blocks=self.kv_pool_blocks,
-            )
-            # B7-2: Share slot 0's DSA KV pool with MTPHeadTT + NemoChonkSpecRunner (0 extra KV!)
-            # so a lone client on an 8-slot server runs the exact same adaptive-MTP path as 1-slot!
-            self._batched.release_all_traces()
+            # Allocate MTPHeadTT BEFORE measuring live free DRAM so its 262K KV is already accounted for
             self.mtp = MTPHeadTT(
                 md,
                 self.model.store,
@@ -244,6 +230,34 @@ class NemoChonkAdapter(TTModelAdapter):
                 k1_cache_dir=self.k1_cache,
                 use_bfp8=bool(bfp8_classes and "mtp_head" in bfp8_classes),
             )
+            # Live startup DRAM sizing: read GetMemoryView(DRAM) after weights + prefill GDP + MTP KV,
+            # subtract 8-slot GDP pool + measured peak prefill scratch (0.33 GiB D2) + 0.35 GiB safety margin.
+            mem_plan = self.plan_memory(self.device_group, slot_ctx, self.max_slots)
+            free_dram = get_free_dram_bytes(md)
+            gdp_slots_bytes = self.max_slots * mem_plan.state_bytes_per_slot_per_chip
+            scratch_and_margin_bytes = int(0.68 * (1024 ** 3))
+            sizing = size_kv_pool_from_free_dram(
+                free_dram,
+                mem_plan.kv_bytes_per_block_per_chip,
+                slot_ctx,
+                block_size=64,
+                reserve_bytes=gdp_slots_bytes + scratch_and_margin_bytes,
+                max_blocks_cap=self._kv_pool_blocks_cap,
+            )
+            self.kv_pool_blocks = int(sizing["pool_blocks"])
+            self.kv_pool_sizing_info = dict(sizing)
+            buckets = tuple(b for b in (2, 4, 8) if b <= max(2, self.max_slots))
+            self._batched = NemoChonkBatchedRunner(
+                self.model,
+                self.sess,
+                max_slots=self.max_slots,
+                slot_ctx_len=slot_ctx,
+                batch_buckets=buckets,
+                pool_blocks=self.kv_pool_blocks,
+            )
+            # B7-2: Share slot 0's DSA KV pool with NemoChonkSpecRunner (0 extra KV!)
+            # so a lone client on an 8-slot server runs the exact same adaptive-MTP path as 1-slot!
+            self._batched.release_all_traces()
             self.runner = NemoChonkSpecRunner(
                 self.model,
                 self.mtp,
@@ -340,7 +354,7 @@ class NemoChonkAdapter(TTModelAdapter):
         n = device_group.n_chips
         weights_per_chip = int(99.6 * (1024**3)) // n
         state_per_slot = int(49.5 * (1024**2))
-        kv_per_block = 288 * 1024
+        kv_per_block = 8 * 64 * (256 + 256 + 64) * 2  # 589,824 B/block (8 DSA layers, K+V+idx_K BF16)
         trace_bytes = 512 * (1024**2)
         num_blocks = max(64, (max_ctx + 63) // 64 + max_seqs)
         used = weights_per_chip + max_seqs * state_per_slot + num_blocks * kv_per_block + trace_bytes

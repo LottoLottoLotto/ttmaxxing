@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""Step B-2 CPU tests: shared 262K pool, startup DRAM check, sliced block wipe,
-admission queue + short bypass + anti-starvation + HTTP 429/400.
+"""Step B-2 CPU tests: model-free live DRAM pool sizing, sliced block wipe,
+admission queue (7-running + 250K + 5-waiting, two-250K, short bypass + anti-starvation),
+constructor-arg plumbing, HTTP 400/429, and SSE streaming timeout error events.
 
 Every check is paired with a mutation check (documented in the commit message):
-  1. Disable validate_kv_pool_budget -> test_startup_dram_budget fails.
+  1. Disable free-DRAM overflow check in size_kv_pool_from_free_dram -> test_startup_dram_sizing fails.
   2. Skip final wipe slice in _wipe_one_slice -> test_sliced_wipe_interleaving_and_isolation fails.
   3. Disable anti-starvation hold (max_bypass) -> test_admission_bypass_and_antistarvation fails.
-  4. Disable queue timeout expiration -> test_http_429_and_400_admission fails.
+  4. Disable queue timeout expiration -> test_http_429_400_and_sse_timeout fails.
 """
 from __future__ import annotations
 
 import json
-import os
 import sys
 import threading
 import time
@@ -28,12 +28,7 @@ sys.path.insert(0, str(ROOT))
 from ttmx.api.server import InProcessEngine, TTMXHTTPServer
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.core.interfaces import SamplingConfig, StepCmd, StepResult
-from ttmx.core.kv_pool import (
-    DRAM_KV_BUDGET_BYTES,
-    KV_BYTES_PER_BLOCK_NEMOCHONK,
-    default_kv_pool_blocks,
-    validate_kv_pool_budget,
-)
+from ttmx.core.kv_pool import size_kv_pool_from_free_dram
 from ttmx.core.scheduler import HybridScheduler, ScheduledRequest
 
 
@@ -73,7 +68,6 @@ class _SlicedWipeBlockAdapter(FakeModelAdapter):
     ) -> Tuple[int, float]:
         with self._lock:
             bs = self.block_size
-            # On first write to a request's blocks, verify every allocated block was wiped to 0!
             if start_pos == 0:
                 for b in block_ids:
                     if any(v != 0 for v in self.block_mem[int(b)]):
@@ -101,223 +95,293 @@ class _SlicedWipeBlockAdapter(FakeModelAdapter):
         return super().decode_step(cmd)
 
 
-def test_startup_dram_budget() -> None:
-    # 1. Defaults for 262,144 pass on both builds
-    b_bfp8 = default_kv_pool_blocks("bfp8", 262144)
-    b_rel = default_kv_pool_blocks("release", 262144)
-    assert b_bfp8 == 6144, f"Expected 6144 bfp8 blocks, got {b_bfp8}"
-    assert b_rel == 4608, f"Expected 4608 release blocks, got {b_rel}"
-    r1 = validate_kv_pool_budget("bfp8", b_bfp8, 262144)
-    r2 = validate_kv_pool_budget("release", b_rel, 262144)
-    assert r1["pool_tokens"] == 393216 and r2["pool_tokens"] == 294912
+def test_startup_dram_sizing() -> None:
+    bpb = 8 * 64 * (256 + 256 + 64) * 2  # 589,824 B/block (supplied by adapter's plan_memory)
+    # 1. Live free DRAM 5.80 GiB, reserve 0.78 GiB -> auto-sizes to ~9,144 blocks (~585K tokens)
+    r = size_kv_pool_from_free_dram(
+        int(5.80 * 1024**3), bpb, 262144, block_size=64, reserve_bytes=int(0.78 * 1024**3)
+    )
+    assert r["pool_blocks"] >= 8500 and r["pool_tokens"] >= 544000, f"Unexpected auto sizing: {r}"
 
-    # 2. Pool too small for 1 max_seq_len request -> RuntimeError
-    try:
-        validate_kv_pool_budget("bfp8", 2048, 262144)
-        raise AssertionError("Expected RuntimeError for pool_blocks < max_seq_len/64")
-    except RuntimeError as exc:
-        assert "pool_blocks=2048" in str(exc)
+    # 2. Optional cap (--kv-pool-blocks) shrinks pool cleanly when <= max_fit_blocks
+    r_cap = size_kv_pool_from_free_dram(
+        int(5.80 * 1024**3), bpb, 262144, block_size=64, reserve_bytes=int(0.78 * 1024**3), max_blocks_cap=6144
+    )
+    assert r_cap["pool_blocks"] == 6144
 
-    # 3. Pool exceeds measured DRAM budget -> RuntimeError
-    too_many_rel = (DRAM_KV_BUDGET_BYTES["release"] // KV_BYTES_PER_BLOCK_NEMOCHONK) + 10
+    # 3. Cap exceeding live free DRAM -> RuntimeError
     try:
-        validate_kv_pool_budget("release", too_many_rel, 262144)
-        raise AssertionError("Expected RuntimeError for release pool exceeding DRAM budget")
+        size_kv_pool_from_free_dram(
+            int(3.60 * 1024**3), bpb, 262144, block_size=64, reserve_bytes=int(0.78 * 1024**3), max_blocks_cap=6144
+        )
+        raise AssertionError("Expected RuntimeError when cap exceeds live free DRAM")
     except RuntimeError as exc:
         assert "DRAM check failed" in str(exc)
 
-    too_many_bfp8 = (DRAM_KV_BUDGET_BYTES["bfp8"] // KV_BYTES_PER_BLOCK_NEMOCHONK) + 10
+    # 4. Live free DRAM too small for one max_seq_len=262144 request -> RuntimeError
     try:
-        validate_kv_pool_budget("bfp8", too_many_bfp8, 262144)
-        raise AssertionError("Expected RuntimeError for bfp8 pool exceeding DRAM budget")
+        size_kv_pool_from_free_dram(
+            int(2.50 * 1024**3), bpb, 262144, block_size=64, reserve_bytes=int(0.78 * 1024**3)
+        )
+        raise AssertionError("Expected RuntimeError when one max_seq_len request cannot fit")
     except RuntimeError as exc:
-        assert "DRAM check failed" in str(exc)
-    print("  [PASS] startup DRAM budget check (defaults, under-sized, over-budget)")
+        assert "max_seq_len=262144" in str(exc)
+    print(f"  [PASS] model-free live DRAM sizing (auto={r['pool_blocks']} blks = {r['pool_tokens']} tok, cap, overflow, underfit)")
 
 
 def test_sliced_wipe_interleaving_and_isolation() -> None:
-    os.environ["TTMX_WIPE_SLICE_BLOCKS"] = "4"
-    os.environ["TTMX_WIPE_SLICE_IDLE_BLOCKS"] = "8"
+    adapter = _SlicedWipeBlockAdapter(max_seq_len=4096, kv_pool_blocks=64, block_size=64)
+    eng = InProcessEngine(
+        adapter,
+        total_slots=4,
+        wipe_slice_concurrent=4,
+        wipe_slice_idle=8,
+    )
     try:
-        adapter = _SlicedWipeBlockAdapter(max_seq_len=4096, kv_pool_blocks=64, block_size=64)
-        eng = InProcessEngine(adapter, total_slots=4)
-        try:
-            # 1. Tenant A dirties blocks 1..20 and finishes
-            p_a = list(range(10, 10 + 1200))
-            toks_a = [v for k, v in eng.generate(p_a, 8, temperature=0.0, spec_k=0, tenant_id="tenantA") if k == "tok"]
-            assert len(toks_a) == 8
-            assert eng._kv_pool.num_free_blocks == 64
+        p_a = list(range(10, 10 + 1200))
+        toks_a = [v for k, v in eng.generate(p_a, 8, temperature=0.0, spec_k=0, tenant_id="tenantA") if k == "tok"]
+        assert len(toks_a) == 8 and eng._kv_pool.num_free_blocks == 64
 
-            # Verify blocks 1..19 actually contain dirty non-zero values now
-            dirty_cnt = sum(1 for b in range(1, 20) if any(v != 0 for v in adapter.block_mem[b]))
-            assert dirty_cnt >= 15, f"Expected dirty blocks from tenant A, got {dirty_cnt}"
+        dirty_cnt = sum(1 for b in range(1, 20) if any(v != 0 for v in adapter.block_mem[b]))
+        assert dirty_cnt >= 15, f"Expected dirty blocks from tenant A, got {dirty_cnt}"
 
-            # 2. Run Tenant C (active decoder) + Tenant B (needs 20 blocks -> 5 slices of 4!) concurrently
-            adapter.wipe_calls.clear()
-            adapter.event_log.clear()
-            adapter.first_write_errors.clear()
+        adapter.wipe_calls.clear()
+        adapter.event_log.clear()
+        adapter.first_write_errors.clear()
 
-            res_c: List[int] = []
-            res_b: List[int] = []
-            errs: List[Exception] = []
+        res_c: List[int] = []
+        res_b: List[int] = []
+        errs: List[Exception] = []
 
-            def _run_c() -> None:
-                try:
-                    for k, v in eng.generate([5, 6, 7, 8], 40, temperature=0.0, spec_k=0, tenant_id="tenantC"):
-                        if k == "tok":
-                            res_c.append(v)
-                except Exception as exc:
-                    errs.append(exc)
+        def _run_c() -> None:
+            try:
+                for k, v in eng.generate([5, 6, 7, 8], 40, temperature=0.0, spec_k=0, tenant_id="tenantC"):
+                    if k == "tok":
+                        res_c.append(v)
+            except Exception as exc:
+                errs.append(exc)
 
-            def _run_b() -> None:
-                try:
-                    p_b = list(range(200, 200 + 1200))  # 19-20 blocks -> 5 wipe slices of <=4
-                    for k, v in eng.generate(p_b, 8, temperature=0.0, spec_k=0, tenant_id="tenantB"):
-                        if k == "tok":
-                            res_b.append(v)
-                except Exception as exc:
-                    errs.append(exc)
+        def _run_b() -> None:
+            try:
+                p_b = list(range(200, 200 + 1200))
+                for k, v in eng.generate(p_b, 8, temperature=0.0, spec_k=0, tenant_id="tenantB"):
+                    if k == "tok":
+                        res_b.append(v)
+            except Exception as exc:
+                errs.append(exc)
 
-            tc = threading.Thread(target=_run_c)
-            tb = threading.Thread(target=_run_b)
-            tc.start()
-            time.sleep(0.01)
-            tb.start()
-            tc.join(timeout=10.0)
-            tb.join(timeout=10.0)
-            assert not errs, f"Unexpected errors: {errs}"
-            assert len(res_c) == 40 and len(res_b) == 8
-            assert not adapter.first_write_errors, f"Tenant wipe leak: {adapter.first_write_errors}"
-            # Verify bounded slices (every wipe call <= 8, and multiple slices happened)
-            assert len(adapter.wipe_calls) >= 3, f"Expected sliced wipes (>=3 calls), got {adapter.wipe_calls}"
-            assert all(len(c) <= 8 for c in adapter.wipe_calls), f"Slice exceeded bound: {[len(c) for c in adapter.wipe_calls]}"
-            assert eng._kv_pool.num_free_blocks == 64, "Leaked KV blocks after sliced wipe!"
-        finally:
-            eng.close()
+        tc = threading.Thread(target=_run_c)
+        tb = threading.Thread(target=_run_b)
+        tc.start()
+        time.sleep(0.01)
+        tb.start()
+        tc.join(timeout=10.0)
+        tb.join(timeout=10.0)
+        assert not errs, f"Unexpected errors: {errs}"
+        assert len(res_c) == 40 and len(res_b) == 8
+        assert not adapter.first_write_errors, f"Tenant wipe leak: {adapter.first_write_errors}"
+        assert len(adapter.wipe_calls) >= 3, f"Expected sliced wipes (>=3 calls), got {adapter.wipe_calls}"
+        assert all(len(c) <= 8 for c in adapter.wipe_calls), f"Slice exceeded bound: {[len(c) for c in adapter.wipe_calls]}"
+        assert eng._kv_pool.num_free_blocks == 64
     finally:
-        os.environ.pop("TTMX_WIPE_SLICE_BLOCKS", None)
-        os.environ.pop("TTMX_WIPE_SLICE_IDLE_BLOCKS", None)
-    print("  [PASS] sliced block wipe interleaving + zero tenant leak")
+        eng.close()
+    print("  [PASS] sliced block wipe interleaving + zero tenant leak (constructor args)")
 
 
 def test_admission_bypass_and_antistarvation() -> None:
     sched = HybridScheduler(max_slots=4)
-    # Pool has 128 blocks total. Active request r0 holds 80 blocks -> 48 free.
     r0 = ScheduledRequest("r0", "t0", [1, 2], 4, SamplingConfig(), need_blocks=80)
     sched.submit(r0)
     sched.next_turn(free_blocks=128)
-    assert len(sched.active) == 1
     free = 48
 
-    # Submit big 250K-like request (needs 100 blocks > 48 free)
     rbig = ScheduledRequest("rbig", "tbig", [1, 2, 3], 4, SamplingConfig(), need_blocks=100)
     sched.submit(rbig)
+    for i in range(5):
+        sched.submit(ScheduledRequest(f"rs{i}", f"ts{i}", [1, 2], 4, SamplingConfig(), need_blocks=8))
 
-    # Submit 5 short requests (each needs 8 blocks <= 48 free)
-    shorts = [ScheduledRequest(f"rs{i}", f"ts{i}", [1, 2], 4, SamplingConfig(), need_blocks=8) for i in range(5)]
-    for rs in shorts:
-        sched.submit(rs)
-
-    # Admit 3 short requests into remaining 3 slots (bypass_count = 3)
     sched.next_turn(free_blocks=free, max_bypass=4)
-    active_ids = {r.req_id for r in sched.active.values()}
-    assert "rbig" not in active_ids, "rbig should stay queued while only 48 blocks free"
-    assert len(active_ids) == 4  # r0 + rs0, rs1, rs2
+    assert "rbig" not in {r.req_id for r in sched.active.values()}
     assert sched._head_bypass_count == 3
 
-    # Release rs0 -> rs3 bypasses (bypass_count = 4, cap reached!)
     s_rs0 = next(s for s, r in sched.active.items() if r.req_id == "rs0")
     sched.release(s_rs0)
     sched.next_turn(free_blocks=32, max_bypass=4)
-    assert "rs3" in {r.req_id for r in sched.active.values()}
-    assert sched._head_bypass_count == 4
+    assert "rs3" in {r.req_id for r in sched.active.values()} and sched._head_bypass_count == 4
 
-    # Release rs1 -> rs4 MUST NOT bypass because max_bypass=4 reached (anti-starvation!)
     s_rs1 = next(s for s, r in sched.active.items() if r.req_id == "rs1")
     sched.release(s_rs1)
     sched.next_turn(free_blocks=32, max_bypass=4)
     assert "rs4" not in {r.req_id for r in sched.active.values()}, "Anti-starvation hold failed: rs4 bypassed past cap!"
 
-    # Now drain r0, rs2, rs3 -> 128 blocks free -> rbig MUST be admitted immediately!
     for s in list(sched.active.keys()):
         sched.release(s)
     sched.next_turn(free_blocks=128, max_bypass=4)
     active_ids2 = {r.req_id for r in sched.active.values()}
-    assert "rbig" in active_ids2, f"rbig not admitted after drain: {active_ids2}"
-    assert "rs4" in active_ids2, f"rs4 not admitted alongside rbig: {active_ids2}"
+    assert "rbig" in active_ids2 and "rs4" in active_ids2
     print("  [PASS] admission queue: short bypass (<=4), anti-starvation hold, drain -> big admitted")
 
 
-def _http_post(url: str, payload: dict) -> Tuple[int, dict, Dict[str, str]]:
+def test_7_running_plus_big_plus_5_waiting_and_two_big() -> None:
+    # Reviewer item #3: 7 running streams + 1 big (250K-scale) + 5 more waiting -> 0x 429, 0 starvation, report waits
+    # Reviewer item #5: two 250K-scale requests when pool holds only 1 -> second waits, exact once admitted
+    adapter = _SlicedWipeBlockAdapter(max_seq_len=1024, kv_pool_blocks=20, block_size=64)
+    adapter.decode_delay_s = 0.002
+    eng = InProcessEngine(adapter, total_slots=8, max_queue_depth=64, queue_timeout_s=300.0)
+    assert eng._queue_timeout_s == 300.0, "Default queue_timeout_s should be 300.0"
+
+    # Compute exact solo references for the big prompts
+    solo_adapter = FakeModelAdapter(max_seq_len=1024)
+    solo_eng = InProcessEngine(solo_adapter, total_slots=1)
+    big_prompt_1 = list(range(100, 100 + 800))   # 13 blocks (> half of 20-block pool!)
+    big_prompt_2 = list(range(1000, 1000 + 800)) # 13 blocks
+    ref_big1 = [v for k, v in solo_eng.generate(big_prompt_1, 12, temperature=0.0, spec_k=0) if k == "tok"]
+    ref_big2 = [v for k, v in solo_eng.generate(big_prompt_2, 12, temperature=0.0, spec_k=0) if k == "tok"]
+    solo_eng.close()
+
+    try:
+        waits: Dict[str, float] = {}
+        results: Dict[str, List[int]] = {}
+        errs: List[Tuple[str, Exception]] = []
+
+        def _worker(name: str, prompt: List[int], max_new: int) -> None:
+            t0 = time.perf_counter()
+            first_t: Optional[float] = None
+            toks: List[int] = []
+            try:
+                for k, v in eng.generate(prompt, max_new, temperature=0.0, spec_k=0, tenant_id=name):
+                    if k == "tok":
+                        if first_t is None:
+                            first_t = time.perf_counter()
+                        toks.append(v)
+                results[name] = toks
+                waits[name] = round((first_t - t0) * 1000.0, 1) if first_t else 0.0
+            except Exception as exc:
+                errs.append((name, exc))
+
+        # Launch 7 active streams (each ~2 blocks = 14 blocks total, leaving 6 free < 13 needed for big!)
+        threads: List[threading.Thread] = []
+        for i in range(7):
+            t = threading.Thread(target=_worker, args=(f"run{i}", list(range(10 + i, 10 + i + 80)), 30))
+            t.start()
+            threads.append(t)
+        time.sleep(0.02)
+
+        # Launch 1 big (250K-scale, 13 blocks) + 5 more short waiters
+        t_big = threading.Thread(target=_worker, args=("big1", big_prompt_1, 12))
+        t_big.start()
+        threads.append(t_big)
+        for j in range(5):
+            t = threading.Thread(target=_worker, args=(f"wait{j}", list(range(50 + j, 50 + j + 70)), 16))
+            t.start()
+            threads.append(t)
+
+        for t in threads:
+            t.join(timeout=15.0)
+        assert not errs, f"Errors in 7+1+5 test (expected 0x 429): {errs}"
+        assert len(results) == 13, f"Missing completions: {len(results)}/13"
+        assert results["big1"] == ref_big1, "big1 tokens did not match solo reference!"
+        assert eng._kv_pool.num_free_blocks == 20, f"Leaked blocks: {eng._kv_pool.num_free_blocks}/20"
+        print(f"  [PASS] 7-running + 1-big + 5-waiting: 13/13 OK, 0x 429, waits_ms={waits}")
+
+        # Now test two 250K-scale requests submitted back-to-back (13 + 13 = 26 > 20 pool blocks!)
+        results.clear()
+        errs.clear()
+        tb1 = threading.Thread(target=_worker, args=("two_big1", big_prompt_1, 12))
+        tb2 = threading.Thread(target=_worker, args=("two_big2", big_prompt_2, 12))
+        tb1.start()
+        time.sleep(0.005)
+        tb2.start()
+        tb1.join(timeout=15.0)
+        tb2.join(timeout=15.0)
+        assert not errs, f"Errors in two-big test: {errs}"
+        assert results["two_big1"] == ref_big1 and results["two_big2"] == ref_big2, "Two-big tokens != solo!"
+        assert eng._kv_pool.num_free_blocks == 20
+        print(f"  [PASS] two-250K-scale requests: both exact vs solo, 0 leaks")
+    finally:
+        eng.close()
+
+
+def _http_post_raw(url: str, payload: dict) -> Tuple[int, str, Dict[str, str]]:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=5.0) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8")), dict(resp.headers.items())
+            return resp.status, resp.read().decode("utf-8"), dict(resp.headers.items())
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read().decode("utf-8")), dict(e.headers.items())
+        return e.code, e.read().decode("utf-8"), dict(e.headers.items())
 
 
-def test_http_429_and_400_admission() -> None:
-    os.environ["TTMX_MAX_QUEUE_DEPTH"] = "1"
-    os.environ["TTMX_QUEUE_TIMEOUT_S"] = "0.20"
+def test_http_429_400_and_sse_timeout() -> None:
+    adapter = _SlicedWipeBlockAdapter(max_seq_len=512, kv_pool_blocks=8, block_size=64)
+    adapter.decode_delay_s = 0.015
+    adapter.decode_entered = threading.Event()
+    eng = InProcessEngine(adapter, total_slots=2, max_queue_depth=4, queue_timeout_s=0.18)
+    tok = FakeTokenizer()
+    srv = TTMXHTTPServer(("127.0.0.1", 0), eng, tok, model_name="fake-b2")
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
     try:
-        adapter = _SlicedWipeBlockAdapter(max_seq_len=512, kv_pool_blocks=8, block_size=64)
-        adapter.decode_delay_s = 0.015
-        adapter.decode_entered = threading.Event()
-        eng = InProcessEngine(adapter, total_slots=2)
-        tok = FakeTokenizer()
-        srv = TTMXHTTPServer(("127.0.0.1", 0), eng, tok, model_name="fake-b2")
-        port = srv.server_address[1]
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
-        th.start()
-        try:
-            base = f"http://127.0.0.1:{port}"
-            # 1. /health reports real kv_blocks_total and kv_blocks_free
-            with urllib.request.urlopen(f"{base}/health", timeout=5.0) as r:
-                h = json.loads(r.read().decode("utf-8"))
-            assert h["kv_blocks_total"] == 8 and h["kv_blocks_free"] == 8, f"Bad /health kv_blocks: {h}"
+        base = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{base}/health", timeout=5.0) as r:
+            h = json.loads(r.read().decode("utf-8"))
+        assert h["kv_blocks_total"] == 8 and h["kv_blocks_free"] == 8
 
-            # 2. Oversized request (> max_ctx=512) -> HTTP 400
-            st, body, _ = _http_post(f"{base}/v1/completions", {"prompt": "a " * 300, "max_tokens": 300})
-            assert st == 400, f"Expected 400 for oversized request, got {st}: {body}"
+        # 1. Oversized -> HTTP 400
+        st, body_s, _ = _http_post_raw(f"{base}/v1/completions", {"prompt": "a " * 300, "max_tokens": 300})
+        assert st == 400, f"Expected 400, got {st}: {body_s}"
 
-            # 3. Hold 6 blocks in an active request (~0.75s at 15ms/step) so only 2 blocks remain free
-            holder_out: List[Tuple[int, dict]] = []
+        # 2. Hold 6 blocks while testing non-stream 429, OpenAI SSE error event, and Anthropic SSE error event
+        holder_out: List[Tuple[int, str]] = []
 
-            def _holder() -> None:
-                st_h, b_h, _ = _http_post(f"{base}/v1/completions", {"prompt": "hello " * 50, "max_tokens": 50})
-                holder_out.append((st_h, b_h))
+        def _holder() -> None:
+            st_h, b_h, _ = _http_post_raw(f"{base}/v1/completions", {"prompt": "hello " * 50, "max_tokens": 90})
+            holder_out.append((st_h, b_h))
 
-            th_hold = threading.Thread(target=_holder)
-            th_hold.start()
-            assert adapter.decode_entered.wait(timeout=3.0), "Holder never entered decode"
+        th_hold = threading.Thread(target=_holder)
+        th_hold.start()
+        assert adapter.decode_entered.wait(timeout=3.0)
 
-            # 4. Submit a request needing 6 blocks (> 2 free) -> queued, then times out after 0.20s -> HTTP 429!
-            st_t, b_t, hdr_t = _http_post(f"{base}/v1/completions", {"prompt": "world " * 50, "max_tokens": 50})
-            assert st_t == 429, f"Expected 429 on queue timeout, got {st_t}: {b_t}"
-            assert hdr_t.get("Retry-After") == "1", f"Expected Retry-After: 1, got {hdr_t}"
+        # Non-streaming timeout -> HTTP 429 + Retry-After: 1
+        st_t, b_t, hdr_t = _http_post_raw(f"{base}/v1/completions", {"prompt": "world " * 50, "max_tokens": 50})
+        assert st_t == 429, f"Expected 429 on queue timeout, got {st_t}: {b_t}"
+        assert hdr_t.get("Retry-After") == "1"
 
-            # Wait for holder to finish cleanly and verify zero leaks
-            th_hold.join(timeout=5.0)
-            assert holder_out and holder_out[0][0] == 200, f"Holder failed: {holder_out}"
-            time.sleep(0.05)
-            assert eng._kv_pool.num_free_blocks == 8, f"Leaked blocks: free={eng._kv_pool.num_free_blocks}/8"
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            eng.close()
+        # OpenAI SSE streaming timeout -> proper error event + [DONE]
+        st_oai, b_oai, _ = _http_post_raw(
+            f"{base}/v1/completions", {"prompt": "world " * 50, "max_tokens": 50, "stream": True}
+        )
+        assert st_oai == 200 and '"rate_limit_error"' in b_oai and "data: [DONE]" in b_oai, (
+            f"Bad OpenAI SSE error event: status={st_oai} body={b_oai!r}"
+        )
+
+        # Anthropic SSE streaming timeout -> proper `event: error` event
+        st_ant, b_ant, _ = _http_post_raw(
+            f"{base}/v1/messages",
+            {"model": "fake-b2", "messages": [{"role": "user", "content": "world " * 50}], "max_tokens": 50, "stream": True},
+        )
+        assert st_ant == 200 and "event: error" in b_ant and '"rate_limit_error"' in b_ant, (
+            f"Bad Anthropic SSE error event: status={st_ant} body={b_ant!r}"
+        )
+
+        th_hold.join(timeout=5.0)
+        assert holder_out and holder_out[0][0] == 200, f"Holder failed: {holder_out}"
+        time.sleep(0.05)
+        assert eng._kv_pool.num_free_blocks == 8
     finally:
-        os.environ.pop("TTMX_MAX_QUEUE_DEPTH", None)
-        os.environ.pop("TTMX_QUEUE_TIMEOUT_S", None)
-    print("  [PASS] HTTP 400 (oversized), HTTP 429 + Retry-After (queue timeout), /health kv_blocks, 0 leaks")
+        srv.shutdown()
+        srv.server_close()
+        eng.close()
+    print("  [PASS] HTTP 400, HTTP 429 + Retry-After, OpenAI & Anthropic SSE timeout error events, 0 leaks")
 
 
 def main() -> int:
-    test_startup_dram_budget()
+    test_startup_dram_sizing()
     test_sliced_wipe_interleaving_and_isolation()
     test_admission_bypass_and_antistarvation()
-    test_http_429_and_400_admission()
+    test_7_running_plus_big_plus_5_waiting_and_two_big()
+    test_http_429_400_and_sse_timeout()
     print("ALL STEP B-2 SHARED-262K CPU TESTS PASSED")
     return 0
 

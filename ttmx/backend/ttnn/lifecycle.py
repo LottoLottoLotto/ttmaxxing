@@ -355,6 +355,12 @@ def function_source_sha256(fn: Callable) -> str:
     return hashlib.sha256(src.encode("utf-8")).hexdigest()
 
 
+def get_free_dram_bytes(mesh_device) -> int:
+    """Read live free DRAM bytes per chip from the hardware allocator (GetMemoryView)."""
+    dv = ttnn._ttnn.device.GetMemoryView(mesh_device, ttnn.BufferType.DRAM)
+    return int(dv.num_banks) * int(dv.total_bytes_free_per_bank)
+
+
 def snapshot_allocator_bytes(mesh_device) -> Dict[str, List[int]]:
     """Read current allocated DRAM and L1 bytes on the mesh device (read-only)."""
     dv = ttnn._ttnn.device.GetMemoryView(mesh_device, ttnn.BufferType.DRAM)

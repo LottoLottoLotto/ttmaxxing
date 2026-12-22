@@ -165,7 +165,16 @@ class AdmissionRejectedError(Exception):
 class InProcessEngine:
     """Drives a TTModelAdapter directly in-process (ideal for Docker + emx SIGTERM lifecycle)."""
 
-    def __init__(self, adapter: TTModelAdapter, total_slots: int = 1) -> None:
+    def __init__(
+        self,
+        adapter: TTModelAdapter,
+        total_slots: int = 1,
+        *,
+        max_queue_depth: Optional[int] = None,
+        queue_timeout_s: Optional[float] = None,
+        wipe_slice_concurrent: Optional[int] = None,
+        wipe_slice_idle: Optional[int] = None,
+    ) -> None:
         self.adapter = adapter
         info = adapter.describe()
         self.info = info
@@ -195,10 +204,22 @@ class InProcessEngine:
             block_size=info.kv_block_size,
             assert_ownership=True,
         )
-        self._max_queue_depth = max(1, int(os.environ.get("TTMX_MAX_QUEUE_DEPTH", "64")))
-        self._queue_timeout_s = max(0.05, float(os.environ.get("TTMX_QUEUE_TIMEOUT_S", "30.0")))
-        self._wipe_slice_concurrent = max(1, int(os.environ.get("TTMX_WIPE_SLICE_BLOCKS", "128")))
-        self._wipe_slice_idle = max(1, int(os.environ.get("TTMX_WIPE_SLICE_IDLE_BLOCKS", "512")))
+        self._max_queue_depth = max(
+            1,
+            int(max_queue_depth) if max_queue_depth is not None else int(os.environ.get("TTMX_MAX_QUEUE_DEPTH", "64")),
+        )
+        self._queue_timeout_s = max(
+            0.05,
+            float(queue_timeout_s) if queue_timeout_s is not None else float(os.environ.get("TTMX_QUEUE_TIMEOUT_S", "300.0")),
+        )
+        self._wipe_slice_concurrent = max(
+            1,
+            int(wipe_slice_concurrent) if wipe_slice_concurrent is not None else int(os.environ.get("TTMX_WIPE_SLICE_BLOCKS", "128")),
+        )
+        self._wipe_slice_idle = max(
+            1,
+            int(wipe_slice_idle) if wipe_slice_idle is not None else int(os.environ.get("TTMX_WIPE_SLICE_IDLE_BLOCKS", "512")),
+        )
         self._snaps = SnapshotStore(align=2048, max_snapshots=1)
         self._req_n = 0
         self._closed = False
@@ -1675,6 +1696,14 @@ class _Handler(BaseHTTPRequestHandler):
             )
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
+        except AdmissionRejectedError as exc:
+            err_type = "rate_limit_error" if exc.status_code == 429 else "invalid_request_error"
+            try:
+                _sse({"error": {"message": exc.message, "type": err_type, "code": exc.status_code}})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
@@ -1805,6 +1834,12 @@ class _Handler(BaseHTTPRequestHandler):
                     },
                 })
                 _ev("message_stop", {"type": "message_stop"})
+            except AdmissionRejectedError as exc:
+                err_type = "rate_limit_error" if exc.status_code == 429 else "invalid_request_error"
+                try:
+                    _ev("error", {"type": "error", "error": {"type": err_type, "message": exc.message}})
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             except (BrokenPipeError, ConnectionResetError):
                 pass
             finally:
@@ -2022,8 +2057,15 @@ def serve_in_process(
     expected_precision: Optional[str] = None,
     expected_max_ctx: Optional[int] = None,
     expected_pin: Optional[str] = None,
+    max_queue_depth: Optional[int] = None,
+    queue_timeout_s: Optional[float] = None,
 ) -> int:
-    engine = InProcessEngine(adapter, total_slots=total_slots)
+    engine = InProcessEngine(
+        adapter,
+        total_slots=total_slots,
+        max_queue_depth=max_queue_depth,
+        queue_timeout_s=queue_timeout_s,
+    )
     try:
         verify_loaded_config(
             engine,
