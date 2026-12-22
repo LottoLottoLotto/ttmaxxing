@@ -96,6 +96,7 @@ class DeviceSession:
         self._trace_prog_cache_baseline: Optional[int] = None
         self._prog_cache_check_calls: int = 0
         self._prog_cache_check_ns: int = 0
+        self._prefill_verified_prog_entries: int = 0
 
     def _on_sigterm(self, signum, frame):
         self._sigterm_received = True
@@ -175,12 +176,27 @@ class DeviceSession:
                 "buffers that collide with active trace buffers."
             )
 
+    def acknowledge_verified_prefill_programs(self) -> int:
+        """Advance program-cache baseline ONLY after TraceScratchArena mechanically verifies
+        0 unlisted persistent DRAM bytes and 0 persistent L1 bytes were allocated during
+        variable-kv_len prefill. Returns the number of newly acknowledged entries."""
+        if self._trace_prog_cache_baseline is None:
+            return 0
+        cur = self._read_prog_cache_entries()
+        if cur is not None and cur > self._trace_prog_cache_baseline:
+            delta = cur - self._trace_prog_cache_baseline
+            self._prefill_verified_prog_entries += delta
+            self._trace_prog_cache_baseline = cur
+            return delta
+        return 0
+
     def prog_cache_guard_stats(self) -> Dict[str, Any]:
         n = self._prog_cache_check_calls
         return {
             "active": bool(self.mesh_device is not None and hasattr(self.mesh_device, "num_program_cache_entries")),
             "checks": n,
             "avg_us_per_check": round((self._prog_cache_check_ns / n) / 1000.0, 3) if n else 0.0,
+            "prefill_verified_entries": self._prefill_verified_prog_entries,
         }
 
     @contextmanager

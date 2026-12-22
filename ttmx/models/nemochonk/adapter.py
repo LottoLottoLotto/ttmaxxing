@@ -767,6 +767,19 @@ class NemoChonkAdapter(TTModelAdapter):
                 self._free_gdp_only_states(st_pf)
                 self._slot_prefill_states.pop(slot, None)
                 self._slot_extra_live.pop(slot, None)
+            if keep_live_traces and getattr(self._batched, "_trace_arena", None) is not None:
+                # Mechanically verify 0 unlisted persistent DRAM/L1 bytes before acknowledging
+                # variable-kv_len prefill program-cache entries (e.g. for 32K/239K chunks).
+                rem_live: List[Tuple[str, Any]] = []
+                for ex in self._slot_extra_live.values():
+                    rem_live.extend(ex)
+                for st_s in self._slot_prefill_states.values():
+                    for mi_s, st_o in st_s.items():
+                        t_t = getattr(st_o, "conv_tail3_rm", None)
+                        if t_t is not None and not getattr(st_o, "_tail3_borrowed", False) and hasattr(t_t, "buffer_address"):
+                            rem_live.append((f"states[{mi_s}].conv_tail3_rm", t_t))
+                self._batched._trace_arena.assert_post_prefill_zero_leak(extra_live_tensors=rem_live)
+                self.sess.acknowledge_verified_prefill_programs()
             if is_final:
                 if sampled:
                     p0 = _sampling.filter_logits_to_probs(lg.float(), temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p)
@@ -863,6 +876,11 @@ class NemoChonkAdapter(TTModelAdapter):
                 pad_to_prepared_ladder=True,
                 capture_spec=(need_mtp or bool(req_verify_widths)),
                 verify_widths_override=req_verify_widths,
+                post_prefill_verify_cb=(
+                    (lambda: (self._batched._trace_arena.assert_post_prefill_zero_leak(), self.sess.acknowledge_verified_prefill_programs()))
+                    if (self._batched is not None and getattr(self._batched, "_trace_arena", None) is not None and self._batched._trace_names)
+                    else None
+                ),
             )
             cur_tok = int(last_lg.argmax().item())
             recap_ms = recap_s * 1000.0

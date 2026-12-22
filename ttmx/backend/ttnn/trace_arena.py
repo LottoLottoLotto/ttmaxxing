@@ -568,6 +568,13 @@ class TraceScratchArena:
         if shape_key is not None:
             verified.add(shape_key)
 
+    def assert_post_prefill_zero_leak(self, *, extra_live_tensors: Sequence[Tuple[str, Any]] = ()) -> None:
+        """Mechanically verify 0 unlisted DRAM bytes and 0 L1 bytes remain allocated vs capture baseline."""
+        if not self.entries:
+            return
+        first_name = next(iter(self.entries.keys()))
+        self.assert_yield_accounting(first_name, extra_live_tensors, force_mem_view=True)
+
     def assert_l1_zero_delta(self, baseline_l1_per_bank: int) -> None:
         """Mechanically verify zero L1 bytes are newly allocated & live above baseline."""
         cur_l1 = get_l1_allocated_per_bank(self.md, ttnn_mod=self._ttnn)

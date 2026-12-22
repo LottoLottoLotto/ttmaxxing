@@ -1073,6 +1073,7 @@ class NemoChonkSpecRunner:
         skip_recapture: bool = False,
         verify_widths_override: Optional[Tuple[int, ...]] = None,
         capture_mtp_kv_only: bool = False,
+        post_prefill_verify_cb=None,
     ):
         """Run untraced `prefill_chunked` into this runner's live states, then recapture traces.
 
@@ -1111,6 +1112,15 @@ class NemoChonkSpecRunner:
                 last_logits, last_h_norm_pt = res, None
             if snapshot_gdp:
                 self.snapshot_gdp_on_device()
+            for mi in self.gdp_ids:
+                st_g = self.states[mi]
+                if getattr(st_g, "conv_tail3_rm", None) is not None:
+                    if not getattr(st_g, "_tail3_borrowed", False):
+                        st_g.conv_tail3_rm.deallocate(True)
+                    st_g.conv_tail3_rm = None
+                    st_g._tail3_borrowed = False
+            if post_prefill_verify_cb is not None:
+                post_prefill_verify_cb()
         finally:
             if skip_recapture:
                 recap_s = 0.0

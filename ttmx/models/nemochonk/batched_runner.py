@@ -620,6 +620,10 @@ class NemoChonkBatchedRunner:
         self._trace_arena.assert_yield_accounting(
             tname, live_tensors_named, shape_key=shape_key, force_mem_view=force_mem_view
         )
+        # Only after mechanical DRAM+L1 accounting proves 0 unlisted persistent bytes, acknowledge
+        # any variable-kv_len prefill program-cache entries so decode execute_trace stays guarded.
+        if hasattr(self.session, "acknowledge_verified_prefill_programs"):
+            self.session.acknowledge_verified_prefill_programs()
 
     def kv_tier_for_pos(self, max_pos: int) -> int:
         for k in self.kv_tiers:
