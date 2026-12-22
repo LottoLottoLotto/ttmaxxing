@@ -186,3 +186,30 @@ With identical tile/block layout in host RAM and device DRAM, parking or restori
 | **4. `e1-ring-cp` + `BFP8_B` K/V + `idx_K` + Rank 1+2** | `5,440` / `1,360` | **`3.13M`** (`7.5×`) **[computed]** | `18.38M` (`70× 262K`) | **`~16.5` / `~18.0 ms`** **[estimate]** | **`~55–63 s` (`~4,000–4,500/s`)** **[estimate]** | Needs accuracy gate (`stat14`, `N4-2`, needles, IFEval) |
 | **5. `e1-ring-cp` + `BFP4_B+R` K/V + `BFP8_B` `idx_K` + Rank 1+2** | `3,392` / `848` | **`5.02M`** (`12.1×`) **[computed]** | `29.48M` (`112× 262K`) | **`~16.3` / `~17.5 ms`** **[estimate]** | **`~54–62 s` (`~4,000–4,600/s`)** **[estimate]** | **Full task accuracy gate required** (CPU `R` study first; opt-in until proven) |
 | **6. `e1-ring-cp` + `BFP4_B+R` all (`K/V` + `idx_K` w/ runtime `R_idx`)** | `2,880` / `720` | **`5.91M`** (`14.2×`) **[computed]** | `34.72M` (`132× 262K`) | **`~16.2` / `~17.2 ms`** **[estimate]** | **`~53–61 s` (`~4,100–4,700/s`)** **[estimate]** | **Full task accuracy gate required** (high risk on `idx_K` 4b recall) |
+
+---
+
+## (e) Approved Quick Win & Lessons from Tenstorrent's QB2 Reference (`muse_glimmer_30b_qb2`)
+
+### 1. Approved First P1 Commit (Bit-Exact Quick Win + Core-Utilization Audit)
+- **Fix `nemochonk_dsa_topk_mask.cpp` for `q_sub = 256`:** Split each 32-row tile into **16 units** (1 row BRISC + 1 row NCRISC per unit, `32 B`-aligned or `2 × 16`-col halves) so `q_sub = 256` (`Ht = 8`) yields `128` units → **110/110 cores active** (recovering the `110 → 64` core regression introduced when `c5bb688` lowered `q_sub` from `512` to `256` at `> 128K`). Bit-exact (`0.0`), measured at `250K`.
+- **Heavy-kernel core-utilization guard:** Add a startup/gate check listing any heavy kernel (prefill/decode matmul, `topk_mask`, `grouped_experts`, `sparse_kv_gather`) launched on `< 80%` (`< 88/110`) of Tensix cores so regressions like `64/110` cannot slip in silently.
+
+### 2. End-State Architecture Informed by Tenstorrent's QB2 Reference
+Audited read-only from `~/work/bfp4-quant/upstream/tt-metal/models/demos/muse_glimmer_30b_qb2/tt/{generator,prepared_prefill,multichip_decoder}.py` (Apache-2.0):
+
+1. **Traced Prefill as the P1 End State (`Rank 1 + Rank 2 → Traced Prefill`):**
+   - `MuseGlimmerGenerator` pre-allocates persistent buffers for `BUCKETS = (32..4096)` with `start` as a device tensor (`[1]` `int32`), captures ALL prefill, head, decode, and sampling traces **once** at startup (`24` traces, live for server life), and performs **zero compiles and zero allocations in service** — eliminating the entire B7 allocation-under-live-traces problem by construction.
+   - Our exact two blockers to reach this end state are **Rank 1** (`kv_len`-invariant DSA programs taking `pos0`/`pos1`/`block_table` as device/runtime args) and **Rank 2** (on-device MoE router + group metadata, removing the 28 host syncs).
+   - **Yielding decode during traced prefill:** A traced `C=4,096` chunk (`~0.8–1.0 s`) cannot yield mid-trace. Two clean designs keep concurrent decode ITL `<= 150 ms`:
+     - *Small traced chunks (`C = 512`):* `~100–130 ms` per full 40-block trace; zero mid-chunk state handoff, `~10–15%` lower prefill throughput due to more MoE/dense weight reads.
+     - *Sub-group traces (`8` traces of `5` blocks each at `C = 4,096`):* Keeps full `C = 4,096` MoE weight reuse (`~100–125 ms` per 5-block trace), writing `streams[0..2]` into pre-allocated persistent DRAM between sub-group traces and interleaving 1–2 traced decode steps in between.
+2. **`BFP8` K/V Support:** QB2 Muse-Glimmer passes release evals (`AIME 93.3`, `GPQA 83.75` vs `83.5` card) with `BFP8` K/V (even with BFP4 weights). Supports our Rank 3 gate; does not replace our NemoChonk task gate.
+3. **Scaling Batch `8 → 16 / 32` (1 Tile = 32 Rows):**
+   - *GDP state (`10.8 MiB/slot/chip`):* `8 → 32` adds only `+259 MiB/chip` (`< 1%` DRAM) — not a blocker.
+   - *KV pool:* `B = 32 × 32K = 1M` tokens requires `e1-ring-cp` (`1.66M` BF16 / `3.13M` BFP8).
+   - *MoE expert union (the real bound, `512` experts, `top-10`, `1.65 MiB/expert/chip`, `28` layers):* Coupon-collector expected unique experts/layer grows `74.6` (`B=8`, `3.45 GiB/step`, **`267 tok/s @ 30 ms`** [measured]) → `138.2` (`B=16`, `6.39 GiB/step`, **`~355 tok/s @ ~45 ms`** [estimate]) → `239.2` (`B=32`, `11.06 GiB/step`, **`~445 tok/s @ ~72 ms`** [estimate]). Unlike dense Muse-Glimmer (`17.2 → 32.1 ms` for `B=1→32`), NemoChonk's 512-expert MoE makes **`B = 16`** the latency/throughput sweet spot.
+4. **Device Token Feedback & Async Readback:** Today `batched_runner.step_batched` does synchronous H2D (`toks`, `slot_ids`, `pos_B`) + blocking D2H (`argmax_out`) every step, costing **`~1.0–1.5 ms/step`** (`~3–5%` at `B=8`, `~6–10%` at `B=1` [computed] from `29.95 ms` runner vs `30.9 ms` `emx` p50). On-device `Sampling1D` feedback + async D2H of step `t-1` recovers `~0.8–1.2 ms/step`.
+5. **Collectives (`BFP8` + Persistent CCL Buffers):**
+   - *Persistent CCL buffers (`MultichipDecoder.ccl_buffers`):* **`0.0` bit-exact**, removes per-op CCL buffer setup; safe for all `72` reductions.
+   - *`BFP8_B` collectives:* Not bit-exact (needs accuracy gate). Lowest-risk targets are MoE `routed_lat` (immediately RMSNorm-ed) and FFN `w2` (`dense_ffn`/`shared_ffn`), mirroring Muse-Glimmer (`bfloat8_b` on `mlp.down_proj`, `bfloat16` on sensitive `sliding_attention`); keep `GDP wo` and `DSA wo` in `BF16/FP32` unless gated.
