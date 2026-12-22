@@ -1,0 +1,14 @@
+{
+  "step": "step_b2",
+  "covers": [
+    "ttmx/core",
+    "ttmx/api",
+    "ttmx/backend/ttnn",
+    "ttmx/models/nemochonk",
+    "ttmx/cli.py"
+  ],
+  "artifacts": [
+    "raw/step_b2_card_gate.json",
+    "raw/step_b2_emx_gate.json"
+  ]
+}

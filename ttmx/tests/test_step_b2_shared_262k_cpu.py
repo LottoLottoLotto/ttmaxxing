@@ -14,7 +14,9 @@ Every check is paired with a mutation check (documented in the commit message):
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -376,12 +378,61 @@ def test_http_429_400_and_sse_timeout() -> None:
     print("  [PASS] HTTP 400, HTTP 429 + Retry-After, OpenAI & Anthropic SSE timeout error events, 0 leaks")
 
 
+def test_premerge_verification() -> None:
+    from ttmx.cli import verify_premerge_artifacts
+
+    with tempfile.TemporaryDirectory() as td:
+        troot = Path(td)
+        (troot / "ttmx/core").mkdir(parents=True)
+        code_f = troot / "ttmx/core/mod.py"
+        code_f.write_text("x = 1\n")
+        art = troot / "gate.json"
+        head = "abcdef1234567890"
+        base_payload = {
+            "all_pass": True,
+            "git_commit": "abcdef1",
+            "health": {"status": "ok", "precision": "bfp8", "tt_metal_pin": "cand"},
+        }
+        art.write_text(json.dumps(base_payload))
+        now = time.time()
+        os.utime(code_f, (now - 10, now - 10))
+        os.utime(art, (now, now))
+
+        # 1. Fresh, matching commit, all_pass=True -> 0 failures
+        assert verify_premerge_artifacts(troot, [art], head_full=head, covers=("ttmx/core",)) == []
+
+        # 2. Stale artifact (older than covered code) -> MUST FAIL
+        os.utime(art, (now - 20, now - 20))
+        errs_stale = verify_premerge_artifacts(troot, [art], head_full=head, covers=("ttmx/core",))
+        assert any("stale artifact" in e for e in errs_stale), f"Expected stale failure, got {errs_stale}"
+        os.utime(art, (now, now))
+
+        # 3. Missing git_commit (commit check ON by default) -> MUST FAIL
+        p_nocommit = dict(base_payload)
+        p_nocommit.pop("git_commit")
+        art.write_text(json.dumps(p_nocommit))
+        errs_nc = verify_premerge_artifacts(troot, [art], head_full=head, covers=("ttmx/core",))
+        assert any("missing git_commit" in e for e in errs_nc), f"Expected missing commit failure, got {errs_nc}"
+
+        # 4. Wrong commit -> MUST FAIL
+        p_bad = dict(base_payload, git_commit="deadbee")
+        art.write_text(json.dumps(p_bad))
+        errs_bad = verify_premerge_artifacts(troot, [art], head_full=head, covers=("ttmx/core",))
+        assert any("!= HEAD" in e for e in errs_bad), f"Expected commit mismatch failure, got {errs_bad}"
+
+        # 5. Empty artifact list -> MUST FAIL (no hardcoded fallback)
+        errs_empty = verify_premerge_artifacts(troot, [], head_full=head, covers=("ttmx/core",))
+        assert errs_empty, "Expected failure when no artifacts/manifest specified"
+    print("  [PASS] premerge: manifest-driven, commit ON by default, stale artifact rejected")
+
+
 def main() -> int:
     test_startup_dram_sizing()
     test_sliced_wipe_interleaving_and_isolation()
     test_admission_bypass_and_antistarvation()
     test_7_running_plus_big_plus_5_waiting_and_two_big()
     test_http_429_400_and_sse_timeout()
+    test_premerge_verification()
     print("ALL STEP B-2 SHARED-262K CPU TESTS PASSED")
     return 0
 

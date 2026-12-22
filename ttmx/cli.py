@@ -8,12 +8,92 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Sequence, Tuple
 
 from ttmx import __version__
 from ttmx.api.server import serve_in_process, serve_subprocess
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.core.registry import default_registry
+
+
+def _newest_covered_code_mtime(root: Path, covers: Sequence[str]) -> Tuple[float, str]:
+    """Return (newest_mtime, rel_path) across covered source files (excluding ttmx/tests)."""
+    exts = {".py", ".cpp", ".h", ".hpp", ".toml"}
+    best_m = 0.0
+    best_p = ""
+    for rel in covers:
+        base = Path(rel) if Path(rel).is_absolute() else (root / rel)
+        if base.is_file():
+            m = base.stat().st_mtime
+            if m > best_m:
+                best_m, best_p = m, str(rel)
+        elif base.is_dir():
+            for fp in base.rglob("*"):
+                if not fp.is_file() or fp.suffix not in exts:
+                    continue
+                if "tests" in fp.parts or "__pycache__" in fp.parts:
+                    continue
+                m = fp.stat().st_mtime
+                if m > best_m:
+                    best_m = m
+                    try:
+                        best_p = str(fp.relative_to(root))
+                    except ValueError:
+                        best_p = str(fp)
+    return best_m, best_p
+
+
+def verify_premerge_artifacts(
+    root: Path,
+    art_paths: Sequence[Path],
+    *,
+    head_full: str,
+    covers: Sequence[str] = ("ttmx/core", "ttmx/api", "ttmx/backend/ttnn", "ttmx/models", "ttmx/cli.py"),
+    require_commit: bool = True,
+) -> List[str]:
+    """Verify gate artifacts: all_pass=True, /health valid, commit matches HEAD (ON by default),
+    and artifact mtime >= newest covered code file mtime (no stale artifacts)."""
+    failures: List[str] = []
+    if not art_paths:
+        return ["no gate artifacts specified (pass --manifest <step.json> or --artifact <path>)"]
+    head_short = head_full[:7]
+    newest_code_m, newest_code_p = _newest_covered_code_mtime(root, covers)
+    for ap in art_paths:
+        if not ap.is_file():
+            failures.append(f"missing artifact: {ap}")
+            continue
+        art_m = ap.stat().st_mtime
+        if newest_code_m > 0.0 and art_m < newest_code_m:
+            failures.append(
+                f"{ap.name}: stale artifact (mtime {art_m:.1f} < newest covered code {newest_code_p} mtime {newest_code_m:.1f})"
+            )
+        try:
+            data = json.loads(ap.read_text(encoding="utf-8"))
+        except Exception as exc:
+            failures.append(f"invalid JSON {ap}: {exc}")
+            continue
+        if "all_pass" in data:
+            if data["all_pass"] is not True:
+                failures.append(f"{ap.name}: all_pass={data['all_pass']!r} (expected True)")
+        elif "passed" in data:
+            if data["passed"] is not True:
+                failures.append(f"{ap.name}: passed={data['passed']!r} (expected True)")
+        elif "exact_k1_8_of_8" in data and "exact_adaptive_8_of_8" in data:
+            if not (data["exact_k1_8_of_8"] is True and data["exact_adaptive_8_of_8"] is True):
+                failures.append(f"{ap.name}: exactness flags false")
+        else:
+            failures.append(f"{ap.name}: missing all_pass/passed flag")
+        if "health" in data:
+            h = data["health"] or {}
+            if h.get("status") != "ok" or not h.get("precision") or not h.get("tt_metal_pin"):
+                failures.append(f"{ap.name}: invalid embedded /health: {h}")
+        art_commit = data.get("git_commit") or data.get("master_commit")
+        if art_commit is not None:
+            if not (head_full.startswith(str(art_commit)) or str(art_commit).startswith(head_short)):
+                failures.append(f"{ap.name}: commit={art_commit!r} != HEAD {head_short!r}")
+        elif require_commit:
+            failures.append(f"{ap.name}: missing git_commit/master_commit field (commit check ON by default)")
+    return failures
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -48,9 +128,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sub.add_parser("list-models", help="List registered model plugins from model.toml manifests")
     sub.add_parser("test", help="Run all cardless CPU test suites, import lint, and preflight_check")
-    pm = sub.add_parser("premerge", help="Full CPU suite + preflight + gate artifact verification (all_pass=true, commit)")
+    pm = sub.add_parser("premerge", help="Full CPU suite + preflight + gate artifact verification (commit + staleness ON by default)")
+    pm.add_argument("--manifest", default="", help="Per-step gate manifest JSON (e.g. ttmx/gates/step_b2.json)")
     pm.add_argument("--artifact", action="append", default=[], help="Required gate artifact JSON path (repeatable)")
-    pm.add_argument("--require-commit", action="store_true", help="Require every artifact to carry git_commit/master_commit matching HEAD")
+    pm.add_argument("--no-require-commit", action="store_true", help="Allow artifacts without git_commit field (default: require commit)")
 
     args = p.parse_args(argv)
     reg = default_registry()
@@ -100,45 +181,24 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         head_full = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
         head_short = head_full[:7]
-        art_paths = [Path(a) if Path(a).is_absolute() else (root / a) for a in args.artifact]
-        if not art_paths:
-            art_paths = [
-                root / "raw/step_b1_card_gate.json",
-                root / "raw/step_b1_emx_8client_gate.json",
-                root / "raw/step_b1_server_bench.json",
-                root / "raw/step_b1_cached_stop.json",
-            ]
-        failures: List[str] = []
-        for ap in art_paths:
-            if not ap.is_file():
-                failures.append(f"missing artifact: {ap}")
-                continue
-            try:
-                data = json.loads(ap.read_text(encoding="utf-8"))
-            except Exception as exc:
-                failures.append(f"invalid JSON {ap}: {exc}")
-                continue
-            if "all_pass" in data:
-                if data["all_pass"] is not True:
-                    failures.append(f"{ap.name}: all_pass={data['all_pass']!r} (expected True)")
-            elif "passed" in data:
-                if data["passed"] is not True:
-                    failures.append(f"{ap.name}: passed={data['passed']!r} (expected True)")
-            elif "exact_k1_8_of_8" in data and "exact_adaptive_8_of_8" in data:
-                if not (data["exact_k1_8_of_8"] is True and data["exact_adaptive_8_of_8"] is True):
-                    failures.append(f"{ap.name}: exactness flags false")
-            else:
-                failures.append(f"{ap.name}: missing all_pass/passed flag")
-            if "health" in data:
-                h = data["health"] or {}
-                if h.get("status") != "ok" or not h.get("precision") or not h.get("tt_metal_pin"):
-                    failures.append(f"{ap.name}: invalid embedded /health: {h}")
-            art_commit = data.get("git_commit") or data.get("master_commit")
-            if art_commit is not None:
-                if not (head_full.startswith(str(art_commit)) or str(art_commit).startswith(head_short)):
-                    failures.append(f"{ap.name}: commit={art_commit!r} != HEAD {head_short!r}")
-            elif args.require_commit:
-                failures.append(f"{ap.name}: missing git_commit/master_commit field (--require-commit)")
+        covers: Sequence[str] = ("ttmx/core", "ttmx/api", "ttmx/backend/ttnn", "ttmx/models", "ttmx/cli.py")
+        art_paths: List[Path] = []
+        if args.manifest:
+            mf = Path(args.manifest) if Path(args.manifest).is_absolute() else (root / args.manifest)
+            if not mf.is_file():
+                print(f"PREMERGE FAILED: missing manifest {mf}", flush=True)
+                return 1
+            mdata = json.loads(mf.read_text(encoding="utf-8"))
+            covers = tuple(mdata.get("covers", covers))
+            art_paths.extend(Path(a) if Path(a).is_absolute() else (root / a) for a in mdata.get("artifacts", []))
+        art_paths.extend(Path(a) if Path(a).is_absolute() else (root / a) for a in args.artifact)
+        failures = verify_premerge_artifacts(
+            root,
+            art_paths,
+            head_full=head_full,
+            covers=covers,
+            require_commit=not args.no_require_commit,
+        )
         if failures:
             print("PREMERGE FAILED:", flush=True)
             for f in failures:
