@@ -207,6 +207,7 @@ class InProcessEngine:
             ),
         )
         self._last_decode_step_ms: float = 30.0
+        self._last_pf_slice_ms: float = 75.0
         self._yield_budget_override_s: Optional[float] = (
             float(os.environ["TTMX_PREFILL_YIELD_MS"]) / 1000.0
             if ("TTMX_PREFILL_YIELD_MS" in os.environ and concurrent_decode_share is None)
@@ -260,7 +261,7 @@ class InProcessEngine:
                 self._decode_steps_per_yield = 1
             else:
                 self._block_yield_budget_s, self._decode_steps_per_yield = compute_yield_policy(
-                    self._concurrent_decode_share, self._last_decode_step_ms
+                    self._concurrent_decode_share, self._last_decode_step_ms, block_ms=self._last_pf_slice_ms
                 )
             self._sched = HybridScheduler(
                 max_slots=self.total_slots,
@@ -575,21 +576,33 @@ class InProcessEngine:
                 finalize_to_decode = (rem_after < _SHORT_COBATCH_LIMIT)
 
                 yield_dec_s = [0.0]
+                last_yield_end_t = [time.perf_counter()]
 
                 if self._yield_budget_override_s is not None:
                     cur_yield_budget_s = self._yield_budget_override_s
-                    cur_steps_per_yield = 1
+                    cur_steps_per_yield = [1]
                 else:
-                    cur_yield_budget_s, cur_steps_per_yield = compute_yield_policy(
-                        self._concurrent_decode_share, self._last_decode_step_ms
+                    _b_s, _n_st = compute_yield_policy(
+                        self._concurrent_decode_share, self._last_decode_step_ms, block_ms=self._last_pf_slice_ms
                     )
+                    cur_yield_budget_s = _b_s
+                    cur_steps_per_yield = [_n_st]
                 self._block_yield_budget_s = cur_yield_budget_s
-                self._decode_steps_per_yield = cur_steps_per_yield
+                self._decode_steps_per_yield = cur_steps_per_yield[0]
 
                 def _yield_to_decoders(live_tensors_named: Any = None) -> None:
                     use_traced_yield = bool(getattr(self.adapter, "supports_traced_yield", False))
                     t_yd0 = time.perf_counter()
-                    for _ in range(cur_steps_per_yield):
+                    pf_slice_ms = (t_yd0 - last_yield_end_t[0]) * 1000.0
+                    if 5.0 <= pf_slice_ms <= 500.0:
+                        self._last_pf_slice_ms = 0.6 * self._last_pf_slice_ms + 0.4 * pf_slice_ms
+                        if self._yield_budget_override_s is None:
+                            _, _n_st_new = compute_yield_policy(
+                                self._concurrent_decode_share, self._last_decode_step_ms, block_ms=self._last_pf_slice_ms
+                            )
+                            cur_steps_per_yield[0] = _n_st_new
+                            self._decode_steps_per_yield = _n_st_new
+                    for _ in range(cur_steps_per_yield[0]):
                         with self._sched_cond:
                             decs = [
                                 r for r in self._sched.active.values()
@@ -606,7 +619,9 @@ class InProcessEngine:
                             force_untraced=(not use_traced_yield),
                             yield_traced=use_traced_yield,
                         )
-                    yield_dec_s[0] += time.perf_counter() - t_yd0
+                    t_yd1 = time.perf_counter()
+                    yield_dec_s[0] += t_yd1 - t_yd0
+                    last_yield_end_t[0] = t_yd1
 
                 with self._sched_cond:
                     has_other_decoders = any(

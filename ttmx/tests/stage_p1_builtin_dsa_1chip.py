@@ -68,31 +68,28 @@ def main() -> int:
 
         # --- Probe A: moe_grouped_topk (E=512, n_groups=1, top-10) ---
         if op_moe is not None:
-            try:
-                C_m = 4096
-                scores_pt = torch.randn((1, 1, C_m, 512), dtype=torch.float32) * 0.5
-                bias_pt = torch.randn((1, 1, 1, 512), dtype=torch.float32) * 0.1
-                bias_b = bias_pt.expand(1, 1, C_m, 512).contiguous()
-                sc_tt = ttnn.from_torch(scores_pt, device=dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
-                bi_tt = ttnn.from_torch(bias_b, device=dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
-                # Warmup
-                w_tt, i_tt = op_moe(sc_tt, bi_tt, n_groups=1, summed_experts_per_group=1, topk_groups=1, n_activated_experts=10, route_scale=1.0, score_func="sigmoid")
-                ttnn.synchronize_device(dev)
-                w_tt.deallocate(True); i_tt.deallocate(True)
-                t0 = time.perf_counter()
-                w_tt, i_tt = op_moe(sc_tt, bi_tt, n_groups=1, summed_experts_per_group=1, topk_groups=1, n_activated_experts=10, route_scale=1.0, score_func="sigmoid")
-                ttnn.synchronize_device(dev)
-                dt_ms = (time.perf_counter() - t0) * 1000.0
-                out["moe_grouped_topk_e512_k10"] = {
-                    "supported": True,
-                    "ms_1layer_c4096": round(dt_ms, 3),
-                    "ms_28layers_c4096": round(dt_ms * 28, 2),
-                    "w_shape": list(w_tt.shape),
-                    "i_shape": list(i_tt.shape),
-                }
-                w_tt.deallocate(True); i_tt.deallocate(True); sc_tt.deallocate(True); bi_tt.deallocate(True)
-            except Exception as e:
-                out["moe_grouped_topk_e512_k10"] = {"supported": False, "error": f"{type(e).__name__}: {e}"}
+            C_m = 4096
+            scores_pt = torch.randn((1, 1, C_m, 512), dtype=torch.float32) * 0.5
+            bias_pt = torch.randn((1, 1, 1, 512), dtype=torch.float32) * 0.1
+            bias_b = bias_pt.expand(1, 1, C_m, 512).contiguous()
+            sc_tt = ttnn.from_torch(scores_pt, device=dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+            bi_tt = ttnn.from_torch(bias_b, device=dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+            # Warmup
+            w_tt, i_tt = op_moe(sc_tt, bi_tt, n_groups=1, summed_experts_per_group=1, topk_groups=1, n_activated_experts=10, route_scale=1.0, score_func="sigmoid")
+            ttnn.synchronize_device(dev)
+            w_tt.deallocate(True); i_tt.deallocate(True)
+            t0 = time.perf_counter()
+            w_tt, i_tt = op_moe(sc_tt, bi_tt, n_groups=1, summed_experts_per_group=1, topk_groups=1, n_activated_experts=10, route_scale=1.0, score_func="sigmoid")
+            ttnn.synchronize_device(dev)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            out["moe_grouped_topk_e512_k10"] = {
+                "supported": True,
+                "ms_1layer_c4096": round(dt_ms, 3),
+                "ms_28layers_c4096": round(dt_ms * 28, 2),
+                "w_shape": list(w_tt.shape),
+                "i_shape": list(i_tt.shape),
+            }
+            w_tt.deallocate(True); i_tt.deallocate(True); sc_tt.deallocate(True); bi_tt.deallocate(True)
             print(f"[P1-1chip] moe_grouped_topk(E=512,K=10): {out['moe_grouped_topk_e512_k10']}", flush=True)
 
         if op_idx is None or op_topk is None or op_sdpa is None:

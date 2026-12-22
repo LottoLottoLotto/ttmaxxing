@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""B7 vs master alternating timing gate client (normal guard settings, strict accounting OFF).
+"""B7 vs master alternating timing gate client (unbuffered http.client, normal guard settings).
 
-Modes:
-  --mode full   : lone_64, lone_8k, lone_dec, 8client, base_4dec, 4dec_8k, base_7dec, 7dec_8k, 4dec_32k
-  --mode curve  : base_4dec + 4dec_8k (for share=0.35 and share=0.65 curve points)
-  --mode agg    : aggregate 3-repeat JSON files into final summary with medians, ranges, and merge-rule checks
+Fixes from review:
+  - Uses unbuffered http.client.HTTPConnection + resp.readline() (no urllib BufferedReader stalling).
+  - Measures true steady-state idle throughput on the overlapping decode window after ALL clients emit token 0.
+  - Waits 1.5s before launching 8K/32K prefill so ALL decoders are solidly in steady decode before prefill starts.
+  - Measures `kept_pct` and ITL p50/p99/max strictly INSIDE the prefill window `[t_pf_start, t_pf_first_tok]`.
 """
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import http.client
 import json
 import statistics
 import subprocess
@@ -61,30 +63,39 @@ def _make_prompt(n: int, seed: int) -> List[int]:
     return [200 + ((seed * 131 + i * 37) % 18000) for i in range(n)]
 
 
-def _stream_req(base_url: str, prompt_ids: List[int], max_tokens: int, timeout_s: float = 180.0, spec_k: int = -1) -> Dict[str, Any]:
-    payload_dict: Dict[str, Any] = {
+def _pct(vals: List[float], p: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, int(round(p * (len(s) - 1)))))
+    return round(s[idx], 2)
+
+
+def _stream_hc(base_url: str, prompt_ids: List[int], max_tokens: int, timeout_s: float = 180.0) -> Dict[str, Any]:
+    hp = base_url.replace("http://", "")
+    host, port_s = hp.split(":")
+    conn = http.client.HTTPConnection(host, int(port_s), timeout=timeout_s)
+    body = json.dumps({
         "model": "nemochonk",
         "prompt_token_ids": prompt_ids,
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": True,
-    }
-    if spec_k >= 0:
-        payload_dict["spec_k"] = spec_k
-    body = json.dumps(payload_dict).encode("utf-8")
-    req = urllib.request.Request(
-        f"{base_url}/v1/completions",
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+    }).encode("utf-8")
     t0 = time.perf_counter()
     tok_times: List[float] = []
     finish_reason: Optional[str] = None
     err: Optional[str] = None
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            for raw in resp:
+        conn.request("POST", "/v1/completions", body=body, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            err = f"HTTP {resp.status}: {resp.read().decode('utf-8', errors='replace')}"
+        else:
+            while True:
+                raw = resp.readline()
+                if not raw:
+                    break
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
                     continue
@@ -103,67 +114,88 @@ def _stream_req(base_url: str, prompt_ids: List[int], max_tokens: int, timeout_s
                     tok_times.append(time.perf_counter())
     except Exception as e:
         err = f"{type(e).__name__}: {e}"
+    finally:
+        conn.close()
     t_end = time.perf_counter()
     if err is None and (finish_reason is None or len(tok_times) == 0):
         err = f"premature/empty EOF after {len(tok_times)}/{max_tokens} (finish={finish_reason})"
     ttft_ms = (tok_times[0] - t0) * 1000.0 if tok_times else -1.0
-    itls = [(tok_times[i] - tok_times[i - 1]) * 1000.0 for i in range(1, len(tok_times))]
-    itls_sorted = sorted(itls)
-    def _pct(p: float) -> float:
-        if not itls_sorted:
-            return 0.0
-        idx = min(len(itls_sorted) - 1, max(0, int(round(p * (len(itls_sorted) - 1)))))
-        return round(itls_sorted[idx], 2)
     dec_s = (tok_times[-1] - tok_times[0]) if len(tok_times) >= 2 else 0.0
     dec_tok_s = ((len(tok_times) - 1) / dec_s) if dec_s > 0 else 0.0
     return {
+        "t0": t0,
+        "tok_times": tok_times,
         "n_toks": len(tok_times),
         "ttft_ms": round(ttft_ms, 2),
         "wall_ms": round((t_end - t0) * 1000.0, 2),
         "decode_tok_s": round(dec_tok_s, 2),
-        "itl_p50_ms": _pct(0.50),
-        "itl_p99_ms": _pct(0.99),
-        "itl_max_ms": round(max(itls), 2) if itls else 0.0,
         "finish_reason": finish_reason,
         "error": err,
     }
 
 
-def _run_concurrent(base_url: str, n_dec: int, dec_toks: int, pf_prompt: List[int], pf_toks: int = 16, to_s: float = 180.0) -> Dict[str, Any]:
+def _run_idle_batch(base_url: str, n_clients: int, max_toks: int = 160) -> Dict[str, Any]:
+    prompts = [_make_prompt(64, 10 + i) for i in range(n_clients)]
+    t0 = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n_clients) as ex:
+        futs = [ex.submit(_stream_hc, base_url, prompts[i], max_toks, 120.0) for i in range(n_clients)]
+        res = [f.result(timeout=130.0) for f in futs]
+    wall_s = time.perf_counter() - t0
+    errs = {f"c_{i}": r["error"] for i, r in enumerate(res) if r["error"]}
+    tot_toks = sum(r["n_toks"] for r in res)
+    # True steady-state window: [max(first_tok_time), min(last_tok_time)] across all n_clients
+    t_win0 = max((r["tok_times"][0] for r in res if r["tok_times"]), default=t0)
+    t_win1 = min((r["tok_times"][-1] for r in res if r["tok_times"]), default=t0)
+    win_s = max(0.0, t_win1 - t_win0)
+    win_toks = sum(sum(1 for t in r["tok_times"] if t_win0 < t <= t_win1) for r in res)
+    steady_agg = round(win_toks / win_s, 2) if win_s > 0.1 else 0.0
+    return {
+        "per_stream_tok_s": round(steady_agg / n_clients, 2),
+        "steady_agg_tok_s": steady_agg,
+        "wall_agg_tok_s": round(tot_toks / wall_s, 2) if wall_s > 0 else 0.0,
+        "errors": errs,
+    }
+
+
+def _run_concurrent(
+    base_url: str,
+    n_dec: int,
+    dec_toks: int,
+    pf_prompt: List[int],
+    pf_toks: int = 16,
+    to_s: float = 240.0,
+) -> Dict[str, Any]:
     dec_prompts = [_make_prompt(64, 10 + i) for i in range(n_dec)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=n_dec + 1) as ex:
-        dec_futs = [ex.submit(_stream_req, base_url, dec_prompts[i], dec_toks, to_s) for i in range(n_dec)]
-        time.sleep(0.45)
-        pf_fut = ex.submit(_stream_req, base_url, pf_prompt, pf_toks, to_s)
+        dec_futs = [ex.submit(_stream_hc, base_url, dec_prompts[i], dec_toks, to_s) for i in range(n_dec)]
+        time.sleep(1.5)  # Wait until ALL decoders are solidly in steady decode!
+        t_pf_start = time.perf_counter()
+        pf_fut = ex.submit(_stream_hc, base_url, pf_prompt, pf_toks, to_s)
         pf_res = pf_fut.result(timeout=to_s + 30.0)
         dec_res = [f.result(timeout=to_s + 30.0) for f in dec_futs]
     errs = {f"dec_{i}": r["error"] for i, r in enumerate(dec_res) if r["error"]}
     if pf_res["error"]:
         errs["pf"] = pf_res["error"]
+
+    t_pf_ft = pf_res["tok_times"][0] if pf_res["tok_times"] else t_pf_start
+    pf_win_s = max(1e-6, t_pf_ft - t_pf_start)
+
+    during_rates = []
+    all_during_itls: List[float] = []
+    for r in dec_res:
+        dts = [t for t in r["tok_times"] if t_pf_start <= t <= t_pf_ft]
+        during_rates.append(len(dts) / pf_win_s)
+        for i in range(1, len(dts)):
+            all_during_itls.append((dts[i] - dts[i - 1]) * 1000.0)
+
     return {
-        "pf_ttft_ms": pf_res["ttft_ms"],
-        "dec_tok_s_mean": round(sum(r["decode_tok_s"] for r in dec_res) / n_dec, 2),
-        "itl_p50_ms": round(sum(r["itl_p50_ms"] for r in dec_res) / n_dec, 2),
-        "itl_p99_ms": max(r["itl_p99_ms"] for r in dec_res),
-        "itl_max_ms": max(r["itl_max_ms"] for r in dec_res),
+        "pf_ttft_ms": round(pf_win_s * 1000.0, 2),
+        "dec_tok_s_mean": round(sum(during_rates) / n_dec, 2),
+        "dec_agg_tok_s_during_pf": round(sum(during_rates), 2),
+        "itl_p50_ms": _pct(all_during_itls, 0.50),
+        "itl_p99_ms": _pct(all_during_itls, 0.99),
+        "itl_max_ms": round(max(all_during_itls), 2) if all_during_itls else 0.0,
         "errors": errs,
-    }
-
-
-def _run_idle_batch(base_url: str, n_clients: int, max_toks: int = 128) -> Dict[str, Any]:
-    prompts = [_make_prompt(64, 10 + i) for i in range(n_clients)]
-    t0 = time.perf_counter()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=n_clients) as ex:
-        futs = [ex.submit(_stream_req, base_url, prompts[i], max_toks, 120.0) for i in range(n_clients)]
-        res = [f.result(timeout=130.0) for f in futs]
-    wall_s = time.perf_counter() - t0
-    tot_toks = sum(r["n_toks"] for r in res)
-    per_stream = round(sum(r["decode_tok_s"] for r in res) / n_clients, 2)
-    return {
-        "per_stream_tok_s": per_stream,
-        "steady_agg_tok_s": round(sum(r["decode_tok_s"] for r in res), 2),
-        "wall_agg_tok_s": round(tot_toks / wall_s, 2) if wall_s > 0 else 0.0,
-        "errors": {f"c_{i}": r["error"] for i, r in enumerate(res) if r["error"]},
     }
 
 
@@ -176,33 +208,30 @@ def run_single(base_url: str, mode: str, label: str, out_path: Path) -> int:
     data: Dict[str, Any] = {"label": label, "mode": mode, "load_start": load0, "health_start": h0}
 
     if mode == "full":
-        # Run batched rows BEFORE lone solo rows on BOTH servers (master e4731c8 has a
-        # dangling-solo-trace bug when switching solo -> batched; B7 fixes it).
-        c8 = _run_idle_batch(base_url, 8, 128)
+        c8 = _run_idle_batch(base_url, 8, 160)
         if c8["errors"]:
             raise RuntimeError(f"[{label}] client8 failed: {c8['errors']}")
-        b4 = _run_idle_batch(base_url, 4, 128)
+        b4 = _run_idle_batch(base_url, 4, 160)
         if b4["errors"]:
             raise RuntimeError(f"[{label}] base_4dec failed: {b4['errors']}")
-        r_4_8k = _run_concurrent(base_url, 4, 160, pf_8k, 16, 180.0)
+        r_4_8k = _run_concurrent(base_url, 4, 240, pf_8k, 16, 180.0)
         if r_4_8k["errors"]:
             raise RuntimeError(f"[{label}] 4dec_8k failed: {r_4_8k['errors']}")
-        b7 = _run_idle_batch(base_url, 7, 128)
+        b7 = _run_idle_batch(base_url, 7, 160)
         if b7["errors"]:
             raise RuntimeError(f"[{label}] base_7dec failed: {b7['errors']}")
-        r_7_8k = _run_concurrent(base_url, 7, 160, pf_8k, 16, 180.0)
+        r_7_8k = _run_concurrent(base_url, 7, 240, pf_8k, 16, 180.0)
         if r_7_8k["errors"]:
             raise RuntimeError(f"[{label}] 7dec_8k failed: {r_7_8k['errors']}")
-        r_4_32k = _run_concurrent(base_url, 4, 320, pf_32k, 16, 300.0)
+        r_4_32k = _run_concurrent(base_url, 4, 600, pf_32k, 16, 360.0)
         if r_4_32k["errors"]:
             raise RuntimeError(f"[{label}] 4dec_32k failed: {r_4_32k['errors']}")
 
-        # Warm 1 tiny solo request, then measure lone 64-tok and lone 8K
-        _stream_req(base_url, _make_prompt(64, 999), 8, 60.0)
-        l64 = _stream_req(base_url, _make_prompt(64, 1), 128, 60.0)
+        _stream_hc(base_url, _make_prompt(64, 999), 8, 60.0)
+        l64 = _stream_hc(base_url, _make_prompt(64, 1), 128, 60.0)
         if l64["error"]:
             raise RuntimeError(f"[{label}] lone_64 failed: {l64['error']}")
-        l8k = _stream_req(base_url, pf_8k, 16, 120.0)
+        l8k = _stream_hc(base_url, pf_8k, 16, 120.0)
         if l8k["error"]:
             raise RuntimeError(f"[{label}] lone_8k failed: {l8k['error']}")
 
@@ -222,8 +251,12 @@ def run_single(base_url: str, mode: str, label: str, out_path: Path) -> int:
             "4dec_32k": r_4_32k,
         })
     else:
-        b4 = _run_idle_batch(base_url, 4, 128)
-        r_4_8k = _run_concurrent(base_url, 4, 160, pf_8k, 16, 180.0)
+        b4 = _run_idle_batch(base_url, 4, 160)
+        if b4["errors"]:
+            raise RuntimeError(f"[{label}] base_4dec failed: {b4['errors']}")
+        r_4_8k = _run_concurrent(base_url, 4, 280, pf_8k, 16, 180.0)
+        if r_4_8k["errors"]:
+            raise RuntimeError(f"[{label}] 4dec_8k failed: {r_4_8k['errors']}")
         r_4_8k["kept_pct"] = round(100.0 * r_4_8k["dec_tok_s_mean"] / b4["per_stream_tok_s"], 1) if b4["per_stream_tok_s"] > 0 else 0.0
         data.update({"base_4dec": b4, "4dec_8k": r_4_8k})
 
@@ -269,6 +302,7 @@ def aggregate(raw_dir: Path, out_path: Path) -> int:
             "4dec_8k_pf_ttft_ms": _med_rng([r["4dec_8k"]["pf_ttft_ms"] for r in rows]),
             "4dec_8k_itl_p50_ms": _med_rng([r["4dec_8k"]["itl_p50_ms"] for r in rows]),
             "4dec_8k_itl_p99_ms": _med_rng([r["4dec_8k"]["itl_p99_ms"] for r in rows]),
+            "4dec_8k_itl_max_ms": _med_rng([r["4dec_8k"]["itl_max_ms"] for r in rows]),
             "7dec_8k_kept_pct": _med_rng([r["7dec_8k"]["kept_pct"] for r in rows]),
             "7dec_8k_pf_ttft_ms": _med_rng([r["7dec_8k"]["pf_ttft_ms"] for r in rows]),
             "7dec_8k_itl_p50_ms": _med_rng([r["7dec_8k"]["itl_p50_ms"] for r in rows]),
@@ -283,10 +317,12 @@ def aggregate(raw_dir: Path, out_path: Path) -> int:
         return {
             "n_repeats": len(rows),
             "any_contended": any(r.get("contended") for r in rows),
+            "base_4dec_per_stream": _med_rng([r["base_4dec"]["per_stream_tok_s"] for r in rows]),
             "4dec_8k_kept_pct": _med_rng([r["4dec_8k"]["kept_pct"] for r in rows]),
             "4dec_8k_pf_ttft_ms": _med_rng([r["4dec_8k"]["pf_ttft_ms"] for r in rows]),
             "4dec_8k_itl_p50_ms": _med_rng([r["4dec_8k"]["itl_p50_ms"] for r in rows]),
             "4dec_8k_itl_p99_ms": _med_rng([r["4dec_8k"]["itl_p99_ms"] for r in rows]),
+            "4dec_8k_itl_max_ms": _med_rng([r["4dec_8k"]["itl_max_ms"] for r in rows]),
         }
 
     m = _agg_full(m_rows)
@@ -299,7 +335,7 @@ def aggregate(raw_dir: Path, out_path: Path) -> int:
     lonedec_pct = (b50["lone_dec_tok_s"]["median"] / m["lone_dec_tok_s"]["median"] - 1.0) * 100.0
 
     merge_checks = {
-        "b7_050_kept_pct_gt_master_35": b50["4dec_8k_kept_pct"]["median"] > max(40.0, m["4dec_8k_kept_pct"]["median"] + 5.0),
+        "b7_050_kept_pct_gt_master_35": b50["4dec_8k_kept_pct"]["median"] > max(40.0, m["4dec_8k_kept_pct"]["median"] + 10.0),
         "b7_050_8k_ttft_le_master_11_5s": b50["4dec_8k_pf_ttft_ms"]["median"] <= 11500.0,
         "lone_64_within_1pct": abs(lone64_pct) <= 1.0,
         "lone_8k_within_1pct": abs(lone8k_pct) <= 1.0,
@@ -313,8 +349,8 @@ def aggregate(raw_dir: Path, out_path: Path) -> int:
     }
 
     summary = {
-        "b7_commit": "62d42b6",
-        "master_commit": "e4731c8",
+        "b7_commit": subprocess.check_output(["git", "-C", "/home/ttuser/work/nemochonk-b7", "rev-parse", "--short", "HEAD"], text=True).strip(),
+        "master_commit": subprocess.check_output(["git", "-C", "/home/ttuser/work/nemochonk", "rev-parse", "--short", "HEAD"], text=True).strip(),
         "master": m,
         "b7_share_050": b50,
         "b7_share_035": b35,

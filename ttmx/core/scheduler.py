@@ -100,8 +100,9 @@ def compute_yield_policy(
     target_pf_ms = step_ms * (1.0 - share) / share
     if target_pf_ms >= blk_ms:
         return round(target_pf_ms / 1000.0, 4), 1
-    steps = max(1, int(round((blk_ms * share) / (step_ms * (1.0 - share)))))
-    return round(blk_ms / 1000.0, 4), steps
+    steps = max(1, min(8, int(round((blk_ms * share) / (step_ms * (1.0 - share))))))
+    # Yield after every single prefill block (~blk_ms) rather than risking 2x blk_ms when a block finishes slightly under blk_ms.
+    return round(max(10.0, blk_ms * 0.5) / 1000.0, 4), steps
 
 
 def plan_step(

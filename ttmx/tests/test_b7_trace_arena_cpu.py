@@ -286,6 +286,11 @@ def test_dynamic_yield_policy_adapts_to_measured_step_ms() -> None:
     assert abs(b_slow - 0.055) < 1e-4
     assert compute_yield_policy(0.01, 30.0) == compute_yield_policy(0.10, 30.0)
     assert compute_yield_policy(0.99, 30.0) == compute_yield_policy(0.85, 30.0)
+    # Measured 85 ms prefill block with 23 ms B=4 traced step: 0.35 -> 2, 0.50 -> 4, 0.65 -> 7 steps
+    _, st35 = compute_yield_policy(0.35, measured_step_ms=23.0, block_ms=85.0)
+    _, st50 = compute_yield_policy(0.50, measured_step_ms=23.0, block_ms=85.0)
+    _, st65 = compute_yield_policy(0.65, measured_step_ms=23.0, block_ms=85.0)
+    assert st35 == 2 and st50 in (3, 4) and st65 >= 6, (st35, st50, st65)
 
 
 class _TracedYieldFakeAdapter(FakeModelAdapter):
