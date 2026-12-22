@@ -359,15 +359,22 @@ def _dsa_chunk_prefill(
             k_flat.deallocate(False); v_flat.deallocate(False)
             own_kv = True
 
-        # Keep indexer K chunks on device (only needed when pos1 > topk)
-        if not hasattr(state_tt, "_ik_dev_chunks") or state_tt._ik_dev_chunks is None:
-            state_tt._ik_dev_chunks = []
-            if pos0 > 0 and state_tt.idx_k_cache is not None and state_tt.idx_k_cache.shape[0] >= pos1:
-                state_tt._ik_dev_chunks.append(
-                    ttnn.from_torch(state_tt.idx_k_cache[:pos0].reshape(1, 1, pos0, dsa_layer.idx_head_dim), device=dsa_layer.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
-                )
-        if ik_tt is not None:
-            state_tt._ik_dev_chunks.append(ik_tt)
+        # Keep indexer K chunks on device ONLY when idx_k_cache_paged is absent;
+        # when idx_k_cache_paged is present, ik_bf16 is already stored in paged DRAM (0 accumulation/fragmentation!).
+        has_paged_ik = getattr(state_tt, "idx_k_cache_paged", None) is not None
+        if has_paged_ik:
+            if ik_tt is not None:
+                ik_tt.deallocate(True)
+                ik_tt = None
+        else:
+            if not hasattr(state_tt, "_ik_dev_chunks") or state_tt._ik_dev_chunks is None:
+                state_tt._ik_dev_chunks = []
+                if pos0 > 0 and state_tt.idx_k_cache is not None and state_tt.idx_k_cache.shape[0] >= pos1:
+                    state_tt._ik_dev_chunks.append(
+                        ttnn.from_torch(state_tt.idx_k_cache[:pos0].reshape(1, 1, pos0, dsa_layer.idx_head_dim), device=dsa_layer.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
+                    )
+            if ik_tt is not None:
+                state_tt._ik_dev_chunks.append(ik_tt)
 
         # Reshape local 4 Q heads: [1, 1, C, 1024] -> [1, 4, C, 256] BF16 for FlashAttention-2 SDPA
         q_r = safe_reshape_tile(q_tt, (1, C, 4, 256))
@@ -396,23 +403,47 @@ def _dsa_chunk_prefill(
             iq_tt = ttnn.linear(q_in_n, dsa_layer.idx_wq_b, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
             q_in_n.deallocate(True)
 
-            if len(state_tt._ik_dev_chunks) == 1:
-                ik_all = state_tt._ik_dev_chunks[0]
-                own_ik = False
+            if has_paged_ik:
+                ik_flat = ttnn.reshape(state_tt.idx_k_cache_paged, (1, 1, cap, dsa_layer.idx_head_dim))
+                if bt is not None:
+                    n_blk_r = (pos1 + bs - 1) // bs
+                    read_runs = coalesce_block_runs([int(bt[i]) for i in range(n_blk_r)])
+                    if len(read_runs) == 1:
+                        r0 = read_runs[0][0] * bs
+                        ik_bf = ttnn.slice(ik_flat, [0, 0, r0, 0], [1, 1, r0 + pos1, dsa_layer.idx_head_dim])
+                    else:
+                        ik_parts = []
+                        rem_r = pos1
+                        for p_start, n_blk in read_runs:
+                            r_rows = min(rem_r, n_blk * bs)
+                            r0 = p_start * bs
+                            ik_parts.append(ttnn.slice(ik_flat, [0, 0, r0, 0], [1, 1, r0 + r_rows, dsa_layer.idx_head_dim]))
+                            rem_r -= r_rows
+                        ik_bf = ttnn.concat(ik_parts, dim=2)
+                        for t in ik_parts:
+                            t.deallocate(True)
+                else:
+                    ik_bf = ttnn.slice(ik_flat, [0, 0, 0, 0], [1, 1, pos1, dsa_layer.idx_head_dim])
+                ik_flat.deallocate(False)
             else:
-                ik_all = ttnn.concat(state_tt._ik_dev_chunks, dim=2)
-                own_ik = True
-            ik_bf = ttnn.typecast(ik_all, ttnn.bfloat16)
-            if own_ik:
-                ik_all.deallocate(True)
+                if len(state_tt._ik_dev_chunks) == 1:
+                    ik_all = state_tt._ik_dev_chunks[0]
+                    own_ik = False
+                else:
+                    ik_all = ttnn.concat(state_tt._ik_dev_chunks, dim=2)
+                    own_ik = True
+                ik_bf = ttnn.typecast(ik_all, ttnn.bfloat16)
+                if own_ik:
+                    ik_all.deallocate(True)
             ikT = ttnn.permute(ik_bf, (0, 1, 3, 2))
             ik_bf.deallocate(True)
 
             hd_idx = dsa_layer.idx_head_dim
-            if use_dev_topk and pos1 > 32768:
-                # Sub-chunk queries & indexer heads so peak DRAM stays < 600 MB even at 131K/262K!
+            if use_dev_topk and (C * pos1 > 4096 * 8192):
+                # Sub-chunk queries & indexer heads whenever 4*C*pos1*2B > 256 MiB so peak DRAM
+                # stays < 600 MiB across all lengths (12K..262K) even at C=4096!
                 from ttmx.kernels.dsa_topk_mask import run_dsa_topk_mask
-                q_sub = 512 if pos1 > 65536 else 1024
+                q_sub = 256 if pos1 > 131072 else (512 if pos1 > 65536 else 1024)
                 sdpa_cfg = ttnn.WormholeComputeKernelConfig(
                     math_fidelity=ttnn.MathFidelity.HiFi2,
                     math_approx_mode=False,

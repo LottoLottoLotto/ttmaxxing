@@ -20,14 +20,14 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 import ttnn
 
-from ttmx.backend.ttnn.lifecycle import DeviceSession
+from ttmx.backend.ttnn.lifecycle import DeviceSession, get_free_dram_bytes
 from ttmx.blocks.dsa import DSAStateTT, alloc_lc1_scratch_bufs
 from ttmx.blocks.moe import ShortcutMoETT
 from ttmx.blocks.ops import all_gather_tp, rep_mapper
 from ttmx.kernels.d2_wide import NemoChonkWideRMSNorm
 from ttmx.kernels.d3_ops import NemoChonkClampedRelu2, NemoChonkShardArgmax
 from ttmx.kernels.k1_moe import NemoChonkFusedRouter
-from ttmx.core.kv_pool import coalesce_block_runs
+from ttmx.core.kv_pool import coalesce_block_runs, size_kv_pool_from_free_dram
 from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
 from ttmx.kernels.pool_slot_op import run_pool_slot_op
 from ttmx.models.nemochonk.model import NemoChonkModelTT
@@ -47,6 +47,8 @@ class NemoChonkBatchedRunner:
         batch_buckets: Sequence[int] = (2, 4, 8),
         use_batched_paged_sdpa: bool = False,
         pool_blocks: Optional[int] = None,
+        auto_size_reserve_bytes: Optional[int] = None,
+        bytes_per_block: Optional[int] = None,
     ) -> None:
         self.model = model
         self.md = model.md
@@ -89,7 +91,11 @@ class NemoChonkBatchedRunner:
         self._use_shared_dsa_pool = self.use_batched_paged_sdpa or self.use_lc1_sparse
         # Block 0 is permanently reserved as the null/padding sentinel (matching KVBlockPool).
         # No physical block is ever derived from a slot number; all accesses use explicit block_tables.
-        self.usable_pool_blocks = int(pool_blocks) if pool_blocks is not None else (self.max_slots * self._blocks_per_slot)
+        self._pool_blocks_arg = int(pool_blocks) if pool_blocks is not None else None
+        self._auto_size_reserve_bytes = auto_size_reserve_bytes
+        self._bytes_per_block_arg = bytes_per_block
+        self.kv_pool_sizing_info: Dict[str, Any] = {}
+        self.usable_pool_blocks = self._pool_blocks_arg if self._pool_blocks_arg is not None else (self.max_slots * self._blocks_per_slot)
         self._total_pool_blocks = self.usable_pool_blocks + 1
         self._zero_chunk_rows = min(2048, self._aligned_slot_len)
         self._zero_kv_chunk = ttnn.from_torch(
@@ -109,39 +115,62 @@ class NemoChonkBatchedRunner:
             mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
+        # 1a. Allocate all GDP pools FIRST so live GetMemoryView(DRAM) reflects 100% of static state
         for blk in model.blocks:
             mi = blk.mixer_idx
             if blk.mixer_type == "M":
                 mx = model.mixers[mi]
-                self.gdp_S_pool[mi] = ttnn.from_torch(
-                    torch.zeros(1, self.max_slots * mx.H, mx.Dk, mx.Dv, dtype=torch.float32),
+                self.gdp_S_pool[mi] = ttnn.zeros(
+                    (1, self.max_slots * mx.H, mx.Dk, mx.Dv),
                     dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
-                    mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
-                self.gdp_conv_pool[mi] = ttnn.from_torch(
-                    torch.zeros(1, self.max_slots * mx.H, 3 * 32, 32, dtype=torch.float32),
+                self.gdp_conv_pool[mi] = ttnn.zeros(
+                    (1, self.max_slots * mx.H, 3 * 32, 32),
                     dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
-                    mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
-            else:
+
+        # 1b. If auto-sizing from live GetMemoryView(DRAM), compute pool_blocks right here
+        if self._use_shared_dsa_pool and self._auto_size_reserve_bytes is not None:
+            bpb = int(self._bytes_per_block_arg) if self._bytes_per_block_arg is not None else (
+                len(self.dsa_ids) * 64 * (256 + 256 + 64) * 2
+            )
+            free_dram = get_free_dram_bytes(self.md)
+            sizing = size_kv_pool_from_free_dram(
+                free_dram,
+                bpb,
+                self.slot_ctx_len,
+                block_size=64,
+                reserve_bytes=int(self._auto_size_reserve_bytes),
+                max_blocks_cap=self._pool_blocks_arg,
+            )
+            self.usable_pool_blocks = int(sizing["pool_blocks"])
+            self._total_pool_blocks = self.usable_pool_blocks + 1
+            self.kv_pool_sizing_info = dict(sizing)
+
+        # 1c. Allocate shared DSA KV + idx_K pools directly on device (ttnn.zeros: 0 transient copy!)
+        for blk in model.blocks:
+            mi = blk.mixer_idx
+            if blk.mixer_type != "M":
                 mx = model.mixers[mi]
                 if self._use_shared_dsa_pool:
                     tot_b = self._total_pool_blocks
-                    self.dsa_k_pool[mi] = ttnn.from_torch(
-                        torch.zeros((tot_b, 1, 64, mx.head_dim), dtype=torch.bfloat16),
+                    self.dsa_k_pool[mi] = ttnn.zeros(
+                        (tot_b, 1, 64, mx.head_dim),
                         dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
-                        mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     )
-                    self.dsa_v_pool[mi] = ttnn.from_torch(
-                        torch.zeros((tot_b, 1, 64, mx.head_dim), dtype=torch.bfloat16),
+                    self.dsa_v_pool[mi] = ttnn.zeros(
+                        (tot_b, 1, 64, mx.head_dim),
                         dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
-                        mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     )
                     if self.use_lc1_sparse:
-                        self.dsa_idx_k_pool[mi] = ttnn.from_torch(
-                            torch.zeros((tot_b, 1, 64, mx.idx_head_dim), dtype=torch.bfloat16),
+                        self.dsa_idx_k_pool[mi] = ttnn.zeros(
+                            (tot_b, 1, 64, mx.idx_head_dim),
                             dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
-                            mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
                         )
                     for s in range(self.max_slots):
                         st_dsa = DSAStateTT(
@@ -183,14 +212,18 @@ class NemoChonkBatchedRunner:
         self._trace_names: Dict[Tuple[int, int], str] = {}
 
         first_moe = next(m for m in model.ffns.values() if isinstance(m, ShortcutMoETT))
-        arange_by_k = {
-            k: ttnn.from_torch(
-                torch.arange(k, dtype=torch.float32).view(1, 1, 1, k),
-                dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
-                mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-            for k in self.kv_tiers
-        }
+        need_dense_masks = (not self.use_batched_paged_sdpa and not self.use_lc1_sparse)
+        arange_by_k = (
+            {
+                k: ttnn.from_torch(
+                    torch.arange(k, dtype=torch.float32).view(1, 1, 1, k),
+                    dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
+                    mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                for k in self.kv_tiers
+            }
+            if need_dense_masks else {}
+        )
 
         for B in self.batch_buckets:
             self.d2_k[B] = {
@@ -277,17 +310,20 @@ class NemoChonkBatchedRunner:
                 ],
                 "last_pt_key": None,
                 "arange_by_k": arange_by_k,
-                "mask_list_by_k": {
-                    k: [
-                        ttnn.from_torch(
-                            torch.zeros(1, 1, 1, k, dtype=torch.float32),
-                            dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
-                            mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                        )
-                        for _ in range(B)
-                    ]
-                    for k in self.kv_tiers
-                },
+                "mask_list_by_k": (
+                    {
+                        k: [
+                            ttnn.from_torch(
+                                torch.zeros(1, 1, 1, k, dtype=torch.float32),
+                                dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
+                                mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                            )
+                            for _ in range(B)
+                        ]
+                        for k in self.kv_tiers
+                    }
+                    if need_dense_masks else {}
+                ),
                 "dsa_o_flat": ttnn.from_torch(
                     torch.zeros(1, 1, B, 1024, dtype=torch.bfloat16),
                     dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
@@ -351,8 +387,8 @@ class NemoChonkBatchedRunner:
         m = self.model
         vb = self.bufs[B]
         kv_lim = self.fast_kv_len if kv_len_limit is None else int(kv_len_limit)
-        arange_t = vb["arange_by_k"][kv_lim]
-        mask_list = vb["mask_list_by_k"][kv_lim]
+        arange_t = vb["arange_by_k"].get(kv_lim)
+        mask_list = vb["mask_list_by_k"].get(kv_lim)
         if not self.use_batched_paged_sdpa and not self.use_lc1_sparse:
             for b in range(B):
                 gt_v = ttnn.gt(arange_t, vb["pos_f_list"][b])

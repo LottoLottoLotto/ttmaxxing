@@ -161,21 +161,16 @@ def main() -> int:
         )
         res["dram"]["after_mtp_262k"] = _dram_stats(md)
 
-        # Live GetMemoryView(DRAM) sizing!
-        free_before_pool = get_free_dram_bytes(md)
-        gdp_8slots_b = 8 * int(13.5 * 1024 * 1024)
-        reserve_b = gdp_8slots_b + int(0.68 * (1024**3))
-        sizing = size_kv_pool_from_free_dram(
-            free_before_pool, bytes_per_block, max_seq_len, block_size=64, reserve_bytes=reserve_b
-        )
-        pool_blocks = int(sizing["pool_blocks"])
-        res["dram"]["live_sizing"] = sizing
-        print(f"[B2-GATE] Live GetMemoryView sizing: {sizing}", flush=True)
-
+        # Live GetMemoryView(DRAM) sizing inside NemoChonkBatchedRunner (after lc1_bufs + GDP pools)!
         br = NemoChonkBatchedRunner(
             m, sess, max_slots=8, slot_ctx_len=max_seq_len,
-            batch_buckets=(2, 4, 8), pool_blocks=pool_blocks,
+            batch_buckets=(2, 4, 8),
+            auto_size_reserve_bytes=int(1.75 * (1024**3)),
+            bytes_per_block=bytes_per_block,
         )
+        pool_blocks = int(br.usable_pool_blocks)
+        res["dram"]["live_sizing"] = dict(br.kv_pool_sizing_info)
+        print(f"[B2-GATE] Live GetMemoryView sizing: {br.kv_pool_sizing_info}", flush=True)
         res["dram"]["after_batched_pool"] = _dram_stats(md)
         br.release_all_traces()
 
@@ -184,6 +179,8 @@ def main() -> int:
             m, mtp, sess, max_seq_len=max_seq_len, verify_widths=(2,),
             external_dsa_states=br.dsa_states[0], defer_trace_capture=True,
         )
+        res["dram"]["after_spec_runner"] = _dram_stats(md)
+        print(f"[B2-GATE] DRAM after_batched={res['dram']['after_batched_pool']['free_gib']}GiB free, after_spec={res['dram']['after_spec_runner']['free_gib']}GiB free", flush=True)
         ckpts = {0, 64, 128, 207}
         solo_toks: Dict[int, List[int]] = {}
         solo_lgs: Dict[int, Dict[int, torch.Tensor]] = {}
@@ -192,7 +189,8 @@ def main() -> int:
             n_b = (len(pids) + 216 + 63) // 64
             bt_solo = list(range(1, 1 + n_b))
             br.prepare_blocks(bt_solo)
-            sr.reset_states(block_table=bt_solo)
+            sr.reset_states()
+            sr.set_block_table(bt_solo)
             toks_s: List[int] = []
             lgs_s: Dict[int, torch.Tensor] = {}
             cur = -1
@@ -222,7 +220,8 @@ def main() -> int:
         slot_gen: Dict[int, List[int]] = {}
         slot_lgs: Dict[int, Dict[int, torch.Tensor]] = {}
 
-        # Prefill the 7 short prompts into slots {0,1,2,4,5,6,7}
+        # Prefill the 7 short prompts (<64 tokens) into slots {0,1,2,4,5,6,7} via step_batched
+        # (matching server.py <64 co-batching & solo step_m1 arithmetic -> 0.0 bit-exact!)
         for s in dec_slots:
             pids = short_pids[s]
             need_b = (len(pids) + 216 + 63) // 64
@@ -230,24 +229,16 @@ def main() -> int:
             br.prepare_blocks(bt)
             slot_bt[s] = bt
             br.zero_slot(s)
-            # Prefill via step_batched token-by-token? Even faster: prefill_chunked + load_slot_from_states!
-            st_pf: Dict[int, object] = {}
-            for blk in m.blocks:
-                mi = blk.mixer_idx
-                if blk.mixer_type == "M":
-                    st_pf[mi] = m.mixers[mi].init_state()
-                else:
-                    st_d = br.dsa_states[s][mi]
-                    st_d.cur_len = 0
-                    st_d.block_table = list(bt)
-                    st_d._host_synced_len = 0
-                    st_pf[mi] = st_d
-            lg0 = prefill_chunked(m, pids, st_pf, chunk_size=2048, session=sess, aligned_wy_split=True).float().cpu()
-            br.load_slot_from_states(s, st_pf, copy_dsa=False)
-            for blk in m.blocks:
-                if blk.mixer_type == "M":
-                    m.free_states({blk.mixer_idx: st_pf[blk.mixer_idx]})
-            tok0 = int(lg0.argmax().item())
+            lg0 = None
+            tok0 = -1
+            for pos_i, tid_i in enumerate(pids):
+                is_last = (pos_i == len(pids) - 1)
+                t_o, l_o = br.step_batched(
+                    2, [s, -1], [tid_i, 1], [pos_i, 0], block_tables=[bt, []], return_logits=is_last
+                )
+                tok0 = int(t_o[0])
+                if is_last and l_o is not None:
+                    lg0 = l_o[0].float().cpu()
             slot_pos[s] = len(pids)
             slot_tok[s] = tok0
             slot_gen[s] = [tok0]
@@ -260,32 +251,34 @@ def main() -> int:
         # Dirty first/mid/last blocks on device before sliced wipe
         first_dsa = next(b.mixer_idx for b in m.blocks if b.mixer_type != "M")
         # Capture B=8 trace by running 1 decode step of the 7 decoders
-        def _step_7_decoders(step_idx: int, untraced: bool = False) -> float:
+        def _step_7_decoders(step_idx: int, skip_trace: bool = False) -> float:
             t0 = time.perf_counter()
             need_lg = step_idx in ckpts
-            lgs = br.step_batched(
-                dec_slots,
-                [slot_tok[s] for s in dec_slots],
-                [slot_pos[s] for s in dec_slots],
-                block_tables=[slot_bt[s] for s in dec_slots],
+            s_pad = list(dec_slots) + [-1]
+            t_pad = [slot_tok[s] for s in dec_slots] + [1]
+            p_pad = [slot_pos[s] for s in dec_slots] + [0]
+            bt_pad = [slot_bt[s] for s in dec_slots] + [[]]
+            toks_out, lgs_out = br.step_batched(
+                8, s_pad, t_pad, p_pad,
+                block_tables=bt_pad,
                 return_logits=need_lg,
-                untraced=untraced,
+                skip_trace=skip_trace,
             )
             dt_ms = (time.perf_counter() - t0) * 1000.0
             for i_s, s in enumerate(dec_slots):
-                if need_lg:
-                    lg_s = lgs[i_s].float().cpu()
+                if need_lg and lgs_out is not None:
+                    lg_s = lgs_out[i_s].float().cpu()
                     slot_lgs[s][step_idx] = lg_s
                     nxt = int(lg_s.argmax().item())
                 else:
-                    nxt = int(lgs[i_s])
+                    nxt = int(toks_out[i_s])
                 slot_tok[s] = nxt
                 slot_gen[s].append(nxt)
                 slot_pos[s] += 1
             return dt_ms
 
         cur_step = 1
-        _step_7_decoders(cur_step, untraced=False)  # warms & captures B=8 trace
+        _step_7_decoders(cur_step, skip_trace=False)  # warms & captures B=8 trace
         cur_step += 1
 
         # Sliced wipe of all n_blk_250k blocks (<=128 blocks/slice) interleaved with traced decode!
@@ -297,7 +290,7 @@ def main() -> int:
             br.prepare_blocks_slice(pending_wipe, max_blocks=128)
             slice_times_ms.append((time.perf_counter() - tw0) * 1000.0)
             if cur_step < 100:
-                dt = _step_7_decoders(cur_step, untraced=False)
+                dt = _step_7_decoders(cur_step, skip_trace=False)
                 wipe_itls_ms.append(dt + slice_times_ms[-1])
                 cur_step += 1
 
@@ -347,7 +340,7 @@ def main() -> int:
             if cur_step < 208:
                 now_t = time.perf_counter()
                 prefill_yield_itls_ms.append((now_t - last_dec_t) * 1000.0)
-                _step_7_decoders(cur_step, untraced=True)
+                _step_7_decoders(cur_step, skip_trace=True)
                 last_dec_t = time.perf_counter()
                 cur_step += 1
 
@@ -371,41 +364,46 @@ def main() -> int:
         }
         print(f"[B2-GATE] Peak DRAM during 250K prefill + 7 decoders: {res['dram']['peak_during_250k_prefill_7dec']}", flush=True)
 
-        # Decode 24 tokens of 250K needle on slot 3 concurrently with any remaining steps of the 7 decoders
+        # Decode up to 128 tokens of 250K needle on slot 3 (enough for [THINK] + passkey)
+        # concurrently with any remaining steps of the 7 decoders
         needle_toks = [int(lg_n0.argmax().item())]
         needle_pos = len(needle_pids)
-        for _ in range(23):
+        for _ in range(127):
             if cur_step < 208:
                 slots_8 = [0, 1, 2, 3, 4, 5, 6, 7]
                 toks_8 = [needle_toks[-1] if s == 3 else slot_tok[s] for s in slots_8]
                 pos_8 = [needle_pos if s == 3 else slot_pos[s] for s in slots_8]
                 bts_8 = [bt_250k if s == 3 else slot_bt[s] for s in slots_8]
                 need_lg = cur_step in ckpts
-                out_8 = br.step_batched(slots_8, toks_8, pos_8, block_tables=bts_8, return_logits=need_lg)
+                toks_8_out, lgs_8_out = br.step_batched(
+                    8, slots_8, toks_8, pos_8, block_tables=bts_8, return_logits=need_lg
+                )
                 for i_s, s in enumerate(slots_8):
                     if s == 3:
-                        nxt = int(out_8[i_s].argmax().item()) if need_lg else int(out_8[i_s])
+                        nxt = int(lgs_8_out[i_s].argmax().item()) if (need_lg and lgs_8_out is not None) else int(toks_8_out[i_s])
                         needle_toks.append(nxt)
                         needle_pos += 1
                     else:
-                        if need_lg:
-                            lg_s = out_8[i_s].float().cpu()
+                        if need_lg and lgs_8_out is not None:
+                            lg_s = lgs_8_out[i_s].float().cpu()
                             slot_lgs[s][cur_step] = lg_s
                             nxt = int(lg_s.argmax().item())
                         else:
-                            nxt = int(out_8[i_s])
+                            nxt = int(toks_8_out[i_s])
                         slot_tok[s] = nxt
                         slot_gen[s].append(nxt)
                         slot_pos[s] += 1
                 cur_step += 1
             else:
-                out_1 = br.step_batched([3], [needle_toks[-1]], [needle_pos], block_tables=[bt_250k])
-                needle_toks.append(int(out_1[0]))
+                toks_2_out, _ = br.step_batched(
+                    2, [3, -1], [needle_toks[-1], 1], [needle_pos, 0], block_tables=[bt_250k, []]
+                )
+                needle_toks.append(int(toks_2_out[0]))
                 needle_pos += 1
 
         # Finish remaining steps up to 208 for the 7 survivors
         while cur_step < 208:
-            _step_7_decoders(cur_step, untraced=False)
+            _step_7_decoders(cur_step, skip_trace=False)
             cur_step += 1
 
         needle_text = tok.decode(needle_toks, skip_special_tokens=True)
@@ -448,34 +446,30 @@ def main() -> int:
         bt3_reuse = kv_pool.alloc_blocks((len(pids3) + 216 + 63) // 64, "t3_reuse", "r3_reuse")
         br.prepare_blocks(bt3_reuse)
         br.zero_slot(3)
-        st_r3: Dict[int, object] = {}
-        for blk in m.blocks:
-            mi = blk.mixer_idx
-            if blk.mixer_type == "M":
-                st_r3[mi] = m.mixers[mi].init_state()
-            else:
-                st_d = br.dsa_states[3][mi]
-                st_d.cur_len = 0
-                st_d.block_table = list(bt3_reuse)
-                st_d._host_synced_len = 0
-                st_r3[mi] = st_d
-        lg3_0 = prefill_chunked(m, pids3, st_r3, chunk_size=2048, session=sess, aligned_wy_split=True).float().cpu()
-        br.load_slot_from_states(3, st_r3, copy_dsa=False)
-        for blk in m.blocks:
-            if blk.mixer_type == "M":
-                m.free_states({blk.mixer_idx: st_r3[blk.mixer_idx]})
-        reuse_toks = [int(lg3_0.argmax().item())]
+        lg3_0 = None
+        tok3_0 = -1
+        for pos_i, tid_i in enumerate(pids3):
+            is_last = (pos_i == len(pids3) - 1)
+            t_o, l_o = br.step_batched(
+                2, [3, -1], [tid_i, 1], [pos_i, 0], block_tables=[bt3_reuse, []], return_logits=is_last
+            )
+            tok3_0 = int(t_o[0])
+            if is_last and l_o is not None:
+                lg3_0 = l_o[0].float().cpu()
+        reuse_toks = [tok3_0]
         reuse_pos = len(pids3)
         reuse_max_diff = float((lg3_0 - solo_lgs[3][0]).abs().max().item())
         for step in range(1, 65):
             need_lg = step == 64
-            out_r = br.step_batched([3], [reuse_toks[-1]], [reuse_pos], block_tables=[bt3_reuse], return_logits=need_lg)
-            if need_lg:
-                lg_r = out_r[0].float().cpu()
+            toks_r, lgs_r = br.step_batched(
+                2, [3, -1], [reuse_toks[-1], 1], [reuse_pos, 0], block_tables=[bt3_reuse, []], return_logits=need_lg
+            )
+            if need_lg and lgs_r is not None:
+                lg_r = lgs_r[0].float().cpu()
                 reuse_max_diff = max(reuse_max_diff, float((lg_r - solo_lgs[3][64]).abs().max().item()))
                 nxt = int(lg_r.argmax().item())
             else:
-                nxt = int(out_r[0])
+                nxt = int(toks_r[0])
             reuse_toks.append(nxt)
             reuse_pos += 1
         kv_pool.release_blocks(bt3_reuse, "r3_reuse")

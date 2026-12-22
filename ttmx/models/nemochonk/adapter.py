@@ -230,22 +230,10 @@ class NemoChonkAdapter(TTModelAdapter):
                 k1_cache_dir=self.k1_cache,
                 use_bfp8=bool(bfp8_classes and "mtp_head" in bfp8_classes),
             )
-            # Live startup DRAM sizing: read GetMemoryView(DRAM) after weights + prefill GDP + MTP KV,
-            # subtract 8-slot GDP pool + measured peak prefill scratch (0.33 GiB D2) + 0.35 GiB safety margin.
+            # Live startup DRAM sizing: NemoChonkBatchedRunner allocates lc1_bufs + GDP pools first,
+            # then reads GetMemoryView(DRAM) and sizes the shared DSA KV pool with peak scratch + margin reserve.
             mem_plan = self.plan_memory(self.device_group, slot_ctx, self.max_slots)
-            free_dram = get_free_dram_bytes(md)
-            gdp_slots_bytes = self.max_slots * mem_plan.state_bytes_per_slot_per_chip
-            scratch_and_margin_bytes = int(0.68 * (1024 ** 3))
-            sizing = size_kv_pool_from_free_dram(
-                free_dram,
-                mem_plan.kv_bytes_per_block_per_chip,
-                slot_ctx,
-                block_size=64,
-                reserve_bytes=gdp_slots_bytes + scratch_and_margin_bytes,
-                max_blocks_cap=self._kv_pool_blocks_cap,
-            )
-            self.kv_pool_blocks = int(sizing["pool_blocks"])
-            self.kv_pool_sizing_info = dict(sizing)
+            scratch_and_margin_bytes = int(1.75 * (1024 ** 3))
             buckets = tuple(b for b in (2, 4, 8) if b <= max(2, self.max_slots))
             self._batched = NemoChonkBatchedRunner(
                 self.model,
@@ -253,8 +241,12 @@ class NemoChonkAdapter(TTModelAdapter):
                 max_slots=self.max_slots,
                 slot_ctx_len=slot_ctx,
                 batch_buckets=buckets,
-                pool_blocks=self.kv_pool_blocks,
+                pool_blocks=self._kv_pool_blocks_cap,
+                auto_size_reserve_bytes=scratch_and_margin_bytes,
+                bytes_per_block=mem_plan.kv_bytes_per_block_per_chip,
             )
+            self.kv_pool_blocks = int(self._batched.usable_pool_blocks)
+            self.kv_pool_sizing_info = dict(self._batched.kv_pool_sizing_info)
             # B7-2: Share slot 0's DSA KV pool with NemoChonkSpecRunner (0 extra KV!)
             # so a lone client on an 8-slot server runs the exact same adaptive-MTP path as 1-slot!
             self._batched.release_all_traces()
