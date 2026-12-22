@@ -856,6 +856,7 @@ class NemoChonkAdapter(TTModelAdapter):
         ):
             def _ensure_m4_once() -> None:
                 need_s = (self.runner._short_kv_len is not None) and (cur_pos < self.runner._short_kv_len - 128)
+                self.runner.sess.release_all_traces()
                 self.runner.recapture_traces(
                     preserve_state=True,
                     need_short=need_s,
