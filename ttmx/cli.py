@@ -221,7 +221,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             art_c = str(co_data.get("git_commit", ""))
             if not co_commit or not (art_c.startswith(co_commit[:7]) or co_commit.startswith(art_c[:7])):
                 failures.append(f"{co_p.name} (carried_over): commit={art_c!r} != declared {co_commit!r}")
-            if co_covers:
+            if not co_covers:
+                failures.append(f"{co_p.name} (carried_over): non-empty 'covers' list is mandatory")
+            else:
                 diff_out = subprocess.check_output(
                     ["git", "-C", str(root), "diff", "--name-only", f"{co_commit}..HEAD", "--", *co_covers],
                     text=True,

@@ -21,6 +21,7 @@ from ttmx.core.lookup_drafter import (
     DraftDepthPolicy,
     DraftStats,
     SuffixLookupDrafter,
+    prompt_has_repetition,
 )
 from ttmx.core.scheduler import select_batch_bucket
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
@@ -71,6 +72,7 @@ class _SlotDecodeState:
     ema_acc: float = 0.72
     mtp_h_primed: bool = False
     sampling: SamplingConfig = SamplingConfig()
+    supported_verify_k: Tuple[int, ...] = (1,)
     drafter: SuffixLookupDrafter = field(default_factory=SuffixLookupDrafter)
     draft_stats: DraftStats = field(default_factory=DraftStats)
 
@@ -136,6 +138,7 @@ class NemoChonkAdapter(TTModelAdapter):
         env_mtp_pol = os.environ.get("NEMOCHONK_MTP_POLICY", "fixed_k1").strip().lower()
         adaptive_mtp = env_mtp_pol == "adaptive"
         self._fill_mtp_holes = os.environ.get("NEMOCHONK_FILL_MTP_HOLES", "0").strip().lower() in ("1", "true", "yes", "on")
+        self._m4_capture_mode = os.environ.get("NEMOCHONK_LOOKUP_M4_MODE", "conditional").strip().lower()
         self._draft_policy = DraftDepthPolicy(
             default_mtp_k=(3 if adaptive_mtp else 1),
             max_lookup_k=3,
@@ -668,7 +671,7 @@ class NemoChonkAdapter(TTModelAdapter):
 
         st = _SlotDecodeState(
             gen=torch.Generator().manual_seed(sampling.seed),
-            cur_k=(self._draft_policy.default_mtp_k if adaptive_k else int(sampling.spec_k)),
+            cur_k=(self._draft_policy.default_mtp_k if is_auto else int(sampling.spec_k)),
             adaptive_k=adaptive_k,
             ema_acc=0.72,
             mtp_h_primed=False,
@@ -688,20 +691,43 @@ class NemoChonkAdapter(TTModelAdapter):
         if full_suffix_len < PREFILL_CHUNKED_CROSSOVER and len(prompt_ids) < 2048:
             self.ensure_short_traces()
 
+        # Policy-driven verify widths (zero mid-stream recapture; no M=4 TTFT tax unless needed)
+        need_mtp = (K > 0) and not (is_auto and len(prompt_ids) >= self._draft_policy.mtp_disable_pos)
+        lookup_on = is_auto and self._draft_policy.enable_lookup
+        if not need_mtp and not lookup_on:
+            req_verify_widths: Tuple[int, ...] = ()
+            st.supported_verify_k = ()
+        elif adaptive_k:
+            req_verify_widths = (2, 4)
+            st.supported_verify_k = (1, 3)
+        elif not is_auto:
+            req_verify_widths = (2,) if K == 1 else (4,)
+            st.supported_verify_k = (1,) if K == 1 else (3,)
+        elif lookup_on:
+            want_m4 = (
+                self._m4_capture_mode == "always"
+                or (
+                    self._m4_capture_mode == "conditional"
+                    and (len(prompt_ids) >= 256 or prompt_has_repetition(prompt_ids))
+                )
+            )
+            if not need_mtp:
+                # >= 32K: MTP disabled; only capture verify_m4 if lookup M=4 is enabled, else M=2
+                req_verify_widths = (4,) if want_m4 else (2,)
+                st.supported_verify_k = (3,) if want_m4 else (1,)
+            elif want_m4:
+                req_verify_widths = (2, 4)
+                st.supported_verify_k = (1, 3)
+            else:
+                req_verify_widths = (2,)
+                st.supported_verify_k = (1,)
+        else:
+            req_verify_widths = (2,)
+            st.supported_verify_k = (1,)
+
         if full_suffix_len >= PREFILL_CHUNKED_CROSSOVER:
             prefill_path = "chunked"
-            need_mtp = (K > 0) and not (is_auto and len(prompt_ids) >= 32768)
             mtp_next = prompt_ids[reused + 1 : len(prompt_ids)] if need_mtp else None
-            # Capture exactly the verify widths reachable by this request's draft policy:
-            # auto default (fixed K=1) -> (2,) only; adaptive -> (2, 4); plain -> ().
-            if not need_mtp:
-                req_verify_widths: Tuple[int, ...] = ()
-            elif adaptive_k:
-                req_verify_widths = (2, 4)
-            elif K == 1:
-                req_verify_widths = (2,)
-            else:
-                req_verify_widths = (4,)
             t_cp0 = time.perf_counter()
             last_lg, last_h_pt, recap_s = self.runner.prefill_chunked_suffix(
                 prompt_ids[reused:],
@@ -712,8 +738,9 @@ class NemoChonkAdapter(TTModelAdapter):
                 aligned_wy_split=True,
                 snapshot_gdp=(snapshot_cb is not None),
                 pad_to_prepared_ladder=True,
-                capture_spec=need_mtp,
+                capture_spec=(need_mtp or bool(req_verify_widths)),
                 verify_widths_override=req_verify_widths,
+                capture_mtp_kv_only=self._fill_mtp_holes,
             )
             cur_tok = int(last_lg.argmax().item())
             recap_ms = recap_s * 1000.0
@@ -842,6 +869,7 @@ class NemoChonkAdapter(TTModelAdapter):
             ema_acc=st.ema_acc,
             mtp_h_primed=st.mtp_h_primed,
             fill_mtp_holes=self._fill_mtp_holes,
+            supported_verify_k=st.supported_verify_k,
             eos_id=EOS_ID,
         )
         st.cur_k = next_k

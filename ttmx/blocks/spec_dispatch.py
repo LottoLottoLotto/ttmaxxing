@@ -57,6 +57,7 @@ def execute_spec_decode_step(
     ema_acc: float = 0.72,
     mtp_h_primed: bool = False,
     fill_mtp_holes: bool = False,
+    supported_verify_k: Sequence[int] = (1, 3),
     eos_id: int = 2,
 ) -> Tuple[Tuple[int, ...], int, int, int, float, bool, str]:
     """Execute one solo decode cycle using DraftDepthPolicy (lookup -> MTP -> plain) + exact verify.
@@ -79,7 +80,7 @@ def execute_spec_decode_step(
             remaining_budget=remaining_budget,
             spec_k=sampling.spec_k,
             cur_mtp_k=cur_mtp_k,
-            supported_verify_k=(1, 3),
+            supported_verify_k=supported_verify_k,
         )
 
     t_cyc0 = time.perf_counter()

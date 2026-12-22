@@ -16,6 +16,26 @@ from dataclasses import dataclass
 from typing import Dict, List, Sequence, Tuple
 
 
+def prompt_has_repetition(tokens: Sequence[int], *, ngram: int = 3, min_repeats: int = 2, max_scan: int = 8192) -> bool:
+    """Fast O(N) host check (< 0.1 ms) for repeated n-grams in the prompt (guides conditional M=4 capture)."""
+    n = int(ngram)
+    m = len(tokens)
+    if m < n + 1:
+        return False
+    tail = tokens[-max_scan:] if m > max_scan else tokens
+    seen = set()
+    repeats = 0
+    for i in range(len(tail) - n + 1):
+        g = tuple(tail[i : i + n])
+        if g in seen:
+            repeats += 1
+            if repeats >= min_repeats:
+                return True
+        else:
+            seen.add(g)
+    return False
+
+
 class SuffixLookupDrafter:
     """Per-request O(1) rolling-window suffix n-gram index over prompt + generated tokens.
 

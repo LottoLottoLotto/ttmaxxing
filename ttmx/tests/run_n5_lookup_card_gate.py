@@ -48,18 +48,21 @@ def _run_one(
     sampling: SamplingConfig,
     *,
     enable_lookup: bool,
+    m4_capture_mode: str = "conditional",
     fill_mtp_holes: bool = False,
     mode: str = "spec",
-) -> Tuple[List[int], float, Dict]:
+) -> Tuple[List[int], Dict[str, float], Dict]:
     adapter.reset_slot(0)
     adapter._draft_policy.enable_lookup = bool(enable_lookup)
+    adapter._m4_capture_mode = str(m4_capture_mode)
     adapter._fill_mtp_holes = bool(fill_mtp_holes)
+    t_req0 = time.perf_counter()
     cur_tok, _meta = adapter.prefill_chunk(
         0, prompt_ids, 0, [], sampling, is_final=True, full_prompt_ids=prompt_ids
     )
+    t_first = time.perf_counter()
     out = [cur_tok]
     cur_pos = len(prompt_ids)
-    t0 = time.perf_counter()
     while len(out) < max_tokens:
         cmd = StepCmd(
             slot_ids=(0,),
@@ -76,9 +79,17 @@ def _run_one(
                 out.append(t)
         cur_tok = emitted[-1]
         cur_pos += len(emitted)
-    dt = time.perf_counter() - t0
-    tok_s = (len(out) - 1) / max(dt, 1e-6)
-    return out, tok_s, adapter.slot_draft_stats(0)
+    t_end = time.perf_counter()
+    ttft_ms = (t_first - t_req0) * 1000.0
+    dec_s = max(t_end - t_first, 1e-6)
+    total_ms = (t_end - t_req0) * 1000.0
+    tok_s = (len(out) - 1) / dec_s
+    timings = {
+        "tok_s": tok_s,
+        "ttft_ms": ttft_ms,
+        "total_ms": total_ms,
+    }
+    return out, timings, adapter.slot_draft_stats(0)
 
 
 def _med_rng(vals: List[float]) -> Dict[str, float]:
@@ -193,27 +204,36 @@ def main() -> None:
         for pclass, pname, pids in prompt_specs:
             sc_plain = SamplingConfig(temperature=0.0, spec_k=0)
             sc_auto = SamplingConfig(temperature=0.0, spec_k=-1)
-            tps_p_list: List[float] = []
-            tps_k1_list: List[float] = []
-            tps_n5_list: List[float] = []
+            arm_defs = [
+                ("plain", sc_plain, False, "never", "plain"),
+                ("mtp_k1", sc_auto, False, "never", "spec"),
+                ("lookup_m2_only", sc_auto, True, "never", "spec"),
+                ("lookup_m4_cond", sc_auto, True, "conditional", "spec"),
+                ("lookup_m4_always", sc_auto, True, "always", "spec"),
+            ]
+            arm_timings: Dict[str, Dict[str, List[float]]] = {
+                a[0]: {"tok_s": [], "ttft_ms": [], "total_ms": []} for a in arm_defs
+            }
+            arm_stats_last: Dict[str, Dict] = {}
             out_p_ref = None
             greedy_ok = True
-            st_n5_last: Dict = {}
             for _rep in range(n_repeats):
-                op, tp, _ = _run_one(adapter, pids, n_gen, sc_plain, enable_lookup=False, mode="plain")
-                ok1, tk1, _ = _run_one(adapter, pids, n_gen, sc_auto, enable_lookup=False, mode="spec")
-                on5, tn5, st_n5 = _run_one(adapter, pids, n_gen, sc_auto, enable_lookup=True, mode="spec")
-                if out_p_ref is None:
-                    out_p_ref = op
-                if op != out_p_ref or ok1 != out_p_ref or on5 != out_p_ref:
-                    greedy_ok = False
-                tps_p_list.append(tp)
-                tps_k1_list.append(tk1)
-                tps_n5_list.append(tn5)
-                st_n5_last = st_n5
+                for aname, asc, a_lk, a_m4, a_mode in arm_defs:
+                    oa, ta, sa = _run_one(
+                        adapter, pids, n_gen, asc,
+                        enable_lookup=a_lk, m4_capture_mode=a_m4, mode=a_mode,
+                    )
+                    if out_p_ref is None and aname == "plain":
+                        out_p_ref = oa
+                    elif out_p_ref is not None and oa != out_p_ref:
+                        greedy_ok = False
+                    arm_timings[aname]["tok_s"].append(ta["tok_s"])
+                    arm_timings[aname]["ttft_ms"].append(ta["ttft_ms"])
+                    arm_timings[aname]["total_ms"].append(ta["total_ms"])
+                    arm_stats_last[aname] = sa
 
-            # Aggregate per-match-length stats from the last repeat
-            for ng_s, ng_d in (st_n5_last.get("lookup_by_ngram") or {}).items():
+            # Aggregate per-match-length stats from lookup_m4_always (exercises all 2..5 n-grams)
+            for ng_s, ng_d in (arm_stats_last["lookup_m4_always"].get("lookup_by_ngram") or {}).items():
                 acc_rec = agg_by_ngram.setdefault(ng_s, [0.0, 0.0, 0.0, 0.0])
                 acc_rec[0] += float(ng_d["cycles"])
                 acc_rec[1] += float(ng_d["drafted"])
@@ -223,12 +243,21 @@ def main() -> None:
             # Sampled exactness (256 tokens, T=1.0, top_p=1.0, min_p=0.005, seed=42)
             sc_sp = SamplingConfig(temperature=1.0, top_p=1.0, min_p=0.005, seed=42, spec_k=0)
             sc_sa = SamplingConfig(temperature=1.0, top_p=1.0, min_p=0.005, seed=42, spec_k=-1)
-            out_sp, _, _ = _run_one(adapter, pids, n_gen, sc_sp, enable_lookup=False, mode="plain")
-            out_sa, _, st_sa = _run_one(adapter, pids, n_gen, sc_sa, enable_lookup=True, mode="spec")
+            out_sp, _, _ = _run_one(adapter, pids, n_gen, sc_sp, enable_lookup=False, m4_capture_mode="never", mode="plain")
+            out_sa_m2, _, _ = _run_one(adapter, pids, n_gen, sc_sa, enable_lookup=True, m4_capture_mode="never", mode="spec")
+            out_sa, _, st_sa = _run_one(adapter, pids, n_gen, sc_sa, enable_lookup=True, m4_capture_mode="conditional", mode="spec")
+            sampled_ok = (out_sa == out_sp) and (out_sa_m2 == out_sp)
 
-            med_p = statistics.median(tps_p_list)
-            med_k1 = statistics.median(tps_k1_list)
-            med_n5 = statistics.median(tps_n5_list)
+            arms_summary = {
+                aname: {
+                    "tok_s": _med_rng(arm_timings[aname]["tok_s"]),
+                    "ttft_ms": _med_rng(arm_timings[aname]["ttft_ms"]),
+                    "total_ms": _med_rng(arm_timings[aname]["total_ms"]),
+                }
+                for aname, *_ in arm_defs
+            }
+            med_k1 = arms_summary["mtp_k1"]["tok_s"]["median"]
+            med_cond = arms_summary["lookup_m4_cond"]["tok_s"]["median"]
             row = {
                 "prompt_class": pclass,
                 "prompt": pname,
@@ -236,17 +265,28 @@ def main() -> None:
                 "n_gen": n_gen,
                 "repeats": n_repeats,
                 "greedy_exact_vs_plain": greedy_ok,
-                "sampled_exact_vs_plain": (out_sa == out_sp),
-                "plain_tok_s": _med_rng(tps_p_list),
-                "mtp_k1_tok_s": _med_rng(tps_k1_list),
-                "n5_lookup_k1_tok_s": _med_rng(tps_n5_list),
-                "delta_vs_mtp_k1_pct": round((med_n5 / max(med_k1, 1e-6) - 1.0) * 100.0, 2),
-                "n5_greedy_stats": st_n5_last,
+                "sampled_exact_vs_plain": sampled_ok,
+                "arms": arms_summary,
+                "delta_cond_vs_mtp_k1_pct": round((med_cond / max(med_k1, 1e-6) - 1.0) * 100.0, 2),
+                "n5_cond_stats": arm_stats_last["lookup_m4_cond"],
+                "n5_always_stats": arm_stats_last["lookup_m4_always"],
+                "n5_m2_only_stats": arm_stats_last["lookup_m2_only"],
                 "n5_sampled_stats": st_sa,
-                "passed": greedy_ok and (out_sa == out_sp),
+                "passed": greedy_ok and sampled_ok,
             }
             exact_rows.append(row)
-            print(json.dumps(row), flush=True)
+            print(json.dumps({
+                "class": pclass, "prompt": pname, "toks": len(pids),
+                "exact": row["passed"],
+                "k1_tps": arms_summary["mtp_k1"]["tok_s"]["median"],
+                "m2_tps": arms_summary["lookup_m2_only"]["tok_s"]["median"],
+                "cond_tps": arms_summary["lookup_m4_cond"]["tok_s"]["median"],
+                "alw_tps": arms_summary["lookup_m4_always"]["tok_s"]["median"],
+                "k1_tot_ms": arms_summary["mtp_k1"]["total_ms"]["median"],
+                "m2_tot_ms": arms_summary["lookup_m2_only"]["total_ms"]["median"],
+                "cond_tot_ms": arms_summary["lookup_m4_cond"]["total_ms"]["median"],
+                "alw_tot_ms": arms_summary["lookup_m4_always"]["total_ms"]["median"],
+            }), flush=True)
 
         # Item 2: Measure MTP cache hole-filling (`fill_mtp_holes=False` vs `True`) on 3 representative prompts
         hole_eval = []
@@ -256,9 +296,9 @@ def main() -> None:
             t_no, t_yes = [], []
             st_no, st_yes = {}, {}
             for _rep in range(3):
-                _, t0, st_no = _run_one(adapter, pids, n_gen, sc_auto, enable_lookup=True, fill_mtp_holes=False, mode="spec")
-                _, t1, st_yes = _run_one(adapter, pids, n_gen, sc_auto, enable_lookup=True, fill_mtp_holes=True, mode="spec")
-                t_no.append(t0); t_yes.append(t1)
+                _, t0, st_no = _run_one(adapter, pids, n_gen, sc_auto, enable_lookup=True, m4_capture_mode="always", fill_mtp_holes=False, mode="spec")
+                _, t1, st_yes = _run_one(adapter, pids, n_gen, sc_auto, enable_lookup=True, m4_capture_mode="always", fill_mtp_holes=True, mode="spec")
+                t_no.append(t0["tok_s"]); t_yes.append(t1["tok_s"])
             hole_eval.append({
                 "prompt": pname,
                 "no_fill_tok_s": _med_rng(t_no),
@@ -282,28 +322,29 @@ def main() -> None:
                 "net_ms_per_tok": round(tot_ms / committed, 3) if committed else 0.0,
             }
 
-        # Aggregate tok/s per prompt class (using per-prompt medians)
-        by_class: Dict[str, Dict[str, float]] = {}
+        # Aggregate per prompt class: tok/s, first_token_ms, total_request_ms across all 5 arms
+        by_class: Dict[str, Dict] = {}
+        arm_names = ("plain", "mtp_k1", "lookup_m2_only", "lookup_m4_cond", "lookup_m4_always")
         for cls in ("bench_8", "code_edit", "rag_quote", "json_tool", "multiturn_quote", "long_ctx_33k"):
             c_rows = [r for r in exact_rows if r["prompt_class"] == cls]
             if not c_rows:
                 continue
-            mean_p = sum(r["plain_tok_s"]["median"] for r in c_rows) / len(c_rows)
-            mean_k1 = sum(r["mtp_k1_tok_s"]["median"] for r in c_rows) / len(c_rows)
-            mean_n5 = sum(r["n5_lookup_k1_tok_s"]["median"] for r in c_rows) / len(c_rows)
-            by_class[cls] = {
-                "n_prompts": len(c_rows),
-                "plain_tok_s": round(mean_p, 2),
-                "mtp_k1_tok_s": round(mean_k1, 2),
-                "n5_lookup_k1_tok_s": round(mean_n5, 2),
-                "delta_vs_mtp_k1_pct": round((mean_n5 / max(mean_k1, 1e-6) - 1.0) * 100.0, 2),
-            }
+            cls_arms = {}
+            for an in arm_names:
+                cls_arms[an] = {
+                    "tok_s": round(sum(r["arms"][an]["tok_s"]["median"] for r in c_rows) / len(c_rows), 2),
+                    "ttft_ms": round(sum(r["arms"][an]["ttft_ms"]["median"] for r in c_rows) / len(c_rows), 2),
+                    "total_ms": round(sum(r["arms"][an]["total_ms"]["median"] for r in c_rows) / len(c_rows), 2),
+                }
+            by_class[cls] = {"n_prompts": len(c_rows), **cls_arms}
 
-        zero_hit_rows = [r for r in exact_rows if r["n5_greedy_stats"]["lookup_cycles"] == 0]
-        zero_hit_no_loss = all(r["delta_vs_mtp_k1_pct"] >= -1.0 for r in zero_hit_rows)
-        bench8_no_loss = by_class["bench_8"]["delta_vs_mtp_k1_pct"] >= -1.0
+        zero_hit_rows = [r for r in exact_rows if r["n5_cond_stats"]["lookup_cycles"] == 0]
+        zero_hit_no_loss = all(r["delta_cond_vs_mtp_k1_pct"] >= -1.0 for r in zero_hit_rows)
+        bench8_no_loss = (
+            (by_class["bench_8"]["lookup_m4_cond"]["tok_s"] / max(by_class["bench_8"]["mtp_k1"]["tok_s"], 1e-6) - 1.0) * 100.0
+        ) >= -1.0
         code_lookup_active = any(
-            r["n5_greedy_stats"]["lookup_cycles"] > 0 for r in exact_rows if r["prompt_class"] == "code_edit"
+            r["n5_cond_stats"]["lookup_cycles"] > 0 for r in exact_rows if r["prompt_class"] == "code_edit"
         )
 
         git_commit = subprocess.check_output(

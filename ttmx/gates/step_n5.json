@@ -1,0 +1,12 @@
+{
+  "step": "step_n5",
+  "covers": [
+    "ttmx/core/lookup_drafter.py",
+    "ttmx/blocks/spec_dispatch.py",
+    "ttmx/models/nemochonk/adapter.py",
+    "ttmx/cli.py"
+  ],
+  "artifacts": [
+    "raw/n5_lookup_card_gate.json"
+  ]
+}

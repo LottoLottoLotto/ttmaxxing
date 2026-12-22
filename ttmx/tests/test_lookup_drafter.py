@@ -21,6 +21,7 @@ from ttmx.core.lookup_drafter import (
     DraftDepthPolicy,
     DraftStats,
     SuffixLookupDrafter,
+    prompt_has_repetition,
 )
 
 
