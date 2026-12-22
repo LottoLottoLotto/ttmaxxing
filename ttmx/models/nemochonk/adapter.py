@@ -198,10 +198,10 @@ class NemoChonkAdapter(TTModelAdapter):
                 # B7-1: Warm prepared chunk ladder C in {4096, 2048, 512, 256, 192, 128, 64}
                 # across BOTH short (<=2048) and sparse (>2048) positions BEFORE any trace capture
                 # so serve-time idle 8K AND concurrent prefill have ZERO cold JIT compiles!
-                st_w = self.model.init_states(max_seq_len=min(slot_ctx, 9216))
+                st_w = self.model.init_states(max_seq_len=min(slot_ctx, 11264))
                 prefill_chunked(self.model, [1] * 4096, st_w, chunk_size=4096, session=self.sess, sync_final_device_state=False, compute_logits=False, aligned_wy_split=True)
                 prefill_chunked(self.model, [1] * 4096, st_w, chunk_size=4096, session=self.sess, sync_final_device_state=False, compute_logits=False, aligned_wy_split=True)
-                for c_w in (256, 128, 64):
+                for c_w in (2048, 512, 256, 128, 64):
                     prefill_chunked(self.model, [1] * c_w, st_w, chunk_size=c_w, session=self.sess, sync_final_device_state=(c_w == 64), compute_logits=(c_w == 64), aligned_wy_split=True)
                 self.model.free_states(st_w)
                 st_w2 = self.model.init_states(max_seq_len=min(slot_ctx, 3584))
@@ -623,34 +623,52 @@ class NemoChonkAdapter(TTModelAdapter):
 
         if full_suffix_len >= PREFILL_CHUNKED_CROSSOVER:
             prefill_path = "chunked"
-            mtp_next = prompt_ids[reused + 1 :] if K > 0 else None
+            n_aligned = (full_suffix_len // 64) * 64
+            has_tail = (n_aligned < full_suffix_len)
+            mtp_next = prompt_ids[reused + 1 : reused + n_aligned] if K > 0 else None
             t_cp0 = time.perf_counter()
-            last_lg, last_h_pt, recap_s = self.runner.prefill_chunked_suffix(
-                prompt_ids[reused:],
-                mtp_next_tokens=mtp_next,
-                chunk_size=self._choose_chunk_size(full_suffix_len),
-                return_last_h_norm=True,
-                compute_logits=True,
-                aligned_wy_split=True,
-                snapshot_gdp=(snapshot_cb is not None),
-            )
+            if has_tail:
+                last_h_pt, recap_s = self.runner.prefill_chunked_suffix(
+                    prompt_ids[reused : reused + n_aligned],
+                    mtp_next_tokens=mtp_next,
+                    chunk_size=self._choose_chunk_size(n_aligned),
+                    return_last_h_norm=True,
+                    compute_logits=False,
+                    aligned_wy_split=True,
+                    snapshot_gdp=False,
+                    use_prepared_ladder=True,
+                )
+            else:
+                last_lg, last_h_pt, recap_s = self.runner.prefill_chunked_suffix(
+                    prompt_ids[reused : reused + n_aligned],
+                    mtp_next_tokens=mtp_next,
+                    chunk_size=self._choose_chunk_size(n_aligned),
+                    return_last_h_norm=True,
+                    compute_logits=True,
+                    aligned_wy_split=True,
+                    snapshot_gdp=(snapshot_cb is not None),
+                    use_prepared_ladder=True,
+                )
+                cur_tok = int(last_lg.argmax().item())
             recap_ms = recap_s * 1000.0
             chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0 - recap_ms
-            cur_tok = int(last_lg.argmax().item())
             h_dt = self.runner.h_norm_m1.dtype
             h_pt = last_h_pt.float() if h_dt == ttnn.float32 else last_h_pt.to(torch.bfloat16)
             ttnn.copy_host_to_device_tensor(
                 ttnn.from_torch(h_pt, dtype=h_dt, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.runner.rep),
                 self.runner.h_norm_m1,
             )
-            pos = len(prompt_ids)
-            if snapshot_cb is not None:
+            pos = reused + n_aligned
+            if has_tail and K > 0:
+                self.runner._set_mtp_h_from_m1()
+                self.runner.step_mtp_kv_only(prompt_ids[pos], pos - 1)
+            if not has_tail and snapshot_cb is not None:
                 snapshot_cb(
                     len(prompt_ids),
                     self.capture_state(slot, tuple(prompt_ids), last_h_override=last_h_pt, skip_gdp_snap=True),
                 )
 
-        while pos + 4 <= snap_point:
+        while pos + 4 <= snap_point and ("verify_m4" in self.runner.sess._captured_traces):
             self.runner.step_verify_M(prompt_ids[pos : pos + 4], pos, 4, return_logits=False)
             if K > 0:
                 for r_i in range(4):

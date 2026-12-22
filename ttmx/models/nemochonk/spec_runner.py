@@ -1024,6 +1024,7 @@ class NemoChonkSpecRunner:
         aligned_wy_split: bool = True,
         timers: Optional[Dict[str, float]] = None,
         snapshot_gdp: bool = False,
+        use_prepared_ladder: bool = False,
     ):
         """Run untraced `prefill_chunked` into this runner's live states, then recapture traces.
 
@@ -1049,6 +1050,7 @@ class NemoChonkSpecRunner:
                 return_last_h_norm=return_last_h_norm,
                 compute_logits=compute_logits,
                 timers=timers,
+                use_prepared_ladder=use_prepared_ladder,
             )
             if snapshot_gdp:
                 self.snapshot_gdp_on_device()

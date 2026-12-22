@@ -974,6 +974,7 @@ def prefill_chunked(
     compute_logits: bool = True,
     block_yield_cb=None,
     block_yield_budget_s: float = 0.045,
+    use_prepared_ladder: bool = False,
 ):
     """Prefill `token_ids` in chunks of `chunk_size`, updating `states`, and return last-position FP32 logits [262144].
     When use_k3=True (default): GDP conv1d + 3x Householder recurrence runs 100% on-device via K3 (zero host CPU!).
@@ -1019,6 +1020,13 @@ def prefill_chunked(
     pos_s = 0
     while pos_s < T:
         rem = min(chunk_size, T - pos_s)
+        if use_prepared_ladder:
+            from ttmx.core.scheduler import select_prepared_chunk_size
+            c_sel = select_prepared_chunk_size(T - pos_s, chunk_size)
+            if c_sel > 0:
+                spans.append((pos_s, pos_s + c_sel))
+                pos_s += c_sel
+                continue
         if aligned_wy_split and rem > 64 and (rem % 32 != 0):
             aligned = (rem // 32) * 32
             spans.append((pos_s, pos_s + aligned))
