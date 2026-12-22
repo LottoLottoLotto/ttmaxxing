@@ -710,7 +710,8 @@ class NemoChonkAdapter(TTModelAdapter):
                         if reuse_pool:
                             st_new[mi] = self._pf_gdp_pool[mi]
                         else:
-                            st_m = self.model.mixers[mi].init_state(include_legacy_conv=False)
+                            with (corruptible_allocation_scope(self.model.md, ttnn) if keep_live_traces else contextlib.nullcontext()):
+                                st_m = self.model.mixers[mi].init_state(include_legacy_conv=False)
                             st_new[mi] = st_m
                             extra_live.append((f"non_pool_gdp[{mi}].S", st_m.S))
                             extra_live.append((f"non_pool_gdp[{mi}].conv_packed", st_m.conv_packed))
