@@ -8,7 +8,7 @@ import math
 import os
 import signal
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -16,6 +16,12 @@ import torch
 import ttnn
 
 from ttmx.core.kv_pool import size_kv_pool_from_free_dram
+from ttmx.blocks.spec_dispatch import execute_spec_decode_step
+from ttmx.core.lookup_drafter import (
+    DraftDepthPolicy,
+    DraftStats,
+    SuffixLookupDrafter,
+)
 from ttmx.core.scheduler import select_batch_bucket
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
@@ -60,11 +66,13 @@ class _NemoPrefixPayload:
 @dataclass
 class _SlotDecodeState:
     gen: Optional[torch.Generator] = None
-    cur_k: int = 3
+    cur_k: int = 1
     adaptive_k: bool = True
     ema_acc: float = 0.72
     mtp_h_primed: bool = False
     sampling: SamplingConfig = SamplingConfig()
+    drafter: SuffixLookupDrafter = field(default_factory=SuffixLookupDrafter)
+    draft_stats: DraftStats = field(default_factory=DraftStats)
 
 
 def _detect_loaded_ttnn_pin() -> Tuple[str, str]:
@@ -116,10 +124,27 @@ class NemoChonkAdapter(TTModelAdapter):
         max_slots: int = 1,
         precision: Optional[str] = None,
         kv_pool_blocks: Optional[int] = None,
+        enable_lookup_draft: Optional[bool] = None,
     ) -> None:
         eff_prec = (precision or os.environ.get("NEMOCHONK_PRECISION", "bfp8")).strip().lower()
         if eff_prec not in ("bfp8", "release"):
             raise ValueError(f"Unsupported NemoChonk precision {eff_prec!r}; expected 'bfp8' or 'release'")
+
+        if enable_lookup_draft is None:
+            env_lk = os.environ.get("NEMOCHONK_LOOKUP_DRAFT", "1").strip().lower()
+            enable_lookup_draft = env_lk not in ("0", "false", "no", "off")
+        env_mtp_pol = os.environ.get("NEMOCHONK_MTP_POLICY", "fixed_k1").strip().lower()
+        adaptive_mtp = env_mtp_pol == "adaptive"
+        self._draft_policy = DraftDepthPolicy(
+            default_mtp_k=(3 if adaptive_mtp else 1),
+            max_lookup_k=3,
+            min_lookup_match=2,
+            min_lookup_match_long=3,
+            mtp_k1_cap_pos=16384,
+            mtp_disable_pos=32768,
+            enable_lookup=bool(enable_lookup_draft),
+            adaptive_mtp=adaptive_mtp,
+        )
 
         if bfp8_classes is None:
             env_bfp8 = os.environ.get("NEMOCHONK_BFP8_CLASSES", "").strip()
@@ -642,7 +667,7 @@ class NemoChonkAdapter(TTModelAdapter):
 
         st = _SlotDecodeState(
             gen=torch.Generator().manual_seed(sampling.seed),
-            cur_k=K,
+            cur_k=(self._draft_policy.default_mtp_k if adaptive_k else int(sampling.spec_k)),
             adaptive_k=adaptive_k,
             ema_acc=0.72,
             mtp_h_primed=False,
@@ -731,6 +756,10 @@ class NemoChonkAdapter(TTModelAdapter):
             )
             cur_tok = _sampling.sample_position_keyed(p0, seed=sampling.seed, abs_pos=len(prompt_ids) - 1)
 
+        # Prime host-side suffix lookup drafter with full prompt + first emitted token
+        st.drafter.feed(prompt_ids)
+        st.drafter.feed([cur_tok])
+
         return cur_tok, {
             "prefill_path": prefill_path,
             "prefill_ms": (time.perf_counter() - t_pre0) * 1000.0,
@@ -791,121 +820,38 @@ class NemoChonkAdapter(TTModelAdapter):
         sampled = sampling.temperature > 0.0
 
         t0 = time.perf_counter()
-        # LC1 MTP crossover guard (grounded in measured cycle costs from raw/lc1_missing_gates.json):
-        #   <= 16K: K=1/3 adaptive faster than plain;
-        #   16K..32K: K=1 faster than plain (48.4 vs 42.5 tok/s), K=3 break-even -> cap at K=1;
-        #   >= 32K: fall back to plain M=1 (zero logit change).
-        if st.adaptive_k and cur_pos >= 16384 and st.cur_k > 1:
-            st.cur_k = 1
-        mtp_crossover_plain = (sampling.spec_k < 0) and (cur_pos >= 32768)
-        if st.cur_k == 0 or cmd.mode == "plain" or mtp_crossover_plain:
-            use_fast_minp_m1 = (
-                sampled
-                and (sampling.min_p > 0.0)
-                and (sampling.temperature > 0.0)
-                and (sampling.temperature * (-math.log(sampling.min_p)) <= self.runner._minp_margin)
-            )
-            if use_fast_minp_m1:
-                nxt, m1_pay = self.runner.step_m1(cur_tok, cur_pos, return_minp=True)
-                if m1_pay[0] == "sparse":
-                    c_ids, c_vals = m1_pay[1]
-                    ids_t, p_t = _sampling.filter_sparse_to_probs(
-                        c_ids, c_vals, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
-                    )
-                    nxt = _sampling.sample_position_keyed_sparse(ids_t, p_t, seed=sampling.seed, abs_pos=cur_pos)
-                else:
-                    p = _sampling.filter_logits_to_probs(
-                        m1_pay[1], temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
-                    )
-                    nxt = _sampling.sample_position_keyed(p, seed=sampling.seed, abs_pos=cur_pos)
-            else:
-                nxt, lg = self.runner.step_m1(cur_tok, cur_pos, return_logits=sampled)
-                if sampled:
-                    p = _sampling.filter_logits_to_probs(
-                        lg, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
-                    )
-                    nxt = _sampling.sample_position_keyed(p, seed=sampling.seed, abs_pos=cur_pos)
-            st.mtp_h_primed = False
-            return StepResult(
-                slot_ids=(slot,),
-                emitted_tokens=((nxt,),),
-                drafted_counts=(0,),
-                accepted_counts=(0,),
-                next_draft_k=(0,),
-                device_ms=(time.perf_counter() - t0) * 1000.0,
-            )
-
-        if not st.mtp_h_primed:
-            self.runner._set_mtp_h_from_m1()
-            st.mtp_h_primed = True
-
-        cur_K = st.cur_k
-        M = 2 if cur_K == 1 else 4
-        drafts: List[int] = []
-        d_in = cur_tok
-        for d_i in range(cur_K):
-            d_tok = self.runner.step_mtp(d_in, cur_pos - 1 + d_i)
-            drafts.append(d_tok)
-            if d_i + 1 < cur_K:
-                self.runner._chain_mtp_h()
-                d_in = d_tok
-
-        v_in = [cur_tok] + drafts
-        while len(v_in) < M:
-            v_in.append(EOS_ID)
-
-        use_fast_minp = (
-            sampled
-            and (sampling.min_p > 0.0)
-            and (sampling.temperature > 0.0)
-            and (sampling.temperature * (-math.log(sampling.min_p)) <= self.runner._minp_margin)
+        committed, cur_K, n_acc, next_k, next_ema, primed, _src = execute_spec_decode_step(
+            self.runner,
+            st.drafter,
+            self._draft_policy,
+            st.draft_stats,
+            cur_tok=cur_tok,
+            cur_pos=cur_pos,
+            max_seq_len=self.max_seq_len,
+            sampling=sampling,
+            mode=cmd.mode,
+            cur_mtp_k=st.cur_k,
+            adaptive_k=st.adaptive_k,
+            ema_acc=st.ema_acc,
+            mtp_h_primed=st.mtp_h_primed,
+            eos_id=EOS_ID,
         )
-        if use_fast_minp:
-            top1s, v_payload = self.runner.step_verify_M(v_in, cur_pos, M, return_minp=True)
-        else:
-            top1s, v_logits = self.runner.step_verify_M(v_in, cur_pos, M, return_logits=sampled)
-
-        if not sampled:
-            n_acc = 0
-            for d_i in range(cur_K):
-                if top1s[d_i] == drafts[d_i]:
-                    n_acc += 1
-                else:
-                    break
-            committed = drafts[:n_acc] + [top1s[n_acc]]
-        elif use_fast_minp and v_payload[0] == "sparse":
-            committed, n_acc = _sampling.verify_draft_position_keyed_sparse(
-                drafts, v_payload[1][: cur_K + 1], seed=sampling.seed, start_pos=cur_pos,
-                temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p,
-            )
-        else:
-            lg_dense = v_payload[1] if use_fast_minp else v_logits
-            committed, n_acc = _sampling.verify_draft_position_keyed(
-                drafts, lg_dense[: cur_K + 1], seed=sampling.seed, start_pos=cur_pos,
-                temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p,
-            )
-
-        if st.adaptive_k:
-            st.ema_acc = 0.75 * st.ema_acc + 0.25 * (n_acc / float(cur_K))
-            if st.cur_k == 3 and st.ema_acc < 0.58:
-                st.cur_k = 1
-            elif st.cur_k == 1 and st.ema_acc >= 0.68:
-                st.cur_k = 3
-
-        if n_acc < M - 1:
-            self.runner.rollback_gdp(n_acc)
-
-        self.runner._mtp_mask_pt[0, 0, 0, cur_pos + n_acc :] = -1e9
-        self.runner._set_mtp_h_from_verify(M, n_acc)
+        st.cur_k = next_k
+        st.ema_acc = next_ema
+        st.mtp_h_primed = primed
 
         return StepResult(
             slot_ids=(slot,),
-            emitted_tokens=(tuple(committed),),
+            emitted_tokens=(committed,),
             drafted_counts=(cur_K,),
             accepted_counts=(n_acc,),
             next_draft_k=(st.cur_k,),
             device_ms=(time.perf_counter() - t0) * 1000.0,
         )
+
+    def slot_draft_stats(self, slot: int = 0) -> Dict[str, Any]:
+        st = self._slot_state.get(slot)
+        return st.draft_stats.as_dict() if st is not None else DraftStats().as_dict()
 
     def release_traces(self) -> None:
         if getattr(self, "_batched", None) is not None and not self._closed:
