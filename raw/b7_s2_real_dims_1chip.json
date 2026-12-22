@@ -1,0 +1,103 @@
+{
+  "elapsed_s": 17.11,
+  "arena_dram_per_bank": [
+    "0x4c1880",
+    "0x8c1880",
+    4194304
+  ],
+  "trace_dram_ranges_per_bank": [
+    [
+      "0x4c1880",
+      24576
+    ],
+    [
+      "0x4c7880",
+      37888
+    ],
+    [
+      "0x4d1080",
+      24576
+    ],
+    [
+      "0x4c1880",
+      24576
+    ]
+  ],
+  "trace_l1_ranges": [
+    [
+      "0x17f000",
+      303104
+    ],
+    [
+      "0x17e000",
+      303104
+    ]
+  ],
+  "rows": [
+    {
+      "C": 512,
+      "live_dram_delta_per_bank_bytes": 2555904,
+      "live_dram_delta_total_mib": 19.5,
+      "live_l1_delta_per_bank_bytes": 0,
+      "live_tensors_dram": [
+        [
+          "stream0",
+          "0xb31880",
+          786432
+        ],
+        [
+          "stream1",
+          "0xce5880",
+          786432
+        ],
+        [
+          "stream2",
+          "0xda5880",
+          786432
+        ],
+        [
+          "k3_q",
+          "0xb01880",
+          196608
+        ]
+      ],
+      "b4_decode_max_abs_diff": 0.0,
+      "prefill_streams_max_abs_diff": 0.0,
+      "prog_cache_entries": 22,
+      "prog_cache_growth": 0
+    },
+    {
+      "C": 2048,
+      "live_dram_delta_per_bank_bytes": 10223616,
+      "live_dram_delta_total_mib": 78.0,
+      "live_l1_delta_per_bank_bytes": 0,
+      "live_tensors_dram": [
+        [
+          "stream0",
+          "0x1281880",
+          3145728
+        ],
+        [
+          "stream1",
+          "0x1951880",
+          3145728
+        ],
+        [
+          "stream2",
+          "0x1c51880",
+          3145728
+        ],
+        [
+          "k3_q",
+          "0x11c1880",
+          786432
+        ]
+      ],
+      "b4_decode_max_abs_diff": 0.0,
+      "prefill_streams_max_abs_diff": 0.0,
+      "prog_cache_entries": 22,
+      "prog_cache_growth": 0
+    }
+  ],
+  "all_pass": true
+}
