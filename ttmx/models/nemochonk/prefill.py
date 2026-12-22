@@ -1387,7 +1387,8 @@ def prefill_chunked(
                 dsa_valid_mask_ik_bf16.deallocate(True)
 
         need_full_h_norm = return_all_logits or (mtp_head is not None and mtp_next_tokens is not None)
-        if need_full_h_norm:
+        need_last_h = is_last_chunk and (return_last_h_norm or (compute_logits and not return_all_logits))
+        if need_full_h_norm or need_last_h:
             tl0 = time.perf_counter()
             h_read = wide_read_tt(streams, model.readout_facs)
             for s in streams:
@@ -1402,14 +1403,17 @@ def prefill_chunked(
                 )
                 if timers is not None:
                     timers["mtp_prefill"] = timers.get("mtp_prefill", 0.0) + (time.perf_counter() - tmtp0)
-            if is_last_chunk and (return_last_h_norm or (compute_logits and not return_all_logits)):
-                # Tile-aligned 32-row slice (0 serve-time compiles for any valid_len!)
+            if need_last_h:
+                # One-hot select matmul: shape depends ONLY on ladder C (NEVER on vlen or t0_last!),
+                # so 0 new program-cache entries ever compile for any prompt length under live traces!
                 if C >= 32 and (C % 32 == 0):
-                    t0_last = ((vlen - 1) // 32) * 32
-                    r_in_tile = (vlen - 1) - t0_last
-                    h_tile = ttnn.slice(h_norm, [0, 0, t0_last, 0], [1, 1, t0_last + 32, 3072])
+                    sel_pt = torch.zeros((1, 1, 32, C), dtype=torch.bfloat16)
+                    sel_pt[0, 0, 0, vlen - 1] = 1.0
+                    sel_tt = ttnn.from_torch(sel_pt, device=md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
+                    h_tile = ttnn.matmul(sel_tt, h_norm, dtype=ttnn.bfloat16, compute_kernel_config=model.cfgs["hifi4_fp32"])
+                    sel_tt.deallocate(True)
                     last_h_norm_pt = (
-                        ttnn.to_torch(ttnn.get_device_tensors(h_tile)[0])[0, 0, r_in_tile : r_in_tile + 1, :]
+                        ttnn.to_torch(ttnn.get_device_tensors(h_tile)[0])[0, 0, :1, :]
                         .to(torch.bfloat16)
                         .reshape(1, 1, 1, 3072)
                         .contiguous()
@@ -1446,45 +1450,6 @@ def prefill_chunked(
                 last_logits = torch.cat(shards, dim=-1)
             else:
                 h_norm.deallocate(True)
-            if timers is not None:
-                timers["lm_head"] += time.perf_counter() - tl0
-        elif is_last_chunk and (compute_logits or return_last_h_norm):
-            tl0 = time.perf_counter()
-            if C >= 32 and (C % 32 == 0):
-                t0_last = ((vlen - 1) // 32) * 32
-                r_in_tile = (vlen - 1) - t0_last
-                last_s = [ttnn.slice(s, [0, 0, t0_last, 0], [1, 1, t0_last + 32, 3072]) for s in streams]
-                for s in streams:
-                    s.deallocate(True)
-            elif C > 1:
-                r_in_tile = 0
-                last_s = [ttnn.slice(s, [0, 0, vlen - 1, 0], [1, 1, vlen, 3072]) for s in streams]
-                for s in streams:
-                    s.deallocate(True)
-            else:
-                r_in_tile = 0
-                last_s = streams
-            h_read = wide_read_tt(last_s, model.readout_facs)
-            for s in last_s:
-                s.deallocate(True)
-            h_norm = exact_rmsnorm(h_read, model.final_norm_w, model.norm_eps, out_dtype=ttnn.bfloat16)
-            h_read.deallocate(True)
-            last_h_norm_pt = (
-                ttnn.to_torch(ttnn.get_device_tensors(h_norm)[0])[0, 0, r_in_tile : r_in_tile + 1, :]
-                .to(torch.bfloat16)
-                .reshape(1, 1, 1, 3072)
-                .contiguous()
-            )
-            h_norm.deallocate(True)
-            if compute_logits:
-                h_last_dev = ttnn.from_torch(
-                    last_h_norm_pt, device=md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep
-                )
-                lg_sh = ttnn.linear(h_last_dev, model.lm_head_w, dtype=ttnn.float32, program_config=model.pc_lm_head, compute_kernel_config=model.cfgs["hifi4_fp32"])
-                h_last_dev.deallocate(True)
-                shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(lg_sh)]
-                lg_sh.deallocate(True)
-                last_logits = torch.cat(shards, dim=-1)
             if timers is not None:
                 timers["lm_head"] += time.perf_counter() - tl0
         else:

@@ -281,7 +281,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 # 4196 = 4096 + 100->128 warms C=4096 (short+sparse), C=128 (padded+sparse), and MTP/logits;
                 # (2048, 1024, 512, 256) warm intermediate ladder shapes without redundant lm_head/MTP;
                 # 64 and 63 warm unpadded + padded short C=64 with logits/MTP.
-                for warm_L, do_lg in ((2048, False), (1024, False), (512, False), (256, False), (64, True), (63, True)):
+                for warm_L, do_lg in ((2048, True), (1024, True), (512, True), (256, True), (64, True), (63, True)):
                     if warm_L <= slot_ctx - 4:
                         self.runner.reset_states()
                         self.runner.prefill_chunked_suffix(
