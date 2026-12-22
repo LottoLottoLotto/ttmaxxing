@@ -70,8 +70,6 @@ launch:
     - -e
     - TT_METAL_TRACE_ALLOC_TRACKING=1
     - -e
-    - TT_METAL_TRACE_ALLOC_TRACEBACKS=1
-    - -e
     - TTMX_API_KEY
     - "{pre_args}"
     - --entrypoint
