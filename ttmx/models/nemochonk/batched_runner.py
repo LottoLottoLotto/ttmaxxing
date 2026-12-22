@@ -21,6 +21,7 @@ import torch
 import ttnn
 
 from ttmx.backend.ttnn.lifecycle import DeviceSession, get_free_dram_bytes
+from ttmx.backend.ttnn.trace_arena import TraceScratchArena
 from ttmx.blocks.dsa import DSAStateTT, alloc_lc1_scratch_bufs
 from ttmx.blocks.moe import ShortcutMoETT
 from ttmx.blocks.ops import all_gather_tp, rep_mapper
@@ -49,6 +50,8 @@ class NemoChonkBatchedRunner:
         pool_blocks: Optional[int] = None,
         auto_size_reserve_bytes: Optional[int] = None,
         bytes_per_block: Optional[int] = None,
+        use_trace_arena: bool = True,
+        trace_arena_shape: Tuple[int, int, int, int] = (1, 1, 4096, 4096),
     ) -> None:
         self.model = model
         self.md = model.md
@@ -57,6 +60,11 @@ class NemoChonkBatchedRunner:
         self.slot_ctx_len = int(slot_ctx_len)
         self.use_batched_paged_sdpa = bool(use_batched_paged_sdpa)
         self.use_lc1_sparse = not self.use_batched_paged_sdpa
+        self.use_trace_arena = bool(use_trace_arena)
+        self._trace_arena: Optional[TraceScratchArena] = (
+            TraceScratchArena(self.md, arena_shape=trace_arena_shape) if self.use_trace_arena else None
+        )
+        self.last_step_traced: bool = False
         self.dsa_ids = [b.mixer_idx for b in model.blocks if b.mixer_type != "M"]
         if self.use_batched_paged_sdpa:
             self.kv_tiers = (self.slot_ctx_len,)
@@ -500,6 +508,22 @@ class NemoChonkBatchedRunner:
         ttnn.copy(lg_sh, vb["logits"])
         lg_sh.deallocate(True)
 
+    def _capture_trace_entry(self, B: int, kv_lim: int, tname: str) -> None:
+        if self._trace_arena is not None:
+            def _cap() -> None:
+                with self.session.capture_trace(tname):
+                    self._run_batched_graph(B, kv_lim)
+
+            self._trace_arena.capture_with_arena(
+                tname,
+                _cap,
+                rep_mapper=self.rep,
+                release_on_fail=lambda: self.session.release_trace(tname),
+            )
+        else:
+            with self.session.capture_trace(tname):
+                self._run_batched_graph(B, kv_lim)
+
     def _compile_all_traces(self) -> None:
         t0 = time.perf_counter()
         # 1. Warmup ALL (B, kv_lim) pairs first so ALL program-cache buffers allocate BEFORE trace capture!
@@ -511,15 +535,14 @@ class NemoChonkBatchedRunner:
         for B in self.batch_buckets:
             kv_lim = self.fast_kv_len
             tname = f"m3a_batched_B{B}_K{kv_lim}"
-            with self.session.capture_trace(tname):
-                self._run_batched_graph(B, kv_lim)
+            self._capture_trace_entry(B, kv_lim, tname)
             self._trace_names[(B, kv_lim)] = tname
         ttnn.synchronize_device(self.md)
         for s in range(self.max_slots):
             self.zero_slot(s)
         print(
-            f"[BatchedRunner] compiled traces {list(self.batch_buckets)} (fast_kv={self.fast_kv_len}, tiers={self.kv_tiers}) "
-            f"in {time.perf_counter() - t0:.2f}s",
+            f"[BatchedRunner] compiled traces {list(self.batch_buckets)} (fast_kv={self.fast_kv_len}, tiers={self.kv_tiers}, "
+            f"trace_arena={self.use_trace_arena}) in {time.perf_counter() - t0:.2f}s",
             flush=True,
         )
 
@@ -527,6 +550,30 @@ class NemoChonkBatchedRunner:
         for tname in list(self._trace_names.values()):
             self.session.release_trace(tname)
         self._trace_names.clear()
+        if self._trace_arena is not None:
+            self._trace_arena.release_all()
+
+    def has_live_trace(self, B: int, kv_lim: int) -> bool:
+        return (int(B), int(kv_lim)) in self._trace_names
+
+    def active_trace_name(self, B: int, kv_lim: int) -> Optional[str]:
+        return self._trace_names.get((int(B), int(kv_lim)))
+
+    def assert_yield_safe(
+        self,
+        B: int,
+        kv_lim: int,
+        live_tensors_named: Sequence[Tuple[str, Any]],
+        baseline_l1_per_bank: int,
+    ) -> None:
+        """Hard guard before replaying a live batched trace at a prefill yield point."""
+        if self._trace_arena is None:
+            raise RuntimeError("HARD GUARD: traced yield requested without active TraceScratchArena")
+        tname = self._trace_names.get((int(B), int(kv_lim)))
+        if tname is None:
+            raise RuntimeError(f"HARD GUARD: no live trace for (B={B}, kv_lim={kv_lim})")
+        self._trace_arena.assert_live_disjoint(tname, live_tensors_named)
+        self._trace_arena.assert_l1_zero_delta(baseline_l1_per_bank)
 
     def kv_tier_for_pos(self, max_pos: int) -> int:
         for k in self.kv_tiers:
@@ -542,11 +589,13 @@ class NemoChonkBatchedRunner:
             return 0.0
         # Keep at most 1 active kv_lim per bucket B so trace region stays tiny
         for old_key in [k for k in list(self._trace_names.keys()) if k[0] == B]:
-            self.session.release_trace(self._trace_names.pop(old_key))
+            old_tname = self._trace_names.pop(old_key)
+            self.session.release_trace(old_tname)
+            if self._trace_arena is not None:
+                self._trace_arena.release(old_tname)
         t0 = time.perf_counter()
         tname = f"m3a_batched_B{B}_K{kv_lim}"
-        with self.session.capture_trace(tname):
-            self._run_batched_graph(B, kv_lim)
+        self._capture_trace_entry(B, kv_lim, tname)
         self._trace_names[key] = tname
         return time.perf_counter() - t0
 
@@ -689,15 +738,24 @@ class NemoChonkBatchedRunner:
         block_tables: Optional[Sequence[Sequence[int]]] = None,
         return_logits: bool = False,
         skip_trace: bool = False,
+        allow_capture: bool = True,
     ) -> Tuple[List[int], Optional[torch.Tensor]]:
         """Execute one B-row decode step (traced by default; untraced when skip_trace=True
-        while a concurrent chunked prefill is in flight to avoid 170ms recapture per chunk)."""
+        or when allow_capture=False and no trace exists for (B, kv_lim) mid-prefill)."""
         assert len(slot_ids) == B and len(token_ids) == B and len(positions) == B
         max_pos = max((int(p) for s, p in zip(slot_ids, positions) if int(s) >= 0), default=0)
         kv_lim = self.kv_tier_for_pos(max_pos)
-        use_traced = (not skip_trace) or ((B, kv_lim) in self._trace_names)
-        if use_traced:
+        has_trace = (B, kv_lim) in self._trace_names
+        if skip_trace:
+            use_traced = False
+        elif has_trace:
+            use_traced = True
+        elif allow_capture:
             self.ensure_trace(B, kv_lim)
+            use_traced = True
+        else:
+            use_traced = False
+        self.last_step_traced = use_traced
         vb = self.bufs[B]
 
         tok_h = ttnn.from_torch(
@@ -771,6 +829,4 @@ class NemoChonkBatchedRunner:
         return toks_out, None
 
     def close(self) -> None:
-        for tname in list(self._trace_names.values()):
-            self.session.release_trace(tname)
-        self._trace_names.clear()
+        self.release_all_traces()

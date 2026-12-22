@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Tuple
 import torch
 import ttnn
 
+from ttmx.backend.ttnn.lifecycle import SingleDeviceSession
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
@@ -100,8 +102,8 @@ def _run_traced_body(x_in: ttnn.Tensor, w: ttnn.Tensor, out_buf: ttnn.Tensor) ->
 def main() -> int:
     signal.alarm(30)  # Hard 30s S1 deadline
     t_start = time.perf_counter()
-    dev = ttnn.open_device(device_id=0, trace_region_size=16 * 1024 * 1024)
-    try:
+    with SingleDeviceSession(device_id=0, trace_region_size=16 * 1024 * 1024, deadline_s=28.0) as sess:
+        dev = sess.device
         # Fixed inputs & output buffer (1024 x 1024 BF16 = 2 MiB total = 256 KiB/bank)
         shape = (1, 1, 1024, 1024)
         x_pt = torch.full(shape, 1.5, dtype=torch.bfloat16)
@@ -120,9 +122,8 @@ def main() -> int:
         # CONTROL A (guard OFF, no placeholder) & CONTROL B (guard ON, no placeholder)
         # =====================================================================
         ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-        tid = ttnn.begin_trace_capture(dev, cq_id=0)
-        _run_traced_body(x_in, w, out_buf)
-        ttnn.end_trace_capture(dev, tid, cq_id=0)
+        with sess.capture_trace("s1_ctrl", cq_id=0):
+            _run_traced_body(x_in, w, out_buf)
         graph_nodes = ttnn.graph.end_graph_capture()
         ttnn.synchronize_device(dev)
         dram_ranges, l1_ranges = _extract_graph_allocs(graph_nodes)
@@ -144,13 +145,13 @@ def main() -> int:
         assert ctrl_b_raised, "Control B FAILED: guard did NOT detect overlap with no placeholder!"
 
         # Control A (guard OFF): replay trace -> MUST corrupt canary!
-        ttnn.execute_trace(dev, tid, cq_id=0, blocking=True)
+        sess.execute_trace("s1_ctrl", cq_id=0, blocking=True)
         canary_after = ttnn.to_torch(canary)
         ctrl_a_diff = float((canary_after.float() - 42.0).abs().max().item())
         print(f"[S1] Control A (guard OFF, no placeholder): canary max_abs_diff={ctrl_a_diff:.4f}", flush=True)
         assert ctrl_a_diff > 1.0, f"Control A FAILED: expected canary corruption without placeholder, got diff={ctrl_a_diff}"
         canary.deallocate(True)
-        ttnn.release_trace(dev, tid)
+        sess.release_trace("s1_ctrl")
         ttnn.synchronize_device(dev)
 
         # =====================================================================
@@ -165,9 +166,8 @@ def main() -> int:
 
         # 2. Capture trace and record REAL DRAM/L1 scratch allocations
         ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-        tid2 = ttnn.begin_trace_capture(dev, cq_id=0)
-        _run_traced_body(x_in, w, out_buf)
-        ttnn.end_trace_capture(dev, tid2, cq_id=0)
+        with sess.capture_trace("s1_pos", cq_id=0):
+            _run_traced_body(x_in, w, out_buf)
         graph_nodes2 = ttnn.graph.end_graph_capture()
         ttnn.synchronize_device(dev)
         dram_ranges2, l1_ranges2 = _extract_graph_allocs(graph_nodes2)
@@ -196,7 +196,7 @@ def main() -> int:
             # Yield point checks: address disjointness + zero program-cache growth
             _assert_disjoint("canary2", canary2, dram_ranges2)
             assert int(dev.num_program_cache_entries()) == pc_warm, "Program cache grew under live trace!"
-            ttnn.execute_trace(dev, tid2, cq_id=0, blocking=True)
+            sess.execute_trace("s1_pos", cq_id=0, blocking=True)
 
         canary2_after = ttnn.to_torch(canary2)
         out_after = ttnn.to_torch(out_buf)
@@ -207,15 +207,13 @@ def main() -> int:
 
         canary2.deallocate(True)
         placeholder.deallocate(True)
-        ttnn.release_trace(dev, tid2)
+        sess.release_trace("s1_pos")
         x_in.deallocate(True)
         w.deallocate(True)
         out_buf.deallocate(True)
         ttnn.synchronize_device(dev)
         print("S1 1-CHIP TINY ARENA + BOTH CONTROLS + GUARD: ALL PASS", flush=True)
         return 0
-    finally:
-        ttnn.close_device(dev)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ from ttmx.models.nemochonk.prefill import prefill_chunked
 from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
 from ttmx.backend.ttnn import ChipLockManager, DeviceSession
 from ttmx.backend.ttnn.lifecycle import get_free_dram_bytes
+from ttmx.backend.ttnn.trace_arena import get_l1_allocated_per_bank
 from ttmx.blocks import sampling as _sampling
 from ttmx.core.interfaces import (
     DeviceGroup,
@@ -329,6 +330,9 @@ class NemoChonkAdapter(TTModelAdapter):
             )
             self._slot_state = {0: _SlotDecodeState()}
         self._closed = False
+        self._yield_live_tensors: Optional[Sequence[Tuple[str, Any]]] = None
+        self._yield_baseline_l1: Optional[int] = None
+        self.last_step_traced: bool = False
 
         if warmup and self._batched is None:
             for warm_L, do_lg in ((2048, False), (1024, False), (512, False), (256, False), (64, True), (63, True)):
@@ -391,6 +395,8 @@ class NemoChonkAdapter(TTModelAdapter):
         }
         if self._batched is not None and getattr(self._batched, "kv_pool_sizing_info", None):
             info["kv_pool_sizing"] = dict(self._batched.kv_pool_sizing_info)
+        if self._batched is not None and getattr(self._batched, "_trace_arena", None) is not None:
+            info["trace_arena"] = self._batched._trace_arena.stats()
         return info
 
     def describe(self) -> ModelInfo:
@@ -458,6 +464,10 @@ class NemoChonkAdapter(TTModelAdapter):
     @property
     def supports_solo_spec(self) -> bool:
         return self.runner is not None
+
+    @property
+    def supports_traced_yield(self) -> bool:
+        return self._batched is not None and getattr(self._batched, "_trace_arena", None) is not None
 
     def is_solo_spec_active(self) -> bool:
         return self._solo_active
@@ -618,7 +628,13 @@ class NemoChonkAdapter(TTModelAdapter):
                     "trace_recapture_ms": recap_ms,
                 }
 
-            self._batched.release_all_traces()
+            keep_live_traces = (
+                block_yield_cb is not None
+                and self.supports_traced_yield
+                and bool(self._batched._trace_names)
+            )
+            if not keep_live_traces:
+                self._batched.release_all_traces()
             t_cp0 = time.perf_counter()
             if start_pos == 0 or slot not in self._slot_prefill_states:
                 self._slot_prefill_states.pop(slot, None)
@@ -643,17 +659,33 @@ class NemoChonkAdapter(TTModelAdapter):
                 for mi in self._batched.dsa_ids:
                     st_pf[mi].block_table = bt_tup
             sync_dev = bool(is_final or finalize_to_decode)
-            lg = prefill_chunked(
-                self.model, toks_chunk, st_pf,
-                chunk_size=self._choose_chunk_size(len(toks_chunk)),
-                session=self.sess,
-                sync_final_device_state=sync_dev,
-                compute_logits=is_final,
-                aligned_wy_split=True,
-                pad_to_prepared_ladder=True,
-                block_yield_cb=block_yield_cb,
-                block_yield_budget_s=block_yield_budget_s,
-            )
+            eff_yield_cb = block_yield_cb
+            if keep_live_traces and block_yield_cb is not None:
+                self._yield_baseline_l1 = get_l1_allocated_per_bank(self.model.md)
+
+                def _arena_guarded_yield(live_tensors_named: Sequence[Tuple[str, Any]]) -> None:
+                    self._yield_live_tensors = live_tensors_named
+                    try:
+                        block_yield_cb()
+                    finally:
+                        self._yield_live_tensors = None
+
+                eff_yield_cb = _arena_guarded_yield
+            try:
+                lg = prefill_chunked(
+                    self.model, toks_chunk, st_pf,
+                    chunk_size=self._choose_chunk_size(len(toks_chunk)),
+                    session=self.sess,
+                    sync_final_device_state=sync_dev,
+                    compute_logits=is_final,
+                    aligned_wy_split=True,
+                    pad_to_prepared_ladder=True,
+                    block_yield_cb=eff_yield_cb,
+                    block_yield_budget_s=block_yield_budget_s,
+                )
+            finally:
+                self._yield_live_tensors = None
+                self._yield_baseline_l1 = None
             chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0
             cur_tok = -1
             if sync_dev:
@@ -837,9 +869,32 @@ class NemoChonkAdapter(TTModelAdapter):
                 poss[s] = int(cmd.logical_pos[i])
                 if bt_rows is not None:
                     bt_rows[s] = tuple(int(x) for x in cmd.block_tables[i])
-            out_toks, lgs = self._batched.step_batched(
-                B, sids, tids, poss, block_tables=bt_rows, return_logits=any_sampled, skip_trace=(cmd.mode == "plain_untraced"),
-            )
+            if cmd.mode == "plain_yield_traced":
+                max_pos = max((int(p) for s, p in zip(sids, poss) if int(s) >= 0), default=0)
+                kv_lim = self._batched.kv_tier_for_pos(max_pos)
+                if (
+                    self._batched.has_live_trace(B, kv_lim)
+                    and self._yield_live_tensors is not None
+                    and self._yield_baseline_l1 is not None
+                ):
+                    self._batched.assert_yield_safe(B, kv_lim, self._yield_live_tensors, self._yield_baseline_l1)
+                    out_toks, lgs = self._batched.step_batched(
+                        B, sids, tids, poss, block_tables=bt_rows, return_logits=any_sampled,
+                        skip_trace=False, allow_capture=False,
+                    )
+                else:
+                    # Mid-prefill membership/kv-tier change: safe untraced fallback (never capture under prefill!)
+                    out_toks, lgs = self._batched.step_batched(
+                        B, sids, tids, poss, block_tables=bt_rows, return_logits=any_sampled,
+                        skip_trace=True, allow_capture=False,
+                    )
+                self.last_step_traced = bool(self._batched.last_step_traced)
+            else:
+                out_toks, lgs = self._batched.step_batched(
+                    B, sids, tids, poss, block_tables=bt_rows, return_logits=any_sampled,
+                    skip_trace=(cmd.mode == "plain_untraced"),
+                )
+                self.last_step_traced = bool(self._batched.last_step_traced)
             emitted: List[Tuple[int, ...]] = []
             for i, s in enumerate(cmd.slot_ids):
                 sc = cmd.sampling[i] if i < len(cmd.sampling) else SamplingConfig()

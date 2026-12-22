@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""Stage S2 (1-chip real dims, 60s deadline): real NemoChonk B=4 decode + C=512/2048 prefill yield.
+"""Stage S2 (1-chip synthetic block at real sizes, 60s deadline): B=4 matmul pair + C=512/2048 yield.
 
-Satisfies reviewer Conditions 1 & 2:
+Synthetic 1-chip test at real NemoChonk tensor dimensions (H=3072, QKV=4736; not the full
+NemoChonk B=4 graph, which is first tested in S3 on 4 chips):
   1. Records actual DRAM and L1 allocations made during B=4 trace capture via `ttnn.graph`,
      verifies every DRAM scratch allocation lies inside the DRAM arena, and checks disjointness
      against the real recorded ranges (not assumed [arena_lo, arena_hi)).
@@ -28,6 +29,7 @@ import ttnn
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from ttmx.backend.ttnn.lifecycle import SingleDeviceSession
 from ttmx.tests.stage_s1_trace_arena_1chip import (
     _extract_graph_allocs,
     _ranges_overlap,
@@ -132,8 +134,8 @@ def _run_prefill_block_slice(
 def main() -> int:
     signal.alarm(60)  # Hard 60s S2 deadline
     t_start = time.perf_counter()
-    dev = ttnn.open_device(device_id=0, trace_region_size=32 * 1024 * 1024)
-    try:
+    with SingleDeviceSession(device_id=0, trace_region_size=32 * 1024 * 1024, deadline_s=58.0) as sess:
+        dev = sess.device
         torch.manual_seed(0)
         # Real NemoChonk block weights (H=3072, QKV=4736)
         w_qkv = ttnn.from_torch(torch.randn((1, 1, 3072, 4736), dtype=torch.bfloat16) * 0.02, device=dev, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
@@ -178,9 +180,8 @@ def main() -> int:
         arena.deallocate(True)
 
         ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-        tid = ttnn.begin_trace_capture(dev, cq_id=0)
-        _run_real_b4_decode(x_b4, w_qkv, w_o, norm_w, out_b4)
-        ttnn.end_trace_capture(dev, tid, cq_id=0)
+        with sess.capture_trace("s2_b4", cq_id=0):
+            _run_real_b4_decode(x_b4, w_qkv, w_o, norm_w, out_b4)
         g_trace = ttnn.graph.end_graph_capture()
         ttnn.synchronize_device(dev)
         trace_dram_ranges, trace_l1_ranges = _extract_graph_allocs(g_trace)
@@ -226,7 +227,7 @@ def main() -> int:
             # Assert 0 program-cache growth, then replay B=4 trace 3x right inside the yield!
             assert int(dev.num_program_cache_entries()) == pc_warm, f"Program cache grew: {pc_warm} -> {int(dev.num_program_cache_entries())}"
             for _ in range(3):
-                ttnn.execute_trace(dev, tid, cq_id=0, blocking=True)
+                sess.execute_trace("s2_b4", cq_id=0, blocking=True)
             b4_diff = float((ttnn.to_torch(out_b4).float() - ref_b4_pt.float()).abs().max().item())
 
             # Block 1 (after yield)
@@ -255,7 +256,7 @@ def main() -> int:
             k3_q.deallocate(True)
 
         placeholder.deallocate(True)
-        ttnn.release_trace(dev, tid)
+        sess.release_trace("s2_b4")
         ttnn.synchronize_device(dev)
         out_path = ROOT / "raw" / "b7_s2_real_dims_1chip.json"
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -269,8 +270,6 @@ def main() -> int:
         }, indent=2))
         print(f"S2 1-CHIP REAL DIMS ALL PASS elapsed={time.perf_counter() - t_start:.2f}s saved={out_path}", flush=True)
         return 0
-    finally:
-        ttnn.close_device(dev)
 
 
 if __name__ == "__main__":

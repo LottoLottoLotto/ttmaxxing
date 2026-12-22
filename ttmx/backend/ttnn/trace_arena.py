@@ -1,0 +1,294 @@
+# SPDX-FileCopyrightText: © 2026 Lottolabs
+# SPDX-License-Identifier: Apache-2.0
+"""DRAM Trace Scratch Arena + Exact Live-at-Yield Disjointness Guard (B7).
+
+Allows batched decode traces to stay alive during concurrent prefill WITHOUT requiring
+allocation-free prefill:
+  1. Reserves a bottom-up DRAM arena of size `S_dram`, records its per-chip `[lo, hi)`
+     span, frees it, and captures the decode trace inside `ttnn.graph.begin_graph_capture`.
+  2. Extracts the REAL DRAM and L1 allocations made during capture (per-bank DRAM span;
+     excluding the top trace command-buffer region) and FAILS capture if any DRAM scratch
+     allocation landed outside `[arena_lo, arena_hi)` (e.g. in an older fragmentation hole).
+  3. Immediately re-allocates a DRAM placeholder covering `[arena_lo, arena_hi)` while
+     the trace lives, so subsequent prefill allocations cannot land on trace scratch.
+  4. At every prefill yield point, verifies EVERY live-at-yield tensor on ALL chips
+     against the REAL recorded trace scratch ranges, and verifies L1 live delta == 0.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import torch
+
+from ttmx.core.scheduler import compute_yield_policy  # noqa: F401 (re-exported)
+
+
+@dataclass
+class CapturedArenaEntry:
+    """Recorded real scratch ranges + held DRAM placeholder for one live trace."""
+
+    trace_name: str
+    arena_ranges_per_chip: List[Tuple[int, int]]  # [(lo, size_per_bank), ...]
+    dram_scratch_ranges: List[Tuple[int, int]]    # Real recorded [(addr, size_per_bank), ...]
+    l1_scratch_ranges: List[Tuple[int, int]]      # Real recorded [(addr, size), ...]
+    placeholder: Any                              # Held device tensor covering arena
+
+
+def extract_graph_allocs(
+    trace_json: Any,
+    *,
+    num_dram_banks: int = 8,
+    trace_region_cutoff: int = 0xF0000000,
+) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
+    """Parse `ttnn.graph.end_graph_capture()` into `(dram_ranges, l1_ranges)`."""
+    nodes = json.loads(trace_json) if isinstance(trace_json, str) else trace_json
+    dram: List[Tuple[int, int]] = []
+    l1: List[Tuple[int, int]] = []
+    for n in nodes:
+        if n.get("node_type") != "buffer_allocate":
+            continue
+        p = n.get("params") or {}
+        try:
+            addr = int(p.get("address", 0))
+            size = int(p.get("size", 0))
+        except Exception:
+            continue
+        if size <= 0:
+            continue
+        btype = str(p.get("type", "")).upper()
+        if "DRAM" in btype:
+            if addr >= trace_region_cutoff:
+                continue
+            per_bank_sz = ((size + num_dram_banks - 1) // num_dram_banks + 63) & ~63
+            dram.append((addr, per_bank_sz))
+        elif "L1" in btype:
+            l1.append((addr, size))
+    return dram, l1
+
+
+def extract_live_at_end(
+    trace_json: Any,
+    *,
+    num_dram_banks: int = 8,
+    trace_region_cutoff: int = 0xF0000000,
+) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
+    """Mechanically compute buffers allocated and STILL LIVE (not deallocated) at end of graph capture."""
+    nodes = json.loads(trace_json) if isinstance(trace_json, str) else trace_json
+    live_dram: Dict[int, int] = {}
+    live_l1: Dict[int, int] = {}
+    for n in nodes:
+        nt = n.get("node_type")
+        p = n.get("params") or {}
+        if nt == "buffer_allocate":
+            try:
+                addr = int(p.get("address", 0))
+                size = int(p.get("size", 0))
+            except Exception:
+                continue
+            if size <= 0:
+                continue
+            btype = str(p.get("type", "")).upper()
+            if "DRAM" in btype:
+                if addr >= trace_region_cutoff:
+                    continue
+                per_bank_sz = ((size + num_dram_banks - 1) // num_dram_banks + 63) & ~63
+                live_dram[addr] = per_bank_sz
+            elif "L1" in btype:
+                live_l1[addr] = size
+        elif nt == "buffer_deallocate":
+            if "address" in p:
+                try:
+                    addr = int(p["address"])
+                except Exception:
+                    continue
+                live_dram.pop(addr, None)
+                live_l1.pop(addr, None)
+    return sorted(live_dram.items()), sorted(live_l1.items())
+
+
+def get_l1_allocated_per_bank(mesh_device: Any, *, ttnn_mod: Any = None) -> int:
+    """Return current L1 bytes allocated per bank from `ttnn.device.get_memory_view`."""
+    if ttnn_mod is None:
+        import ttnn as _ttnn
+        ttnn_mod = _ttnn
+    mv_l1 = ttnn_mod.device.get_memory_view(mesh_device, ttnn_mod.BufferType.L1)
+    return int(mv_l1.total_bytes_allocated_per_bank)
+
+
+def tensor_dram_ranges_per_chip(t: Any, *, num_dram_banks: int = 8, ttnn_mod: Any = None) -> List[Tuple[int, int]]:
+    """Return `[(addr, per_bank_size), ...]` across all chips holding shards/replicas of `t`."""
+    if ttnn_mod is not None and hasattr(ttnn_mod, "get_device_tensors"):
+        try:
+            devs = list(ttnn_mod.get_device_tensors(t))
+        except Exception:
+            devs = [t]
+    else:
+        devs = [t]
+    out: List[Tuple[int, int]] = []
+    for d in devs:
+        addr = int(d.buffer_address())
+        n_pages = int(d.buffer_num_pages())
+        page_sz = int(d.buffer_aligned_page_size())
+        per_bank_pages = (n_pages + num_dram_banks - 1) // num_dram_banks
+        out.append((addr, per_bank_pages * page_sz))
+    return out
+
+
+def ranges_overlap(a0: int, a_sz: int, b0: int, b_sz: int) -> bool:
+    return (a0 < b0 + b_sz) and (b0 < a0 + a_sz)
+
+
+class TraceScratchArena:
+    """Manages DRAM scratch arenas + real captured range guards for live batched decode traces."""
+
+    def __init__(
+        self,
+        mesh_device: Any,
+        *,
+        arena_shape: Tuple[int, int, int, int] = (1, 1, 4096, 4096),  # 32 MiB BF16 = 4 MiB/bank
+        num_dram_banks: int = 8,
+        ttnn_mod: Any = None,
+    ) -> None:
+        self.md = mesh_device
+        self.arena_shape = tuple(arena_shape)
+        self.num_dram_banks = int(num_dram_banks)
+        if ttnn_mod is None:
+            import ttnn as _ttnn
+            ttnn_mod = _ttnn
+        self._ttnn = ttnn_mod
+        self.entries: Dict[str, CapturedArenaEntry] = {}
+
+    def _alloc_arena_tensor(self, rep_mapper: Any) -> Any:
+        kw: Dict[str, Any] = {
+            "device": self.md,
+            "dtype": self._ttnn.bfloat16,
+            "layout": self._ttnn.TILE_LAYOUT,
+        }
+        if rep_mapper is not None:
+            kw["mesh_mapper"] = rep_mapper
+        return self._ttnn.from_torch(torch.zeros(self.arena_shape, dtype=torch.bfloat16), **kw)
+
+    def capture_with_arena(
+        self,
+        trace_name: str,
+        capture_fn: Callable[[], None],
+        *,
+        rep_mapper: Any = None,
+        release_on_fail: Optional[Callable[[], None]] = None,
+    ) -> CapturedArenaEntry:
+        """Reserve DRAM arena -> free -> capture with graph recording -> verify containment -> lock placeholder."""
+        arena = self._alloc_arena_tensor(rep_mapper)
+        arena_per_chip = tensor_dram_ranges_per_chip(arena, num_dram_banks=self.num_dram_banks, ttnn_mod=self._ttnn)
+        arena.deallocate(True)
+
+        self._ttnn.graph.begin_graph_capture(self._ttnn.graph.RunMode.NORMAL)
+        try:
+            capture_fn()
+        finally:
+            g_nodes = self._ttnn.graph.end_graph_capture()
+
+        dram_ranges, l1_ranges = extract_graph_allocs(g_nodes, num_dram_banks=self.num_dram_banks)
+
+        # Condition 1: fail capture if ANY recorded DRAM scratch allocation landed outside the arena!
+        for chip_i, (alo, asz) in enumerate(arena_per_chip):
+            ahi = alo + asz
+            for s0, s_sz in dram_ranges:
+                if not (s0 >= alo and s0 + s_sz <= ahi):
+                    if release_on_fail is not None:
+                        release_on_fail()
+                    raise RuntimeError(
+                        f"CAPTURE FAIL ({trace_name}, chip={chip_i}): recorded DRAM scratch "
+                        f"[{s0:#x}, {s0 + s_sz:#x}) landed outside arena [{alo:#x}, {ahi:#x})!"
+                    )
+
+        placeholder = self._alloc_arena_tensor(rep_mapper)
+        ph_per_chip = tensor_dram_ranges_per_chip(placeholder, num_dram_banks=self.num_dram_banks, ttnn_mod=self._ttnn)
+        if ph_per_chip != arena_per_chip:
+            placeholder.deallocate(True)
+            if release_on_fail is not None:
+                release_on_fail()
+            raise RuntimeError(
+                f"CAPTURE FAIL ({trace_name}): placeholder ranges {ph_per_chip} != arena {arena_per_chip}!"
+            )
+
+        entry = CapturedArenaEntry(
+            trace_name=trace_name,
+            arena_ranges_per_chip=arena_per_chip,
+            dram_scratch_ranges=dram_ranges,
+            l1_scratch_ranges=l1_ranges,
+            placeholder=placeholder,
+        )
+        self.entries[trace_name] = entry
+        return entry
+
+    def assert_live_disjoint(
+        self,
+        trace_name: str,
+        live_tensors_named: Sequence[Tuple[str, Any]],
+    ) -> None:
+        """Verify EVERY live-at-yield tensor on ALL chips is disjoint from REAL recorded trace scratch."""
+        entry = self.entries.get(trace_name)
+        if entry is None:
+            raise RuntimeError(f"HARD GUARD: no arena entry recorded for live trace '{trace_name}'")
+        for tname, t in live_tensors_named:
+            if t is None:
+                continue
+            per_chip = tensor_dram_ranges_per_chip(t, num_dram_banks=self.num_dram_banks, ttnn_mod=self._ttnn)
+            for chip_i, (t0, t_sz) in enumerate(per_chip):
+                for s0, s_sz in entry.dram_scratch_ranges:
+                    if ranges_overlap(t0, t_sz, s0, s_sz):
+                        raise RuntimeError(
+                            f"HARD GUARD ({trace_name}, chip={chip_i}): live-at-yield tensor '{tname}' "
+                            f"DRAM [{t0:#x}, {t0 + t_sz:#x}) overlaps recorded trace scratch "
+                            f"[{s0:#x}, {s0 + s_sz:#x})!"
+                        )
+
+    def assert_live_ranges_disjoint(
+        self,
+        trace_name: str,
+        live_dram_ranges: Sequence[Tuple[int, int]],
+        *,
+        label: str = "allocator_dump",
+    ) -> None:
+        """Verify raw DRAM `[(addr, size_per_bank), ...]` from a mechanical allocator dump are disjoint."""
+        entry = self.entries.get(trace_name)
+        if entry is None:
+            raise RuntimeError(f"HARD GUARD: no arena entry recorded for live trace '{trace_name}'")
+        for t0, t_sz in live_dram_ranges:
+            for s0, s_sz in entry.dram_scratch_ranges:
+                if ranges_overlap(t0, t_sz, s0, s_sz):
+                    raise RuntimeError(
+                        f"HARD GUARD ({trace_name}, {label}): live DRAM buffer "
+                        f"[{t0:#x}, {t0 + t_sz:#x}) overlaps recorded trace scratch "
+                        f"[{s0:#x}, {s0 + s_sz:#x})!"
+                    )
+
+    def assert_l1_zero_delta(self, baseline_l1_per_bank: int) -> None:
+        """Mechanically verify zero L1 bytes are newly allocated & live at the yield point."""
+        cur_l1 = get_l1_allocated_per_bank(self.md, ttnn_mod=self._ttnn)
+        if cur_l1 > baseline_l1_per_bank:
+            raise RuntimeError(
+                f"HARD GUARD: L1 live-at-yield delta is non-zero ({cur_l1 - baseline_l1_per_bank} B/bank "
+                f"above pre-yield baseline {baseline_l1_per_bank} B/bank)!"
+            )
+
+    def stats(self) -> Dict[str, Any]:
+        return {
+            "active_traces": sorted(self.entries.keys()),
+            "arena_shape": list(self.arena_shape),
+            "scratch_range_counts": {k: len(v.dram_scratch_ranges) for k, v in self.entries.items()},
+        }
+
+    def release(self, trace_name: str) -> None:
+        entry = self.entries.pop(trace_name, None)
+        if entry is not None and entry.placeholder is not None:
+            try:
+                entry.placeholder.deallocate(True)
+            except Exception:
+                pass
+
+    def release_all(self) -> None:
+        for name in list(self.entries.keys()):
+            self.release(name)

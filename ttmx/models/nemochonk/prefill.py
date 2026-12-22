@@ -1067,6 +1067,56 @@ def _moe_chunk_prefill(
     return out
 
 
+def _collect_yield_live_tensors(
+    streams: Sequence[object],
+    k3_bufs_cache: Dict[int, dict],
+    k1_prefill_bufs: Optional[dict],
+    gdp_valid_masks: Any,
+    dsa_valid_mask_bf16: Any,
+    dsa_valid_mask_ik_bf16: Any,
+    states: Dict[int, object],
+) -> List[Tuple[str, Any]]:
+    """Collect every device tensor alive at a prefill yield point for arena disjointness checks."""
+    out: List[Tuple[str, Any]] = []
+    for i, s in enumerate(streams):
+        if s is not None:
+            out.append((f"streams[{i}]", s))
+    for c_key, c_dict in k3_bufs_cache.items():
+        if isinstance(c_dict, dict):
+            for k, v in c_dict.items():
+                if v is not None:
+                    out.append((f"k3_bufs[{c_key}].{k}", v))
+    if isinstance(k1_prefill_bufs, dict):
+        for k, v in k1_prefill_bufs.items():
+            if v is not None:
+                out.append((f"k1_prefill_bufs.{k}", v))
+    if gdp_valid_masks is not None:
+        if isinstance(gdp_valid_masks, dict):
+            for k, v in gdp_valid_masks.items():
+                if v is not None:
+                    out.append((f"gdp_valid_masks.{k}", v))
+        elif isinstance(gdp_valid_masks, (list, tuple)):
+            for i, v in enumerate(gdp_valid_masks):
+                if v is not None:
+                    out.append((f"gdp_valid_masks[{i}]", v))
+        else:
+            for attr in vars(gdp_valid_masks).items() if hasattr(gdp_valid_masks, "__dict__") else ():
+                if attr[1] is not None and hasattr(attr[1], "buffer_address"):
+                    out.append((f"gdp_valid_masks.{attr[0]}", attr[1]))
+    if dsa_valid_mask_bf16 is not None:
+        out.append(("dsa_valid_mask_bf16", dsa_valid_mask_bf16))
+    if dsa_valid_mask_ik_bf16 is not None:
+        out.append(("dsa_valid_mask_ik_bf16", dsa_valid_mask_ik_bf16))
+    for mi, st in states.items():
+        if st is None:
+            continue
+        for attr in ("S", "conv_packed", "conv_tail3_rm", "k_cache_paged", "v_cache_paged", "idx_k_cache_paged", "page_table"):
+            t = getattr(st, attr, None)
+            if t is not None and hasattr(t, "buffer_address"):
+                out.append((f"states[{mi}].{attr}", t))
+    return out
+
+
 def prefill_chunked(
     model: NemoChonkModelTT,
     token_ids: List[int],
@@ -1162,6 +1212,14 @@ def prefill_chunked(
     if timers is not None:
         for _tk in ("embed", "wide_norm", "gdp_32", "dsa_8", "dense_4", "moe_28", "lm_head", "write_paged_kv", "mtp_prefill"):
             timers.setdefault(_tk, 0.0)
+    _yield_cb_wants_live = False
+    if block_yield_cb is not None:
+        import inspect
+        try:
+            _sig = inspect.signature(block_yield_cb)
+            _yield_cb_wants_live = len(_sig.parameters) >= 1
+        except (TypeError, ValueError):
+            _yield_cb_wants_live = False
     try:
       for start, end, C_pad in spans:
         if session is not None:
@@ -1312,7 +1370,15 @@ def prefill_chunked(
                     timers["wide_norm"] += time.perf_counter() - tw3
             if block_yield_cb is not None and (blk_i + 1) < len(model.blocks):
                 if (time.perf_counter() - t_last_yield) >= block_yield_budget_s:
-                    block_yield_cb()
+                    if _yield_cb_wants_live:
+                        live_named = _collect_yield_live_tensors(
+                            streams, k3_bufs_cache, k1_prefill_bufs,
+                            gdp_valid_masks, dsa_valid_mask_bf16, dsa_valid_mask_ik_bf16,
+                            states,
+                        )
+                        block_yield_cb(live_named)
+                    else:
+                        block_yield_cb()
                     t_last_yield = time.perf_counter()
 
         if is_padded:

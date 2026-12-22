@@ -121,6 +121,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp.add_argument("--kv-pool-blocks", type=int, default=None, help="Cap shared KV pool usable blocks (default: auto from live GetMemoryView DRAM)")
     sp.add_argument("--max-queue-depth", type=int, default=64, help="Max waiting requests before HTTP 429 (default: 64)")
     sp.add_argument("--queue-timeout-s", type=float, default=300.0, help="Max wait seconds in queue before HTTP 429 (default: 300.0)")
+    sp.add_argument(
+        "--concurrent-decode-share",
+        type=float,
+        default=0.50,
+        help="Target chip time share [0.10, 0.85] for active decoders during concurrent prefill (default: 0.50)",
+    )
 
     cp = sub.add_parser("check-model", help="Run reusable conformance harness for a registered model")
     cp.add_argument("name", help="Registered model name (e.g. nemochonk)")
@@ -158,6 +164,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("trace_prog_cache_guard", [sys.executable, str(root / "ttmx/tests/test_trace_prog_cache_guard.py")]),
             ("dangling_solo_trace_fix", [sys.executable, str(root / "ttmx/tests/test_dangling_solo_trace_fix.py")]),
             ("master_followup_cpu", [sys.executable, str(root / "ttmx/tests/test_master_followup_cpu.py")]),
+            ("b7_trace_arena_cpu", [sys.executable, str(root / "ttmx/tests/test_b7_trace_arena_cpu.py")]),
             ("preflight_check", [sys.executable, str(root / "preflight_check.py")]),
         ]
         for name, cmd in suites:
@@ -283,6 +290,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 api_key=api_key,
                 max_queue_depth=args.max_queue_depth,
                 queue_timeout_s=args.queue_timeout_s,
+                concurrent_decode_share=args.concurrent_decode_share,
             )
 
         # Resolve registered model plugin (or infer 'nemochonk' when a model dir is passed by emx)
@@ -326,6 +334,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 expected_pin=args.tt_metal_pin,
                 max_queue_depth=args.max_queue_depth,
                 queue_timeout_s=args.queue_timeout_s,
+                concurrent_decode_share=args.concurrent_decode_share,
             )
 
         if args.max_num_seqs > 1:

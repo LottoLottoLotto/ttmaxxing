@@ -26,7 +26,12 @@ from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tupl
 from ttmx import __version__
 from ttmx.core.interfaces import SamplingConfig, StateSnapshot, StepCmd, TTModelAdapter
 from ttmx.core.kv_pool import KVBlockPool
-from ttmx.core.scheduler import HybridScheduler, ScheduledRequest, select_prepared_chunk_size
+from ttmx.core.scheduler import (
+    HybridScheduler,
+    ScheduledRequest,
+    compute_yield_policy,
+    select_prepared_chunk_size,
+)
 from ttmx.core.snapshots import SnapshotStore, make_compat_hash
 from ttmx.core.stop import StopMatcher, normalize_stop_strings
 
@@ -174,6 +179,7 @@ class InProcessEngine:
         queue_timeout_s: Optional[float] = None,
         wipe_slice_concurrent: Optional[int] = None,
         wipe_slice_idle: Optional[int] = None,
+        concurrent_decode_share: Optional[float] = None,
     ) -> None:
         self.adapter = adapter
         info = adapter.describe()
@@ -190,6 +196,17 @@ class InProcessEngine:
         self.decode_s_total = 0.0
         self.prefill_tokens_total = 0
         self.decode_tokens_total = 0
+        self.mid_prefill_untraced_fallbacks = 0
+        self._concurrent_decode_share = max(
+            0.10,
+            min(
+                0.85,
+                float(concurrent_decode_share)
+                if concurrent_decode_share is not None
+                else float(os.environ.get("TTMX_CONCURRENT_DECODE_SHARE", "0.50")),
+            ),
+        )
+        self._decode_steps_per_yield = 1
         self.lock = threading.Lock()
         self._eos = set(info.eos_token_ids)
         self._compat_hash = make_compat_hash(info.model_id, quant_mode=str(getattr(adapter, "precision", "bfp8")))
@@ -230,7 +247,13 @@ class InProcessEngine:
         if self.total_slots > 1:
             c_chunk = int(os.environ.get("TTMX_CONCURRENT_CHUNK", "2048"))
             d_quant = int(os.environ.get("TTMX_DECODE_QUANTUM", "1"))
-            self._block_yield_budget_s = float(os.environ.get("TTMX_PREFILL_YIELD_MS", "45.0")) / 1000.0
+            if "TTMX_PREFILL_YIELD_MS" in os.environ and concurrent_decode_share is None:
+                self._block_yield_budget_s = float(os.environ["TTMX_PREFILL_YIELD_MS"]) / 1000.0
+                self._decode_steps_per_yield = 1
+            else:
+                self._block_yield_budget_s, self._decode_steps_per_yield = compute_yield_policy(
+                    self._concurrent_decode_share
+                )
             self._sched = HybridScheduler(
                 max_slots=self.total_slots,
                 chunk_align=2048,
@@ -544,14 +567,24 @@ class InProcessEngine:
                 finalize_to_decode = (rem_after < _SHORT_COBATCH_LIMIT)
 
                 def _yield_to_decoders() -> None:
-                    with self._sched_cond:
-                        decs = [
-                            r for r in self._sched.active.values()
-                            if r.slot != req.slot and not r.cancelled and not r.finished and (not r.is_prefilling or _is_tail_cobatch(r))
-                        ]
-                    if not decs:
-                        return
-                    self._execute_batched_decode_turn(decs, force_untraced=True)
+                    use_traced_yield = bool(getattr(self.adapter, "supports_traced_yield", False))
+                    for _ in range(self._decode_steps_per_yield):
+                        with self._sched_cond:
+                            decs = [
+                                r for r in self._sched.active.values()
+                                if r.slot != req.slot
+                                and not r.cancelled
+                                and not r.finished
+                                and not r.pending_wipe_blocks
+                                and (not r.is_prefilling or _is_tail_cobatch(r))
+                            ]
+                        if not decs:
+                            return
+                        self._execute_batched_decode_turn(
+                            decs,
+                            force_untraced=(not use_traced_yield),
+                            yield_traced=use_traced_yield,
+                        )
 
                 with self._sched_cond:
                     has_other_decoders = any(
@@ -605,7 +638,13 @@ class InProcessEngine:
             if wip_req is not None and not wip_req.cancelled and not wip_req.finished and wip_req.pending_wipe_blocks:
                 self._wipe_one_slice(wip_req, self._wipe_slice_concurrent)
 
-    def _execute_batched_decode_turn(self, live: List[ScheduledRequest], *, force_untraced: bool = False) -> None:
+    def _execute_batched_decode_turn(
+        self,
+        live: List[ScheduledRequest],
+        *,
+        force_untraced: bool = False,
+        yield_traced: bool = False,
+    ) -> None:
         assert self._sched is not None
         t_now0 = time.perf_counter()
         toks_in: List[int] = []
@@ -628,21 +667,33 @@ class InProcessEngine:
                 pos_in.append(r.decode_pos)
                 samp_in.append(r.sampling)
                 rem_in.append(r.max_new_tokens - len(r.generated_ids))
+        supports_traced_yield = bool(getattr(self.adapter, "supports_traced_yield", False))
         with self._sched_cond:
-            has_chunked_pf = force_untraced or any(
-                r.is_prefilling and not r.cancelled and not r.finished and (len(r.prompt_ids) - r.prefill_pos) >= 64
-                for r in self._sched.active.values()
+            has_chunked_pf = force_untraced or (
+                (not supports_traced_yield)
+                and any(
+                    r.is_prefilling and not r.cancelled and not r.finished and (len(r.prompt_ids) - r.prefill_pos) >= 64
+                    for r in self._sched.active.values()
+                )
             )
         max_k = max(0, int(self.info.max_draft_k))
         solo_spec_mode = (
             (not force_untraced)
+            and (not yield_traced)
             and getattr(self.adapter, "is_solo_spec_active", lambda: False)()
             and len(live) == 1
             and not live[0].is_prefilling
             and live[0].sampling.spec_k != 0
             and (live[0].decode_pos + max_k) < self.max_ctx
         )
-        step_mode = "spec" if solo_spec_mode else ("plain_untraced" if has_chunked_pf else "plain")
+        if yield_traced:
+            step_mode = "plain_yield_traced"
+        elif solo_spec_mode:
+            step_mode = "spec"
+        elif has_chunked_pf:
+            step_mode = "plain_untraced"
+        else:
+            step_mode = "plain"
         cmd = StepCmd(
             mode=step_mode,
             slot_ids=tuple(r.slot for r in live),
@@ -674,6 +725,8 @@ class InProcessEngine:
             if len(live) > 1:
                 self._assert_batched_decode_blocks(live, spec_mode=solo_spec_mode)
             res = self.adapter.decode_step(cmd)
+            if step_mode == "plain_yield_traced" and getattr(self.adapter, "last_step_traced", True) is False:
+                self.mid_prefill_untraced_fallbacks += 1
         except Exception as exc:
             with self._sched_cond:
                 for r in live:
@@ -1302,6 +1355,8 @@ class _Handler(BaseHTTPRequestHandler):
                     "kv_blocks_total": kv_total,
                     "resident_models": [srv.model_name],
                     "max_model_len": srv.engine.max_ctx,
+                    "concurrent_decode_share": getattr(srv.engine, "_concurrent_decode_share", None),
+                    "mid_prefill_untraced_fallbacks": int(getattr(srv.engine, "mid_prefill_untraced_fallbacks", 0)),
                 },
             )
             return
@@ -1325,6 +1380,7 @@ class _Handler(BaseHTTPRequestHandler):
                 f"ttmx_decode_seconds_total {d_s:.6f}\n"
                 f"ttmx_prefill_tokens_total {p_tok}\n"
                 f"ttmx_decode_tokens_total {d_tok}\n"
+                f"ttmx_mid_prefill_untraced_fallbacks_total {int(getattr(srv.engine, 'mid_prefill_untraced_fallbacks', 0))}\n"
             ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4")
@@ -2065,12 +2121,14 @@ def serve_in_process(
     expected_pin: Optional[str] = None,
     max_queue_depth: Optional[int] = None,
     queue_timeout_s: Optional[float] = None,
+    concurrent_decode_share: Optional[float] = None,
 ) -> int:
     engine = InProcessEngine(
         adapter,
         total_slots=total_slots,
         max_queue_depth=max_queue_depth,
         queue_timeout_s=queue_timeout_s,
+        concurrent_decode_share=concurrent_decode_share,
     )
     try:
         verify_loaded_config(
