@@ -1,0 +1,71 @@
+{
+  "health": {
+    "status": "ok",
+    "engine": "ttmx",
+    "version": "0.1.0",
+    "model": "nemochonk",
+    "max_seq_len": 262144,
+    "total_slots": 1,
+    "precision": "bfp8",
+    "bfp8_classes": [
+      "dense_ffn",
+      "dsa_proj",
+      "gdp_qkvgdb",
+      "gdp_wo",
+      "latent_proj",
+      "lm_head",
+      "mtp_head",
+      "router_gate",
+      "shared_ffn"
+    ],
+    "weight_override_sha256": "9bcbc57c5d242d2cde68a6628e573aa38879772b6967b2b73f60c63d2dc239e6",
+    "ttnn_version": "0.1.dev1",
+    "tt_metal_pin": "cand",
+    "startup_s": 32.34,
+    "requests_served": 0
+  },
+  "stop_str": ", 5",
+  "turn1": {
+    "prompt_tokens": 3923,
+    "cached_tokens": 0,
+    "finish_reason": "stop",
+    "content": "OK"
+  },
+  "turn2": {
+    "prompt_tokens": 3944,
+    "cached_tokens": 3923,
+    "finish_reason": "stop",
+    "content": "1, 2, 3, 4"
+  },
+  "ttft_2048_5x": {
+    "runs": [
+      {
+        "run": 0,
+        "ttft_ms": 0.2,
+        "wall_ms": 164.2
+      },
+      {
+        "run": 1,
+        "ttft_ms": 1107.2,
+        "wall_ms": 1108.2
+      },
+      {
+        "run": 2,
+        "ttft_ms": 1107.7,
+        "wall_ms": 1108.7
+      },
+      {
+        "run": 3,
+        "ttft_ms": 1093.5,
+        "wall_ms": 1094.4
+      },
+      {
+        "run": 4,
+        "ttft_ms": 1093.8,
+        "wall_ms": 1094.8
+      }
+    ],
+    "median_ttft_ms": 1093.8
+  },
+  "passed": true
+}
