@@ -165,7 +165,7 @@ def main() -> int:
         br = NemoChonkBatchedRunner(
             m, sess, max_slots=8, slot_ctx_len=max_seq_len,
             batch_buckets=(2, 4, 8),
-            auto_size_reserve_bytes=int(1.75 * (1024**3)),
+            auto_size_reserve_bytes=int(2.15 * (1024**3)),
             bytes_per_block=bytes_per_block,
         )
         pool_blocks = int(br.usable_pool_blocks)

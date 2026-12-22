@@ -233,7 +233,7 @@ class NemoChonkAdapter(TTModelAdapter):
             # Live startup DRAM sizing: NemoChonkBatchedRunner allocates lc1_bufs + GDP pools first,
             # then reads GetMemoryView(DRAM) and sizes the shared DSA KV pool with peak scratch + margin reserve.
             mem_plan = self.plan_memory(self.device_group, slot_ctx, self.max_slots)
-            scratch_and_margin_bytes = int(1.75 * (1024 ** 3))
+            scratch_and_margin_bytes = int(2.15 * (1024 ** 3))
             buckets = tuple(b for b in (2, 4, 8) if b <= max(2, self.max_slots))
             self._batched = NemoChonkBatchedRunner(
                 self.model,
