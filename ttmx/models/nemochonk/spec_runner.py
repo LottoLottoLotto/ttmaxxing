@@ -700,6 +700,17 @@ class NemoChonkSpecRunner:
                 self._run_set_mtp_h_verify(M, r)
         for r in range(max(self.max_M - 1, 1)):
             self._run_rollback_graph(r)
+        if self._external_dsa_states is not None and self._short_kv_len is not None:
+            # Pre-warm contiguous block-1 (r0=64) direct short-context path so first lone request has 0 compiles
+            prev_bt = self._last_block_table
+            self._last_block_table = (1,)
+            self._warmed_direct_m1_offsets = {64}
+            self._warmed_direct_v_offsets = set()
+            self._run_m1_graph(kv_len_limit=self._short_kv_len)
+            for M in self.verify_widths:
+                self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
+                self._warmed_direct_v_offsets.add((M, 64))
+            self._last_block_table = prev_bt
         ttnn.synchronize_device(self.md)
 
         # 2. Zero-trace allocation audit on M=2 verify (or first width)
@@ -929,6 +940,15 @@ class NemoChonkSpecRunner:
             with self.sess.capture_trace("decode_m1", cq_id=0):
                 self._run_m1_graph()
         if self._short_kv_len is not None and need_short:
+            d_off_s = self._direct_row_offset_for_short(self._short_kv_len)
+            if d_off_s is not None:
+                warm_set = getattr(self, "_warmed_direct_m1_offsets", None)
+                if warm_set is None:
+                    warm_set = set()
+                    self._warmed_direct_m1_offsets = warm_set
+                if d_off_s not in warm_set:
+                    self._run_m1_graph(kv_len_limit=self._short_kv_len)
+                    warm_set.add(d_off_s)
             with self.sess.capture_trace("decode_m1_short", cq_id=0):
                 self._run_m1_graph(kv_len_limit=self._short_kv_len)
         for b in active_sparse:
@@ -938,6 +958,15 @@ class NemoChonkSpecRunner:
         for M in self.verify_widths:
             if need_verify:
                 if self._short_kv_len is not None and need_short:
+                    d_off_v = self._direct_row_offset_for_short(self._short_kv_len)
+                    if d_off_v is not None:
+                        warm_v = getattr(self, "_warmed_direct_v_offsets", None)
+                        if warm_v is None:
+                            warm_v = set()
+                            self._warmed_direct_v_offsets = warm_v
+                        if (M, d_off_v) not in warm_v:
+                            self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
+                            warm_v.add((M, d_off_v))
                     with self.sess.capture_trace(f"verify_m{M}_short", cq_id=0):
                         self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
                 else:
