@@ -45,14 +45,16 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sub.add_parser("list-models", help="List registered model plugins from model.toml manifests")
     sub.add_parser("test", help="Run all cardless CPU test suites, import lint, and preflight_check")
+    pm = sub.add_parser("premerge", help="Full CPU suite + preflight + gate artifact verification (all_pass=true, commit)")
+    pm.add_argument("--artifact", action="append", default=[], help="Required gate artifact JSON path (repeatable)")
+    pm.add_argument("--require-commit", action="store_true", help="Require every artifact to carry git_commit/master_commit matching HEAD")
 
     args = p.parse_args(argv)
     reg = default_registry()
 
-    if args.cmd == "test":
+    def _run_cpu_suites(root: Path) -> Tuple[int, int]:
         import subprocess
 
-        root = Path(__file__).resolve().parent.parent
         env = os.environ.copy()
         env["PYTHONPATH"] = f"{root}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(root)
         suites = [
@@ -73,8 +75,72 @@ def main(argv: Optional[List[str]] = None) -> int:
             rc = subprocess.call(cmd, cwd=str(root), env=env)
             if rc != 0:
                 print(f"FAILED: {name} (rc={rc})", flush=True)
-                return rc
-        print("ALL TTMX CPU SUITES + PREFLIGHT PASSED", flush=True)
+                return rc, len(suites)
+        return 0, len(suites)
+
+    if args.cmd == "test":
+        root = Path(__file__).resolve().parent.parent
+        rc, _ = _run_cpu_suites(root)
+        if rc == 0:
+            print("ALL TTMX CPU SUITES + PREFLIGHT PASSED", flush=True)
+        return rc
+
+    if args.cmd == "premerge":
+        import subprocess
+
+        root = Path(__file__).resolve().parent.parent
+        rc, n_suites = _run_cpu_suites(root)
+        if rc != 0:
+            print("PREMERGE FAILED: CPU suites / preflight failed", flush=True)
+            return rc
+
+        head_full = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+        head_short = head_full[:7]
+        art_paths = [Path(a) if Path(a).is_absolute() else (root / a) for a in args.artifact]
+        if not art_paths:
+            art_paths = [
+                root / "raw/step_b1_card_gate.json",
+                root / "raw/step_b1_emx_8client_gate.json",
+                root / "raw/step_b1_server_bench.json",
+                root / "raw/step_b1_cached_stop.json",
+            ]
+        failures: List[str] = []
+        for ap in art_paths:
+            if not ap.is_file():
+                failures.append(f"missing artifact: {ap}")
+                continue
+            try:
+                data = json.loads(ap.read_text(encoding="utf-8"))
+            except Exception as exc:
+                failures.append(f"invalid JSON {ap}: {exc}")
+                continue
+            if "all_pass" in data:
+                if data["all_pass"] is not True:
+                    failures.append(f"{ap.name}: all_pass={data['all_pass']!r} (expected True)")
+            elif "passed" in data:
+                if data["passed"] is not True:
+                    failures.append(f"{ap.name}: passed={data['passed']!r} (expected True)")
+            elif "exact_k1_8_of_8" in data and "exact_adaptive_8_of_8" in data:
+                if not (data["exact_k1_8_of_8"] is True and data["exact_adaptive_8_of_8"] is True):
+                    failures.append(f"{ap.name}: exactness flags false")
+            else:
+                failures.append(f"{ap.name}: missing all_pass/passed flag")
+            if "health" in data:
+                h = data["health"] or {}
+                if h.get("status") != "ok" or not h.get("precision") or not h.get("tt_metal_pin"):
+                    failures.append(f"{ap.name}: invalid embedded /health: {h}")
+            art_commit = data.get("git_commit") or data.get("master_commit")
+            if art_commit is not None:
+                if not (head_full.startswith(str(art_commit)) or str(art_commit).startswith(head_short)):
+                    failures.append(f"{ap.name}: commit={art_commit!r} != HEAD {head_short!r}")
+            elif args.require_commit:
+                failures.append(f"{ap.name}: missing git_commit/master_commit field (--require-commit)")
+        if failures:
+            print("PREMERGE FAILED:", flush=True)
+            for f in failures:
+                print(f"  - {f}", flush=True)
+            return 1
+        print(f"PREMERGE PASS (commit={head_short}, suites={n_suites}/{n_suites}, artifacts={len(art_paths)}/{len(art_paths)})", flush=True)
         return 0
 
     if args.cmd == "list-models":

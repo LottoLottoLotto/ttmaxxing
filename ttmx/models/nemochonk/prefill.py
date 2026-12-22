@@ -177,6 +177,56 @@ def _gdp_chunk_prefill(
     return out_tt
 
 
+def sync_paged_kv_to_host_for_tail(
+    state_tt,
+    idx_head_dim: int,
+    pos0: int,
+    *,
+    ttnn_mod=None,
+) -> None:
+    """Sync logical rows [0..pos0) from paged device K/V/idx_K caches into host mirrors.
+
+    Slices only the active coalesced physical runs on-device before D2H (32x less D2H than
+    pulling the full pool), works for contiguous, fragmented, and unpooled (`block_table=None`)
+    states, and handles `pos0` not aligned to `block_size` (partial last block).
+    """
+    _ttnn = ttnn if ttnn_mod is None else ttnn_mod
+    from ttmx.core.kv_pool import coalesce_block_runs
+
+    bt = getattr(state_tt, "block_table", None)
+    bs = int(state_tt.block_size)
+    cap = int(state_tt.k_cache_paged.shape[0]) * bs
+    has_ik = (getattr(state_tt, "idx_k_cache_paged", None) is not None and state_tt.idx_k_cache is not None)
+    n_blk = (pos0 + bs - 1) // bs
+    if bt is not None:
+        sync_runs = coalesce_block_runs([int(bt[i]) for i in range(n_blk)])
+    else:
+        sync_runs = [(0, n_blk)]
+    k_flat = _ttnn.reshape(state_tt.k_cache_paged, (1, 1, cap, 256))
+    v_flat = _ttnn.reshape(state_tt.v_cache_paged, (1, 1, cap, 256))
+    ik_flat = _ttnn.reshape(state_tt.idx_k_cache_paged, (1, 1, cap, idx_head_dim)) if has_ik else None
+    l_off = 0
+    for p_start, n_b in sync_runs:
+        r0 = p_start * bs
+        r_rows = min(pos0 - l_off, n_b * bs)
+        # Align slice end up to 32 (tile height) for fast on-device slice, then trim to r_rows on host
+        r_aligned = min(cap - r0, ((r_rows + 31) // 32) * 32)
+        ks = _ttnn.slice(k_flat, [0, 0, r0, 0], [1, 1, r0 + r_aligned, 256])
+        vs = _ttnn.slice(v_flat, [0, 0, r0, 0], [1, 1, r0 + r_aligned, 256])
+        state_tt.k_flat_host[l_off : l_off + r_rows] = _ttnn.to_torch(_ttnn.get_device_tensors(ks)[0])[0, 0, :r_rows, :].to(torch.bfloat16)
+        state_tt.v_flat_host[l_off : l_off + r_rows] = _ttnn.to_torch(_ttnn.get_device_tensors(vs)[0])[0, 0, :r_rows, :].to(torch.bfloat16)
+        ks.deallocate(True); vs.deallocate(True)
+        if ik_flat is not None:
+            iks = _ttnn.slice(ik_flat, [0, 0, r0, 0], [1, 1, r0 + r_aligned, idx_head_dim])
+            state_tt.idx_k_cache[l_off : l_off + r_rows] = _ttnn.to_torch(_ttnn.get_device_tensors(iks)[0])[0, 0, :r_rows, :].float()
+            iks.deallocate(True)
+        l_off += r_rows
+    k_flat.deallocate(False); v_flat.deallocate(False)
+    if ik_flat is not None:
+        ik_flat.deallocate(False)
+    state_tt._host_synced_len = pos0
+
+
 def _dsa_chunk_prefill(
     dsa_layer,
     x_bf16,
@@ -201,37 +251,7 @@ def _dsa_chunk_prefill(
     bt = getattr(state_tt, "block_table", None)
     bs = int(state_tt.block_size)
     if (not use_dev_dsa) and pos0 > 0 and getattr(state_tt, "_host_synced_len", 0) < pos0:
-        from ttmx.core.kv_pool import coalesce_block_runs
-        cap = state_tt.k_cache_paged.shape[0] * bs
-        has_ik = (getattr(state_tt, "idx_k_cache_paged", None) is not None and state_tt.idx_k_cache is not None)
-        n_blk = (pos0 + bs - 1) // bs
-        if bt is not None:
-            sync_runs = coalesce_block_runs([int(bt[i]) for i in range(n_blk)])
-        else:
-            sync_runs = [(0, n_blk)]
-        k_flat = ttnn.reshape(state_tt.k_cache_paged, (1, 1, cap, 256))
-        v_flat = ttnn.reshape(state_tt.v_cache_paged, (1, 1, cap, 256))
-        ik_flat = ttnn.reshape(state_tt.idx_k_cache_paged, (1, 1, cap, dsa_layer.idx_head_dim)) if has_ik else None
-        l_off = 0
-        for p_start, n_b in sync_runs:
-            r0 = p_start * bs
-            r_rows = min(pos0 - l_off, n_b * bs)
-            # Align slice end up to 32 (tile height) for fast on-device slice, then trim to r_rows on host
-            r_aligned = min(cap - r0, ((r_rows + 31) // 32) * 32)
-            ks = ttnn.slice(k_flat, [0, 0, r0, 0], [1, 1, r0 + r_aligned, 256])
-            vs = ttnn.slice(v_flat, [0, 0, r0, 0], [1, 1, r0 + r_aligned, 256])
-            state_tt.k_flat_host[l_off : l_off + r_rows] = ttnn.to_torch(ttnn.get_device_tensors(ks)[0])[0, 0, :r_rows, :].to(torch.bfloat16)
-            state_tt.v_flat_host[l_off : l_off + r_rows] = ttnn.to_torch(ttnn.get_device_tensors(vs)[0])[0, 0, :r_rows, :].to(torch.bfloat16)
-            ks.deallocate(True); vs.deallocate(True)
-            if ik_flat is not None:
-                iks = ttnn.slice(ik_flat, [0, 0, r0, 0], [1, 1, r0 + r_aligned, dsa_layer.idx_head_dim])
-                state_tt.idx_k_cache[l_off : l_off + r_rows] = ttnn.to_torch(ttnn.get_device_tensors(iks)[0])[0, 0, :r_rows, :].float()
-                iks.deallocate(True)
-            l_off += r_rows
-        k_flat.deallocate(False); v_flat.deallocate(False)
-        if ik_flat is not None:
-            ik_flat.deallocate(False)
-        state_tt._host_synced_len = pos0
+        sync_paged_kv_to_host_for_tail(state_tt, dsa_layer.idx_head_dim, pos0)
 
     # 1. Batched Q (FP32 to match decode), K, V projections on device
     q_tt = ttnn.linear(x_bf16, dsa_layer.wq, dtype=ttnn.float32, compute_kernel_config=cfg_pf)  # [1, 1, C, 1024]/chip

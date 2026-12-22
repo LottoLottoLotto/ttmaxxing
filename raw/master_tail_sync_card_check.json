@@ -1,0 +1,83 @@
+{
+  "git_commit": "d4af040",
+  "precision": "bfp8",
+  "bfp8_classes": [
+    "dense_ffn",
+    "dsa_proj",
+    "gdp_qkvgdb",
+    "gdp_wo",
+    "latent_proj",
+    "lm_head",
+    "mtp_head",
+    "router_gate",
+    "shared_ffn"
+  ],
+  "q4_weights_path": "/home/ttuser/work/scratch/q4_nonexpert_bfp8.pt",
+  "ttnn_version": "0.1.dev1",
+  "tt_metal_pin": "cand",
+  "lengths": [
+    2062,
+    4111,
+    8187
+  ],
+  "rows": [
+    {
+      "length": 2062,
+      "n_blocks": 33,
+      "tail_mod_32": 14,
+      "tail_mod_64": 14,
+      "contig_vs_frag_max_abs": 0.0,
+      "contig_vs_frag_pcc": 1.0000036070283254,
+      "contig_vs_decode_pcc": 0.9978443798827015,
+      "contig_vs_decode_max_abs": 0.7951163053512573,
+      "frag_vs_decode_pcc": 0.9978443798827015,
+      "frag_vs_decode_max_abs": 0.7951163053512573,
+      "top1_decode": 1048,
+      "top1_contig": 1048,
+      "top1_frag": 1048,
+      "decode_top2_margin": 0.04884529113769531,
+      "decode_time_s": 31.19,
+      "total_time_s": 2.7,
+      "passed": true
+    },
+    {
+      "length": 4111,
+      "n_blocks": 65,
+      "tail_mod_32": 15,
+      "tail_mod_64": 15,
+      "contig_vs_frag_max_abs": 0.0,
+      "contig_vs_frag_pcc": 1.0000042249428063,
+      "contig_vs_decode_pcc": 0.9978713289424492,
+      "contig_vs_decode_max_abs": 0.9091895818710327,
+      "frag_vs_decode_pcc": 0.9978713289424492,
+      "frag_vs_decode_max_abs": 0.9091895818710327,
+      "top1_decode": 2622,
+      "top1_contig": 2622,
+      "top1_frag": 2622,
+      "decode_top2_margin": 0.20828819274902344,
+      "decode_time_s": 69.37,
+      "total_time_s": 5.46,
+      "passed": true
+    },
+    {
+      "length": 8187,
+      "n_blocks": 128,
+      "tail_mod_32": 27,
+      "tail_mod_64": 59,
+      "contig_vs_frag_max_abs": 0.0,
+      "contig_vs_frag_pcc": 1.0000035284316908,
+      "contig_vs_decode_pcc": 0.9976827253011932,
+      "contig_vs_decode_max_abs": 0.9344276189804077,
+      "frag_vs_decode_pcc": 0.9976827253011932,
+      "frag_vs_decode_max_abs": 0.9344276189804077,
+      "top1_decode": 1045,
+      "top1_contig": 1045,
+      "top1_frag": 1045,
+      "decode_top2_margin": 5.0286712646484375,
+      "decode_time_s": 146.16,
+      "total_time_s": 8.95,
+      "passed": true
+    }
+  ],
+  "all_pass": true
+}
