@@ -120,7 +120,7 @@ def execute_spec_decode_step(
     if dec.source == "lookup":
         drafts = list(dec.draft_tokens)
         cur_K = len(drafts)
-        M = 2 if cur_K == 1 else 4
+        M = 2 if (cur_K == 1 and 1 in supported_verify_k) else 4
     else:
         if not mtp_h_primed:
             runner._set_mtp_h_from_m1()

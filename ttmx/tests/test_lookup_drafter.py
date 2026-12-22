@@ -489,6 +489,30 @@ def test_per_ngram_stats_and_mtp_hole_filling() -> None:
     print(f"  [PASS] per-ngram stats ({sd['lookup_by_ngram']}) & fill_mtp_holes ({len(runner.mtp_kv_only_calls)} fills)")
 
 
+def test_lookup_1tok_draft_uses_m4_when_only_m4_captured() -> None:
+    """Regression: >= 32K verify_max_len disables verify traces (supported_verify_k=()) -> clean plain M=1 fallback."""
+    runner = _MockSpecRunner(vocab_size=128)
+    prompt = [1, 2, 10, 20, 30, 40, 50, 60, 10, 20, 30]
+    runner.reset(prompt)
+    drafter = SuffixLookupDrafter(min_ngram=2, max_ngram=5)
+    drafter.feed(prompt)
+    pol = DraftDepthPolicy(default_mtp_k=1, max_lookup_k=3, min_lookup_match=2, enable_lookup=True)
+    stats = DraftStats()
+    sc = SamplingConfig(temperature=0.0, spec_k=-1)
+
+    def _forbid_verify(*a, **kw):
+        raise AssertionError("step_verify_M must not be called when supported_verify_k=()")
+    runner.step_verify_M = _forbid_verify
+
+    emitted, dr, acc, _, _, primed, src = execute_spec_decode_step(
+        runner, drafter, pol, stats,
+        cur_tok=40, cur_pos=33000, max_seq_len=40960, sampling=sc,
+        mode="spec", mtp_h_primed=False, supported_verify_k=(),
+    )
+    assert src == "none" and dr == 0 and len(emitted) == 1 and not primed
+    print("  [PASS] >32K supported_verify_k=() cleanly falls back to plain M=1 even on lookup match")
+
+
 if __name__ == "__main__":
     test_suffix_lookup_basic_and_recency()
     test_rolling_window_250k_prompt_and_zero_rebuild_stall()
@@ -497,5 +521,6 @@ if __name__ == "__main__":
     test_plain_step_clears_mtp_h_primed_and_re_primes()
     test_chunked_and_cached_prefix_full_prompt_feed()
     test_per_ngram_stats_and_mtp_hole_filling()
+    test_lookup_1tok_draft_uses_m4_when_only_m4_captured()
     test_mutations_caught()
     print("ALL N5 LOOKUP DRAFTER + DRAFT-DEPTH POLICY CPU TESTS PASSED")
