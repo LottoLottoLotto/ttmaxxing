@@ -63,7 +63,13 @@ namespace tensor_accessor { template <bool> int make_interleaved_dspec() { retur
 struct TensorAccessor {
     uint64_t tag, page;
     TensorAccessor(int, uint32_t address, uint32_t bytes) : tag(address), page((bytes + 63) & ~63u) {}
+    uint64_t get_noc_addr(uint32_t id) const { return tag << 48 | id * page; }
 };
+template <int N> struct TensorAccessorArgs {
+    static constexpr int next_compile_time_args_offset() { return N + 1; }
+    constexpr operator int() const { return 0; }
+};
+inline void cb_reserve_back(uint32_t, uint32_t) {}
 inline uint64_t get_noc_addr(uint32_t page, const TensorAccessor& t) { return t.tag << 48 | page * t.page; }
 inline void noc_async_read(uint64_t from, uint32_t to, uint32_t bytes) {
     std::memcpy(reinterpret_cast<void*>(uintptr_t(to)), sim::access(from, to, bytes), bytes);

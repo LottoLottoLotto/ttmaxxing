@@ -23,12 +23,14 @@ from ttmx.core.lookup_drafter import (
     DraftStats,
     SuffixLookupDrafter,
 )
+from ttmx.core.fast_prefill import fast_prefill_enabled
 from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT, PREPARED_CHUNK_LADDER, is_chunk_cut, snapshot_point
 from ttmx.core.scheduler import LaneAssigner, select_batch_bucket
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.mtp import MTPHeadTT
 from ttmx.blocks.ops import env_flag, fused_wide_prefill_mode
+from ttmx.blocks.sparse_prefill import sparse_prefill_enabled
 from ttmx.kernels.grouped_experts import check_server_expert_flags, expert_batch, expert_rows, moe_meta_backend
 from ttmx.models.nemochonk.prefill import prefill_chunked
 from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
@@ -219,6 +221,8 @@ class NemoChonkAdapter(TTModelAdapter):
             q4_weights_path=q4_weights_path,
             moe_device_topk=moe_device_topk,
         )
+        if sparse_prefill_enabled():
+            self.model.sparse_prefill_workspace()  # before the KV pool takes the free memory and before any trace
         self._batched: Optional[NemoChonkBatchedRunner] = None
         self._slot_prefill_states: Dict[int, dict] = {}
         self._solo_active: bool = False
@@ -270,7 +274,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 bytes_per_block=mem_plan.kv_bytes_per_block_per_chip,
                 defer_trace_capture=True,
             )
-            if os.environ.get("TTMX_PACK_LANES", "1").strip() != "0":
+            if env_flag("TTMX_PACK_LANES"):
                 self._lanes = LaneAssigner(buckets)
             self.kv_pool_blocks = int(self._batched.usable_pool_blocks)
             self.kv_pool_sizing_info = dict(self._batched.kv_pool_sizing_info)
@@ -328,6 +332,7 @@ class NemoChonkAdapter(TTModelAdapter):
                         pad_to_prepared_ladder=True,
                         skip_recapture=True,
                     )
+                self._warm_sparse_chunk_sizes()
                 # Warm solo block-1 direct-offset short traces + sparse long trace BEFORE persistent batched traces go live!
                 self.runner.set_block_table(list(range(1, min(135, self._batched._blocks_per_slot + 1))))
                 self.runner.reset_states()
@@ -407,6 +412,7 @@ class NemoChonkAdapter(TTModelAdapter):
                     pad_to_prepared_ladder=True,
                     skip_recapture=True,
                 )
+            self._warm_sparse_chunk_sizes()
             # Capture short-prompt traces (verify_m2_short + verify_m4_short) at end of warmup
             # so the first real request does not pay the one-time +31..45 ms first short capture.
             self.runner.reset_states()
@@ -421,6 +427,16 @@ class NemoChonkAdapter(TTModelAdapter):
 
         self.startup_s = round(time.perf_counter() - t0, 2)
 
+    def _warm_sparse_chunk_sizes(self) -> None:
+        """Compile sparse prefill for the chunk sizes that the other warmups reach only below 2,048 tokens."""
+        if not sparse_prefill_enabled() or self.runner.max_seq_len < 2 * PREPARED_CHUNK_LADDER[0]:
+            return
+        self.runner.reset_states()
+        for size in (4096, 1024, 512, 256, 64):  # one prompt, a chunk per call
+            self.runner.prefill_chunked_suffix(
+                [1] * size, return_last_h_norm=False, aligned_wy_split=True, pad_to_prepared_ladder=True, skip_recapture=True,
+            )
+
     def loaded_runtime_info(self) -> Dict[str, Any]:
         """Return actual LOADED runtime configuration (never CLI flags or env vars)."""
         actual_slots = self._batched.max_slots if self._batched is not None else 1
@@ -433,6 +449,8 @@ class NemoChonkAdapter(TTModelAdapter):
             "max_ctx": int(self.max_seq_len),
             "ttnn_version": self._loaded_ttnn_version,
             "tt_metal_pin": self._loaded_tt_metal_pin,
+            "fast_prefill": fast_prefill_enabled(),
+            "sparse_prefill": sparse_prefill_enabled(),
             "moe_device_topk": self.model.moe_device_topk,
             "moe_meta_backend": moe_meta_backend(),
             "fused_wide_prefill": fused_wide_prefill_mode(),
@@ -944,7 +962,7 @@ class NemoChonkAdapter(TTModelAdapter):
         }
 
     def _assign_lanes(self, slots: Sequence[int]) -> Tuple[int, List[int]]:
-        """(bucket, row of each slot) for a batched step. With TTMX_PACK_LANES=0 the row is the slot number."""
+        """(bucket, row of each slot) for a batched step. Without TTMX_PACK_LANES the row is the slot number."""
         if self._lanes is not None:
             return self._lanes.assign(slots)
         return select_batch_bucket(max(2, max(slots) + 1), self._batched.batch_buckets), list(slots)

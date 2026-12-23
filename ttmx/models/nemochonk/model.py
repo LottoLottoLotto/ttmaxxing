@@ -20,6 +20,7 @@ from nemochonk_ref import WeightStore, parse_sublayer_blocks
 from ttmx.blocks.dsa import DSALayerTT, DSAStateTT
 from ttmx.blocks.gdp import GDPLayerTT, GDPStateTT
 from ttmx.blocks.moe import DenseFFNTT, ShortcutMoETT
+from ttmx.blocks.sparse_prefill import SparsePrefillWorkspace
 from ttmx.kernels.grouped_experts import PrefillRouteBuffers, warn_if_numpy_moe_meta
 from ttmx.blocks.ops import (
     all_gather_tp,
@@ -78,6 +79,8 @@ class NemoChonkModelTT:
         moe_device_topk: Optional[bool] = None,
     ):
         self.md = mesh_device
+        self._session = session
+        self._sparse_prefill: Optional[SparsePrefillWorkspace] = None
         init_oneshot_ar_pool(mesh_device)
         self.model_dir = Path(model_dir)
         self.cache_dir = cache_dir
@@ -206,6 +209,14 @@ class NemoChonkModelTT:
 
         self.load_s = round(time.perf_counter() - t0, 2)
         print(f"NemoChonkModelTT loaded in {self.load_s}s.", flush=True)
+
+    def sparse_prefill_workspace(self) -> SparsePrefillWorkspace:
+        """The buffers of TTMX_SPARSE_PREFILL, allocated on the first call. A server calls this before it captures traces."""
+        if self._sparse_prefill is None:
+            if self._session is not None:
+                self._session.assert_no_active_trace("sparse_prefill_workspace")
+            self._sparse_prefill = SparsePrefillWorkspace(self.md)
+        return self._sparse_prefill
 
     def init_states(self, max_seq_len: Optional[int] = None) -> Dict[int, object]:
         ms = max_seq_len or self.max_seq_len

@@ -28,4 +28,5 @@ KERNELS: Tuple[KernelMeta, ...] = (
     KernelMeta("shard_minp", "nemochonk_shard_minp.cpp"),
     KernelMeta("logit_row", "nemochonk_logit_row.cpp"),
     KernelMeta("kv_row_append", "nemochonk_kv_row_append.cpp"),
+    KernelMeta("kv_block_copy", "nemochonk_kv_block_copy.cpp"),
 )
