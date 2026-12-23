@@ -6,14 +6,12 @@
     run_batched_step_probe.py --fast-prefill --out raw/batched_step_probe.json
 
 host     8 users decode real prompts, sampled. For steps with all 8: the time before the trace is launched, the launch, the
-         wait for the result, choosing the tokens, and the time between two steps. In six situations with the same tokens:
+         wait for the result, choosing the tokens, and the time between two steps. In four situations with the same tokens:
            nobody reads      the tokens wait in their queues until everything is over
            engine            one thread per user takes its tokens, without text or HTTP
-           http              chat streams over HTTP to a client in another process: what users get
-           http, short GIL   the same, with Python's switch interval at 0.1 ms instead of 5
-           http, both        and each token turned into text once, not the whole answer again for every token
-           http, late        as `http`, but the tokens of a step go to their streams only when the next step has been
-                             launched, so that text and sockets are handled while the cards work
+           http              chat streams over HTTP to a client in another process: what users get. The tokens of a step
+                             go to their streams when the next step has been launched
+           http, at once     the same, but every token goes out as soon as it is there, as the server did before
          ttnn calls free Python's global lock and must wait to get it back while another thread runs. What `http` adds
          before the launch, compared with `nobody reads`, is that waiting.
 device   Each part of the step as a trace of its own, on the inputs that every layer had in a real step, for prompts of
@@ -26,7 +24,6 @@ import argparse
 import contextlib
 import json
 import os
-import queue
 import statistics
 import subprocess
 import sys
@@ -91,7 +88,6 @@ class Clock:
             out = execute(*a, **k)
             if self.now is not None:
                 self.now["launched"] = time.perf_counter()
-                LateQueue.deliver()
             return out
 
         def to_torch(*a, **k):
@@ -136,44 +132,6 @@ threads = [threading.Thread(target=ask, args=(i,)) for i in range(len(prompts))]
 """
 
 
-class LateQueue(queue.Queue):
-    """A request's queue whose tokens wait for the launch of the next step. Everything else delivers what waits."""
-
-    waiting: List[Tuple["LateQueue", Any]] = []
-    put_now = queue.Queue.put  # `queue.Queue` itself is replaced by this class while it is in use
-
-    def put(self, item: Any, *a: Any, **k: Any) -> None:
-        if item is not None and item[0] == "tok":
-            self.waiting.append((self, item))
-        else:
-            self.deliver()
-            self.put_now(item, *a, **k)
-
-    @classmethod
-    def deliver(cls) -> None:
-        waiting, cls.waiting = cls.waiting, []
-        for q, item in waiting:
-            q.put_now(item)
-
-
-class OncePerToken:
-    """The tokenizer, but a stream's answer is not decoded again from its start for every token."""
-
-    def __init__(self, tok: FastTekkenV15) -> None:
-        self._tok, self._seen = tok, threading.local()
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._tok, name)
-
-    def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str:
-        n, text = getattr(self._seen, "state", (0, ""))
-        if n > len(ids):
-            n, text = 0, ""
-        text += self._tok.decode(ids[n:], skip_special_tokens)
-        self._seen.state = (len(ids), text)
-        return text
-
-
 def host_side(engine: InProcessEngine, tok: FastTekkenV15, tokens: int, save: Callable[[Dict[str, Any]], None]) -> Dict[str, Any]:
     clock, out = Clock(engine.adapter), {}
     prompts = [tok.format_chat([{"role": "user", "content": p}]) for p in PROMPTS]
@@ -197,8 +155,8 @@ def host_side(engine: InProcessEngine, tok: FastTekkenV15, tokens: int, save: Ca
         for t in threads:
             t.join(600.0)
 
-    def over_http(tokenizer: Any) -> None:
-        server = TTMXHTTPServer(("127.0.0.1", 0), engine, tokenizer, "nemochonk")
+    def over_http() -> None:
+        server = TTMXHTTPServer(("127.0.0.1", 0), engine, tok, "nemochonk")
         server.RequestHandlerClass.log_message = lambda *a: None
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
@@ -207,23 +165,14 @@ def host_side(engine: InProcessEngine, tok: FastTekkenV15, tokens: int, save: Ca
         finally:
             server.shutdown()
 
-    def late(go: Callable[[], None]) -> None:
-        with patch.object(server_module.queue, "Queue", LateQueue):
-            go()
+    def at_once() -> None:
+        with patch.object(server_module._Events, "hold", server_module._Events.put):
+            over_http()
 
-    situations = {
-        "nobody reads": (lambda: in_process(False), 0.005), "engine": (lambda: in_process(True), 0.005),
-        "http": (lambda: over_http(tok), 0.005), "http, short GIL": (lambda: over_http(tok), 0.0001),
-        "http, both": (lambda: over_http(OncePerToken(tok)), 0.0001), "http, late": (lambda: late(lambda: over_http(tok)), 0.005),
-    }
-    normal = sys.getswitchinterval()
-    for name, (go, interval) in situations.items():
-        sys.setswitchinterval(interval)
-        try:
-            with clock.running():
-                go()
-        finally:
-            sys.setswitchinterval(normal)
+    situations = {"nobody reads": lambda: in_process(False), "engine": lambda: in_process(True), "http": over_http, "http, at once": at_once}
+    for name, go in situations.items():
+        with clock.running():
+            go()
         out[name] = clock.result()
         save(out)
         print(f"[step-probe] host, {name}: {json.dumps(out[name])}", flush=True)
@@ -465,9 +414,7 @@ def main() -> int:
         save("device_ms", device_side(adapter, tok, args.buckets, args.long_tokens, lambda rows: save("device_ms", rows)))
     finally:
         engine.close()
-    alone, http = res["host_ms"]["nobody reads"], res["host_ms"]["http"]
-    if alone["step"] and http["step"]:
-        print(f"[step-probe] a step takes {alone['step']} ms if nobody reads and {http['step']} ms over HTTP -> {path}", flush=True)
+    print("[step-probe] step ms: " + ", ".join(f"{name} {row['step']}" for name, row in res["host_ms"].items()) + f" -> {path}", flush=True)
     return 0
 
 
