@@ -41,6 +41,7 @@ void kernel_main() {
     constexpr bool mask_is_dram      = get_compile_time_arg_val(10) == 1;
     constexpr bool kDirectPos        = get_compile_time_arg_val(11) == 1;
     constexpr uint32_t kBTotal       = get_compile_time_arg_val(12);
+    constexpr bool kWindow           = get_compile_time_arg_val(13) == 1;  // with kDirectPos: beyond kMaxK rows, the last ones
 
     const uint32_t k_addr     = get_arg_val<uint32_t>(0);
     const uint32_t v_addr     = get_arg_val<uint32_t>(1);
@@ -80,6 +81,7 @@ void kernel_main() {
 
     uint32_t cached_lane = 0xFFFFFFFFu;
     uint32_t cached_keff = 0u;
+    uint32_t first_row = 0u;  // of the lane's window, a multiple of 64
     const uint32_t* idx_arr = reinterpret_cast<const uint32_t*>(idx_base);
     const uint32_t* pt_arr  = reinterpret_cast<const uint32_t*>(pt_base);
     const uint32_t* len_arr = reinterpret_cast<const uint32_t*>(len_base);
@@ -96,6 +98,10 @@ void kernel_main() {
                 noc_async_read_barrier();
                 const int32_t rp = reinterpret_cast<const int32_t*>(len_base)[b];
                 uint32_t keff = (rp < 0) ? 0u : (static_cast<uint32_t>(rp) + 1u);
+                if constexpr (kWindow) {
+                    first_row = (keff > kMaxK) ? ((keff - kMaxK + 63u) & ~63u) : 0u;
+                    keff -= first_row;
+                }
                 if (keff > kMaxK) keff = kMaxK;
                 cached_keff = keff;
             } else {
@@ -133,7 +139,7 @@ void kernel_main() {
         if (j0 < cached_keff) {
             const uint32_t n_valid = (j0 + 32u <= cached_keff) ? 32u : (cached_keff - j0);
             if constexpr (kDirectPos) {
-                uint32_t log_blk = j0 >> 6;
+                uint32_t log_blk = (first_row + j0) >> 6;
                 if (log_blk >= kPtStride) log_blk = kPtStride - 1u;
                 uint32_t phys_blk = pt_arr[log_blk];
                 if (phys_blk >= kMaxBlocks) phys_blk = kMaxBlocks - 1u;

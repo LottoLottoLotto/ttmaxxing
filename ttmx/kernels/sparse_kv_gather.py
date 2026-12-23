@@ -26,8 +26,15 @@ def run_sparse_kv_gather(
     B: int,
     K: int = 2048,
     direct_pos: bool = False,
+    window: bool = False,
 ) -> None:
-    """Gather up to K selected KV rows per lane b in 0..B-1 (BRISC=K+mask, NCRISC=V in parallel)."""
+    """Gather up to K selected KV rows per lane b in 0..B-1 (BRISC=K+mask, NCRISC=V in parallel).
+
+    With `direct_pos`, `top_len` holds positions and lane b gets its rows 0..top_len[b], cut off after K rows, or with
+    `window` the last ones, from a multiple of 64 on.
+    """
+    if window and not direct_pos:
+        raise ValueError("run_sparse_kv_gather: a window needs positions")
     assert K % 32 == 0 and 1 <= B <= 32
     K_tiles = K // 32
     max_blocks = int(k_pool.shape[0])
@@ -55,6 +62,7 @@ def run_sparse_kv_gather(
         _is_dram(mask_out),
         1 if direct_pos else 0,
         int(B),
+        1 if window else 0,
     ]
     rt_args = []
     base = total_units // n_cores

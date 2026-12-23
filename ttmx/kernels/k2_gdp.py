@@ -587,7 +587,10 @@ class NemoChonkGDPSuper:
         norm_eps: float = 1e-5,
         batch_size: int = 1,
         max_slots: int = 1,
+        first_row: int = 0,
     ):
+        """With `batch_size` > 1, lane b computes one step for row `first_row` + b of the inputs, from and to the states
+        that the same entry of `slot_ids` (and `slot_ids_out`) names."""
         assert d_k % 32 == 0 and d_v % 32 == 0 and steps >= 1
         assert batch_size >= 1 and batch_size <= 8
         if batch_size > 1:
@@ -601,6 +604,8 @@ class NemoChonkGDPSuper:
         self.nh = num_householder
         self.steps = steps
         self.batch_size = int(batch_size)
+        self.first_row = int(first_row)
+        assert first_row == 0 or batch_size > 1 and first_row + batch_size <= 32
         self.max_slots = int(max_slots)
         self.qkvg_col_tiles = qkvg_col_tiles
         self.gate_col_tile0 = gate_col_tile0
@@ -644,7 +649,7 @@ class NemoChonkGDPSuper:
         }
         self._cache = _CachedProgram()
 
-    def _build(self, qkvg, conv_w, conv_st, state_S, db_params, o_norm_w, out_bf16, snaps_S, snaps_C, slot_ids):
+    def _build(self, qkvg, conv_w, conv_st, state_S, db_params, o_norm_w, out_bf16, snaps_S, snaps_C, slot_ids, slot_ids_out):
         cs = self.core_range_set
         dkt, dvt, st, nh, T = self.dk_tiles, self.dv_tiles, self.s_tiles, self.nh, self.steps
         save = 1 if self.save_snaps else 0
@@ -693,7 +698,7 @@ class NemoChonkGDPSuper:
             core_ranges=cs,
             compile_time_args=r_ct,
             runtime_args=[
-                (core, [h] + r_addrs + [c] + ([b, slot_addr] if bmode else []))
+                (core, [h] + r_addrs + [c] + ([self.first_row + b, slot_addr] if bmode else []))
                 for core, b, h, c in self.cores
             ],
             config=ttnn.ReaderConfigDescriptor(),
@@ -724,7 +729,7 @@ class NemoChonkGDPSuper:
             dkt, dvt, nh, T, save,
             _is_dram(out_bf16), _is_dram(state_S), _is_dram(snaps_S),
             _is_dram(conv_st), _is_dram(snaps_C),
-            bmode, self.max_slots, _is_dram(slot_ids),
+            bmode, self.max_slots, _is_dram(slot_ids_out),
         ]
         w_addrs = [
             out_bf16.buffer_address(), state_S.buffer_address(), snaps_S.buffer_address(),
@@ -740,7 +745,7 @@ class NemoChonkGDPSuper:
                     core,
                     [h, self.num_heads] + w_addrs
                     + [c, int(self._peer_noc[(b, h, c)].x), int(self._peer_noc[(b, h, c)].y)]
-                    + ([b, slot_addr] if bmode else []),
+                    + ([self.first_row + b, slot_ids_out.buffer_address()] if bmode else []),
                 )
                 for core, b, h, c in self.cores
             ],
@@ -752,12 +757,15 @@ class NemoChonkGDPSuper:
         ]
         return ttnn.ProgramDescriptor(kernels=[reader, compute, writer], cbs=cbs, semaphores=sems)
 
-    def run(self, qkvg, conv_w, conv_st, state_S, db_params, o_norm_w, out_bf16, snaps_S=None, snaps_C=None, slot_ids=None):
+    def run(self, qkvg, conv_w, conv_st, state_S, db_params, o_norm_w, out_bf16, snaps_S=None, snaps_C=None, slot_ids=None,
+            slot_ids_out=None):
+        """Lanes whose entry in `slot_ids_out` (default: `slot_ids`) is no slot compute, but store no state."""
         ss = snaps_S if snaps_S is not None else state_S
         sc = snaps_C if snaps_C is not None else conv_st
         sids = slot_ids if slot_ids is not None else state_S
         if self.batch_size > 1 and slot_ids is None:
             raise ValueError("NemoChonkGDPSuper(batch_size>1) requires explicit slot_ids tensor")
-        tensors = [qkvg, conv_w, conv_st, state_S, db_params, o_norm_w, out_bf16, ss, sc, sids]
+        tensors = [qkvg, conv_w, conv_st, state_S, db_params, o_norm_w, out_bf16, ss, sc, sids,
+                   slot_ids_out if slot_ids_out is not None else sids]
         self._cache.run(tensors, lambda: self._build(*tensors))
         return out_bf16
