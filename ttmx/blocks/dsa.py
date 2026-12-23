@@ -31,6 +31,7 @@ from ttmx.kernels.dsa_topk_indices import (
     run_dsa_topk_pipeline,
     workers_per_lane_for_B,
 )
+from ttmx.kernels.kv_row_append import append_kv_rows
 from ttmx.kernels.sparse_kv_gather import run_sparse_kv_gather
 
 
@@ -662,46 +663,8 @@ class DSALayerTT:
         o_flat.deallocate(True)
         return all_reduce_tp(y_partial, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
-    def forward_sparse_decode_inplace(
-        self,
-        x_bf16,
-        k_pool,
-        v_pool,
-        idx_k_pool,
-        B: int,
-        pos_bufs: list,
-        pt_rows: list,
-        pos_B_buf,
-        pt_B_buf,
-        lc1_bufs: dict,
-        kv_len_limit: Optional[int] = None,
-        layer_key=None,
-        direct_mask_buf=None,
-        direct_row_offset: int = 0,
-    ):
-        """LC1 Unified On-Device Sparse Top-2048 Exact FP32 MQA Decode for ALL callers
-        (B=1 plain, M=2/4 verify, and B=2/4/8 batched lanes) and ALL context lengths (0..262K).
-
-        - At cur_len <= 2048: attends 0..cur_len-1 identically (0.0 vs dense FP32 MQA).
-        - At cur_len > 2048: scores idx_k_pool on-device, selects top-2048 in strictly ascending
-          order, gathers K/V from fragmented paged pools, and runs exact FP32 MQA in O(2048).
-        - 0.0 bit-identical across B=1, verify M=2/4, and B=2/4/8!
-        """
-        cfg = self.cfgs["hifi4_fp32"]
-        q_flat = ttnn.linear(
-            x_bf16, self.wq, dtype=ttnn.float32,
-            program_config=self.pc_wq, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=cfg,
-        )
-        k_tok = ttnn.linear(
-            x_bf16, self.wk, dtype=ttnn.bfloat16,
-            program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
-        )
-        v_tok = ttnn.linear(
-            x_bf16, self.wv, dtype=ttnn.bfloat16,
-            program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
-        )
-        ik_tok = self.compute_indexer_k_decode(x_bf16)
-
+    def _append_per_lane(self, k_tok, v_tok, ik_tok, k_pool, v_pool, idx_k_pool, B: int, pos_bufs, pt_rows) -> None:
+        """Append row b of the new K, V and indexer rows for every lane, one stock update per row; frees the rows."""
         if B == 1:
             k_sh = ttnn.to_memory_config(k_tok, self.kv_sh_mem)
             v_sh = ttnn.to_memory_config(v_tok, self.kv_sh_mem)
@@ -725,6 +688,54 @@ class DSALayerTT:
                 ttnn.experimental.paged_update_cache(idx_k_pool, ik_sh, update_idxs_tensor=pos_bufs[b], page_table=pt_rows[b])
                 k_sh.deallocate(True); v_sh.deallocate(True); ik_sh.deallocate(True)
             k_tok.deallocate(True); v_tok.deallocate(True); ik_tok.deallocate(True)
+
+    def forward_sparse_decode_inplace(
+        self,
+        x_bf16,
+        k_pool,
+        v_pool,
+        idx_k_pool,
+        B: int,
+        pos_bufs: list,
+        pt_rows: list,
+        pos_B_buf,
+        pt_B_buf,
+        lc1_bufs: dict,
+        kv_len_limit: Optional[int] = None,
+        layer_key=None,
+        direct_mask_buf=None,
+        direct_row_offset: int = 0,
+        fused_append: bool = False,
+    ):
+        """LC1 Unified On-Device Sparse Top-2048 Exact FP32 MQA Decode for ALL callers
+        (B=1 plain, M=2/4 verify, and B=2/4/8 batched lanes) and ALL context lengths (0..262K).
+
+        - At cur_len <= 2048: attends 0..cur_len-1 identically (0.0 vs dense FP32 MQA).
+        - At cur_len > 2048: scores idx_k_pool on-device, selects top-2048 in strictly ascending
+          order, gathers K/V from fragmented paged pools, and runs exact FP32 MQA in O(2048).
+        - 0.0 bit-identical across B=1, verify M=2/4, and B=2/4/8!
+        - `fused_append` writes the new K, V and indexer rows of all lanes in one launch instead of 9 per lane.
+        """
+        cfg = self.cfgs["hifi4_fp32"]
+        q_flat = ttnn.linear(
+            x_bf16, self.wq, dtype=ttnn.float32,
+            program_config=self.pc_wq, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=cfg,
+        )
+        k_tok = ttnn.linear(
+            x_bf16, self.wk, dtype=ttnn.bfloat16,
+            program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+        )
+        v_tok = ttnn.linear(
+            x_bf16, self.wv, dtype=ttnn.bfloat16,
+            program_config=self.pc_wkv, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
+        )
+        ik_tok = self.compute_indexer_k_decode(x_bf16)
+
+        if fused_append:
+            append_kv_rows([(k_tok, k_pool), (v_tok, v_pool), (ik_tok, idx_k_pool)], pos_B_buf, pt_B_buf, rows=B)
+            k_tok.deallocate(True); v_tok.deallocate(True); ik_tok.deallocate(True)
+        else:
+            self._append_per_lane(k_tok, v_tok, ik_tok, k_pool, v_pool, idx_k_pool, B, pos_bufs, pt_rows)
 
         num_blocks = int(idx_k_pool.shape[0])
         block_size = int(idx_k_pool.shape[2])

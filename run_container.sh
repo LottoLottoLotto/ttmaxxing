@@ -70,6 +70,7 @@ CID=$(docker run -d --name "$CNAME" \
   -e NEMOCHONK_ONESHOT_AR="${NEMOCHONK_ONESHOT_AR:-1}" \
   -e TTMX_BATCHED_MINP="${TTMX_BATCHED_MINP:-0}" \
   -e TTMX_PACK_LANES="${TTMX_PACK_LANES:-1}" \
+  -e TTMX_FUSED_KV_APPEND="${TTMX_FUSED_KV_APPEND:-0}" \
   "${EXTRA_ENV[@]}" \
   --entrypoint "$PY" \
   "$IMAGE" \

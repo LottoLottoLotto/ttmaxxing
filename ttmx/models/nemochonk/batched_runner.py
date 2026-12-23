@@ -75,6 +75,8 @@ class NemoChonkBatchedRunner:
         self.use_lc1_sparse = not self.use_batched_paged_sdpa
         # Sampled rows read a short candidate list instead of all logits of all rows (TTMX_BATCHED_MINP).
         self.use_minp = env_flag("TTMX_BATCHED_MINP")
+        # All lanes append their K, V and indexer rows in one launch per DSA layer (TTMX_FUSED_KV_APPEND).
+        self.use_fused_append = env_flag("TTMX_FUSED_KV_APPEND") and self.use_lc1_sparse
         self.use_trace_arena = bool(use_trace_arena)
         self._defer_trace_capture = bool(defer_trace_capture)
         strict_acc = (
@@ -508,6 +510,7 @@ class NemoChonkBatchedRunner:
                         in0, self.dsa_k_pool[mi], self.dsa_v_pool[mi], self.dsa_idx_k_pool[mi],
                         B, vb["pos_list"], vb["pt_rows"], vb["pos_B"], vb["pt_B"],
                         self.lc1_bufs[B], kv_len_limit=(2048 if kv_lim <= 2048 else None), layer_key=mi,
+                        fused_append=self.use_fused_append,
                     )
                 else:
                     slot_states = [self.dsa_states[b][mi] for b in range(B)]

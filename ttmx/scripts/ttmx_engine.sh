@@ -67,6 +67,7 @@ exec docker run -i --rm --init --name "$CNAME" \
   -e NEMOCHONK_Q4_WEIGHTS="${NEMOCHONK_Q4_WEIGHTS:-}" \
   -e TTMX_BATCHED_MINP="${TTMX_BATCHED_MINP:-0}" \
   -e TTMX_PACK_LANES="${TTMX_PACK_LANES:-1}" \
+  -e TTMX_FUSED_KV_APPEND="${TTMX_FUSED_KV_APPEND:-0}" \
   --entrypoint "$PY" \
   "$IMAGE" \
   -m ttmx.engine --adapter nemochonk --max-seq-len "${NEMOCHONK_MAX_SEQ_LEN:-32768}" "$@"

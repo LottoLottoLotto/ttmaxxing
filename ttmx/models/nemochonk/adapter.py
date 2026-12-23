@@ -437,6 +437,7 @@ class NemoChonkAdapter(TTModelAdapter):
             "tt_metal_pin": self._loaded_tt_metal_pin,
             "pack_lanes": self._lanes is not None,
             "batched_minp": bool(self._batched is not None and self._batched.use_minp),
+            "fused_kv_append": bool(self._batched is not None and self._batched.use_fused_append),
             "prog_cache_guard": self.sess.prog_cache_guard_stats(),
             "moe_meta_fast_loaded": (_MOE_META_LIB is not None),
         }
