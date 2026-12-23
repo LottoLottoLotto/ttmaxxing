@@ -1052,6 +1052,7 @@ def prefill_chunked(
 
     last_logits = None
     all_logits_chunks = [] if return_all_logits else None
+    streams = None
     spans = _chunk_spans(T, base_pos, chunk_size, aligned_wy_split, pad_to_prepared_ladder)
     if timers is not None:
         for _tk in ("embed", "wide_norm", "gdp_32", "dsa_8", "dense_4", "moe_28", "lm_head", "write_paged_kv", "mtp_prefill"):

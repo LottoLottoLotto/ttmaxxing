@@ -48,6 +48,7 @@ from ttmx.models.nemochonk.adapter import NemoChonkAdapter  # noqa: E402
 from ttmx.models.nemochonk.batched_drafts import WINDOW  # noqa: E402
 from ttmx.models.nemochonk.tekken_fast import FastTekkenV15  # noqa: E402
 from ttmx.tests.run_batched_decode_flag_gate import PROMPTS  # noqa: E402
+from ttmx.tests.stage_programs import no_new_programs, run_before_capture  # noqa: E402
 
 GREEDY = SamplingConfig(temperature=0.0, spec_k=1)
 
@@ -63,7 +64,8 @@ def chips(t: Any) -> List[torch.Tensor]:
 # --- 1. kernels ---
 
 def check_kernels(runner: Any) -> Dict[str, bool]:
-    """Before any request: writes to the draft head's pool, whose blocks are wiped when a request gets them."""
+    """Before any request, and once before the traces are captured: it writes to the draft head's pool, whose blocks are
+    wiped when a request gets them."""
     g, d = torch.Generator().manual_seed(0), runner.drafts
     put = lambda t, dev, dtype, layout: ttnn.copy_host_to_device_tensor(
         ttnn.from_torch(t, dtype=dtype, layout=layout, mesh_mapper=runner.rep), dev)
@@ -278,11 +280,13 @@ def main() -> int:
     adapter: Optional[NemoChonkAdapter] = None
     engine: Optional[InProcessEngine] = None
     try:
-        adapter = NemoChonkAdapter(model_dir=model_dir, stock_cache=args.stock_cache, k1_cache=args.k1_cache,
-                                   max_seq_len=args.max_seq_len, max_slots=8)
+        with run_before_capture(lambda started: check_kernels(started._batched)):
+            adapter = NemoChonkAdapter(model_dir=model_dir, stock_cache=args.stock_cache, k1_cache=args.k1_cache,
+                                       max_seq_len=args.max_seq_len, max_slots=8)
         info = adapter.loaded_runtime_info()
         save("server", {k: info.get(k) for k in ("flags", "kv_pool_sizing", "trace_arena")})
-        save("kernels", check_kernels(adapter._batched))
+        with no_new_programs(adapter.sess.mesh_device, "check_kernels"):
+            save("kernels", check_kernels(adapter._batched))
         print(f"[batched-drafts] kernels: {json.dumps(res['kernels'])}", flush=True)
         res["passed"]["kernels"] = all(res["kernels"].values())
         if res["passed"]["kernels"]:

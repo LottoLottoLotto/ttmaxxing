@@ -1771,3 +1771,9 @@
 - Users above 32,768 tokens and users whose prompt the draft head did not follow take part in the same steps without drafts.
 - A prefix that was saved next to other users now contains the draft head's rows, if this flag is on, so a later lone user drafts at full strength.
 - **Card check:** `stage_batched_drafts_4chip.py`, then `run_neighbour_gate.py` on a server with the flag.
+
+## 2026-12-23 — KV pool reserve corrected after an out-of-memory error on cards (card gates pending)
+- **The reserve of 1.2 GiB was too small:** the server ran out of device memory with several prompts in prefill at once. What the server allocates after the KV pool was not counted in full.
+- **The pool keeps its size, 6,553 blocks (419,000 tokens) with the default flags:** the lone user's runner had 222 MiB of buffers that nothing used. With `--no-fast-prefill` the pool is about 130 blocks larger than before.
+- **The server now checks at the start** that prompts in prefill find enough free memory, and refuses to start with a `--kv-pool-blocks` that leaves too little. `/health` shows both numbers under `kv_pool_sizing`.
+- **A request that fails for lack of device memory no longer breaks the ones after it.** Before, they failed as well.
