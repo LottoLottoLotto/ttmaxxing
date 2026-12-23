@@ -1727,6 +1727,7 @@
 - **Drafts of such a user stop** when its blocks lie above pool row 33,024, because verify steps score no more than that. The text does not change, only the speed.
 - **An engine error during a stream now reaches the client** as an error event (`error` in the OpenAI APIs, `event: error` in the Messages API). Before, the stream just ended after a status 200.
 - **New gate:** `ttmx/tests/run_neighbour_gate.py` (server with 6+ slots) compares answers next to other users, on scattered KV blocks and across tier limits with a lone reference. `/health` counts lone requests that did not get the first KV blocks (`lone_requests_off_first_blocks`).
+- **A new user no longer damages a long context of an earlier one.** Wiping the new user's KV blocks zeroed the indexer keys of physical blocks p/2 to q/2 instead of p to q, because the indexer keys were taken to be 64 wide (they are 128). A user above 2,048 tokens on a multi-slot server then searched its context with part of the keys gone, from the moment the next user arrived. Affected every multi-slot server since 2026-12-21.
 
 ## 2026-12-23 — Sampling changes on `p1-batched-mtp` (CPU-tested, card gates pending)
 - **`top_p` output of a single user changes once.** Single-user decode cut `top_p` from the renormalized `min_p` candidates, batched decode from the full distribution, so the same request could get other tokens alone than in a batch. Both now use the full distribution. Requests without `top_p` keep their output.
@@ -1739,3 +1740,9 @@
 - **Servers with several slots capture nothing for a lone request up to 2,048 tokens.** Its traces are captured once at startup and live in the same guarded arena as the batched ones. The trace region grows from 192 to 256 MiB per chip, about 1.6% of the KV pool. `/health` shows how much of it is used (`trace_arena.trace_region_mib_per_chip`).
 - **Fixed for one user with MTP on:** prompts of 2 to 16 tokens, and reused prefixes on a single-slot server, failed because a trace was missing.
 - **`TTMX_EXPERT_BATCH=8` stops the server at start** with a message that names 4, the largest value that fits next to the L1 buffers of an 8-slot server (measured on a mock device). Without the check the server starts, and its first prefill with batched experts fails.
+
+## 2026-12-23 — `integration-1`: all of the above plus sparse prefill in one branch (CPU-tested, card gates pending)
+- **`ttmx serve --fast-prefill`** turns on the approved prefill flags together: sparse attention above 2,048 tokens, fused wide residual (split over the chips), fused GDP, batched experts (4) with row-major output, fused FFN activation. `/health` shows each flag, and `fast_prefill` when all are on. Everything is off by default.
+- **Fast prefill can change answers above 2,048 prompt tokens.** The sparse ops compute in HiFi4 with FP32 accumulation, plain prefill in HiFi2. The answer still does not depend on other users or on where the KV blocks lie.
+- **Fast prefill takes 324 MiB per chip** for a workspace, so the KV pool of a multi-slot server has about 520 blocks (33,000 tokens) less.
+- **Lane packing (`TTMX_PACK_LANES`) is off by default** until it has passed on cards.
