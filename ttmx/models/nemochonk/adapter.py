@@ -432,7 +432,7 @@ class NemoChonkAdapter(TTModelAdapter):
     # MiB of DRAM per chip. Found with tt-metal's allocator on a mock device with all 40 blocks: the least that must be free
     # after the start for eight prompts in prefill at once, each with its state on the device and one at a depth of 254K.
     PREFILL_NEEDS_MIB = {"fast": 720, "plain": 1040}
-    PREFILL_MARGIN_MIB = 80  # programs that requests compile (at most 32, see the trace arena), and other fragmentation
+    PREFILL_MARGIN_MIB = 120  # programs that requests compile (at most 32, see the trace arena), and other fragmentation
     # What the server allocates after the KV pool: the runner of a lone user, buffers that prefill keeps, sealed holes
     # (280 on the mock device, 47 more on cards), and the binaries of about 3,000 programs (63).
     START_NEEDS_MIB = 400
