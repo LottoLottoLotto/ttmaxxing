@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Tuple
+
 import ttnn
 
 _SRC_DIR = Path(__file__).resolve().parent / "src"
@@ -28,6 +30,16 @@ def workers_per_lane_for_B(B: int, max_s: int = 32768) -> int:
     if B <= 4:
         return 16 if max_s > 32768 else 8
     return 12
+
+
+def _coordinator_cb_bytes(n_w: int) -> Tuple[int, ...]:
+    """Sizes of the circular buffers of stage 2, which needs more L1 than the other stages."""
+    return (192 + n_w * 64 + 63) // 64 * 64, 5 * _COARSE_BINS * 4, _MAX_TOTAL_CAND * 8, 4 * MAX_WORKER_CAND * 8
+
+
+def topk_l1_bytes() -> int:
+    """The most L1 per core that `run_dsa_topk_pipeline` needs, for any number of lanes and rows."""
+    return max(sum(_coordinator_cb_bytes(workers_per_lane_for_B(B, max_s=1 << 20))) for B in range(1, 9))
 
 
 def _is_dram(t: ttnn.Tensor) -> int:
@@ -133,7 +145,6 @@ def run_dsa_topk_pipeline(
         # Stage 2: 1 core/lane fused speculative-threshold fast path (skips coarse_hist + Stages 3/4 on hit!)
         c_cores = [ttnn.CoreCoord(b, 0) for b in range(B)]
         c_cs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in c_cores])
-        meta2_bytes = ((192 + n_w * 64 + 63) // 64) * 64
         ct2 = [
             2, int(K), int(max_seq_len), int(n_w),
             _is_dram(cur_pos), _is_dram(coarse_hist), _is_dram(meta_buf), _is_dram(counts_buf),
@@ -148,10 +159,8 @@ def run_dsa_topk_pipeline(
             for b in range(B)
         ]
         cbs2 = [
-            ttnn.CBDescriptor(total_size=meta2_bytes, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, meta2_bytes)]),
-            ttnn.CBDescriptor(total_size=5 * _COARSE_BINS * 4, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint32, 5 * _COARSE_BINS * 4)]),
-            ttnn.CBDescriptor(total_size=_MAX_TOTAL_CAND * 8, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(2, ttnn.uint32, _MAX_TOTAL_CAND * 8)]),
-            ttnn.CBDescriptor(total_size=4 * MAX_WORKER_CAND * 8, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(3, ttnn.uint32, 4 * MAX_WORKER_CAND * 8)]),
+            ttnn.CBDescriptor(total_size=size, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(cb, ttnn.uint32, size)])
+            for cb, size in enumerate(_coordinator_cb_bytes(n_w))
         ]
         k2 = ttnn.KernelDescriptor(
             kernel_source=_COORD_KERNEL, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,

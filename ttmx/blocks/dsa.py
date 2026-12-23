@@ -13,7 +13,7 @@ Exact architecture per mistral-nemochonk-vllm (sparse_mqa.py:1-25):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Iterable, Optional
 
 import torch
 import ttnn
@@ -29,6 +29,7 @@ from ttmx.blocks.ops import (
 from ttmx.kernels.dsa_topk_indices import (
     run_dsa_iw_pack,
     run_dsa_topk_pipeline,
+    topk_l1_bytes,
     workers_per_lane_for_B,
 )
 from ttmx.kernels.kv_row_append import append_kv_rows
@@ -54,6 +55,35 @@ def _make_idx_1d_pc(S: int, in0_block_w: int, relu: bool = False):
         fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU) if relu else None,
         mcast_in0=True,
     )
+
+
+# What a step may hold in L1 next to the scores, and what may still be allocated after `l1_score_rows` was called.
+L1_SCORE_MARGIN = 32 * 1024
+
+
+def l1_score_bytes(rows: int, banks: int) -> int:
+    """L1 per core to score `rows` rows of the indexer pool for up to 8 lanes with both results of `index_scores` in L1.
+
+    Both are one tile high and lie page by page on all `banks` cores: the scores of each head in BF16, then those of each
+    lane in FP32, which stay until the top-k has read them. The rest is circular buffers, which tt-metal puts at the other
+    end of L1: of the first matmul next to the first result, of the second matmul and the top-k next to both.
+    """
+    pages = -(-rows // (32 * banks))
+    block = min(40, -(-rows // (32 * 110)))  # at most, see `_make_idx_1d_pc`
+    first = pages * 2048 + block * (2 * 2 * 2048 + 2048 + 4096)
+    second = pages * (2048 + 4096) + max(block * (2 * 2048 + 4096) + 2 * 4096, topk_l1_bytes())
+    return max(first, second)
+
+
+def l1_score_rows(free: int, banks: int, tiers: Iterable[int]) -> int:
+    """The largest of `tiers` (numbers of rows that steps score) that is scored in L1 when `free` bytes per core are free in
+    one piece; every smaller one is too. 0 if none is."""
+    limit = 0
+    for rows in sorted(r for r in tiers if r >= 8192):
+        if l1_score_bytes(rows, banks) + L1_SCORE_MARGIN > free:
+            break
+        limit = rows
+    return limit
 
 
 def alloc_lc1_scratch_bufs(mesh_device, B: int, K: int = 2048, layer_keys=None) -> dict:
@@ -690,6 +720,8 @@ class DSALayerTT:
                 k_sh.deallocate(True); v_sh.deallocate(True); ik_sh.deallocate(True)
             k_tok.deallocate(True); v_tok.deallocate(True); ik_tok.deallocate(True)
 
+    l1_score_rows = 0  # up to this many rows the results of `index_scores` lie in L1, see the function of this name
+
     def index_scores(self, iq, w_iw, idx_k_pool, rows: int, inner_blocks: int = 1):
         """FP32 scores of the first `rows` rows of the indexer pool for every lane; frees `iq`.
 
@@ -703,9 +735,10 @@ class DSALayerTT:
         ik_use = ttnn.slice(ik_2d, [0, 0, 0, 0], [1, 1, rows, self.idx_head_dim]) if own_ik else ik_2d
         ik_2d.deallocate(False)
         fits = rows >= 8192
+        place = ttnn.L1_MEMORY_CONFIG if fits and rows <= self.l1_score_rows else ttnn.DRAM_MEMORY_CONFIG
         inner = -(-self.idx_head_dim // 32)
         rel_sc = ttnn.matmul(
-            iq, ik_use, transpose_b=True, dtype=ttnn.bfloat16,
+            iq, ik_use, transpose_b=True, dtype=ttnn.bfloat16, memory_config=place,
             activation=None if fits else "relu",
             program_config=_make_idx_1d_pc(rows, in0_block_w=inner // inner_blocks, relu=True) if fits else None, compute_kernel_config=cfg,
         )
@@ -713,7 +746,7 @@ class DSALayerTT:
         if own_ik:
             ik_use.deallocate(True)
         tot_sc = ttnn.matmul(
-            w_iw, rel_sc, dtype=ttnn.float32,
+            w_iw, rel_sc, dtype=ttnn.float32, memory_config=place,
             program_config=_make_idx_1d_pc(rows, in0_block_w=1) if fits else None, compute_kernel_config=cfg)
         rel_sc.deallocate(True)
         return tot_sc

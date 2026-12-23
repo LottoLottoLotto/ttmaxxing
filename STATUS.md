@@ -1824,6 +1824,8 @@
 - **While the host chooses the experts of a prompt of up to 128 tokens, the cards already run the shared expert.** This does not change a bit. One user with 43 tokens: prefill 81.5 -> 75.9 ms.
 - **Time to the first token on cards,** sparkDash with 1 / 2 / 4 / 8 streams: 110 / 159 / 207 / 292 -> 91 / 120 / 164 / 259 ms, before the shared expert change. Decode 83.3 / 145.3 / 241.4 / 351.3 tok/s.
 
-## 2026-12-23 — `lone-append`: one user's new KV rows are written in one launch too (not run on cards yet)
+## 2026-12-23 — `lone-append`: faster decode steps (stages not run on cards yet)
 - **A step of one user, plain or with drafts, now writes its rows as a batch already does:** one launch per attention layer instead of nine for every row. The bits should not change; `stage_kv_row_append.py` compares the caches and `stage_lone_append_4chip.py` whole answers, with 8 slots and with one.
 - On by default for the test; `TTMX_LONE_FUSED_APPEND=0` goes back. `/health` shows `lone_fused_append` in the flags.
+- **Above 2,048 tokens the scores of the KV rows now lie in L1 instead of DRAM.** The bits are the same. In the trial on cards a step of eight users got 0.22 ms faster at 2,496 tokens and 2.06 ms at 30,016, one of four users with drafts 0.24 and 0.78 ms.
+- **The start decides which tiers fit,** from the L1 that is free when everything that stays there exists. A tier that does not fit keeps its scores in DRAM as before. `/health` shows the result under `l1_scores`; `TTMX_L1_SCORES=0` goes back. Card check: `stage_scoring_l1_4chip.py`.

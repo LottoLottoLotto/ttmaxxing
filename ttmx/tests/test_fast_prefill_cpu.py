@@ -31,7 +31,7 @@ class Fake(FakeModelAdapter):
 
     def loaded_runtime_info(self) -> Dict[str, Any]:
         real = MagicMock()
-        real.model.moe_device_topk = False
+        real.model.moe_device_topk, real.l1_scores = False, {"rows": 0}
         real.runner.coupled_drafts = env_flag("TTMX_COUPLED_DRAFTS")
         real._lanes = object() if env_flag("TTMX_PACK_LANES") else None
         real._batched.use_minp = env_flag("TTMX_BATCHED_MINP")

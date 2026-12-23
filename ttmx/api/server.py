@@ -1576,6 +1576,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "trace_arena": rt.get("trace_arena"),
                     "kv_pool_sizing": rt.get("kv_pool_sizing"),
                     "batched_steps_by_tier": rt.get("batched_steps_by_tier"),
+                    "l1_scores": rt.get("l1_scores"),
                     "flags": rt.get("flags", {}),
                     "concurrent_decode_share_target": getattr(srv.engine, "_concurrent_decode_share", None),
                     "concurrent_decode_share_achieved": achieved_share,

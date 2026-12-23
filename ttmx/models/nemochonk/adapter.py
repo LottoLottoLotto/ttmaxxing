@@ -34,6 +34,7 @@ from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.group_prefill import PLACES, GroupPrefill
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.mtp import MTPHeadTT
+from ttmx.blocks.dsa import L1_SCORE_MARGIN, l1_score_bytes, l1_score_rows
 from ttmx.blocks.ops import env_flag, fused_wide_prefill_mode
 from ttmx.kernels.grouped_experts import check_server_expert_flags, expert_batch, expert_rows, moe_meta_backend
 from ttmx.models.nemochonk.prefill import prefill_chunked
@@ -172,6 +173,7 @@ class NemoChonkAdapter(TTModelAdapter):
         )
         self._lookup_only_policy = copy.copy(self._draft_policy)
         self._lookup_only_policy.default_mtp_k, self._lookup_only_policy.adaptive_mtp = 0, False
+        self.l1_scores: Dict[str, int] = {"rows": 0}  # see `_place_scores`
 
         if bfp8_classes is None:
             env_bfp8 = os.environ.get("NEMOCHONK_BFP8_CLASSES", "").strip()
@@ -358,6 +360,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 self._traced_prefill = TracedPrefill(self.runner)
                 if env_flag("TTMX_GROUP_PREFILL"):
                     self._group_prefill = GroupPrefill(self.runner, [p for p in PLACES if p <= self.max_slots])
+            self._place_scores()
             self.sess.compile_for_capture(self._run_all_graphs)
             if warmup:
                 # Warm solo block-1 direct-offset short traces + sparse long trace BEFORE persistent batched traces go live!
@@ -394,6 +397,7 @@ class NemoChonkAdapter(TTModelAdapter):
             self._slot_state: Dict[int, _SlotDecodeState] = {s: _SlotDecodeState() for s in range(self.max_slots)}
             if warmup:
                 self.kv_pool_sizing_info.update(self._check_prefill_memory())
+                self._check_l1()
         else:
             self.mtp = MTPHeadTT(
                 md,
@@ -453,6 +457,7 @@ class NemoChonkAdapter(TTModelAdapter):
             self._warm_sparse_chunk_sizes()
             if env_flag("TTMX_TRACED_PREFILL"):
                 self._traced_prefill = TracedPrefill(self.runner)
+            self._place_scores()
             self.sess.compile_for_capture(self._run_all_graphs)
             if self._traced_prefill is not None:
                 self._capture_traced_prefill()
@@ -467,6 +472,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 verify_widths_override=(2, 4),
             )
             self.runner.reset_states()
+            self._check_l1()
 
         self.startup_s = round(time.perf_counter() - t0, 2)
 
@@ -496,6 +502,32 @@ class NemoChonkAdapter(TTModelAdapter):
                 f"The KV pool has {self.kv_pool_blocks} blocks of 640 KiB: use a smaller --kv-pool-blocks"
             )
         return {"free_after_start_mib_per_chip": free, "prefill_needs_mib_per_chip": need}
+
+    def _free_l1(self) -> Tuple[int, int]:
+        """(bytes per core that are free in one piece, cores that hold L1 buffers)."""
+        view = ttnn.device.get_memory_view(self.model.md, ttnn.BufferType.L1)
+        return int(view.largest_contiguous_bytes_free_per_bank), int(view.num_banks)
+
+    def _place_scores(self) -> None:
+        """Decide which tiers above 2,048 tokens keep their scores in L1. Call it when everything that stays in L1 exists,
+        before a graph is compiled or captured: a trace replays the choice, so no step makes it again."""
+        r = self.runner
+        pool = r.states[r.dsa_ids[0]].idx_k_cache_paged
+        rows = int(pool.shape[0]) * int(pool.shape[2])
+        tiers = {rows, *r._sparse_buckets, *r._verify_sparse_buckets, r._verify_max_len, *(self._batched.kv_tiers if self._batched is not None else ())}
+        tiers = {min(t, rows) for t in tiers if t > 2048} if r.use_lc1_sparse and env_flag("TTMX_L1_SCORES", default=True) else set()
+        free, banks = self._free_l1()
+        limit = l1_score_rows(free, banks, tiers)
+        for mi in r.dsa_ids:
+            self.model.mixers[mi].l1_score_rows = limit
+        self.l1_scores = {"rows": limit, "largest_tier": rows, "free_bytes_per_core": free, "needed_bytes_per_core": l1_score_bytes(limit, banks) if limit else 0}
+        print(f"[NemoChonkAdapter] scores in L1: {self.l1_scores}", flush=True)
+
+    def _check_l1(self) -> None:
+        """Fail at the start if something came to L1 after `_place_scores` that the scores have no room for."""
+        free, need = self._free_l1()[0], self.l1_scores["needed_bytes_per_core"] + L1_SCORE_MARGIN // 2
+        if self.l1_scores["rows"] and free < need:
+            raise RuntimeError(f"{free} bytes of L1 per core are free after the start, but scoring needs {need}. TTMX_L1_SCORES=0 scores in DRAM")
 
     def _run_all_graphs(self) -> None:
         """Run the graph of every trace this server can capture, now or on demand, then clear what they wrote."""
@@ -562,6 +594,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 "group_prefill": bool(self._group_prefill is not None and self._group_prefill.live),
                 "traced_prefill": bool(self._traced_prefill is not None and self._traced_prefill.live),
                 "fused_ffn_act": env_flag("TTMX_FUSED_FFN_ACT"),
+                "l1_scores": self.l1_scores["rows"] > 0,
                 "lone_fused_append": bool(self.runner is not None and self.runner.use_fused_append),
                 "coupled_drafts": bool(self.runner is not None and self.runner.coupled_drafts),
                 "draft_window": bool(self.runner is not None and self.runner._mtp_window),
@@ -571,6 +604,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 "batched_mtp": bool(self._batched is not None and self._batched.drafts is not None),
                 "fused_kv_append": bool(self._batched is not None and self._batched.use_fused_append),
             },
+            "l1_scores": dict(self.l1_scores),
             "prog_cache_guard": self.sess.prog_cache_guard_stats(),
             "moe_meta_fast_loaded": (_MOE_META_LIB is not None),
         }
