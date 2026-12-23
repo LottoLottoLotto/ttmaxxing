@@ -22,7 +22,12 @@ import torch
 import ttnn
 
 from ttmx.kernels.d2_wide import NemoChonkWideRMSNorm
-from ttmx.kernels.d3_ops import NemoChonkClampedRelu2, NemoChonkShardArgmax, NemoChonkShardMinPFilter
+from ttmx.kernels.d3_ops import (
+    NemoChonkClampedRelu2,
+    NemoChonkShardArgmax,
+    NemoChonkShardMinPFilter,
+    decode_minp_rows,
+)
 from ttmx.kernels.k1_moe import NemoChonkFusedRouter
 from ttmx.blocks.dsa import alloc_lc1_scratch_bufs
 from ttmx.blocks.gdp import GDPStateTT
@@ -31,13 +36,15 @@ from ttmx.backend.ttnn.trace_arena import corruptible_allocation_scope
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.moe import ShortcutMoETT
 from ttmx.blocks.mtp import MTPHeadTT
-from ttmx.blocks.ops import all_gather_tp, col_mapper, exact_rmsnorm, rep_mapper, wide_read_tt
+from ttmx.blocks.ops import all_gather_tp, col_mapper, env_flag, exact_rmsnorm, rep_mapper, wide_read_tt
 from ttmx.blocks.spec_sample import (
+    coupled_draft,
     filter_logits_to_probs,
     sample_from_probs,
     verify_draft_sampled,
     verify_draft_sampled_sparse,
 )
+from ttmx.core.interfaces import SamplingConfig
 from ttmx.models.nemochonk.traced_runner import _wide_write_inplace
 
 
@@ -257,8 +264,13 @@ class NemoChonkSpecRunner:
         self.mtp_logits = ttnn.from_torch(torch.zeros((1, 1, 1, 262144), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=col_mapper(self.md))
         self.mtp_am_idx = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.mtp_am_val = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
-        self.mtp_am_out = ttnn.empty([1, 1, 1, 16], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)
-        self.k1_bufs[1]["am_k"] = self.am_k[1]
+        # Sampled requests draft with the target's noise (TTMX_COUPLED_DRAFTS); that needs candidates, not the argmax.
+        self.coupled_drafts = env_flag("TTMX_COUPLED_DRAFTS")
+        self.mtp_am_out = ttnn.empty([1, 1, 1, 256 if self.coupled_drafts else 16], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md, memory_config=ttnn.L1_MEMORY_CONFIG)
+        self.k1_bufs[1]["am_k"] = (
+            NemoChonkShardMinPFilter(self.md, vocab_shard=65536, rows=1, margin=self._minp_margin, grid_x=8, grid_y=2)
+            if self.coupled_drafts else self.am_k[1]
+        )
         self.k1_bufs[1]["mtp_am_out"] = self.mtp_am_out
 
         # Pre-allocated K2/D3 GDP L1 scratch buffers per width M (shared across all 32 GDP layers)
@@ -1338,7 +1350,9 @@ class NemoChonkSpecRunner:
         ttnn.copy_host_to_device_tensor(self._get_pos_h(mtp_pos), self.mtp_pos)
         self.sess.execute_trace("mtp_kv_only", cq_id=0, blocking=False)
 
-    def step_mtp(self, token_id: int, mtp_pos: int) -> int:
+    def step_mtp(self, token_id: int, mtp_pos: int, sampling: Optional[SamplingConfig] = None) -> int:
+        """Draft the token after `token_id`. With `coupled_drafts` and `sampling` it is drawn with the noise that the
+        target will use for the same token (position `mtp_pos + 1`), otherwise it is the argmax."""
         th = ttnn.from_torch(torch.tensor([[token_id]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         ttnn.copy_host_to_device_tensor(th, self.mtp_tok)
         ttnn.copy_host_to_device_tensor(self._get_pos_h(mtp_pos), self.mtp_pos)
@@ -1364,6 +1378,14 @@ class NemoChonkSpecRunner:
         self.sess.execute_trace(tname, cq_id=0, blocking=False)
 
         raw4 = ttnn.to_torch(self.mtp_am_out, mesh_composer=self._am_comp).reshape(4, -1).to(torch.int64).tolist()
+        if self.coupled_drafts:
+            row = decode_minp_rows([[chip] for chip in raw4], 1, self._minp_margin)[0]
+            if sampling is None or sampling.temperature <= 0.0:
+                return row.top1
+            return coupled_draft(
+                row.ids, row.values, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p,
+                seed=sampling.seed, abs_pos=mtp_pos + 1,
+            )
         best_tok, best_val = 0, float("-inf")
         for c in range(4):
             idx_c = int(raw4[c][0])

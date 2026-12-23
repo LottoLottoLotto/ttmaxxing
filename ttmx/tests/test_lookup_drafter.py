@@ -80,7 +80,7 @@ class _MockSpecRunner:
             return nxt, ("dense", lg)
         return nxt, (lg if return_logits else None)
 
-    def step_mtp(self, tok: int, pos: int) -> int:
+    def step_mtp(self, tok: int, pos: int, sampling=None) -> int:
         self.mtp_calls += 1
         # Imperfect drafter: agrees ~50% with oracle
         return (int(tok) + 1) % self.vocab_size

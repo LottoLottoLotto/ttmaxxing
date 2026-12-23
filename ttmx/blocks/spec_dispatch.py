@@ -129,7 +129,7 @@ def execute_spec_decode_step(
         drafts = []
         d_in = cur_tok
         for d_i in range(cur_K):
-            d_tok = runner.step_mtp(d_in, cur_pos - 1 + d_i)
+            d_tok = runner.step_mtp(d_in, cur_pos - 1 + d_i, sampling)
             drafts.append(d_tok)
             if d_i + 1 < cur_K:
                 runner._chain_mtp_h()

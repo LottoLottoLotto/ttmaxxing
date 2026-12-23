@@ -435,6 +435,7 @@ class NemoChonkAdapter(TTModelAdapter):
             "max_ctx": int(self.max_seq_len),
             "ttnn_version": self._loaded_ttnn_version,
             "tt_metal_pin": self._loaded_tt_metal_pin,
+            "coupled_drafts": bool(self.runner is not None and self.runner.coupled_drafts),
             "pack_lanes": self._lanes is not None,
             "batched_minp": bool(self._batched is not None and self._batched.use_minp),
             "fused_kv_append": bool(self._batched is not None and self._batched.use_fused_append),

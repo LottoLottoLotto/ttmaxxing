@@ -290,6 +290,19 @@ def candidates_suffice(temperature: float, top_p: float, min_p: float, margin: f
     return temperature > 0.0 and min_p > 0.0 and -math.log(min_p) * temperature <= margin and not 0.0 < top_p < 1.0
 
 
+def coupled_draft(
+    ids: List[int], logits: List[float], *, temperature: float, top_p: float, min_p: float, seed: int, abs_pos: int
+) -> int:
+    """Draft for a sampled request: the token the drafter's own distribution draws with the target's noise.
+
+    The target picks argmax(log p + noise(seed, position, token)). Using the same noise on the drafter's logits agrees
+    with that pick more often than the drafter's argmax does. Any draft is safe: verification still decides. So the
+    candidates may be incomplete, and top_p and min_p need not cut exactly where they would on the full logits.
+    """
+    kept, probs = filter_sparse_to_probs(ids, logits, temperature=temperature, top_p=top_p, min_p=min_p)
+    return sample_position_keyed_sparse(kept, probs, seed=seed, abs_pos=abs_pos)
+
+
 def verify_draft_sampled_sparse(
     draft_tokens: List[int],
     sparse_rows: List[Tuple[List[int], List[float]]],
