@@ -376,6 +376,7 @@ class NemoChonkAdapter(TTModelAdapter):
         self._yield_shape_key: Optional[Any] = None
         self._slot_extra_live: Dict[int, List[Tuple[str, Any]]] = {}
         self.last_step_traced: bool = False
+        self.last_recapture_ms: float = 0.0
 
         if warmup and self._batched is None:
             for warm_L, do_lg in ((2048, False), (1024, False), (512, False), (256, False), (64, True), (63, True)):
@@ -549,6 +550,7 @@ class NemoChonkAdapter(TTModelAdapter):
         if not self._solo_active or self._batched is None or self.runner is None:
             return
         self._release_solo_traces_only()
+        self.runner.drop_deferred_traces()
         self._batched.load_slot_from_states(0, self.runner.states, copy_dsa=False)
         self._solo_active = False
 
@@ -838,7 +840,7 @@ class NemoChonkAdapter(TTModelAdapter):
         snap_point = len(prompt_ids) - 1
         pos = reused
         prefill_path = "decode_m4"
-        recap_ms = 0.0
+        self.runner.drop_deferred_traces()  # of a request that ended with its first token
         chunked_prefill_ms = 0.0
 
         if full_suffix_len < PREFILL_CHUNKED_CROSSOVER and len(prompt_ids) < 2048:
@@ -881,7 +883,7 @@ class NemoChonkAdapter(TTModelAdapter):
             mtp_next = prompt_ids[reused + 1 : len(prompt_ids)] if need_mtp else None
             t_cp0 = time.perf_counter()
             pf_csz = self._choose_chunk_size(full_suffix_len)
-            last_lg, last_h_pt, recap_s = self.runner.prefill_chunked_suffix(
+            last_lg, last_h_pt, _ = self.runner.prefill_chunked_suffix(
                 prompt_ids[reused:],
                 mtp_next_tokens=mtp_next,
                 chunk_size=pf_csz,
@@ -892,6 +894,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 pad_to_prepared_ladder=True,
                 capture_spec=(need_mtp or bool(req_verify_widths)),
                 verify_widths_override=req_verify_widths,
+                defer_recapture=True,  # the first token goes out first; decode_step captures
                 post_prefill_verify_cb=(
                     (lambda _csz=pf_csz: self._verify_post_prefill_arena(shape_key=("solo_post_prefill", int(_csz))))
                     if (self._batched is not None and getattr(self._batched, "_trace_arena", None) is not None and self._batched._trace_names)
@@ -899,14 +902,8 @@ class NemoChonkAdapter(TTModelAdapter):
                 ),
             )
             cur_tok = int(last_lg.argmax().item())
-            recap_ms = recap_s * 1000.0
-            chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0 - recap_ms
-            h_dt = self.runner.h_norm_m1.dtype
-            h_pt = last_h_pt.float() if h_dt == ttnn.float32 else last_h_pt.to(torch.bfloat16)
-            ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(h_pt, dtype=h_dt, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.runner.rep),
-                self.runner.h_norm_m1,
-            )
+            chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0
+            self.runner.set_last_h(last_h_pt)
             pos = len(prompt_ids)
             if snapshot_cb is not None:
                 snapshot_cb(
@@ -954,7 +951,7 @@ class NemoChonkAdapter(TTModelAdapter):
             "prefill_path": prefill_path,
             "prefill_ms": (time.perf_counter() - t_pre0) * 1000.0,
             "chunked_prefill_ms": chunked_prefill_ms,
-            "trace_recapture_ms": recap_ms,
+            "trace_recapture_ms": 0.0,  # see last_recapture_ms after the first decode_step
         }
 
     def decode_step(self, cmd: StepCmd) -> StepResult:
@@ -1035,6 +1032,7 @@ class NemoChonkAdapter(TTModelAdapter):
         sampling = cmd.sampling[0] if cmd.sampling else st.sampling
         sampled = sampling.temperature > 0.0
 
+        self.last_recapture_ms = self.runner.capture_deferred_traces() * 1000.0
         eff_verify_k = st.supported_verify_k if cur_pos < (self.runner._verify_max_len - 64) else ()
         t0 = time.perf_counter()
         committed, cur_K, n_acc, next_k, next_ema, primed, _src = execute_spec_decode_step(

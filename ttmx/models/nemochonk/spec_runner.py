@@ -66,6 +66,8 @@ class NemoChonkSpecRunner:
         self.max_seq_len = max_seq_len
         self._external_dsa_states = external_dsa_states
         self._defer_trace_capture = bool(defer_trace_capture)
+        self._deferred_capture: Optional[dict] = None  # recapture_traces arguments, see capture_deferred_traces
+        self._last_h_host = None
         session.assert_no_active_trace("NemoChonkSpecRunner.__init__")
 
         if external_dsa_states is not None:
@@ -839,6 +841,7 @@ class NemoChonkSpecRunner:
                 self._captured_direct_row_offset = None
 
     def reset_states(self):
+        self.drop_deferred_traces()
         for mi in self.gdp_ids:
             st = self.states[mi]
             st.pos = 0
@@ -1041,7 +1044,7 @@ class NemoChonkSpecRunner:
                 for r in range(M):
                     with self.sess.capture_trace(f"set_mtp_h_v{M}_{r}", cq_id=0):
                         self._run_set_mtp_h_verify(M, r)
-            for r in range(max(self.max_M - 1, 1)):
+            for r in range(max(active_verify_widths, default=1) - 1):  # M rows need rollback to rows 0..M-2
                 with self.sess.capture_trace(f"rollback_{r}", cq_id=0):
                     self._run_rollback_graph(r)
         else:
@@ -1055,6 +1058,29 @@ class NemoChonkSpecRunner:
                     ttnn.copy(self._recap_cp[mi], st.conv_packed)
         ttnn.synchronize_device(self.md)
         return time.perf_counter() - t0
+
+    def set_last_h(self, h_norm: torch.Tensor) -> None:
+        """Put the prompt's last hidden state [1, 1, 1, 3072] where the first draft reads it."""
+        dt = self.h_norm_m1.dtype
+        self._last_h_host = ttnn.from_torch(
+            h_norm.float() if dt == ttnn.float32 else h_norm.to(torch.bfloat16),
+            dtype=dt, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep,
+        )
+        ttnn.copy_host_to_device_tensor(self._last_h_host, self.h_norm_m1)
+
+    def capture_deferred_traces(self) -> float:
+        """Capture the traces that `prefill_chunked_suffix(defer_recapture=True)` left out; return the seconds."""
+        deferred, self._deferred_capture = self._deferred_capture, None
+        if deferred is None:
+            return 0.0
+        seconds = self.recapture_traces(preserve_state=True, **deferred)
+        if self._last_h_host is not None:  # captured graphs may have written h_norm_m1
+            ttnn.copy_host_to_device_tensor(self._last_h_host, self.h_norm_m1)
+        return seconds
+
+    def drop_deferred_traces(self) -> None:
+        self._deferred_capture = None
+        self._last_h_host = None
 
     def prefill_chunked_suffix(
         self,
@@ -1071,6 +1097,7 @@ class NemoChonkSpecRunner:
         moe_shape_log: Optional[List] = None,
         capture_spec: bool = True,
         skip_recapture: bool = False,
+        defer_recapture: bool = False,
         verify_widths_override: Optional[Tuple[int, ...]] = None,
         capture_mtp_kv_only: bool = False,
         post_prefill_verify_cb=None,
@@ -1079,11 +1106,13 @@ class NemoChonkSpecRunner:
 
         Safe against the allocation-under-trace hang class: releases all active traces first,
         runs `prefill_chunked` (which allocates/frees chunk temporaries cleanly), then recaptures
-        traces while preserving all GDP/DSA/MTP state.
+        traces while preserving all GDP/DSA/MTP state. With `defer_recapture` the caller gets the first token before
+        that, and must call `capture_deferred_traces` before the next step.
         """
         from ttmx.models.nemochonk.prefill import prefill_chunked
 
         self._release_own_traces()
+        self.drop_deferred_traces()
         has_batched_live = any(k.startswith("m3a_batched_") for k in self.sess._captured_traces)
         pf_scope = corruptible_allocation_scope(self.md, ttnn) if has_batched_live else contextlib.nullcontext()
         try:
@@ -1126,15 +1155,17 @@ class NemoChonkSpecRunner:
                 recap_s = 0.0
             else:
                 cur_end = self.states[self.dsa_ids[0]].cur_len
-                need_short = (self._short_kv_len is not None) and (cur_end < self._short_kv_len - 128)
-                recap_s = self.recapture_traces(
-                    preserve_state=True,
-                    need_short=need_short,
+                capture = dict(
+                    need_short=(self._short_kv_len is not None) and (cur_end < self._short_kv_len - 128),
                     cur_end=cur_end,
                     capture_spec=capture_spec,
                     verify_widths_override=verify_widths_override,
                     capture_mtp_kv_only=capture_mtp_kv_only,
                 )
+                if defer_recapture:
+                    self._deferred_capture, recap_s = capture, 0.0
+                else:
+                    recap_s = self.recapture_traces(preserve_state=True, **capture)
         if compute_logits:
             return last_logits, last_h_norm_pt, recap_s
         return last_h_norm_pt, recap_s
