@@ -34,7 +34,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-ROOT = Path("/home/ttuser/work/nemochonk")
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 EMX_REPO = Path("/home/ttuser/work/upstream/endpointmaxxing")
@@ -166,6 +166,7 @@ def main() -> int:
         "stage": f"TTMX M2 Full Card Gate ({args.pin}: Real emx + Multi-Dialect + Prefix Reuse + Tenant Isolation + 20-Abort + Needle HTTP)",
         "pin": args.pin,
         "engine_yaml": str(engine_yaml),
+        "git_commit": subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], text=True).strip(),
         "emx_commit": emx_commit,
         "emx_binary_sha256": emx_sha256,
         "emx_home": str(emx_home),
@@ -184,6 +185,7 @@ def main() -> int:
                 "model", "add", "nemochonk", str(MODEL_DIR),
                 "--engine", engine_id,
                 "--devices", "4",
+                "--var", f"ttmx_root={ROOT}",
                 "--var", f"cache=/home/ttuser/work/scratch/nemochonk_tt_cache{cache_sfx}",
                 "--var", f"k1_cache=/home/ttuser/work/scratch/nemochonk_k1_cache{cache_sfx}",
                 "--var", f"kernel_cache=/home/ttuser/work/scratch/tt_metal_cache{cache_sfx}",
@@ -384,6 +386,7 @@ def main() -> int:
             {"prompt_token_ids": p_2048, "max_tokens": 4, "temperature": 0.0, "prefix_reuse": True},
             headers={"X-EMX-Tenant": "tenant_a"},
         )
+        saved = len({r["cached_tokens"] for r in prefix_results})  # tenant_a's prefixes of step 3; p_2048 is one of them
         st_ev, ev_resp = http_json(f"{be_url}/admin/tenants/tenant_a/evict", "POST")
         st_a2, r_a2 = http_json(
             f"{be_url}/v1/chat/completions", "POST",
@@ -395,7 +398,7 @@ def main() -> int:
             "cross_tenant_b_cached": b_cached,
             "evict_response": ev_resp,
             "post_evict_a_cached": a_post_evict_cached,
-            "passed": (b_cached == 0 and st_ev == 200 and ev_resp.get("evicted_snapshots") == 1 and a_post_evict_cached == 0),
+            "passed": (b_cached == 0 and st_ev == 200 and ev_resp.get("evicted_snapshots") == saved and a_post_evict_cached == 0),
         }
         print(f"Tenant isolation: b_cached={b_cached}, evict={ev_resp}, post_evict_a={a_post_evict_cached}, passed={results['tenant_isolation']['passed']}", flush=True)
 
