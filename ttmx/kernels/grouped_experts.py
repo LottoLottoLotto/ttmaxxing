@@ -617,6 +617,7 @@ class NemoChonkGroupedExperts:
 
 
 EXPERT_BATCH_SIZES = (1, 2, 4, 8)
+MAX_SERVER_EXPERT_BATCH = 4  # the kernel's buffers for 8 overlap the L1 tensors of the server's decode runners
 
 
 def expert_batch() -> int:
@@ -633,6 +634,16 @@ def expert_rows() -> bool:
     if rows and not expert_batch():
         raise ValueError("TTMX_EXPERT_ROWS needs TTMX_EXPERT_BATCH")
     return rows
+
+
+def check_server_expert_flags() -> None:
+    """Raise if the server cannot run with these flags; otherwise its first long prompt would fail."""
+    if expert_batch() > MAX_SERVER_EXPERT_BATCH:
+        raise ValueError(
+            f"TTMX_EXPERT_BATCH={expert_batch()} needs more L1 memory than the server leaves free: "
+            f"use TTMX_EXPERT_BATCH={MAX_SERVER_EXPERT_BATCH}"
+        )
+    expert_rows()
 
 
 class NemoChonkExpertBatches:

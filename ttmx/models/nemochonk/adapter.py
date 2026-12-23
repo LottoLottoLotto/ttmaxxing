@@ -28,7 +28,7 @@ from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.mtp import MTPHeadTT
 from ttmx.blocks.ops import env_flag, fused_wide_prefill_mode
-from ttmx.kernels.grouped_experts import expert_batch, expert_rows, moe_meta_backend
+from ttmx.kernels.grouped_experts import check_server_expert_flags, expert_batch, expert_rows, moe_meta_backend
 from ttmx.models.nemochonk.prefill import prefill_chunked
 from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
 from ttmx.backend.ttnn import ChipLockManager, DeviceSession
@@ -132,6 +132,7 @@ class NemoChonkAdapter(TTModelAdapter):
         enable_lookup_draft: Optional[bool] = None,
         moe_device_topk: Optional[bool] = None,
     ) -> None:
+        check_server_expert_flags()
         eff_prec = (precision or os.environ.get("NEMOCHONK_PRECISION", "bfp8")).strip().lower()
         if eff_prec not in ("bfp8", "release"):
             raise ValueError(f"Unsupported NemoChonk precision {eff_prec!r}; expected 'bfp8' or 'release'")

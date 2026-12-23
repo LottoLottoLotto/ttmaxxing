@@ -19,14 +19,10 @@ import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-try:
-    import ttnn  # noqa: F401
-except ImportError:
-    sys.modules["ttnn"] = MagicMock()
-
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from ttmx.tests import test_dangling_solo_trace_fix as _stub  # noqa: E402,F401  (installs the ttnn stub)
 from ttmx.kernels.grouped_experts import EXPERT_BATCH_SIZES, NemoChonkExpertBatches, expert_batch, expert_rows  # noqa: E402
 
 KERNEL = ROOT / "ttmx" / "kernels" / "src" / "nemochonk_expert_batches.cpp"
@@ -146,9 +142,50 @@ def test_flag():
     print("PASS test_flag")
 
 
+def test_server_refuses_a_batch_of_8():
+    """The adapter must stop before it takes the chips, with a message that names the value to use."""
+    from ttmx.models.nemochonk import adapter
+
+    class Started(Exception):
+        pass
+
+    def start(batch: str, rows: str = "0") -> None:
+        env = {"TTMX_EXPERT_BATCH": batch, "TTMX_EXPERT_ROWS": rows, "NEMOCHONK_PRECISION": "release"}
+        with patch.dict(os.environ, env), patch.object(adapter, "ChipLockManager", side_effect=Started):
+            adapter.NemoChonkAdapter("model", "stock", "k1", device_group=MagicMock())
+
+    for batch, rows in (("0", "0"), ("2", "0"), ("4", "0"), ("4", "1")):
+        try:
+            start(batch, rows)
+        except Started:
+            continue
+        raise AssertionError(f"batch {batch} did not start")
+    for batch, rows, message in (("8", "0", "use TTMX_EXPERT_BATCH=4"), ("0", "1", "TTMX_EXPERT_ROWS needs")):
+        try:
+            start(batch, rows)
+        except ValueError as e:
+            assert message in str(e), e
+            continue
+        raise AssertionError(f"batch {batch}, rows {rows} was accepted")
+    print("PASS test_server_refuses_a_batch_of_8")
+
+
+def test_mutation_server_check():
+    with patch("ttmx.models.nemochonk.adapter.check_server_expert_flags", lambda: None):
+        try:
+            test_server_refuses_a_batch_of_8()
+        except BaseException as e:
+            assert type(e).__name__ == "Started", e
+            print("PASS test_mutation_server_check")
+            return
+    raise AssertionError("mutation not caught")
+
+
 if __name__ == "__main__":
     test_kernel_protocol()
     test_simulator_catches_broken_protocols()
     test_buffers_fit_and_never_wrap_mid_column()
     test_flag()
+    test_server_refuses_a_batch_of_8()
+    test_mutation_server_check()
     print("ALL PASSED")
