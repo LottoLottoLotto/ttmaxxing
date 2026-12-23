@@ -318,7 +318,7 @@ class ShortcutMoETT:
         self.k1_router = None
         self.k1_experts = None
         self.prefill_router_topk: Optional[PrefillRouterTopk] = None
-        self._expert_batches: Dict[int, NemoChonkExpertBatches] = {}
+        self._expert_batches: Dict[Tuple[int, bool], NemoChonkExpertBatches] = {}
 
         if use_k1:
             if route_buffers is not None:
@@ -582,14 +582,14 @@ class ShortcutMoETT:
             )
         return self._grouped_experts
 
-    def get_expert_batches(self, max_batch: int) -> NemoChonkExpertBatches:
-        """The expert kernel for TTMX_EXPERT_BATCH=max_batch, kept so that its program is built once."""
-        if max_batch not in self._expert_batches:
-            self._expert_batches[max_batch] = NemoChonkExpertBatches(
+    def get_expert_batches(self, max_batch: int, rows: bool) -> NemoChonkExpertBatches:
+        """The expert kernel for TTMX_EXPERT_BATCH and TTMX_EXPERT_ROWS, kept so that its program is built once."""
+        if (max_batch, rows) not in self._expert_batches:
+            self._expert_batches[max_batch, rows] = NemoChonkExpertBatches(
                 self.md, self.w1_bank, self.w2_bank, max_batch=max_batch,
-                latent=768, intermediate=1024, num_experts=self.num_experts,
+                latent=768, intermediate=1024, num_experts=self.num_experts, rows=rows,
             )
-        return self._expert_batches[max_batch]
+        return self._expert_batches[max_batch, rows]
 
     def forward_k1_verify_M_inplace(self, ffn_in_bf16, shortcut_in_bf16, M: int, k1_bufs: dict):
         """Fully on-device M-row S6-MoE / K1 ShortcutMoE verify (M in {1, 2, 4}; 10 launches/layer)."""

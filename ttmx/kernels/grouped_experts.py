@@ -16,6 +16,7 @@ import numpy as np
 import torch
 import ttnn
 
+from ttmx.blocks.ops import env_flag
 from ttmx.core.scheduler import PREPARED_CHUNK_LADDER
 from ttmx.kernels.host_build import LIBRARY
 from ttmx.kernels.unified_kernel_descriptor import (
@@ -389,21 +390,36 @@ def grouped_pack(
     return packed, weights
 
 
+# Columns per page of the row-major expert output, `block_columns` in nemochonk_expert_batches.cpp.
+BLOCK_COLUMNS = 4
+
+
 def grouped_combine(
     packed_out_fp32: ttnn.Tensor,
     inverse_u32: ttnn.Tensor,
     selected: int = 10,
 ) -> ttnn.Tensor:
-    """Gather & sum `selected` FP32 rows per token -> RNE BF16 tilized [1,1,C,H] DRAM tensor."""
+    """Gather & sum `selected` FP32 rows per token -> RNE BF16 tilized [1,1,C,H] DRAM tensor.
+
+    `packed_out_fp32` holds the expert outputs as tiles [1, 1, G*32, H], or row-major in blocks as
+    `NemoChonkExpertBatches(rows=True)` writes them: [1, G, H / 128, 32 * 128].
+    """
     device = packed_out_fp32.device()
     tokens = inverse_u32.shape[-2]
-    hidden = packed_out_fp32.shape[-1]
+    blocked = packed_out_fp32.layout == ttnn.ROW_MAJOR_LAYOUT
+    if blocked:
+        _, groups, blocks, _ = packed_out_fp32.shape
+        hidden, max_packed_rows, chunk = int(blocks) * BLOCK_COLUMNS * 32, int(groups) * 32, BLOCK_COLUMNS
+    else:
+        hidden, max_packed_rows = packed_out_fp32.shape[-1], int(packed_out_fp32.shape[-2])
+        chunk = next(c for c in (4, 2, 1) if (hidden // 32) % c == 0)
     width_tiles = hidden // 32
-    chunk = next(c for c in (4, 2, 1) if width_tiles % c == 0)
     items = ((tokens + 31) // 32) * (width_tiles // chunk)
 
     out = ttnn.empty([1, 1, tokens, hidden], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    rows_rm = ttnn.to_layout(packed_out_fp32, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    rows_rm = packed_out_fp32
+    if not blocked:
+        rows_rm = ttnn.to_layout(packed_out_fp32, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     cores, cs = _workers(device, items)
     tensors = [rows_rm, inverse_u32, out]
@@ -411,7 +427,6 @@ def grouped_combine(
     for t in tensors:
         args.extend(_accessor_args(t))
     addresses = [t.buffer_address() for t in tensors]
-    max_packed_rows = int(packed_out_fp32.shape[-2])
     max_packed_rows_ct = 2048 * 32
     max_tokens_ct = 4096
     if int(inverse_u32.shape[-1]) != 32:
@@ -427,6 +442,7 @@ def grouped_combine(
         ("selected", selected),
         ("chunk", chunk),
         ("max_packed_rows_ct", max_packed_rows_ct),
+        ("blocked_rows", int(blocked)),
         ("max_tokens_ct", max_tokens_ct),
     ]
 
@@ -464,7 +480,8 @@ def grouped_combine(
     ]
     prog = ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, cbs=cbs, semaphores=[])
     ttnn.generic_op(tensors, prog)
-    rows_rm.deallocate(False)
+    if not blocked:
+        rows_rm.deallocate(False)
     return out
 
 
@@ -610,11 +627,20 @@ def expert_batch() -> int:
     return int(raw)
 
 
+def expert_rows() -> bool:
+    """TTMX_EXPERT_ROWS: batched experts write row-major output, so `grouped_combine` needs no untilize."""
+    rows = env_flag("TTMX_EXPERT_ROWS")
+    if rows and not expert_batch():
+        raise ValueError("TTMX_EXPERT_ROWS needs TTMX_EXPERT_BATCH")
+    return rows
+
+
 class NemoChonkExpertBatches:
     """w1 -> activation * route weight -> w2 for whole batches of groups, one core per batch (one launch).
 
     Bit-identical to `NemoChonkGroupedExperts`, which reads the weights again for every group, reads every input tile
     on eight cores and sends the hidden activations through DRAM. The protocol is described in the kernel source.
+    With `rows=True` the same values are written row-major in blocks of 4 columns, see `grouped_combine`.
     """
 
     MAX_GROUPS = 2047
@@ -633,13 +659,14 @@ class NemoChonkExpertBatches:
         latent: int = 768,
         intermediate: int = 1024,
         num_experts: int = 512,
+        rows: bool = False,
         max_workers: Optional[int] = None,
     ) -> None:
         if max_batch not in EXPERT_BATCH_SIZES:
             raise ValueError(f"max_batch={max_batch}: expected one of {EXPERT_BATCH_SIZES}")
         grid = device.compute_with_storage_grid_size()
-        self.w1_bank, self.w2_bank = w1_bank, w2_bank
-        self.max_batch, self.num_experts = max_batch, num_experts
+        self.device, self.w1_bank, self.w2_bank = device, w1_bank, w2_bank
+        self.max_batch, self.num_experts, self.rows = max_batch, num_experts, rows
         self.banks = device.dram_grid_size().x
         self.latent, self.hidden = latent // 32, intermediate // 32
         self.cores, self.core_set = _workers(device, min(max_workers or grid.x * grid.y, grid.x * grid.y))
@@ -648,12 +675,12 @@ class NemoChonkExpertBatches:
         if w1_bank.dtype != ttnn.bfloat8_b or w2_bank.dtype != ttnn.bfloat8_b:
             raise ValueError("expert weights must be BFP8_B")
         self.weight_tile_bytes = w1_bank.get_tile().get_tile_size(w1_bank.dtype)
-        self.cb_pages = self.plan_buffers(self.latent, self.hidden, max_batch, self.weight_tile_bytes)
+        self.cb_pages = self.plan_buffers(self.latent, self.hidden, max_batch, self.weight_tile_bytes, rows)
         self._program = None
         self._signature = None
 
     @classmethod
-    def plan_buffers(cls, latent: int, hidden: int, batch: int, weight_tile_bytes: int) -> dict:
+    def plan_buffers(cls, latent: int, hidden: int, batch: int, weight_tile_bytes: int, rows: bool = False) -> dict:
         """{cb index: (pages, page bytes)}, checked against the L1 budget and for pushes that never wrap mid-column."""
         # Weight columns are `latent` tiles for w1 and `hidden` for w2. Both must divide the buffer, and each stage
         # (hidden * latent tiles) must end where it began, or a column would run past the end of the buffer.
@@ -666,7 +693,7 @@ class NemoChonkExpertBatches:
             1: (weights, weight_tile_bytes),
             2: (1, 64),  # batch for the weight reader
             3: (1, 64),  # batch for compute
-            4: (2 * batch, 4096),  # y
+            4: ((BLOCK_COLUMNS if rows else 2) * batch, 4096),  # y
             5: (batch, 2048),  # route weights
             6: (batch * hidden, 2048),  # hidden activations
             7: (1, cls.META_BYTES),
@@ -674,6 +701,12 @@ class NemoChonkExpertBatches:
         total = sum(n * size for n, size in pages.values())
         if total > cls.L1_BUDGET:
             raise ValueError(f"batches of {batch} groups need {total} bytes of L1 per core, over {cls.L1_BUDGET}")
+        if rows:
+            # Tiles waiting to be untilized, in x's memory: x is always empty while they exist (see the kernel).
+            x_bytes, block_pages = batch * latent * 2048, batch * BLOCK_COLUMNS
+            if x_bytes % (block_pages * 4096):
+                raise ValueError(f"x of {latent} tiles per group cannot hold whole blocks of {BLOCK_COLUMNS} columns")
+            pages[8] = (x_bytes // 4096, 4096)
         return pages
 
     def _build(self, x, route_weights, experts_meta, y_out):
@@ -682,13 +715,26 @@ class NemoChonkExpertBatches:
         cbs = [
             _cb(self.core_set, i, formats[i], size, pages, tile) if i in formats
             else _scratch_cb(self.core_set, i, pages * size)
-            for i, (pages, size) in self.cb_pages.items()
+            for i, (pages, size) in self.cb_pages.items() if i != 8
         ]
-        max_groups = min(int(x.shape[-2]) // 32, int(y_out.shape[-2]) // 32, int(experts_meta.shape[-1]) - 1)
+        compute = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, dst_full_sync_en=False
+        )
+        if self.rows:
+            cbs[0].format_descriptors = [  # buffers 0 and 8 share their memory
+                ttnn.CBFormatDescriptor(0, ttnn.bfloat16, 2048, tile), ttnn.CBFormatDescriptor(8, ttnn.float32, 4096, tile)
+            ]
+            unpack = [ttnn.UnpackToDestMode.Default] * 64
+            unpack[8] = ttnn.UnpackToDestMode.UnpackToDestFp32  # untilize must not round
+            compute.unpack_to_dest_mode = unpack
+        y_groups, y_width = int(y_out.shape[-2]) // 32, int(y_out.shape[-1])
+        if self.rows:
+            y_groups, y_width = int(y_out.shape[1]), int(y_out.shape[2]) * BLOCK_COLUMNS * 32
+        max_groups = min(int(x.shape[-2]) // 32, y_groups, int(experts_meta.shape[-1]) - 1)
         meta_bytes = int(experts_meta.shape[-1]) * 4
         if not 1 <= max_groups <= self.MAX_GROUPS or meta_bytes > self.META_BYTES:
             raise ValueError(f"expert batches: {max_groups} groups or {meta_bytes} metadata bytes are out of range")
-        widths = tuple(int(t.shape[-1]) for t in (x, y_out, route_weights))
+        widths = (int(x.shape[-1]), y_width, int(route_weights.shape[-1]))
         if widths != (self.latent * 32, self.latent * 32, 32) or int(route_weights.shape[-2]) < max_groups * 32:
             raise ValueError(f"expert batches: unexpected widths {widths} or too few route weights")
         common = [
@@ -697,6 +743,7 @@ class NemoChonkExpertBatches:
             ("banks", self.banks),
             ("max_batch_groups", self.max_batch),
             ("max_groups_ct", self.MAX_GROUPS),
+            ("rows_out", int(self.rows)),
         ]
         inputs = (x, experts_meta, y_out, route_weights)
         addresses = [t.buffer_address() for t in inputs]
@@ -711,9 +758,7 @@ class NemoChonkExpertBatches:
             ],
             ncrisc_named_compile_time_args=[*common, ("weight_tile_bytes", self.weight_tile_bytes)],
             trisc_named_compile_time_args=common,
-            trisc_compute_config=ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, dst_full_sync_en=False
-            ),
+            trisc_compute_config=compute,
             per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
                 brisc_args=[(c, [*addresses, i, len(workers), max_groups, meta_bytes]) for i, c in workers],
                 ncrisc_args=[(c, [*weights, i]) for i, c in workers],
@@ -721,6 +766,15 @@ class NemoChonkExpertBatches:
             ),
         )
         return ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, cbs=cbs, semaphores=[])
+
+    def empty_output(self, groups: int) -> ttnn.Tensor:
+        """An uninitialized output tensor for `groups` groups, in the layout this instance writes."""
+        width = self.latent * 32
+        shape = [1, groups, width // (BLOCK_COLUMNS * 32), 32 * BLOCK_COLUMNS * 32] if self.rows else [1, 1, groups * 32, width]
+        return ttnn.empty(
+            shape, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT if self.rows else ttnn.TILE_LAYOUT,
+            device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
 
     def run(self, x_packed, route_packed, experts_meta, y_out) -> ttnn.Tensor:
         """Write the FP32 expert outputs of every group in `experts_meta` to `y_out`; other rows are left as they are."""

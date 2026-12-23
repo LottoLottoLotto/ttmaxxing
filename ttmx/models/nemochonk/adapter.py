@@ -28,7 +28,7 @@ from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.mtp import MTPHeadTT
 from ttmx.blocks.ops import env_flag, fused_wide_prefill_mode
-from ttmx.kernels.grouped_experts import expert_batch, moe_meta_backend
+from ttmx.kernels.grouped_experts import expert_batch, expert_rows, moe_meta_backend
 from ttmx.models.nemochonk.prefill import prefill_chunked
 from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
 from ttmx.backend.ttnn import ChipLockManager, DeviceSession
@@ -439,6 +439,7 @@ class NemoChonkAdapter(TTModelAdapter):
             "fused_wide_prefill": fused_wide_prefill_mode(),
             "fused_gdp_prefill": env_flag("TTMX_FUSED_GDP_PREFILL"),
             "expert_batch": expert_batch(),
+            "expert_rows": expert_rows(),
             "fused_ffn_act": env_flag("TTMX_FUSED_FFN_ACT"),
             "prog_cache_guard": self.sess.prog_cache_guard_stats(),
         }
