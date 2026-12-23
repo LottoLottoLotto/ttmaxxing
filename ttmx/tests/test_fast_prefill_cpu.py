@@ -54,7 +54,7 @@ def behind_the_protocol() -> EngineClient:
 
 
 SHOWN = {  # what /health must say for the flags of the set, and without them
-    "sparse_prefill": (True, False), "fused_wide_prefill": ("rows", "off"), "fused_gdp_prefill": (True, False),
+    "fused_wide_prefill": ("rows", "off"), "fused_gdp_prefill": (True, False),
     "expert_batch": (4, 0), "expert_rows": (True, False), "fused_ffn_act": (True, False), "fast_prefill": (True, False),
 }
 
@@ -84,8 +84,8 @@ def test_switch() -> None:
             info = serve(*flags, **env)
             got, want = {k: info[k] for k in SHOWN}, {k: v[which] for k, v in SHOWN.items()}
             assert got == want, (flags, got)
-    one = serve(TTMX_SPARSE_PREFILL="1")
-    assert one["sparse_prefill"] and not one["fast_prefill"], "one flag is not the whole set"
+    one = serve(TTMX_FUSED_GDP_PREFILL="1")
+    assert one["fused_gdp_prefill"] and not one["fast_prefill"], "one flag is not the whole set"
 
 
 def test_workspace_is_never_allocated_under_a_trace() -> None:

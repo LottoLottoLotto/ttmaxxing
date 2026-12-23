@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests for sparse prefill attention (`TTMX_SPARSE_PREFILL`) and the block copy it is built on.
+"""CPU tests for sparse prefill attention and the block copy it is built on.
 
 * The real `_dsa_chunk_prefill` and `sparse_attention` run on a stub `ttnn` with one torch tensor per chip, where tt-metal's
   sparse ops are replaced by what their documentation promises. A whole prompt, chunk by chunk, must give the output of

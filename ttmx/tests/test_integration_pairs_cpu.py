@@ -52,7 +52,7 @@ class FakeRig:
 
     @staticmethod
     def prefill_error() -> float:
-        return 0.02 if os.environ.get("TTMX_SPARSE_PREFILL") == "1" else 0.03
+        return 0.02 if os.environ.get("TTMX_EXPERT_BATCH") == "4" else 0.03
 
     def alone(self, user, sampling=gate.GREEDY) -> int:
         self.state[0], self.far[0], self.lone, self.pending = 0, self.prefill_error(), user, True
@@ -149,7 +149,7 @@ class NoLateCapture(FakeRig):
 class CoarsePrefill(FakeRig):
     @staticmethod
     def prefill_error() -> float:
-        return 0.3 if os.environ.get("TTMX_SPARSE_PREFILL") == "1" else 0.03
+        return 0.3 if os.environ.get("TTMX_EXPERT_BATCH") == "4" else 0.03
 
 
 def failed(rig: FakeRig, *names: str) -> List[str]:

@@ -23,7 +23,7 @@ import ttnn
 from nemochonk_ref import sigmoid_bias_topk
 from ttmx.core.chunk_plan import prefill_chunks
 from ttmx.models.nemochonk.model import NemoChonkModelTT
-from ttmx.blocks.sparse_prefill import SparsePrefillWorkspace, sparse_attention, sparse_prefill_enabled, write_chunk
+from ttmx.blocks.sparse_prefill import SparsePrefillWorkspace, sparse_attention, write_chunk
 from ttmx.blocks.ops import (
     PrefillWide,
     all_gather_tp,
@@ -239,7 +239,8 @@ def _dsa_chunk_prefill(
     valid_len: Optional[int] = None,
     dsa_valid_mask_bf16=None,
     dsa_valid_mask_ik_bf16=None,
-    sparse: Optional[SparsePrefillWorkspace] = None,
+    *,
+    sparse: SparsePrefillWorkspace,
 ):
     """Chunked DSA prefill for x_bf16 [1, 1, C, 3072] BF16 -> returns [1, 1, C, 3072] FP32 on device.
     For tile-aligned chunks (C % 32 == 0 and pos0 % 32 == 0), runs QK^T, indexer, softmax, and PV
@@ -317,7 +318,9 @@ def _dsa_chunk_prefill(
         v_tiles_rows = ((vlen + 31) // 32) * 32 if is_padded else C
         pos1_write = pos0 + v_tiles_rows
 
-        if sparse is not None and pos1 > dsa_layer.topk and C % 64 == 0 and pos0 % 64 == 0 and ik_bf16 is not None:
+        if pos1 > dsa_layer.topk:
+            if C % 64 or pos0 % 64 or ik_bf16 is None:
+                raise ValueError(f"DSA prefill above {dsa_layer.topk} tokens needs whole blocks of 64 and a paged indexer cache, not {C} tokens at {pos0}")
             n_blocks = (pos1_write + bs - 1) // bs
             blocks = [int(b) for b in bt[:n_blocks]] if bt is not None else list(range(n_blocks))
             if len(blocks) < n_blocks or n_blocks * bs > cap:
@@ -372,11 +375,8 @@ def _dsa_chunk_prefill(
             copy_tiles_to_paged_kv(v_tt, state_tt.v_cache_paged, pos0=pos0, C=v_tiles_rows, head_dim=256)
             if ik_bf16 is not None:
                 copy_tiles_to_paged_kv(ik_bf16, state_tt.idx_k_cache_paged, pos0=pos0, C=v_tiles_rows, head_dim=dsa_layer.idx_head_dim)
-        # Keep ik_bf16 alive if is_padded and pos0 > 0 (needed to concat with ik_prev for sparse indexer!)
-        need_ik_bf16_concat = (is_padded and pos0 > 0 and pos1 > dsa_layer.topk and ik_bf16 is not None)
-        if ik_bf16 is not None and not need_ik_bf16_concat:
+        if ik_bf16 is not None:
             ik_bf16.deallocate(True)
-            ik_bf16 = None
 
         if pos0 == 0:
             k_all = k_tt
@@ -472,213 +472,11 @@ def _dsa_chunk_prefill(
         q4 = ttnn.typecast(q4_f, ttnn.bfloat16)
         q4_f.deallocate(True)
 
-        use_causal_fast = (pos0 == 0) and (pos1 <= dsa_layer.topk)
-        mask_tt = None
-        o4 = None
-        if use_causal_fast:
-            mask_h = None
-        elif pos1 <= dsa_layer.topk:
+        use_causal_fast = pos0 == 0
+        if not use_causal_fast:
             q_pos = torch.arange(pos0, pos1).unsqueeze(1)
             k_pos = torch.arange(0, pos1).unsqueeze(0)
             mask_h = torch.where(k_pos > q_pos, -1e4, 0.0).to(torch.bfloat16).reshape(1, 1, C, pos1)
-        else:
-            ti0 = time.perf_counter()
-            import os as _os
-            use_dev_topk = _os.environ.get("NEMOCHONK_DSA_DEV_TOPK", "1") == "1"
-            qn_tt = ttnn.linear(x_bf16, dsa_layer.idx_w_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
-            from ttmx.blocks.ops import exact_layernorm
-            q_in_n = exact_layernorm(x_bf16, dsa_layer.idx_q_norm_w, dsa_layer.idx_q_norm_b, dsa_layer.idx_norm_eps, out_dtype=ttnn.bfloat16)
-            iq_tt = ttnn.linear(q_in_n, dsa_layer.idx_wq_b, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
-            q_in_n.deallocate(True)
-
-            if has_paged_ik:
-                ik_flat = ttnn.reshape(state_tt.idx_k_cache_paged, (1, 1, cap, dsa_layer.idx_head_dim))
-                if is_padded and pos0 > 0 and ik_bf16 is not None:
-                    if bt is not None:
-                        n_blk_prev = (pos0 + bs - 1) // bs
-                        prev_runs = coalesce_block_runs([int(bt[i]) for i in range(n_blk_prev)])
-                        ik_parts = []
-                        rem_r = pos0
-                        for p_start, n_blk in prev_runs:
-                            r_rows = min(rem_r, n_blk * bs)
-                            r0 = p_start * bs
-                            ik_parts.append(ttnn.slice(ik_flat, [0, 0, r0, 0], [1, 1, r0 + r_rows, dsa_layer.idx_head_dim]))
-                            rem_r -= r_rows
-                        ik_parts.append(ik_bf16)
-                        ik_bf = ttnn.concat(ik_parts, dim=2)
-                        for t in ik_parts:
-                            t.deallocate(True)
-                    else:
-                        ik_prev = ttnn.slice(ik_flat, [0, 0, 0, 0], [1, 1, pos0, dsa_layer.idx_head_dim])
-                        ik_bf = ttnn.concat([ik_prev, ik_bf16], dim=2)
-                        ik_prev.deallocate(True); ik_bf16.deallocate(True)
-                    ik_bf16 = None
-                elif bt is not None:
-                    n_blk_r = (pos1 + bs - 1) // bs
-                    read_runs = coalesce_block_runs([int(bt[i]) for i in range(n_blk_r)])
-                    if len(read_runs) == 1:
-                        r0 = read_runs[0][0] * bs
-                        ik_bf = ttnn.slice(ik_flat, [0, 0, r0, 0], [1, 1, r0 + pos1, dsa_layer.idx_head_dim])
-                    else:
-                        ik_parts = []
-                        rem_r = pos1
-                        for p_start, n_blk in read_runs:
-                            r_rows = min(rem_r, n_blk * bs)
-                            r0 = p_start * bs
-                            ik_parts.append(ttnn.slice(ik_flat, [0, 0, r0, 0], [1, 1, r0 + r_rows, dsa_layer.idx_head_dim]))
-                            rem_r -= r_rows
-                        ik_bf = ttnn.concat(ik_parts, dim=2)
-                        for t in ik_parts:
-                            t.deallocate(True)
-                else:
-                    ik_bf = ttnn.slice(ik_flat, [0, 0, 0, 0], [1, 1, pos1, dsa_layer.idx_head_dim])
-                ik_flat.deallocate(False)
-            else:
-                if len(state_tt._ik_dev_chunks) == 1:
-                    ik_all = state_tt._ik_dev_chunks[0]
-                    own_ik = False
-                else:
-                    ik_all = ttnn.concat(state_tt._ik_dev_chunks, dim=2)
-                    own_ik = True
-                ik_bf = ttnn.typecast(ik_all, ttnn.bfloat16)
-                if own_ik:
-                    ik_all.deallocate(True)
-            ikT = ttnn.permute(ik_bf, (0, 1, 3, 2))
-            ik_bf.deallocate(True)
-
-            hd_idx = dsa_layer.idx_head_dim
-            if use_dev_topk and (C * pos1 > 4096 * 8192):
-                # Sub-chunk queries & indexer heads whenever 4*C*pos1*2B > 256 MiB so peak DRAM
-                # stays < 600 MiB across all lengths (12K..262K) even at C=4096!
-                from ttmx.kernels.dsa_topk_mask import run_dsa_topk_mask
-                q_sub = 256 if pos1 > 131072 else (512 if pos1 > 65536 else 1024)
-                sdpa_cfg = ttnn.WormholeComputeKernelConfig(
-                    math_fidelity=ttnn.MathFidelity.HiFi2,
-                    math_approx_mode=False,
-                    fp32_dest_acc_en=False,
-                    packer_l1_acc=True,
-                )
-                o4_parts = []
-                for q0 in range(0, C, q_sub):
-                    q1 = min(C, q0 + q_sub)
-                    cq = q1 - q0
-                    iq_sub = ttnn.slice(iq_tt, [0, 0, q0, 0], [1, 1, q1, 4 * hd_idx])
-                    qn_sub = ttnn.slice(qn_tt, [0, 0, q0, 0], [1, 1, q1, 32])
-                    tot_sc_sub = None
-                    for h_i in range(4):
-                        iq_h = ttnn.slice(iq_sub, [0, 0, 0, h_i * hd_idx], [1, 1, cq, (h_i + 1) * hd_idx])
-                        sc_raw = ttnn.matmul(iq_h, ikT, dtype=ttnn.bfloat16, compute_kernel_config=cfg_pf)
-                        iq_h.deallocate(True)
-                        sc_r = ttnn.relu(sc_raw); sc_raw.deallocate(True)
-                        iw_h = ttnn.slice(qn_sub, [0, 0, 0, h_i], [1, 1, cq, h_i + 1])
-                        sc_w = ttnn.multiply(sc_r, iw_h)
-                        sc_r.deallocate(True); iw_h.deallocate(True)
-                        if tot_sc_sub is None:
-                            tot_sc_sub = sc_w
-                        else:
-                            nxt = ttnn.add(tot_sc_sub, sc_w)
-                            tot_sc_sub.deallocate(True); sc_w.deallocate(True)
-                            tot_sc_sub = nxt
-                    iq_sub.deallocate(True); qn_sub.deallocate(True)
-                    mask_sub = ttnn.empty(
-                        [1, 1, cq, pos1], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                        device=dsa_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    )
-                    run_dsa_topk_mask(tot_sc_sub, mask_sub, pos0=pos0 + q0, K=dsa_layer.topk)
-                    tot_sc_sub.deallocate(True)
-                    q4_sub = ttnn.slice(q4, [0, 0, q0, 0], [1, 4, q1, 256])
-                    sdpa_pc_sub = ttnn.SDPAProgramConfig(
-                        compute_with_storage_grid_size=dsa_layer.md.compute_with_storage_grid_size(),
-                        q_chunk_size=min(128, cq),
-                        k_chunk_size=128,
-                        exp_approx_mode=False,
-                    )
-                    o4_sub = ttnn.transformer.scaled_dot_product_attention(
-                        q4_sub, k_all, v_all, attn_mask=mask_sub, is_causal=False, scale=dsa_layer.scale,
-                        program_config=sdpa_pc_sub, compute_kernel_config=sdpa_cfg,
-                    )
-                    q4_sub.deallocate(True); mask_sub.deallocate(True)
-                    o4_parts.append(o4_sub)
-                iq_tt.deallocate(True); qn_tt.deallocate(True); ikT.deallocate(True)
-                o4 = o4_parts[0] if len(o4_parts) == 1 else ttnn.concat(o4_parts, dim=2)
-                if len(o4_parts) > 1:
-                    for p_t in o4_parts:
-                        p_t.deallocate(True)
-                mask_h = None
-
-            elif use_dev_topk:
-                from ttmx.kernels.dsa_topk_mask import run_dsa_topk_mask
-                iq_r = safe_reshape_tile(iq_tt, (1, C, 4, hd_idx))
-                iq_tt.deallocate(False)
-                iq4 = ttnn.permute(iq_r, (0, 2, 1, 3))
-                iq_r.deallocate(True)
-                sc4_raw = ttnn.matmul(iq4, ikT, dtype=ttnn.bfloat16, compute_kernel_config=cfg_pf)
-                iq4.deallocate(True); ikT.deallocate(True)
-                sc4_r = ttnn.relu(sc4_raw)
-                sc4_raw.deallocate(True)
-                iw4_s = ttnn.slice(qn_tt, [0, 0, 0, 0], [1, 1, C, 4])
-                qn_tt.deallocate(True)
-                iw4 = ttnn.permute(iw4_s, (0, 3, 2, 1))
-                iw4_s.deallocate(True)
-                sc4_w = ttnn.multiply(sc4_r, iw4)
-                sc4_r.deallocate(True); iw4.deallocate(True)
-                tot_sc_tt = ttnn.sum(sc4_w, dim=1, keepdim=True)
-                sc4_w.deallocate(True)
-                ti1 = time.perf_counter()
-
-                mask_tt = ttnn.empty(
-                    [1, 1, C, pos1], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                    device=dsa_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                )
-                run_dsa_topk_mask(tot_sc_tt, mask_tt, pos0=pos0, K=dsa_layer.topk)
-                tot_sc_tt.deallocate(True)
-                mask_h = None
-                ti2 = time.perf_counter()
-                if timers is not None:
-                    timers["dsa_idx_dev"] = timers.get("dsa_idx_dev", 0.0) + (ti1 - ti0)
-                    timers["dsa_topk_dev"] = timers.get("dsa_topk_dev", 0.0) + (ti2 - ti1)
-            else:
-                tot_sc_tt = None
-                for h_i in range(4):
-                    iq_h = ttnn.slice(iq_tt, [0, 0, 0, h_i * hd_idx], [1, 1, C, (h_i + 1) * hd_idx])
-                    sc_raw = ttnn.matmul(iq_h, ikT, dtype=ttnn.bfloat16, compute_kernel_config=cfg_pf)
-                    iq_h.deallocate(True)
-                    sc_r = ttnn.relu(sc_raw)
-                    sc_raw.deallocate(True)
-                    iw_h_tt = ttnn.slice(qn_tt, [0, 0, 0, h_i], [1, 1, C, h_i + 1])
-                    sc_w = ttnn.multiply(sc_r, iw_h_tt)
-                    sc_r.deallocate(True); iw_h_tt.deallocate(True)
-                    if tot_sc_tt is None:
-                        tot_sc_tt = sc_w
-                    else:
-                        nxt = ttnn.add(tot_sc_tt, sc_w)
-                        tot_sc_tt.deallocate(True); sc_w.deallocate(True)
-                        tot_sc_tt = nxt
-                qn_tt.deallocate(True); iq_tt.deallocate(True); ikT.deallocate(True)
-                ti1 = time.perf_counter()
-
-                tot_sc = ttnn.to_torch(ttnn.get_device_tensors(tot_sc_tt)[0])[0, 0, :C, :pos1].float()
-                tot_sc_tt.deallocate(True)
-                ti2 = time.perf_counter()
-
-                q_pos = torch.arange(pos0, pos1).unsqueeze(1)
-                k_pos = torch.arange(0, pos1).unsqueeze(0)
-                tot_sc = tot_sc.masked_fill(k_pos > q_pos, float("-inf"))
-                mask_h = torch.full((C, pos1), -1e4, dtype=torch.bfloat16)
-                valid_lens = torch.arange(pos0 + 1, pos1 + 1)
-                le_rows = (valid_lens <= dsa_layer.topk).nonzero(as_tuple=True)[0]
-                gt_rows = (valid_lens > dsa_layer.topk).nonzero(as_tuple=True)[0]
-                for r_i in le_rows.tolist():
-                    mask_h[r_i, : pos0 + r_i + 1] = 0.0
-                if gt_rows.numel() > 0:
-                    sel = torch.topk(tot_sc[gt_rows], k=dsa_layer.topk, dim=-1, sorted=False).indices
-                    mask_h[gt_rows] = mask_h[gt_rows].scatter(1, sel, 0.0)
-                mask_h = mask_h.reshape(1, 1, C, pos1)
-                ti3 = time.perf_counter()
-                if timers is not None:
-                    timers["dsa_idx_dev"] = timers.get("dsa_idx_dev", 0.0) + (ti1 - ti0)
-                    timers["dsa_idx_d2h"] = timers.get("dsa_idx_d2h", 0.0) + (ti2 - ti1)
-                    timers["dsa_topk_cpu"] = timers.get("dsa_topk_cpu", 0.0) + (ti3 - ti2)
 
         # S3/S9: Single fused FlashAttention-2 SDPA kernel (causal fast path for pos0==0 & pos1<=topk!)
         ts0 = time.perf_counter()
@@ -694,9 +492,7 @@ def _dsa_chunk_prefill(
             k_chunk_size=128,
             exp_approx_mode=False,
         )
-        if o4 is not None:
-            pass
-        elif use_causal_fast:
+        if use_causal_fast:
             o4 = ttnn.transformer.scaled_dot_product_attention(
                 q4, k_all, v_all, is_causal=True, scale=dsa_layer.scale,
                 program_config=sdpa_pc, compute_kernel_config=sdpa_cfg,
@@ -705,10 +501,9 @@ def _dsa_chunk_prefill(
             if timers is not None:
                 timers["dsa_sdpa"] = timers.get("dsa_sdpa", 0.0) + (ts1 - ts0)
         else:
-            if mask_tt is None:
-                mask_rm = ttnn.from_torch(mask_h, device=dsa_layer.md, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
-                mask_tt = ttnn.tilize(mask_rm)
-                mask_rm.deallocate(True)
+            mask_rm = ttnn.from_torch(mask_h, device=dsa_layer.md, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
+            mask_tt = ttnn.tilize(mask_rm)
+            mask_rm.deallocate(True)
             ts1 = time.perf_counter()
             o4 = ttnn.transformer.scaled_dot_product_attention(
                 q4, k_all, v_all, attn_mask=mask_tt, is_causal=False, scale=dsa_layer.scale,
@@ -1234,7 +1029,7 @@ def prefill_chunked(
             st._v_dev_chunks = None
             st._ik_dev_chunks = None
 
-    sparse = model.sparse_prefill_workspace() if sparse_prefill_enabled() else None
+    sparse = model.sparse_prefill_workspace()
     k3_bufs_cache: Dict[int, dict] = {}
     def _get_k3_bufs(C_cur: int) -> dict:
         if C_cur not in k3_bufs_cache:

@@ -31,7 +31,6 @@ from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.mtp import MTPHeadTT
 from ttmx.blocks.ops import env_flag, fused_wide_prefill_mode
-from ttmx.blocks.sparse_prefill import sparse_prefill_enabled
 from ttmx.kernels.grouped_experts import check_server_expert_flags, expert_batch, expert_rows, moe_meta_backend
 from ttmx.models.nemochonk.prefill import prefill_chunked
 from ttmx.models.nemochonk.prefix_io import PrefixIO
@@ -219,8 +218,7 @@ class NemoChonkAdapter(TTModelAdapter):
             q4_weights_path=q4_weights_path,
             moe_device_topk=moe_device_topk,
         )
-        if sparse_prefill_enabled():
-            self.model.sparse_prefill_workspace()  # before the KV pool takes the free memory and before any trace
+        self.model.sparse_prefill_workspace()  # before the KV pool takes the free memory and before any trace
         self._batched: Optional[NemoChonkBatchedRunner] = None
         self._slot_prefill_states: Dict[int, dict] = {}
         self._solo_active: bool = False
@@ -255,11 +253,7 @@ class NemoChonkAdapter(TTModelAdapter):
             # Live startup DRAM sizing: NemoChonkBatchedRunner allocates lc1_bufs + GDP pools first,
             # then reads GetMemoryView(DRAM) and sizes the shared DSA KV pool from true layer dims
             # (655,360 B/block: K=256 + V=256 + idx_K=128 BF16 x 64 x 8 layers).
-            # Measured peak scratch at 250K prefill + 7 decoders is ~1.00 GiB, plus ~78 MiB
-            # for a 32 MiB trace arena + startup hole plugs (the runner adds what its arena needs beyond that);
-            # reserve 1.85 GiB so 239K prefill always has >= 112 MiB contiguous DRAM above the arena.
             mem_plan = self.plan_memory(self.device_group, self.max_slots, slot_ctx)
-            scratch_and_margin_bytes = int(1.85 * (1024 ** 3))
             buckets = tuple(b for b in (2, 4, 8) if b <= max(2, self.max_slots))
             self._batched = NemoChonkBatchedRunner(
                 self.model,
@@ -268,7 +262,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 slot_ctx_len=slot_ctx,
                 batch_buckets=buckets,
                 pool_blocks=self._kv_pool_blocks_cap,
-                auto_size_reserve_bytes=scratch_and_margin_bytes,
+                auto_size_reserve_bytes=self._prefill_reserve_bytes(),
                 bytes_per_block=mem_plan.kv_bytes_per_block_per_chip,
                 defer_trace_capture=True,
             )
@@ -294,7 +288,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 # (head_dim=256 and head_dim=128) warms before persistent batched traces go live!
                 self.runner.set_block_table(list(range(1, min(135, self._batched._blocks_per_slot + 1))))
                 # Minimal prepared-ladder warmup:
-                # 8292 = 4096 (dense) + 4096 (sparse >4K + _ik_dev_chunks concat) + 100->128 (padded sparse);
+                # 8292 = 4096 + 4096 + 100->128 (padded);
                 # (2048, 1024, 512, 256) warm intermediate ladder shapes;
                 # 64, 63, and 32 warm unpadded + padded short C=64 with logits/MTP.
                 for warm_L, do_lg in ((2048, True), (1024, True), (512, True), (256, True), (64, True), (63, True), (32, True)):
@@ -432,6 +426,15 @@ class NemoChonkAdapter(TTModelAdapter):
 
         self.startup_s = round(time.perf_counter() - t0, 2)
 
+    @staticmethod
+    def _prefill_reserve_bytes() -> int:
+        """DRAM per chip that the KV pool leaves free for the scratch of a prefill and a trace arena of 32 MiB.
+
+        Smallest reserve with which the real allocator, in the layout of a full server, prefills 4,096 tokens at a depth
+        of 254K: 0.8 GiB with the fast prefill flags, 1.2 GiB without. Both get 0.4 GiB on top.
+        """
+        return int((1.2 if fast_prefill_enabled() else 1.6) * 1024 ** 3)
+
     def _run_all_graphs(self) -> None:
         """Run the graph of every trace this server can capture, now or on demand, then clear what they wrote."""
         if self._batched is not None:
@@ -446,7 +449,7 @@ class NemoChonkAdapter(TTModelAdapter):
 
     def _warm_sparse_chunk_sizes(self) -> None:
         """Compile sparse prefill for the chunk sizes that the other warmups reach only below 2,048 tokens."""
-        if not sparse_prefill_enabled() or self.runner.max_seq_len < 2 * PREPARED_CHUNK_LADDER[0]:
+        if self.runner.max_seq_len < 2 * PREPARED_CHUNK_LADDER[0]:
             return
         self.runner.reset_states()
         for size in (4096, 1024, 512, 256, 64):  # one prompt, a chunk per call
@@ -468,7 +471,6 @@ class NemoChonkAdapter(TTModelAdapter):
             "tt_metal_pin": self._loaded_tt_metal_pin,
             "flags": {  # shown by /health
                 "fast_prefill": fast_prefill_enabled(),
-                "sparse_prefill": sparse_prefill_enabled(),
                 "moe_device_topk": self.model.moe_device_topk,
                 "moe_meta_backend": moe_meta_backend(),
                 "fused_wide_prefill": fused_wide_prefill_mode(),

@@ -1748,7 +1748,11 @@
 - **Lane packing (`TTMX_PACK_LANES`) is off by default** until it has passed on cards.
 - **Fixed: servers with several slots did not start with some KV pool sizes**, among them the one `--fast-prefill` leaves ("Cannot load new binaries during trace capture"). tt-metal chooses the program of the scoring matmul by the free L1 memory, which had changed since the warmup. The server now runs all graphs once more when its L1 buffers are in place, which makes the start a little longer.
 
-## 2026-12-23 — `prefix-store`: prompts start from saved prefixes, for all users (CPU-tested, not yet run on cards)
+## 2026-12-23 — `integration-2`: sparse attention is the only prefill above 2,048 tokens (CPU-tested, card gates pending)
+- **`TTMX_SPARSE_PREFILL` is gone.** Prompts above 2,048 tokens always use the sparse ops; the dense path above that depth, which needed up to 1 GiB of scratch, is removed. The other flags of `--fast-prefill` can still be left off.
+- **The KV pool grows**, because prefill needs less free memory: 1.2 GiB per chip stay reserved with `--fast-prefill` and 1.6 GiB without, instead of 1.85 GiB. With `--fast-prefill` that is 1,026 blocks (65,000 tokens) more.
+
+## 2026-12-23 — `integration-2`: prompts start from saved prefixes, for all users (CPU-tested, not yet run on cards)
 - **A prompt that begins like an earlier one of the same tenant is not computed again** from its start. The KV rows and the model state of finished prompts are kept in host memory; up to 64 GB by default, `ttmx serve --prefix-cache-gb N` sets it and 0 turns it off. This works on servers with several slots, which had no reuse at all, and for many conversations instead of one.
 - **The answer is the one of an empty server.** A prompt resumes only at places where it is cut into chunks anyway: multiples of 4,096 tokens, and 2,048 for prompts below 4,096. Text that the model wrote itself is computed again when it comes back as part of a prompt.
 - **State is saved** at the last cut of every prompt, every 16,384 tokens, and where a prompt leaves the text of an earlier one.

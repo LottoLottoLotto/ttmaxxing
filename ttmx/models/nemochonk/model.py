@@ -211,7 +211,7 @@ class NemoChonkModelTT:
         print(f"NemoChonkModelTT loaded in {self.load_s}s.", flush=True)
 
     def sparse_prefill_workspace(self) -> SparsePrefillWorkspace:
-        """The buffers of TTMX_SPARSE_PREFILL, allocated on the first call. A server calls this before it captures traces."""
+        """The buffers of sparse prefill, allocated on the first call. A server calls this before it captures traces."""
         if self._sparse_prefill is None:
             if self._session is not None:
                 self._session.assert_no_active_trace("sparse_prefill_workspace")
