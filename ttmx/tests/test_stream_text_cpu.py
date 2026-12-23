@@ -24,6 +24,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import ttmx.api.server as server
+from ttmx.core.stop import StopMatcher
 from ttmx.core.stream_text import AnswerText
 from ttmx.models.nemochonk.tekken_fast import FastTekkenV15
 
@@ -111,6 +112,9 @@ class ScriptedEngine:
         self.ids: List[int] = []
         self.requests_served = 0
 
+    def count_served(self) -> None:
+        self.requests_served += 1
+
     def generate(self, prompt_ids: List[int], max_new: int, **_: Any) -> Iterator[Tuple[str, Any]]:
         yield "reused", 0
         for t in self.ids:
@@ -153,6 +157,26 @@ def test_every_prefix(tok: FastTekkenV15) -> None:
         check_every_prefix(tok, ids)
 
 
+def test_nothing_of_a_stop_string_is_sent(tok: FastTekkenV15) -> None:
+    """What a stream has sent by the end is what the whole answer has: the text before the stop string."""
+    rng, stopped = random.Random(5), 0
+    for _ in range(4000):
+        text = rng.choice(TEXTS)
+        at = [rng.randrange(len(text)) for _ in range(rng.randint(1, 3))]
+        matcher, answer, sent = StopMatcher([text[i : i + rng.randint(1, 6)] for i in at]), AnswerText(tok, split=False), ""
+        for t in cut_anywhere(tok, text, rng):
+            answer.add(t)
+            delta, stop = matcher.feed(answer.final)
+            sent += delta
+            if stop:
+                stopped += 1
+                break
+        else:
+            sent += matcher.flush(answer.final)
+        assert sent == matcher.trimmed_text, (matcher.stops, sent, matcher.trimmed_text)
+    assert stopped > 2000, stopped
+
+
 def test_every_http_answer(tok: FastTekkenV15) -> None:
     answers = list(random_answers(tok, 70, seed=3))
     got = answers_over_http(tok, answers)
@@ -175,7 +199,7 @@ def main() -> int:
         return 0
     with tempfile.TemporaryDirectory() as folder:
         tok = small_tokenizer(folder)
-        for test in (test_every_prefix, test_every_http_answer):
+        for test in (test_every_prefix, test_nothing_of_a_stop_string_is_sent, test_every_http_answer):
             test(tok)
             print(f"PASS: {test.__name__}")
     return 0
