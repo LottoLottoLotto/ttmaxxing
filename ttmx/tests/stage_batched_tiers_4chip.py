@@ -13,7 +13,11 @@ One prompt per length is prefilled, onto scattered blocks that reach up to the l
 All users share its blocks, but each stops at another one and goes on in blocks of its own with tokens of its own. Up to
 the first step they have the recurrent state of the whole prompt, which is fine here: every tier starts from the same.
 
-At the end, users whose next block is the first above a limit: the tier must change with the step that writes there.
+Then users whose next block is the first above a limit: the tier must change with the step that writes there.
+
+Few steps cannot show a rare difference: a score with another last bit seldom changes what is selected. So
+before the traces are captured, every score of a pool with random keys is compared too, each tier with the whole pool.
+The control is the sum in two or four blocks, as the tiers had it at first: that must be noticed.
 """
 from __future__ import annotations
 
@@ -43,7 +47,7 @@ from ttmx.core.fast_prefill import enable_fast_prefill  # noqa: E402
 from ttmx.core.interfaces import SamplingConfig  # noqa: E402
 from ttmx.models.nemochonk.adapter import NemoChonkAdapter  # noqa: E402
 from ttmx.models.nemochonk.tekken_fast import FastTekkenV15  # noqa: E402
-from ttmx.tests.stage_programs import no_new_programs  # noqa: E402
+from ttmx.tests.stage_programs import no_new_programs, run_before_capture  # noqa: E402
 
 OWN = 2  # blocks of its own for each user
 
@@ -100,7 +104,8 @@ class Prompt:
                 if look:
                     out["logits"].append([r._read_logit_row(B, u) for u in range(B)])
         if look:
-            out["picked"] = [t for name in ("out_idx", "out_len") for t in chips(r.lc1_bufs[B][name])]
+            # of a page of `out_len` only the first word is the length, the others are what was in L1
+            out["picked"] = chips(r.lc1_bufs[B]["out_idx"]) + [t[:, :1] for t in chips(r.lc1_bufs[B]["out_len"])]
             layers = (min(r.gdp_S_pool), max(r.gdp_S_pool))
             out["state"] = [t for mi in layers for pool in (r.gdp_S_pool, r.gdp_conv_pool) for t in chips(pool[mi])]
         return out
@@ -115,6 +120,42 @@ def differences(got: Dict[str, Any], want: Dict[str, Any]) -> Dict[str, Any]:
     same = {k: all(torch.equal(bits(a), bits(b)) for a, b in zip(got[k], want[k], strict=True)) for k in ("picked", "state")}
     return {"rows_different": len(rows), "first": rows[:3], **{f"{k}_equal": v for k, v in same.items()},
             "bit_equal": not rows and all(same.values())}
+
+
+def check_scores(r: Any) -> Dict[str, Any]:
+    """The scores of all lanes for every number of rows that a server scores, lone requests included."""
+    mixer, pool = r.model.mixers[r.dsa_ids[0]], r.dsa_idx_k_pool[r.dsa_ids[0]]
+    g = torch.Generator().manual_seed(0)
+    host = lambda t, dtype: ttnn.from_torch(t, dtype=dtype, layout=ttnn.TILE_LAYOUT, mesh_mapper=r.rep)
+    rows = int(pool.shape[0]) * 64
+    keys = torch.randn(tuple(pool.shape), generator=g).to(torch.bfloat16)
+    keys[0] = 0  # the padding block
+    ttnn.copy_host_to_device_tensor(host(keys, ttnn.bfloat16), pool)
+    out: Dict[str, Any] = {}
+    for B in r.batch_buckets:
+        queries = host(torch.randn((1, 1, 4 * B, mixer.idx_head_dim), generator=g).to(torch.bfloat16), ttnn.bfloat16)
+        weights = torch.zeros((1, 1, B, 4 * B))
+        for b in range(B):
+            weights[0, 0, b, 4 * b : 4 * b + 4] = torch.rand(4, generator=g)
+        w_iw = host(weights, ttnn.float32).to(r.md, ttnn.DRAM_MEMORY_CONFIG)
+
+        def scores(n: int, **split: int) -> List[torch.Tensor]:
+            t = mixer.index_scores(queries.to(r.md, ttnn.L1_MEMORY_CONFIG), w_iw, pool, n, **split)
+            got = [x[0, 0, :B] for x in chips(t)]
+            t.deallocate(True)
+            return got
+
+        whole = scores(rows)
+        count = lambda got: sum(int((bits(a) != bits(b[:, : a.shape[1]])).sum()) for a, b in zip(got, whole, strict=True))
+        sizes = [n for n in (8192, 32768, 65536, 131072, 262144) if n < rows]
+        out[f"{B} lanes"] = row = {"compared": {str(n): n * B * len(whole) for n in sizes},
+                                   "different": {str(n): count(scores(n)) for n in sizes}}
+        row["different_if_split"] = {str(k): count(scores(sizes[-1], inner_blocks=k)) for k in (2, 4)}
+        row["pass"] = bool(whole[0].any()) and not any(row["different"].values())
+        w_iw.deallocate(True)
+    out["control"] = {"pass": any(n for row in out.values() for n in row["different_if_split"].values())}
+    ttnn.copy_host_to_device_tensor(host(torch.zeros_like(keys), ttnn.bfloat16), pool)
+    return out
 
 
 def check(adapter: NemoChonkAdapter, tok: FastTekkenV15, args: argparse.Namespace, save) -> Dict[str, Any]:
@@ -209,15 +250,17 @@ def main() -> int:
     model_dir = Path(os.environ.get("NEMOCHONK_MODEL_DIR", "/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview"))
     adapter: Optional[NemoChonkAdapter] = None
     try:
-        adapter = NemoChonkAdapter(model_dir=model_dir, stock_cache=args.stock_cache, k1_cache=args.k1_cache,
-                                   max_seq_len=args.max_seq_len, max_slots=8)
+        with run_before_capture(lambda started: save("scores", check_scores(started._batched))):
+            adapter = NemoChonkAdapter(model_dir=model_dir, stock_cache=args.stock_cache, k1_cache=args.k1_cache,
+                                       max_seq_len=args.max_seq_len, max_slots=8)
+        print(f"[batched-tiers] scores: {json.dumps(res['scores'])}", flush=True)
         info = adapter.loaded_runtime_info()
         save("server", {"flags": info["flags"], "kv_pool_sizing": info["kv_pool_sizing"], "kv_tiers": adapter._batched.kv_tiers,
                         "trace_region_mib_per_chip": adapter._batched.trace_region_mib_per_chip})
         save("crossing", check_crossing(adapter))
         print(f"[batched-tiers] crossing: {json.dumps(res['crossing'])}", flush=True)
         rows = check(adapter, FastTekkenV15(model_dir / "tekken.json"), args, lambda r: save("users", r))
-        save("all_pass", all(r["pass"] for r in (*res["crossing"].values(), *rows.values())))
+        save("all_pass", all(r["pass"] for r in (*res["scores"].values(), *res["crossing"].values(), *rows.values())))
     finally:
         if adapter is not None:
             adapter.close()

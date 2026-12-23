@@ -36,19 +36,20 @@ from ttmx.kernels.sparse_kv_gather import run_sparse_kv_gather
 
 
 def _make_idx_1d_pc(S: int, in0_block_w: int, relu: bool = False):
-    """110-core 1D-mcast program config for indexer matmuls (saturates ~286 GB/s DRAM at 262K)."""
-    Nt = S // 32
-    per_core_N = max(1, (Nt + 109) // 110)
-    osw = next(w for w in (4, 3, 2, 1) if per_core_N % w == 0)
+    """110-core 1D-mcast program config for indexer matmuls over S rows (saturates ~286 GB/s DRAM at 262K)."""
+    per_core_N = max(1, -(-S // (32 * 110)))
+    blocks = -(-per_core_N // 40)  # computed one after the other, so that the buffers fit L1
+    out_block_w = -(-per_core_N // blocks)
+    osw = next(w for w in (4, 3, 2, 1) if out_block_w % w == 0)
     return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
         compute_with_storage_grid_size=ttnn.CoreCoord(11, 10),
         in0_block_w=in0_block_w,
         out_subblock_h=1,
         out_subblock_w=osw,
         out_block_h=1,
-        out_block_w=per_core_N,
+        out_block_w=out_block_w,
         per_core_M=1,
-        per_core_N=per_core_N,
+        per_core_N=blocks * out_block_w,
         fuse_batch=True,
         fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU) if relu else None,
         mcast_in0=True,
@@ -689,6 +690,34 @@ class DSALayerTT:
                 k_sh.deallocate(True); v_sh.deallocate(True); ik_sh.deallocate(True)
             k_tok.deallocate(True); v_tok.deallocate(True); ik_tok.deallocate(True)
 
+    def index_scores(self, iq, w_iw, idx_k_pool, rows: int, inner_blocks: int = 1):
+        """FP32 scores of the first `rows` rows of the indexer pool for every lane; frees `iq`.
+
+        The sum over a key must run in one inner block for every number of rows. In several blocks each gets a sum of its
+        own, and adding those rounds differently: now and then a score has another last bit, which can change which rows
+        are selected, and then a request's tokens would depend on the tier. `inner_blocks` is there to check that.
+        """
+        cfg, pool_len = self.cfgs["hifi4_fp32"], int(idx_k_pool.shape[0]) * int(idx_k_pool.shape[2])
+        ik_2d = ttnn.reshape(idx_k_pool, (1, 1, pool_len, self.idx_head_dim))
+        own_ik = rows < pool_len
+        ik_use = ttnn.slice(ik_2d, [0, 0, 0, 0], [1, 1, rows, self.idx_head_dim]) if own_ik else ik_2d
+        ik_2d.deallocate(False)
+        fits = rows >= 8192
+        inner = -(-self.idx_head_dim // 32)
+        rel_sc = ttnn.matmul(
+            iq, ik_use, transpose_b=True, dtype=ttnn.bfloat16,
+            activation=None if fits else "relu",
+            program_config=_make_idx_1d_pc(rows, in0_block_w=inner // inner_blocks, relu=True) if fits else None, compute_kernel_config=cfg,
+        )
+        iq.deallocate(True)
+        if own_ik:
+            ik_use.deallocate(True)
+        tot_sc = ttnn.matmul(
+            w_iw, rel_sc, dtype=ttnn.float32,
+            program_config=_make_idx_1d_pc(rows, in0_block_w=1) if fits else None, compute_kernel_config=cfg)
+        rel_sc.deallocate(True)
+        return tot_sc
+
     def forward_sparse_decode_inplace(
         self,
         x_bf16,
@@ -770,28 +799,7 @@ class DSALayerTT:
             run_dsa_iw_pack(iw_pad, lc1_bufs["w_iw"], B=B)
             iw_pad.deallocate(True)
 
-            ik_2d = ttnn.reshape(idx_k_pool, (1, 1, pool_len, self.idx_head_dim))
-            own_ik = False
-            if kv_len_limit is not None and kv_len_limit < pool_len:
-                ik_use = ttnn.slice(ik_2d, [0, 0, 0, 0], [1, 1, kv_len_limit, self.idx_head_dim])
-                own_ik = True
-            else:
-                ik_use = ik_2d
-            ik_2d.deallocate(False)
-
-            S_eff = int(ik_use.shape[2])
-            pc_mm1 = _make_idx_1d_pc(S_eff, in0_block_w=(1 if S_eff >= 131072 else 2), relu=True) if 8192 <= S_eff <= 264192 else None
-            pc_mm2 = _make_idx_1d_pc(S_eff, in0_block_w=1, relu=False) if 8192 <= S_eff <= 264192 else None
-            rel_sc = ttnn.matmul(
-                iq, ik_use, transpose_b=True, dtype=ttnn.bfloat16,
-                activation=None if pc_mm1 is not None else "relu",
-                program_config=pc_mm1, compute_kernel_config=cfg,
-            )
-            iq.deallocate(True)
-            if own_ik:
-                ik_use.deallocate(True)
-            tot_sc = ttnn.matmul(lc1_bufs["w_iw"], rel_sc, dtype=ttnn.float32, program_config=pc_mm2, compute_kernel_config=cfg)
-            rel_sc.deallocate(True)
+            tot_sc = self.index_scores(iq, lc1_bufs["w_iw"], idx_k_pool, min(kv_len_limit or pool_len, pool_len))
 
             meta_t = lc1_bufs.get("meta_by_layer", {}).get(layer_key, lc1_bufs["meta"])
             run_dsa_topk_pipeline(
