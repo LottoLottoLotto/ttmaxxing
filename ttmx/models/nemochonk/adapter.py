@@ -571,16 +571,6 @@ class NemoChonkAdapter(TTModelAdapter):
         self.runner.reset_states()
         self._slot_state[slot] = _SlotDecodeState()
 
-    def _release_dangling_solo_traces(self) -> None:
-        """Release any solo traces left live after a lone request finished (`reset_slot(0)` cleared
-        `_solo_active` without releasing traces so a subsequent lone request could reuse them).
-        Must run before entering batched mode so `ensure_trace(B)` never compiles while solo traces live."""
-        if self._batched is None or not self.sess._captured_traces:
-            return
-        batched_names = set(self._batched._trace_names.values())
-        if any(k not in batched_names for k in self.sess._captured_traces):
-            self.sess.release_all_traces()
-
     def ensure_short_traces(self) -> None:
         if self.runner._short_kv_len is not None and "decode_m1_short" not in self.sess._captured_traces:
             self.runner.recapture_traces(preserve_state=True, need_short=True, cur_end=0)
