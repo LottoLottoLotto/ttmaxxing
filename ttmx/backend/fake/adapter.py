@@ -229,6 +229,7 @@ class FakeModelAdapter(TTModelAdapter):
 
     def decode_step(self, cmd: StepCmd) -> StepResult:
         self._hold_event.wait(timeout=10.0)
+        cmd.on_launched()
         t0 = time.perf_counter()
         bs = 64
         emitted: List[Tuple[int, ...]] = []

@@ -172,6 +172,27 @@ class AdmissionRejectedError(Exception):
         self.retry_after = retry_after
 
 
+class _Events(queue.SimpleQueue):
+    """What a request's client gets. Clients turn tokens into text and send it, and a decode step that is about to be
+    launched would wait for them (Python's global lock). With several users that costs more than a millisecond per step,
+    so their tokens are held until the next step runs on the device. One user would gain nothing."""
+
+    def __init__(self) -> None:
+        self._held: List[Tuple[str, Any]] = []
+
+    def hold(self, item: Tuple[str, Any]) -> None:
+        self._held.append(item)
+
+    def hand_out(self) -> None:
+        for item in self._held:
+            super().put(item)
+        self._held.clear()
+
+    def put(self, item: Optional[Tuple[str, Any]]) -> None:
+        self.hand_out()
+        super().put(item)
+
+
 class InProcessEngine:
     """Drives a TTModelAdapter directly in-process (ideal for Docker + emx SIGTERM lifecycle)."""
 
@@ -259,6 +280,7 @@ class InProcessEngine:
         self._sched: Optional[HybridScheduler] = None
         self._sched_cond = threading.Condition()
         self._req_meta: Dict[str, dict] = {}
+        self._holding: List[_Events] = []
         self._worker: Optional[threading.Thread] = None
         if self.total_slots > 1:
             d_quant = int(os.environ.get("TTMX_DECODE_QUANTUM", "1"))
@@ -443,6 +465,12 @@ class InProcessEngine:
 
         return {"prefix_state": restore.prefix.state if restore is not None else None, "save_at": cuts, "on_saved": on_saved}
 
+    def _hand_out(self) -> None:
+        """Give the clients the tokens of the last step. Called when the next step is launched, or before other work."""
+        for events in self._holding:
+            events.hand_out()
+        self._holding.clear()
+
     def _batched_worker_loop(self) -> None:
         assert self._sched is not None
         bs = self.info.kv_block_size
@@ -456,6 +484,7 @@ class InProcessEngine:
                 while not (self._closed or self._sched.active or self._sched._tenant_order or self._prefixes.saving):
                     self._sched_cond.wait(timeout=0.05)
                 if self._closed:
+                    self._hand_out()
                     break
                 # Step B-2: Expire queued requests whose wait exceeded queue_timeout_s -> HTTP 429
                 expired = self._sched.expire_timed_out_queued(time.monotonic(), self._queue_timeout_s)
@@ -506,6 +535,7 @@ class InProcessEngine:
                         break
                 requests_wait = bool(self._sched._tenant_order)  # perhaps for blocks that a save holds
             if kind == "idle" or not batch:
+                self._hand_out()
                 if wip_req is not None:
                     self._prepare_one_slice(wip_req, self._wipe_slice_idle)
                 else:
@@ -517,6 +547,7 @@ class InProcessEngine:
                 with self._sched_cond:
                     n_live_all = sum(1 for r in self._sched.active.values() if not r.cancelled and not r.finished)
                 if n_live_all > 1:
+                    self._hand_out()
                     self.adapter.demote_solo_spec_to_batched()
 
             # B7-2: Lone request on slot 0 uses NemoChonkSpecRunner directly (100% parity with 1-slot!)
@@ -609,6 +640,7 @@ class InProcessEngine:
                     batch = list(batch) + [r for r in short_pf if r.req_id not in seen]
 
             if kind == "prefill":
+                self._hand_out()
                 req = batch[0]
                 if req.cancelled:
                     with self._sched_cond:
@@ -668,6 +700,7 @@ class InProcessEngine:
                             force_untraced=(not use_traced_yield),
                             yield_traced=use_traced_yield,
                         )
+                    self._hand_out()
                     t_yd1 = time.perf_counter()
                     yield_dec_s[0] += t_yd1 - t_yd0
                     last_yield_end_t[0] = t_yd1
@@ -730,7 +763,10 @@ class InProcessEngine:
                 self._execute_batched_decode_turn(live, force_untraced=False)
             # Step B-2: Interleave at most ONE bounded wipe or restore slice (~12 ms) per active turn
             if wip_req is not None and wip_req.is_preparing:
+                self._hand_out()
                 self._prepare_one_slice(wip_req, self._wipe_slice_concurrent)
+            if self._prefixes.saving:
+                self._hand_out()
             self._prefixes.save_slice(urgent=requests_wait)
 
     def _execute_batched_decode_turn(
@@ -794,6 +830,7 @@ class InProcessEngine:
             block_tables=tuple(tuple(r.block_ids) for r in live),
             sampling=tuple(samp_in),
             max_new_remaining=tuple(rem_in),
+            on_launched=self._hand_out,
         )
         # A1: Validate each request individually first so a corrupted request errors alone
         # without killing clean concurrent clients and WITHOUT calling self.adapter.decode_step!
@@ -832,6 +869,8 @@ class InProcessEngine:
                     r.cancelled = True
                     self._finish_batched_req(r, "error")
             return
+        finally:
+            self._hand_out()
         t_step_done = time.perf_counter()
         for idx_r, r in enumerate(live):
             meta = self._req_meta.get(r.req_id)
@@ -866,10 +905,11 @@ class InProcessEngine:
                 if idx_r < len(res.drafted_counts):
                     meta["drafted"] = meta.get("drafted", 0) + res.drafted_counts[idx_r]
             done_reason = ""
+            hold = len(live) > 1
             for tok_i in res.emitted_tokens[idx_r]:
                 r.generated_ids.append(tok_i)
                 if meta is not None and not r.cancelled:
-                    meta["out_q"].put(("tok", tok_i))
+                    (meta["out_q"].hold if hold else meta["out_q"].put)(("tok", tok_i))
                 if tok_i in self._eos:
                     done_reason = "stop"
                     break
@@ -877,6 +917,11 @@ class InProcessEngine:
                     done_reason = "length"
                     break
             r.decode_pos += len(res.emitted_tokens[idx_r])
+            if meta is not None:
+                if done_reason:
+                    meta["out_q"].hand_out()
+                elif hold:
+                    self._holding.append(meta["out_q"])
             if done_reason or r.cancelled:
                 with self._sched_cond:
                     self._finish_batched_req(r, done_reason or "cancelled")
@@ -924,7 +969,7 @@ class InProcessEngine:
     ) -> Iterator[Tuple[str, Any]]:
         assert self._sched is not None
         need_blocks = self.validate_admission(prompt_ids, max_new, spec_k=spec_k)
-        out_q: "queue.Queue[Optional[Tuple[str, Any]]]" = queue.Queue()
+        out_q = _Events()
         with self._sched_cond:
             if self._closed:
                 raise RuntimeError("engine is closed")
