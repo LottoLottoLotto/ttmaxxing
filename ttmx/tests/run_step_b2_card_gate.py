@@ -86,7 +86,7 @@ def _build_250k_needle_prompt(tok: FastTekkenV15, target_tokens: int = 249760) -
     budget = target_tokens - len(n_ids) - len(q_ids) - 16
     half_reps = max(1, (budget // 2) // len(f_ids))
     text = (filler_unit * half_reps) + needle_sentence + (filler_unit * half_reps) + question
-    pids = tok.format_chat([{"role": "user", "content": text}])
+    pids = tok.format_chat([{"role": "user", "content": text}], reasoning_effort="medium")
     return pids, secret
 
 
@@ -108,7 +108,7 @@ def main() -> int:
         "Explain how consistent hashing minimizes key movement when nodes join or leave.",
         "Describe how write-ahead logging guarantees durability in relational databases.",
     ]
-    short_pids = [tok.format_chat([{"role": "user", "content": p}]) for p in short_prompts]
+    short_pids = [tok.format_chat([{"role": "user", "content": p}], reasoning_effort="medium") for p in short_prompts]
     needle_pids, secret = _build_250k_needle_prompt(tok, target_tokens=249760)
     print(f"[B2-GATE] 250K needle prompt len={len(needle_pids)} tokens, secret={secret}", flush=True)
 

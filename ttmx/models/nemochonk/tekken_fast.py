@@ -96,7 +96,7 @@ class FastTekkenV15:
     def format_chat(
         self,
         messages: List[dict],
-        reasoning_effort: str = "medium",
+        reasoning_effort: str,
     ) -> List[int]:
         """Format OpenAI-style messages into exact NemoChonk Tekken v15 chat token IDs."""
         ids: List[int] = [self.BOS_ID]

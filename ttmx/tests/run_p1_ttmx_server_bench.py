@@ -134,7 +134,7 @@ def main() -> int:
         for mname, cfg in modes:
             toks, dec_s, e2e_s = 0, 0.0, 0.0
             for _, pid, text in PROMPTS:
-                r, wall_ms = post_json(f"{base_url}/v1/chat/completions", {"messages": [{"role": "user", "content": text}], **cfg})
+                r, wall_ms = post_json(f"{base_url}/v1/chat/completions", {"reasoning_effort": "medium", "messages": [{"role": "user", "content": text}], **cfg})
                 tids = r["token_ids"]
                 if mname == "plain_m1_greedy":
                     plain_tokens[pid] = tids

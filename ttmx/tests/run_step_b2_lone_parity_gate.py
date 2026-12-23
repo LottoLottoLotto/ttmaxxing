@@ -97,7 +97,7 @@ def _run_server_bench(slots: int, port: int, log_path: Path, max_tokens: int = 2
         # Warmup 1 short call
         _post_json(f"{base}/v1/chat/completions", {
             "model": "nemochonk",
-            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "medium", "messages": [{"role": "user", "content": "Hi"}],
             "max_tokens": 8, "temperature": 0.0,
         })
 
@@ -116,7 +116,7 @@ def _run_server_bench(slots: int, port: int, log_path: Path, max_tokens: int = 2
             for _id, _tag, prompt in PROMPTS:
                 body = {
                     "model": "nemochonk",
-                    "messages": [{"role": "user", "content": prompt}],
+                    "reasoning_effort": "medium", "messages": [{"role": "user", "content": prompt}],
                     "max_tokens": max_tokens,
                     **extra,
                 }

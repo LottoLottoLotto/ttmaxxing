@@ -156,7 +156,7 @@ def main() -> int:
             f"http://127.0.0.1:{gw_port}/v1/chat/completions",
             data=json.dumps({
                 "model": "nemochonk",
-                "messages": [{"role": "user", "content": "What is 2 + 2? Answer in one short sentence."}],
+                "reasoning_effort": "medium", "messages": [{"role": "user", "content": "What is 2 + 2? Answer in one short sentence."}],
                 "max_tokens": 64,
                 "temperature": 0.0,
             }).encode("utf-8"),

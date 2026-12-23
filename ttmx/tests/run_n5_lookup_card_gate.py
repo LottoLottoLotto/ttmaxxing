@@ -218,7 +218,7 @@ def main() -> None:
         # (class, name, prompt_ids, max_gen_tokens, stop_on_eos)
         prompt_specs: List[Tuple[str, str, List[int], int, bool]] = []
         for pname, ptext in BENCH_8_PROMPTS:
-            prompt_specs.append(("bench_8", pname, tok.format_chat([{"role": "user", "content": ptext}]), 256, False))
+            prompt_specs.append(("bench_8", pname, tok.format_chat([{"role": "user", "content": ptext}], reasoning_effort="medium"), 256, False))
 
         # Code edit rows use reasoning_effort="none" so the model emits the refactored code directly
         # instead of exhausting 2,048 tokens inside thinking.
@@ -261,7 +261,7 @@ def main() -> None:
                     "Section 2: Prefix snapshots are keyed by compatibility hash, tenant salt, and 2048-aligned restore points. "
                     "Cross-tenant hits are strictly forbidden and always return cached_tokens=0."
                 ),
-            }]),
+            }], reasoning_effort="medium"),
             2048,
             True,
         ))
@@ -276,7 +276,7 @@ def main() -> None:
                     "chip-0: blackhole, 31.74, healthy\nchip-1: blackhole, 31.74, healthy\n"
                     "chip-2: blackhole, 31.74, healthy\nchip-3: blackhole, 31.74, healthy\n"
                 ),
-            }]),
+            }], reasoning_effort="medium"),
             2048,
             True,
         ))
@@ -301,7 +301,7 @@ def main() -> None:
                     "role": "user",
                     "content": "Repeat all three deployment rules verbatim as a numbered checklist, and add a short rationale under each.",
                 },
-            ]),
+            ], reasoning_effort="medium"),
             2048,
             True,
         ))
@@ -313,7 +313,7 @@ def main() -> None:
         )
         suffix_q = "\nNow summarize the main architectural guarantees mentioned above in one concise paragraph."
         long_text = (filler_para * 950) + suffix_q
-        long_ids = tok.format_chat([{"role": "user", "content": long_text}])
+        long_ids = tok.format_chat([{"role": "user", "content": long_text}], reasoning_effort="medium")
         assert 32768 < len(long_ids) < 36864, f"Unexpected long_ctx length: {len(long_ids)}"
         prompt_specs.append(("long_ctx_33k", "long_ctx_gt32k", long_ids, 256, False))
 

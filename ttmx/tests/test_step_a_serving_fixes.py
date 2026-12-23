@@ -72,7 +72,7 @@ class _ScriptedTokenizer:
     }
     THINK_START, THINK_END = 30, 32
 
-    def format_chat(self, messages: List[Dict[str, Any]], reasoning_effort: str = "medium") -> List[int]:
+    def format_chat(self, messages: List[Dict[str, Any]], reasoning_effort: str) -> List[int]:
         # Encode message length into prompt tokens so distinct prompts get distinct token IDs
         txt = "".join(str(m.get("content", "")) for m in messages)
         return [1, 10, 11] + [12] * (len(txt) % 3)

@@ -1768,3 +1768,9 @@
 - **The pool is only 1% smaller, 6,491 blocks (415,000 tokens) with the default flags:** the lone user's runner had 222 MiB of buffers that nothing used. With `--no-fast-prefill` it has about 5,990 blocks.
 - **The server now checks at the start** that prompts in prefill find enough free memory, and refuses to start with a `--kv-pool-blocks` that leaves too little. `/health` shows both numbers under `kv_pool_sizing`.
 - **A request that fails for lack of device memory no longer breaks the ones after it.** Before, they failed as well.
+
+## 2026-12-23 — Requests without `reasoning_effort` now get `high`
+- **The default is the model card's `high`** in chat completions, messages and responses, also for an explicit `null`. It was `medium`, which is not a value the model knows (`low`, `high`, `max`).
+- **Answers to such requests change, and usually get longer.** To set another default: `ttmx serve --reasoning-effort low`, or `TTMX_REASONING_EFFORT`. `/props` shows it.
+- **Explicit values work as before:** `none` and `medium` still go into the prompt as they are. Anything else is now rejected with 400; until now it reached the model as text.
+- The gates that compare texts, and `run_task_accuracy_eval.py`, now ask for `medium`, so their results stay comparable with the older ones.

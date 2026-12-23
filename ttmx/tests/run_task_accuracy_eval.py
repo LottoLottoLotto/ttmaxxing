@@ -312,7 +312,7 @@ def score_ifeval(content: str, item: dict) -> Tuple[bool, int, int]:
 def query_one(base_url: str, prompt: str, max_tokens: int = 1024, timeout: float = 420.0) -> dict:
     payload = json.dumps({
         "model": "nemochonk",
-        "messages": [{"role": "user", "content": prompt}],
+        "reasoning_effort": "medium", "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "prefix_reuse": False,
