@@ -1762,3 +1762,9 @@
 - Requests are compared by tokens, per tenant. `POST /admin/tenants/<id>/evict` also stops saves in progress.
 - Model plugins need `interface_version = 2`: `capture_state` and `restore_state` are replaced by `read_kv`, `write_kv` and three arguments of `prefill_chunk`.
 - **Card checks:** `stage_prefix_store_4chip.py` (copies bit for bit, logits of resumed prompts, gaps between tokens while a prefix is saved) and `run_neighbour_gate.py --reuse`, which runs every scenario twice with prefixes on. Start the server with `--prefix-cache-gb 0` for timing runs that repeat their prompts.
+
+## 2026-12-23 — KV pool reserve corrected after an out-of-memory error on cards (card gates pending)
+- **The reserve of 1.2 GiB was too small:** the server ran out of device memory with several prompts in prefill at once. What the server allocates after the KV pool was not counted in full.
+- **The pool keeps its size, 6,553 blocks (419,000 tokens) with the default flags:** the lone user's runner had 222 MiB of buffers that nothing used. With `--no-fast-prefill` the pool is about 130 blocks larger than before.
+- **The server now checks at the start** that prompts in prefill find enough free memory, and refuses to start with a `--kv-pool-blocks` that leaves too little. `/health` shows both numbers under `kv_pool_sizing`.
+- **A request that fails for lack of device memory no longer breaks the ones after it.** Before, they failed as well.

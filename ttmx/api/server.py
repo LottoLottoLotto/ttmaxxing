@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Sequ
 
 from ttmx import __version__
 from ttmx.core.interfaces import SamplingConfig, StepCmd, TTModelAdapter
+from ttmx.core.failures import free_frames
 from ttmx.core.kv_pool import KVBlockPool
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB, PrefixCache, PrefixStore
 from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT
@@ -441,6 +442,7 @@ class InProcessEngine(_ServedRequests):
         try:
             self._prefixes.restore_slice(req.restore)
         except Exception as exc:
+            self._report_error(exc)
             if meta is not None:
                 meta["out_q"].put(("error", exc))
             with self._sched_cond:
@@ -477,6 +479,12 @@ class InProcessEngine(_ServedRequests):
                 self._prefixes.finish_state()  # the next one needs the buffer
 
         return {"prefix_state": restore.prefix.state if restore is not None else None, "save_at": cuts, "on_saved": on_saved}
+
+    @staticmethod
+    def _report_error(exc: Exception) -> None:
+        """Log an error of the model, and free the device memory it holds before anything else runs."""
+        traceback.print_exception(type(exc), exc, exc.__traceback__)
+        free_frames(exc)
 
     def _hand_out(self) -> None:
         """Give the clients the tokens of the last step. Called when the next step is launched, or before other work."""
@@ -593,6 +601,7 @@ class InProcessEngine(_ServedRequests):
                             **self._prefix_args(req, len(req.prompt_ids), whole_prompt=True),
                         )
                     except Exception as exc:
+                        self._report_error(exc)
                         if meta is not None:
                             meta["out_q"].put(("error", exc))
                         with self._sched_cond:
@@ -746,6 +755,7 @@ class InProcessEngine(_ServedRequests):
                         self.concurrent_decode_time_s += yield_dec_s[0]
                         self.concurrent_prefill_time_s += max(0.0, chunk_wall_s - yield_dec_s[0])
                 except Exception as exc:
+                    self._report_error(exc)
                     if meta is not None:
                         meta["out_q"].put(("error", exc))
                     with self._sched_cond:
@@ -874,6 +884,7 @@ class InProcessEngine(_ServedRequests):
             if step_mode == "plain_yield_traced" and getattr(self.adapter, "last_step_traced", True) is False:
                 self.mid_prefill_untraced_fallbacks += 1
         except Exception as exc:
+            self._report_error(exc)
             with self._sched_cond:
                 for r in live:
                     m_err = self._req_meta.get(r.req_id)
@@ -1455,6 +1466,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "prog_cache_guard": rt.get("prog_cache_guard"),
                     "moe_meta_fast_loaded": rt.get("moe_meta_fast_loaded"),
                     "trace_arena": rt.get("trace_arena"),
+                    "kv_pool_sizing": rt.get("kv_pool_sizing"),
                     "flags": rt.get("flags", {}),
                     "concurrent_decode_share_target": getattr(srv.engine, "_concurrent_decode_share", None),
                     "concurrent_decode_share_achieved": achieved_share,
