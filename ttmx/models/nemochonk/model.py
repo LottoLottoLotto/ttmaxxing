@@ -20,10 +20,12 @@ from nemochonk_ref import WeightStore, parse_sublayer_blocks
 from ttmx.blocks.dsa import DSALayerTT, DSAStateTT
 from ttmx.blocks.gdp import GDPLayerTT, GDPStateTT
 from ttmx.blocks.moe import DenseFFNTT, ShortcutMoETT
+from ttmx.kernels.grouped_experts import PrefillRouteBuffers, warn_if_numpy_moe_meta
 from ttmx.blocks.ops import (
     all_gather_tp,
     col_mapper,
     deallocate_oneshot_ar_pool,
+    env_flag,
     exact_rmsnorm,
     init_oneshot_ar_pool,
     make_1d_mcast_cfg,
@@ -73,6 +75,7 @@ class NemoChonkModelTT:
         bfp8_classes: Optional[set] = None,
         rep_shared_bfp8: bool = False,
         q4_weights_path: Optional[str] = None,
+        moe_device_topk: Optional[bool] = None,
     ):
         self.md = mesh_device
         init_oneshot_ar_pool(mesh_device)
@@ -82,6 +85,9 @@ class NemoChonkModelTT:
         self.k1_cache_dir = k1_cache_dir
         self.bfp8_classes = set(bfp8_classes) if bfp8_classes else set()
         self.rep_shared_bfp8 = bool(rep_shared_bfp8)
+        if moe_device_topk is None:
+            moe_device_topk = env_flag("TTMX_MOE_DEVICE_TOPK")
+        self.moe_device_topk = bool(moe_device_topk) and use_k1
         self.q4_weights_path = q4_weights_path
         self.max_seq_len = max_seq_len
         self.params = json.loads((self.model_dir / "params.json").read_text())
@@ -137,6 +143,11 @@ class NemoChonkModelTT:
         self.ffn_write_facs: Dict[int, Tuple[List[float], List[float]]] = {}
         self.ffn_norm_w: Dict[int, object] = {}
 
+        warn_if_numpy_moe_meta()
+        self.moe_route_buffers: Optional[PrefillRouteBuffers] = None
+        if self.moe_device_topk:
+            moe = self.params["moe"]
+            self.moe_route_buffers = PrefillRouteBuffers(mesh_device, moe["num_experts"], moe["num_experts_per_tok"])
         moe_loaded = 0
         for b_idx, blk in enumerate(self.blocks):
             if session is not None:
@@ -183,6 +194,7 @@ class NemoChonkModelTT:
                         mesh_device, self.store, fi, self.params, self.cfgs,
                         cache_dir=cache_dir, use_k1=use_k1, k1_cache_dir=k1_cache_dir,
                         bfp8_classes=self.bfp8_classes, rep_shared_bfp8=self.rep_shared_bfp8,
+                        route_buffers=self.moe_route_buffers,
                     )
                     moe_loaded += 1
                     if moe_loaded % 4 == 0 or moe_loaded == 1 or moe_loaded == 28:
@@ -311,4 +323,6 @@ class NemoChonkModelTT:
         for d in (self.attn_norm_w, self.sc_norm_w, self.ffn_norm_w):
             for t in d.values():
                 t.deallocate(True)
+        if self.moe_route_buffers is not None:
+            self.moe_route_buffers.deallocate()
         deallocate_oneshot_ar_pool(self.md)

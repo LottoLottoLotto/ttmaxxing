@@ -148,6 +148,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         env = os.environ.copy()
         env["PYTHONPATH"] = f"{root}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(root)
         suites = [
+            ("host_kernels_build", [sys.executable, str(root / "ttmx/kernels/host_build.py")]),
             ("import_lint", [sys.executable, str(root / "ttmx/tests/test_import_lint.py")]),
             ("core_and_mock", [sys.executable, str(root / "ttmx/tests/test_core_and_mock.py")]),
             ("m2_contract", [sys.executable, str(root / "ttmx/tests/test_m2_contract.py")]),
@@ -160,6 +161,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("step_b1_page_tables", [sys.executable, str(root / "ttmx/tests/test_step_b1_page_tables_cpu.py")]),
             ("step_b2_shared_262k", [sys.executable, str(root / "ttmx/tests/test_step_b2_shared_262k_cpu.py")]),
             ("padded_prefill", [sys.executable, str(root / "ttmx/tests/test_padded_prefill_cpu.py")]),
+            ("moe_device_topk", [sys.executable, str(root / "ttmx/tests/test_moe_device_topk_cpu.py")]),
+            ("fused_wide_prefill", [sys.executable, str(root / "ttmx/tests/test_fused_wide_prefill_cpu.py")]),
             ("lookup_drafter", [sys.executable, str(root / "ttmx/tests/test_lookup_drafter.py")]),
             ("trace_prog_cache_guard", [sys.executable, str(root / "ttmx/tests/test_trace_prog_cache_guard.py")]),
             ("dangling_solo_trace_fix", [sys.executable, str(root / "ttmx/tests/test_dangling_solo_trace_fix.py")]),

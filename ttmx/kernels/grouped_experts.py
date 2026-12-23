@@ -5,13 +5,17 @@ Each group processes up to 32 tokens routed to the same expert, streaming that e
 """
 from __future__ import annotations
 
+import ctypes
+import sys
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import ttnn
 
+from ttmx.core.scheduler import PREPARED_CHUNK_LADDER
+from ttmx.kernels.host_build import LIBRARY
 from ttmx.kernels.unified_kernel_descriptor import (
     PerCoreRuntimeArgsDescriptor,
     UnifiedKernelDescriptor,
@@ -39,25 +43,76 @@ def _workers(device, work: int):
     return cores, ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
 
 
-_MOE_META_LIB = None
-try:
-    import ctypes as _ctypes
-    _so_path = Path(__file__).resolve().parent / "_moe_meta_fast.so"
-    if _so_path.exists():
-        _MOE_META_LIB = _ctypes.CDLL(str(_so_path))
-        _MOE_META_LIB.build_group_metadata_c.argtypes = [
-            _ctypes.POINTER(_ctypes.c_int32),
-            _ctypes.POINTER(_ctypes.c_uint16),
-            _ctypes.c_int32,
-            _ctypes.c_int32,
-            _ctypes.c_int32,
-            _ctypes.POINTER(_ctypes.c_int32),
-            _ctypes.POINTER(_ctypes.c_int32),
-            _ctypes.POINTER(_ctypes.c_int32),
-            _ctypes.POINTER(_ctypes.c_int32),
-        ]
-except OSError:
-    _MOE_META_LIB = None
+def _group_rows(G: int) -> int:
+    """Rows of the group tensors for G groups: G is padded to a multiple of 128 to limit distinct shapes."""
+    return max(128, ((G + 127) // 128) * 128)
+
+
+def max_group_rows(C: int, K: int, num_experts: int) -> int:
+    """Largest `_group_rows` that any routing of C tokens to K of `num_experts` experts can need."""
+    return _group_rows(min(C * K, num_experts + (C * K) // 32 + 1))
+
+
+# Must equal MOE_META_ABI in moe_meta_fast.c.
+MOE_META_ABI = 2
+
+
+def _load_moe_meta_lib() -> Tuple[Optional[ctypes.CDLL], str]:
+    """Load the C routing helper. Returns (library, "") or (None, why the numpy fallback is used)."""
+    if not LIBRARY.is_file():
+        return None, f"{LIBRARY} is missing"
+    try:
+        lib = ctypes.CDLL(str(LIBRARY))
+    except OSError as e:
+        return None, f"cannot load {LIBRARY}: {e}"
+    abi = getattr(lib, "moe_meta_abi", None)
+    if abi is None or abi() != MOE_META_ABI:
+        return None, f"{LIBRARY} was built from an older moe_meta_fast.c"
+    ptr, i32, f32 = ctypes.c_void_p, ctypes.c_int32, ctypes.c_float
+    lib.build_group_metadata_c.argtypes = [ptr, ptr, i32, i32, i32, ptr, ptr, ptr, ptr]
+    lib.build_group_metadata_c.restype = None
+    finish_out = [ptr, ptr, ptr, i32, ptr, ptr, ptr]
+    lib.moe_finish_c.argtypes = [ptr, ptr, i32, i32, i32, i32, f32, *finish_out]
+    lib.moe_finish_c.restype = None
+    lib.moe_route_c.argtypes = [ptr, ptr, ptr, i32, i32, i32, i32, i32, f32, f32, ptr, ptr, ptr, *finish_out]
+    lib.moe_route_c.restype = i32
+    if not _weights_match_torch(lib):
+        return None, f"{LIBRARY} does not reproduce this torch build's weight bits"
+    return lib, ""
+
+
+def _weights_match_torch(lib: ctypes.CDLL, rows: int = 64, K: int = 10, scale: float = 3.16) -> bool:
+    """The C weights depend on torch's summation order, which a new torch version could change."""
+    scores = torch.rand((rows, K), generator=torch.Generator().manual_seed(0))
+    ids = torch.arange(K, dtype=torch.int32).repeat(rows, 1)
+    weights, weights_bf16 = torch.zeros_like(scores), torch.zeros((rows, K), dtype=torch.uint16)
+    meta, inverse = torch.zeros(1024, dtype=torch.int32), torch.zeros((rows, 32), dtype=torch.int32)
+    group_map, G = torch.zeros((max_group_rows(rows, K, K), 64), dtype=torch.int32), ctypes.c_int32(0)
+    lib.moe_finish_c(
+        ids.data_ptr(), scores.data_ptr(), rows, rows, K, K, scale, weights.data_ptr(), weights_bf16.data_ptr(),
+        meta.data_ptr(), meta.numel(), group_map.data_ptr(), inverse.data_ptr(), ctypes.byref(G),
+    )
+    expected = scores / scores.sum(dim=-1, keepdim=True) * scale
+    return torch.equal(weights, expected) and torch.equal(
+        weights_bf16, expected.to(torch.bfloat16).view(torch.uint16)
+    )
+
+
+_MOE_META_LIB, _MOE_META_FALLBACK_REASON = _load_moe_meta_lib()
+
+
+def moe_meta_backend() -> str:
+    """Return "c", or "numpy" when the C routing helper is not usable."""
+    return "numpy" if _MOE_META_LIB is None else "c"
+
+
+def warn_if_numpy_moe_meta() -> None:
+    if _MOE_META_LIB is None:
+        print(
+            f"WARNING: MoE prefill metadata falls back to numpy ({_MOE_META_FALLBACK_REASON}). "
+            "Prefill will be several ms slower per MoE layer. Run `make host-kernels` and restart.",
+            file=sys.stderr, flush=True,
+        )
 
 
 def build_group_metadata_cpu(
@@ -87,28 +142,20 @@ def build_group_metadata_cpu(
         inv_pad[:, :, :vlen, :] = inv_v
         return meta_v, gmap_v, inv_pad, G_buf
     if _MOE_META_LIB is not None and num_experts <= 1024:
-        import ctypes as _ct
         ids_i32 = topk_ids.to(torch.int32).contiguous()
         wb_u16 = topk_w.to(torch.bfloat16).view(torch.uint16).contiguous()
-        # Worst-case upper bound on G: min(C*K, num_experts + (C*K)//32)
-        max_G = min(C * K, num_experts + (C * K) // 32 + 1)
-        max_G_buf = max(128, ((max_G + 127) // 128) * 128)
-        max_ew = max(1024, ((max_G + 1 + 1023) // 1024) * 1024)
+        max_G_buf = max_group_rows(C, K, num_experts)
+        max_ew = max(1024, ((max_G_buf + 1 + 1023) // 1024) * 1024)
         experts_meta_t = torch.zeros((1, 1, 1, max_ew), dtype=torch.int32)
         group_map_t = torch.empty((1, 1, max_G_buf, 64), dtype=torch.int32)
         inverse_t = torch.empty((1, 1, C, 32), dtype=torch.int32)
-        G_c = _ct.c_int32(0)
+        G_c = ctypes.c_int32(0)
         _MOE_META_LIB.build_group_metadata_c(
-            _ct.cast(ids_i32.data_ptr(), _ct.POINTER(_ct.c_int32)),
-            _ct.cast(wb_u16.data_ptr(), _ct.POINTER(_ct.c_uint16)),
-            int(C), int(K), int(num_experts),
-            _ct.cast(experts_meta_t.data_ptr(), _ct.POINTER(_ct.c_int32)),
-            _ct.cast(group_map_t.data_ptr(), _ct.POINTER(_ct.c_int32)),
-            _ct.cast(inverse_t.data_ptr(), _ct.POINTER(_ct.c_int32)),
-            _ct.byref(G_c),
+            ids_i32.data_ptr(), wb_u16.data_ptr(), int(C), int(K), int(num_experts),
+            experts_meta_t.data_ptr(), group_map_t.data_ptr(), inverse_t.data_ptr(), ctypes.byref(G_c),
         )
         G = int(G_c.value)
-        G_buf = max(128, ((G + 127) // 128) * 128)
+        G_buf = _group_rows(G)
         ew = max(1024, ((G + 1 + 1023) // 1024) * 1024)
         return (
             experts_meta_t[:, :, :, :ew].contiguous(),
@@ -140,7 +187,7 @@ def build_group_metadata_cpu(
     g_of_i = e_start_g[e_s] + (rel >> 5)
     r_of_i = rel & 31
 
-    G_buf = max(128, ((G + 127) // 128) * 128)
+    G_buf = _group_rows(G)
     group_map_np = np.zeros((G_buf, 64), dtype=np.int32)
     group_map_np[:, :32] = -1
     group_map_np[g_of_i, r_of_i] = tok_s
@@ -161,6 +208,113 @@ def build_group_metadata_cpu(
         torch.from_numpy(inverse_np.reshape(1, 1, C, 32)),
         G_buf,
     )
+
+
+class PrefillRouteBuffers:
+    """Host and device buffers for one prefill chunk's routing, shared by all MoE layers.
+
+    Everything is allocated once at model load, so routing a chunk allocates no device memory while traces are live.
+    A layer's upload overwrites the previous layer's metadata; the command queue runs it after that layer's programs.
+    """
+
+    META_WIDTHS = (1024, 2048)
+
+    def __init__(
+        self,
+        mesh_device,
+        num_experts: int = 512,
+        topk: int = 10,
+        candidates: int = 32,
+        chunk_sizes: Sequence[int] = PREPARED_CHUNK_LADDER,
+    ) -> None:
+        self.num_experts, self.topk, self.candidates = num_experts, topk, candidates
+        self.chunk_sizes = tuple(chunk_sizes)
+        self._mapper = ttnn.ReplicateTensorToMesh(mesh_device)
+        C = max(self.chunk_sizes)
+        max_g = max_group_rows(C, topk, num_experts)
+        if max_g + 1 > self.META_WIDTHS[-1]:
+            raise ValueError(f"PrefillRouteBuffers: {max_g} groups do not fit {self.META_WIDTHS[-1]} metadata entries")
+
+        self.full_logits = torch.zeros((C, num_experts), dtype=torch.float32)
+        self.cand_scores = torch.zeros((C, candidates), dtype=torch.float32)
+        self.ids = torch.zeros((C, topk), dtype=torch.int32)
+        self.scores = torch.zeros((C, topk), dtype=torch.float32)
+        self.weights = torch.zeros((C, topk), dtype=torch.float32)
+        self.weights_bf16 = torch.zeros((C, topk), dtype=torch.uint16)
+        self.unproven = torch.zeros(C, dtype=torch.int32)
+        # Same contents as build_group_metadata_cpu; group_map rows past the current group count are stale.
+        self.experts_meta = torch.zeros((1, self.META_WIDTHS[-1]), dtype=torch.int32)
+        self.group_map = torch.zeros((max_g, 64), dtype=torch.int32)
+        self.inverse_idx = torch.zeros((C, 32), dtype=torch.int32)
+
+        def device_buffer(rows: int, width: int):
+            return ttnn.from_torch(
+                torch.zeros((1, 1, rows, width), dtype=torch.uint32), device=mesh_device, dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=self._mapper,
+            )
+
+        self._meta_tt = {w: device_buffer(1, w) for w in self.META_WIDTHS}
+        self._group_map_tt = {c: device_buffer(max_group_rows(c, topk, num_experts), 64) for c in self.chunk_sizes}
+        self._inverse_tt = {c: device_buffer(c, 32) for c in self.chunk_sizes}
+
+    def finish(self, rows: int, C: int, routed_scale: float) -> int:
+        """Weights and metadata from `ids` and `scores` of the first `rows` rows. Returns the padded group count."""
+        if _MOE_META_LIB is not None:
+            G = ctypes.c_int32(0)
+            _MOE_META_LIB.moe_finish_c(
+                self.ids.data_ptr(), self.scores.data_ptr(), rows, C, self.topk, self.num_experts, routed_scale,
+                *self._finish_outputs(), ctypes.byref(G),
+            )
+            return _group_rows(G.value)
+        scores = self.scores[:rows]
+        self.weights[:rows] = scores / scores.sum(dim=-1, keepdim=True) * routed_scale
+        meta, group_map, inverse, G_buf = build_group_metadata_cpu(
+            self.ids[:rows], self.weights[:rows], self.num_experts
+        )
+        self.experts_meta.zero_()[:, : meta.shape[-1]] = meta[0, 0]
+        self.group_map[:G_buf] = group_map[0, 0]
+        self.inverse_idx[:C].fill_(-1)[:rows] = inverse[0, 0]
+        return G_buf
+
+    def route(self, cand_ids: torch.Tensor, router_biases: torch.Tensor, C: int, cutoff_margin: float,
+              routed_scale: float) -> Tuple[torch.Tensor, int]:
+        """Select from `cand_ids` and `cand_scores` and, if every row was decided, build weights and metadata.
+
+        Returns (undecided rows, padded group count). If there are undecided rows, fill their `ids` and `scores` and
+        call `finish`. Needs the C helper.
+        """
+        rows, G = cand_ids.shape[0], ctypes.c_int32(0)
+        n = _MOE_META_LIB.moe_route_c(
+            cand_ids.data_ptr(), self.cand_scores.data_ptr(), router_biases.data_ptr(), rows, C, self.candidates,
+            self.topk, self.num_experts, cutoff_margin, routed_scale,
+            self.ids.data_ptr(), self.scores.data_ptr(), self.unproven.data_ptr(),
+            *self._finish_outputs(), ctypes.byref(G),
+        )
+        if n < 0:
+            raise RuntimeError(f"router candidates from the device contain an expert id >= {self.num_experts}")
+        return self.unproven[:n].to(torch.int64), _group_rows(G.value)
+
+    def _finish_outputs(self):
+        return (
+            self.weights.data_ptr(), self.weights_bf16.data_ptr(), self.experts_meta.data_ptr(),
+            self.experts_meta.shape[-1], self.group_map.data_ptr(), self.inverse_idx.data_ptr(),
+        )
+
+    def upload(self, C: int):
+        """Write the metadata into the fixed device buffers; return (experts_meta, group_map, inverse_idx)."""
+        width = next(w for w in self.META_WIDTHS if int(self.experts_meta[0, 0]) + 1 <= w)
+        out = (self._meta_tt[width], self._group_map_tt[C], self._inverse_tt[C])
+        for host, dev in zip((self.experts_meta[:, :width], self.group_map, self.inverse_idx), out):
+            rows = host[: dev.shape[2]].view(torch.uint32)[None, None]
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(rows, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self._mapper), dev
+            )
+        return out
+
+    def deallocate(self) -> None:
+        for group in (self._meta_tt, self._group_map_tt, self._inverse_tt):
+            for t in group.values():
+                t.deallocate(True)
 
 
 def grouped_pack(
