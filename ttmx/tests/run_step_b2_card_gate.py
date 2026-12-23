@@ -485,7 +485,7 @@ def main() -> int:
         # Direct-offset trace test (reviewer requirement):
         # 1. Lone request A at block 1 (bt=[1,2], r0=64) -> exact vs solo, captured once.
         # 2. Release A, hold blocks 1..4 (simulating snapshot/other request), allocate lone request B
-        #    at block 5 (bt=[5,6], r0=320) -> trace released on offset change, recaptured ONCE, exact vs solo!
+        #    at block 5 (bt=[5,6]) -> off the home blocks: the gather trace is captured ONCE, exact vs solo!
         br.release_all_traces()
         sr_dir = sr
         recap_count = [0]
@@ -506,7 +506,7 @@ def main() -> int:
         for step_i in range(1, 33):
             t_a, _ = sr_dir.step_m1(toks_a[-1], len(short_pids[0]) + step_i - 1, return_logits=False)
             toks_a.append(int(t_a))
-        off_a = sr_dir._captured_direct_row_offset
+        off_a = sr_dir._direct_row_offset_for_short(2048)
         recaps_after_a = recap_count[0]
         kv_pool.release_blocks(bt_a, "r_dir_a")
 
@@ -516,7 +516,7 @@ def main() -> int:
         br.prepare_blocks(bt_b)
         sr_dir.reset_states()
         sr_dir.set_block_table(bt_b)
-        traces_cleared_on_shift = ("decode_m1_short" not in sess._captured_traces)
+        own_trace_after_shift = (sr_dir._short_trace("decode_m1") not in sess._captured_traces)
         toks_b: List[int] = []
         for pos_i, tid_i in enumerate(short_pids[1]):
             t_b, _ = sr_dir.step_m1(tid_i, pos_i, return_logits=False)
@@ -524,7 +524,7 @@ def main() -> int:
         for step_i in range(1, 33):
             t_b, _ = sr_dir.step_m1(toks_b[-1], len(short_pids[1]) + step_i - 1, return_logits=False)
             toks_b.append(int(t_b))
-        off_b = sr_dir._captured_direct_row_offset
+        off_b = sr_dir._direct_row_offset_for_short(2048)
         recaps_after_b = recap_count[0]
         kv_pool.release_blocks(bt_b, "r_dir_b")
         kv_pool.release_blocks(bt_hold, "r_snap_hold")
@@ -533,8 +533,8 @@ def main() -> int:
             bt_a == [1, 2]
             and bt_b == [5, 6]
             and off_a == 64
-            and off_b == 320
-            and traces_cleared_on_shift
+            and off_b is None
+            and own_trace_after_shift
             and recaps_after_a == 1
             and (recaps_after_b - recaps_after_a) == 1
             and toks_a == solo_toks[0][:33]
@@ -546,7 +546,7 @@ def main() -> int:
             "bt_b": bt_b,
             "offset_a": off_a,
             "offset_b": off_b,
-            "traces_cleared_on_shift": traces_cleared_on_shift,
+            "own_trace_after_shift": own_trace_after_shift,
             "recaps_a": recaps_after_a,
             "recaps_b_delta": recaps_after_b - recaps_after_a,
             "tok_a_exact_33": toks_a == solo_toks[0][:33],

@@ -199,7 +199,7 @@ class NemoChonkAdapter(TTModelAdapter):
 
         t0 = time.perf_counter()
         prev_sigterm = signal.getsignal(signal.SIGTERM)
-        trace_mb = 192 if self.max_slots > 1 else 128
+        trace_mb = 256 if self.max_slots > 1 else 128
         self.sess = DeviceSession(trace_region_size=trace_mb * 1024 * 1024, deadline_s=None)
         self.sess.__enter__()
         signal.signal(signal.SIGTERM, prev_sigterm)
@@ -345,9 +345,13 @@ class NemoChonkAdapter(TTModelAdapter):
                     )
                     self.sess.release_all_traces()
                 self.runner.reset_states()
-            # Capture ALL 6 persistent batched traces ONCE into ONE shared DRAM arena
-            # AFTER BatchedRunner + SpecRunner + prefill ladder warmups (zero serve-time recaptures!).
-            self._batched.capture_persistent_traces()
+            # Capture the batched traces of every tier and the solo traces up to 2,048 tokens once, into one shared
+            # DRAM arena, after all warmups. Requests beyond that capture their solo traces on demand.
+            self.runner.set_block_table(range(1, min(33, self._batched._blocks_per_slot + 1)))
+            solo_traces = self.runner.persistent_traces()
+            if self._batched.capture_persistent_traces(solo_traces):
+                self.runner.persistent = frozenset(name for name, _ in solo_traces)
+            self.runner.reset_states()
             self._slot_state: Dict[int, _SlotDecodeState] = {s: _SlotDecodeState() for s in range(self.max_slots)}
         else:
             self.mtp = MTPHeadTT(
@@ -450,6 +454,7 @@ class NemoChonkAdapter(TTModelAdapter):
             info["kv_pool_sizing"] = dict(self._batched.kv_pool_sizing_info)
         if self._batched is not None and getattr(self._batched, "_trace_arena", None) is not None:
             info["trace_arena"] = self._batched._trace_arena.stats()
+            info["trace_arena"]["trace_region_mib_per_chip"] = self._batched.trace_region_mib_per_chip
         return info
 
     def describe(self) -> ModelInfo:
@@ -521,13 +526,15 @@ class NemoChonkAdapter(TTModelAdapter):
                     st.deallocate()
 
     def _release_solo_traces_only(self) -> None:
-        """Release ONLY solo spec_runner traces, leaving persistent batched traces + shared arena intact."""
+        """Release the solo traces captured on demand; persistent batched and solo traces and their arena stay."""
         if self._batched is None:
             self.sess.release_all_traces()
             return
-        batched_names = set(self._batched._trace_names.values())
+        keep = set(self._batched._trace_names.values())
+        if self.runner is not None:
+            keep |= self.runner.persistent
         for name in list(self.sess._captured_traces.keys()):
-            if name not in batched_names:
+            if name not in keep:
                 self.sess.release_trace(name)
 
     def _release_dangling_solo_traces(self) -> None:
@@ -583,10 +590,6 @@ class NemoChonkAdapter(TTModelAdapter):
             raise NotImplementedError("Single-slot NemoChonkAdapter supports slot 0 only; pass max_slots>1 for batched")
         self.runner.reset_states()
         self._slot_state[slot] = _SlotDecodeState()
-
-    def ensure_short_traces(self) -> None:
-        if self.runner._short_kv_len is not None and "decode_m1_short" not in self.sess._captured_traces:
-            self.runner.recapture_traces(preserve_state=True, need_short=True, cur_end=0)
 
     def capture_state(
         self,
@@ -842,9 +845,6 @@ class NemoChonkAdapter(TTModelAdapter):
         prefill_path = "decode_m4"
         self.runner.drop_deferred_traces()  # of a request that ended with its first token
         chunked_prefill_ms = 0.0
-
-        if full_suffix_len < PREFILL_CHUNKED_CROSSOVER and len(prompt_ids) < 2048:
-            self.ensure_short_traces()
 
         # Policy-driven verify widths (zero mid-stream recapture; no M=4 TTFT tax unless needed)
         # Note: spec_runner caps verify scratch buffers at _verify_max_len (32K); never request

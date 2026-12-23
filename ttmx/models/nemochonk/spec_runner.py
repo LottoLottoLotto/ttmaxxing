@@ -16,7 +16,7 @@ import struct
 import os
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 import torch
 import ttnn
@@ -68,6 +68,7 @@ class NemoChonkSpecRunner:
         self._defer_trace_capture = bool(defer_trace_capture)
         self._deferred_capture: Optional[dict] = None  # recapture_traces arguments, see capture_deferred_traces
         self._last_h_host = None
+        self.persistent: FrozenSet[str] = frozenset()  # traces captured once at startup, protected by the trace arena
         session.assert_no_active_trace("NemoChonkSpecRunner.__init__")
 
         if external_dsa_states is not None:
@@ -244,7 +245,6 @@ class NemoChonkSpecRunner:
         self._mtp_buckets: List[int] = [] if self.use_paged_sdpa else [b for b in (2048, 8192) if b < mtp_mask_len]
         self._arange_mtp_b: Dict[int, ttnn.Tensor] = {}
         self._mtp_mask_b: Dict[int, ttnn.Tensor] = {}
-        self._mtp_captured_buckets: List[int] = []
         for b in self._mtp_buckets:
             self._arange_mtp_b[b] = ttnn.from_torch(
                 torch.arange(b, dtype=torch.float32).reshape(1, 1, 1, b),
@@ -380,8 +380,6 @@ class NemoChonkSpecRunner:
                     if self.use_lc1_sparse:
                         st = self.states[mi]
                         d_off = self._direct_row_offset_for_short(kv_len_limit) if use_short else None
-                        if use_short:
-                            self._captured_direct_row_offset = d_off
                         mixer_out = m.mixers[mi].forward_sparse_decode_inplace(
                             in0, st.k_cache_paged, st.v_cache_paged, st.idx_k_cache_paged,
                             1, [self.pos_m1], [self._pt_m1], self.pos_m1, self._pt_m1,
@@ -538,8 +536,6 @@ class NemoChonkSpecRunner:
                     if self.use_lc1_sparse:
                         st = self.states[mi]
                         d_off = self._direct_row_offset_for_short(kv_len_limit) if use_short else None
-                        if use_short:
-                            self._captured_direct_row_offset = d_off
                         mixer_out = m.mixers[mi].forward_sparse_decode_inplace(
                             in0, st.k_cache_paged, st.v_cache_paged, st.idx_k_cache_paged,
                             M, vb["pos_list"], [vb["pt_row"]] * M, vb["pos_B"], vb["pt_B"],
@@ -705,15 +701,12 @@ class NemoChonkSpecRunner:
         for r in range(max(self.max_M - 1, 1)):
             self._run_rollback_graph(r)
         if self._external_dsa_states is not None and self._short_kv_len is not None:
-            # Pre-warm contiguous block-1 (r0=64) direct short-context path so first lone request has 0 compiles
+            # Warm the direct short-context path on the home blocks
             prev_bt = self._last_block_table
-            self._last_block_table = (1,)
-            self._warmed_direct_m1_offsets = {64}
-            self._warmed_direct_v_offsets = set()
+            self._last_block_table = tuple(range(1, 33))
             self._run_m1_graph(kv_len_limit=self._short_kv_len)
             for M in self.verify_widths:
                 self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
-                self._warmed_direct_v_offsets.add((M, 64))
             self._last_block_table = prev_bt
         ttnn.synchronize_device(self.md)
 
@@ -733,7 +726,6 @@ class NemoChonkSpecRunner:
         # 3. Reset states, capture all traces cleanly (unless deferred for 8-slot shared-trace mode)
         self.reset_states()
         if self._defer_trace_capture:
-            self._mtp_captured_buckets = []
             self.capture_s = round(time.perf_counter() - t0, 2)
             print(f"NemoChonkSpecRunner: warmed M=1, verify={self.verify_widths}, mtp, rollback (deferred capture) in {self.capture_s}s.", flush=True)
             return
@@ -762,16 +754,12 @@ class NemoChonkSpecRunner:
         self.reset_states()
         with self.sess.capture_trace("mtp_step", cq_id=0):
             self._run_mtp_graph()
-        self._mtp_captured_buckets = []
         for b in self._mtp_buckets:
             self.reset_states()
             with self.sess.capture_trace(f"mtp_step_b{b}", cq_id=0):
                 self._run_mtp_graph(kv_len_limit=b)
-            self._mtp_captured_buckets.append(b)
         with self.sess.capture_trace("mtp_kv_only", cq_id=0):
             self._run_mtp_kv_only_graph()
-        with self.sess.capture_trace("set_mtp_h_m1", cq_id=0):
-            self._run_set_mtp_h_m1()
         for M in self.verify_widths:
             for r in range(M):
                 with self.sess.capture_trace(f"set_mtp_h_v{M}_{r}", cq_id=0):
@@ -785,28 +773,45 @@ class NemoChonkSpecRunner:
         print(f"NemoChonkSpecRunner: captured M=1, verify={self.verify_widths}, mtp, rollback in {self.capture_s}s.", flush=True)
 
     def _direct_row_offset_for_short(self, kv_len_limit: Optional[int]) -> Optional[int]:
-        """Return contiguous physical row offset for <=2048 zero-copy direct attention, or None to use gather."""
+        """First pool row of the request's first 2,048 positions if they sit in the home blocks, else None (gather).
+
+        The home blocks are 1..32: a request that starts on an idle pool gets the lowest free run, so they are never
+        reserved. Traces and programs hold this offset, so no other one is used: it would compile while traces are live.
+        """
         if self._external_dsa_states is None:
             return 0
         bt = self._last_block_table
         if not bt or kv_len_limit is None:
             return None
-        b0 = bt[0]
-        if any(bt[i] != b0 + i for i in range(len(bt))):
-            return None
         st0 = self.states[self.dsa_ids[0]]
         bs = int(st0.block_size)
-        pool_len = int(st0.k_cache_paged.shape[0]) * bs
-        r0 = b0 * bs
-        if r0 + int(kv_len_limit) > pool_len:
+        n = int(kv_len_limit) // bs
+        if any(block != 1 + i for i, block in enumerate(bt[:n])) or n >= int(st0.k_cache_paged.shape[0]):
             return None
-        return r0
+        return bs
+
+    def _short_trace(self, base: str) -> str:
+        """Name of a trace of the tier up to 2,048 tokens for the current block table."""
+        direct = self._direct_row_offset_for_short(self._short_kv_len) is not None
+        return f"{base}_short" if direct else f"{base}_short_gather"
 
     def _release_own_traces(self) -> None:
-        """Release ONLY solo spec_runner traces, leaving persistent m3a_batched_* traces untouched."""
+        """Release the solo traces captured on demand; persistent solo traces and m3a_batched_* traces stay."""
         for name in list(self.sess._captured_traces.keys()):
-            if not name.startswith("m3a_batched_"):
+            if not name.startswith("m3a_batched_") and name not in self.persistent:
                 self.sess.release_trace(name)
+
+    def persistent_traces(self) -> List[Tuple[str, Callable[[], None]]]:
+        """(name, graph) of the traces a request up to 2,048 tokens needs, for one capture that lasts.
+
+        Call with the home blocks bound. The graphs write to dummy positions; call `reset_states` after the capture.
+        """
+        if self._short_kv_len is None:
+            return []
+        if self._direct_row_offset_for_short(self._short_kv_len) is None:
+            raise RuntimeError("persistent solo traces must be captured on the home blocks")
+        self._write_dummy_inputs()
+        return self._trace_plan(need_short=True, cur_end=0, with_m1=True, capture_mtp_kv_only=True)
 
     def set_block_table(self, block_table: Sequence[int]) -> None:
         """Bind a real physical block_table from KVBlockPool into solo M=1, verify M, and prefill states.
@@ -829,16 +834,6 @@ class NemoChonkSpecRunner:
             rb = ttnn.from_torch(row.repeat(M, 1), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
             ttnn.copy_host_to_device_tensor(rb, vb["pt_B"])
         self._last_block_table = bt_key
-        # If a short direct-slice trace is active and the block table moved or became non-contiguous,
-        # invalidate traces so the next step recaptures with the new offset (or gather if fragmented).
-        cap_off = getattr(self, "_captured_direct_row_offset", None)
-        if cap_off is not None and any(
-            k in self.sess._captured_traces for k in ("decode_m1_short", "verify_m2_short", "verify_m4_short")
-        ):
-            new_off = self._direct_row_offset_for_short(self._short_kv_len)
-            if new_off != cap_off:
-                self._release_own_traces()
-                self._captured_direct_row_offset = None
 
     def reset_states(self):
         self.drop_deferred_traces()
@@ -907,38 +902,72 @@ class NemoChonkSpecRunner:
             if st.conv_packed is not None:
                 ttnn.copy(self._snap_cp[mi], st.conv_packed)
 
-    def recapture_traces(
+    def _trace_plan(
         self,
-        preserve_state: bool = True,
-        need_short: bool = True,
-        cur_end: Optional[int] = None,
+        *,
+        need_short: bool,
+        cur_end: Optional[int],
         capture_spec: bool = True,
         include_verify_m2: bool = True,
         verify_widths_override: Optional[Tuple[int, ...]] = None,
         capture_mtp_kv_only: bool = False,
-    ) -> float:
-        """Recapture all decode/verify/MTP/rollback traces after an untraced prefill_chunked call.
+        with_m1: bool = False,
+    ) -> List[Tuple[str, Callable[[], None]]]:
+        """(name, graph) of the traces to have after a prompt of `cur_end` tokens (None: all tiers).
 
-        When `preserve_state=True`:
-          - Saves the 32 GDP (S, conv_packed) tensors ON DEVICE into `_recap_S`/`_recap_cp` (zero D2H/H2D!),
-          - Points all trace capture dummy writes to reserved slots [max_seq_len - 4 .. max_seq_len - 1]
-            so live DSA and MTP KV caches [0 .. cur_pos - 1] are NEVER touched,
-          - Captures all traces cleanly (programs already cached -> ~0.2s),
-          - Restores the 32 GDP (S, conv_packed) tensors back on device (zero allocation).
+        Only the one tier reachable from `cur_end` is included. Up to 16K tokens decode uses verify and MTP, so the
+        1-row trace is left to the first `step_m1`, unless `with_m1`.
         """
-        t0 = time.perf_counter()
-        if self.sess._capturing_trace_id is not None:
-            raise RuntimeError("HARD GUARD: 'recapture_traces' called while trace capture is OPEN!")
-        solo_live = [k for k in self.sess._captured_traces if not k.startswith("m3a_batched_")]
-        if solo_live:
-            raise RuntimeError(f"HARD GUARD: 'recapture_traces' called while solo trace(s) {sorted(solo_live)} are active!")
-        if preserve_state:
-            for mi in self.gdp_ids:
-                st = self.states[mi]
-                ttnn.copy(st.S, self._recap_S[mi])
-                if st.conv_packed is not None:
-                    ttnn.copy(st.conv_packed, self._recap_cp[mi])
+        need_short = need_short and self._short_kv_len is not None
+        plan: List[Tuple[str, Callable[[], None]]] = []
 
+        def add(name: str, graph: Callable[..., None], *args: int, **kw: Optional[int]) -> None:
+            plan.append((name, lambda: graph(*args, **kw)))
+
+        sparse = [b for b in self._sparse_buckets if cur_end is None or cur_end < b - 64]
+        if cur_end is not None and sparse:
+            sparse = [] if need_short else sparse[:1]
+        need_verify = capture_spec and (cur_end is None or cur_end < self._verify_max_len - 64)
+        if with_m1 or not (need_verify and cur_end is not None and cur_end < 16384):
+            if cur_end is None or (not need_short and (not sparse or cur_end >= sparse[-1] - 512)):
+                add("decode_m1", self._run_m1_graph)
+            if need_short:
+                add(self._short_trace("decode_m1"), self._run_m1_graph, kv_len_limit=self._short_kv_len)
+            for b in sparse:
+                add(f"decode_m1_b{b}", self._run_m1_graph, kv_len_limit=b)
+        if verify_widths_override is not None:
+            widths = [M for M in self.verify_widths if M in verify_widths_override]
+        else:
+            widths = [M for M in self.verify_widths if cur_end is None or include_verify_m2 or M == max(self.verify_widths)]
+        if need_verify:
+            verify_sparse = [b for b in self._verify_sparse_buckets if cur_end is None or cur_end < b - 64]
+            full = self._verify_max_len if self._verify_max_len < self.max_seq_len else None
+            for M in widths:
+                if need_short:
+                    add(self._short_trace(f"verify_m{M}"), self._run_verify_M_graph, M, kv_len_limit=self._short_kv_len)
+                elif cur_end is not None and verify_sparse and cur_end < verify_sparse[0] - 512:
+                    add(f"verify_m{M}_b{verify_sparse[0]}", self._run_verify_M_graph, M, kv_len_limit=verify_sparse[0])
+                else:
+                    add(f"verify_m{M}", self._run_verify_M_graph, M, kv_len_limit=full)
+                    for b in verify_sparse:
+                        add(f"verify_m{M}_b{b}", self._run_verify_M_graph, M, kv_len_limit=b)
+        if capture_spec:
+            mtp_buckets = [b for b in self._mtp_buckets if cur_end is None or cur_end < b - 64]
+            if cur_end is None or not mtp_buckets:
+                add("mtp_step", self._run_mtp_graph)
+            for b in mtp_buckets if cur_end is None else mtp_buckets[:1]:
+                add(f"mtp_step_b{b}", self._run_mtp_graph, kv_len_limit=b)
+            if cur_end is None or capture_mtp_kv_only:
+                add("mtp_kv_only", self._run_mtp_kv_only_graph)
+            for M in widths:
+                for r in range(M):
+                    add(f"set_mtp_h_v{M}_{r}", self._run_set_mtp_h_verify, M, r)
+            for r in range(max(widths, default=1) - 1):  # M rows need rollback to rows 0..M-2
+                add(f"rollback_{r}", self._run_rollback_graph, r)
+        return plan
+
+    def _write_dummy_inputs(self) -> None:
+        """Point every position input at the last, reserved positions, so that captured graphs touch no live KV."""
         dummy_pos = self.max_seq_len - max(self.max_M, 4)
         ttnn.copy_host_to_device_tensor(self._get_pos_h(dummy_pos), self.pos_m1)
         ttnn.copy_host_to_device_tensor(self._get_pos_f(dummy_pos), self.pos_f_m1)
@@ -952,104 +981,32 @@ class NemoChonkSpecRunner:
             pb_h = ttnn.from_torch(torch.tensor([dummy_pos + r for r in range(M)], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
             ttnn.copy_host_to_device_tensor(pb_h, vb["pos_B"])
 
-        # Only recapture the ONE active bucket reachable from cur_end (saves ~0.2-0.5s TTFT per prefill!)
-        # When capture_spec=True and cur_end is set (short/mid prompt), decode uses verify_m4 + mtp,
-        # not step_m1 (step_m1 lazily recaptures if ever invoked), saving ~35 ms on every short TTFT!
-        active_sparse = [
-            b for b in self._sparse_buckets
-            if cur_end is None or cur_end < b - 64
-        ]
-        if cur_end is not None and active_sparse:
-            active_sparse = [] if (self._short_kv_len is not None and need_short) else [active_sparse[0]]
-        need_verify = capture_spec and ((cur_end is None) or (cur_end < self._verify_max_len - 64))
-        skip_eager_m1 = bool(capture_spec and need_verify and (cur_end is not None) and (cur_end < 16384))
-        need_full_m1 = (not skip_eager_m1) and ((cur_end is None) or (not (self._short_kv_len is not None and need_short) and ((not active_sparse) or (cur_end >= active_sparse[-1] - 512))))
-        if verify_widths_override is not None:
-            active_verify_widths = [M for M in self.verify_widths if M in verify_widths_override]
-        else:
-            active_verify_widths = [
-                M for M in self.verify_widths
-                if (cur_end is None) or include_verify_m2 or (M == max(self.verify_widths))
-            ]
+    def recapture_traces(self, preserve_state: bool = True, need_short: bool = True, cur_end: Optional[int] = None, **plan) -> float:
+        """Capture the traces of `_trace_plan` that are not live, and return the seconds this took (0 if all are).
 
-        # Hoist ALL eager direct-offset warmups BEFORE the first capture_trace so no program
-        # compile (which can allocate persistent device buffers) ever runs while any trace is live.
-        if self._short_kv_len is not None and need_short:
-            d_off_s = self._direct_row_offset_for_short(self._short_kv_len)
-            if d_off_s is not None:
-                if not skip_eager_m1:
-                    warm_set = getattr(self, "_warmed_direct_m1_offsets", None)
-                    if warm_set is None:
-                        warm_set = set()
-                        self._warmed_direct_m1_offsets = warm_set
-                    if d_off_s not in warm_set:
-                        self._run_m1_graph(kv_len_limit=self._short_kv_len)
-                        warm_set.add(d_off_s)
-                if need_verify:
-                    warm_v = getattr(self, "_warmed_direct_v_offsets", None)
-                    if warm_v is None:
-                        warm_v = set()
-                        self._warmed_direct_v_offsets = warm_v
-                    for M in active_verify_widths:
-                        if (M, d_off_s) not in warm_v:
-                            self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
-                            warm_v.add((M, d_off_s))
-
-        if need_full_m1:
-            with self.sess.capture_trace("decode_m1", cq_id=0):
-                self._run_m1_graph()
-        if (not skip_eager_m1) and self._short_kv_len is not None and need_short:
-            with self.sess.capture_trace("decode_m1_short", cq_id=0):
-                self._run_m1_graph(kv_len_limit=self._short_kv_len)
-        if not skip_eager_m1:
-            for b in active_sparse:
-                with self.sess.capture_trace(f"decode_m1_b{b}", cq_id=0):
-                    self._run_m1_graph(kv_len_limit=b)
-        for M in active_verify_widths:
-            if need_verify:
-                if self._short_kv_len is not None and need_short:
-                    with self.sess.capture_trace(f"verify_m{M}_short", cq_id=0):
-                        self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
-                else:
-                    v_sparse = [b for b in self._verify_sparse_buckets if cur_end is None or cur_end < b - 64]
-                    if cur_end is not None and v_sparse and cur_end < v_sparse[0] - 512:
-                        with self.sess.capture_trace(f"verify_m{M}_b{v_sparse[0]}", cq_id=0):
-                            self._run_verify_M_graph(M, kv_len_limit=v_sparse[0])
-                    else:
-                        with self.sess.capture_trace(f"verify_m{M}", cq_id=0):
-                            self._run_verify_M_graph(M, kv_len_limit=self._verify_max_len if self._verify_max_len < self.max_seq_len else None)
-                        for b in v_sparse:
-                            with self.sess.capture_trace(f"verify_m{M}_b{b}", cq_id=0):
-                                self._run_verify_M_graph(M, kv_len_limit=b)
-        if capture_spec:
-            need_full_mtp = (cur_end is None) or all(cur_end >= b - 64 for b in self._mtp_buckets)
-            if need_full_mtp:
-                with self.sess.capture_trace("mtp_step", cq_id=0):
-                    self._run_mtp_graph()
-            self._mtp_captured_buckets = []
-            for b in self._mtp_buckets:
-                if cur_end is not None and cur_end >= b - 64:
-                    continue
-                with self.sess.capture_trace(f"mtp_step_b{b}", cq_id=0):
-                    self._run_mtp_graph(kv_len_limit=b)
-                self._mtp_captured_buckets.append(b)
-                if cur_end is not None:
-                    break
-            if cur_end is None or capture_mtp_kv_only:
-                with self.sess.capture_trace("mtp_kv_only", cq_id=0):
-                    self._run_mtp_kv_only_graph()
-            with self.sess.capture_trace("set_mtp_h_m1", cq_id=0):
-                self._run_set_mtp_h_m1()
-            for M in active_verify_widths:
-                for r in range(M):
-                    with self.sess.capture_trace(f"set_mtp_h_v{M}_{r}", cq_id=0):
-                        self._run_set_mtp_h_verify(M, r)
-            for r in range(max(active_verify_widths, default=1) - 1):  # M rows need rollback to rows 0..M-2
-                with self.sess.capture_trace(f"rollback_{r}", cq_id=0):
-                    self._run_rollback_graph(r)
-        else:
-            self._mtp_captured_buckets = []
-
+        With `preserve_state` the 32 GDP states are saved and restored on the device; KV is safe because the captured
+        graphs write to reserved positions only.
+        """
+        t0 = time.perf_counter()
+        if self.sess._capturing_trace_id is not None:
+            raise RuntimeError("HARD GUARD: 'recapture_traces' called while trace capture is OPEN!")
+        live = self.sess._captured_traces
+        on_demand = [k for k in live if not k.startswith("m3a_batched_") and k not in self.persistent]
+        if on_demand:
+            raise RuntimeError(f"HARD GUARD: 'recapture_traces' called while solo trace(s) {sorted(on_demand)} are active!")
+        missing = [(k, g) for k, g in self._trace_plan(need_short=need_short, cur_end=cur_end, **plan) if k not in live]
+        if not missing:
+            return 0.0
+        if preserve_state:
+            for mi in self.gdp_ids:
+                st = self.states[mi]
+                ttnn.copy(st.S, self._recap_S[mi])
+                if st.conv_packed is not None:
+                    ttnn.copy(st.conv_packed, self._recap_cp[mi])
+        self._write_dummy_inputs()
+        for name, graph in missing:
+            with self.sess.capture_trace(name, cq_id=0):
+                graph()
         if preserve_state:
             for mi in self.gdp_ids:
                 st = self.states[mi]
@@ -1113,8 +1070,7 @@ class NemoChonkSpecRunner:
 
         self._release_own_traces()
         self.drop_deferred_traces()
-        has_batched_live = any(k.startswith("m3a_batched_") for k in self.sess._captured_traces)
-        pf_scope = corruptible_allocation_scope(self.md, ttnn) if has_batched_live else contextlib.nullcontext()
+        pf_scope = corruptible_allocation_scope(self.md, ttnn) if self.sess._captured_traces else contextlib.nullcontext()
         try:
             with pf_scope:
                 res = prefill_chunked(
@@ -1184,20 +1140,24 @@ class NemoChonkSpecRunner:
             self._pos_f_cache[pos] = t
         return t
 
+    def _live_tier(self, base: str, end: int) -> str:
+        """The smallest live trace of `base` for `end` KV positions; the full-length name if there is none."""
+        live = self.sess._captured_traces
+        if self._short_kv_len is not None and end <= self._short_kv_len and self._short_trace(base) in live:
+            return self._short_trace(base)
+        return next((f"{base}_b{b}" for b in self._sparse_buckets if end <= b and f"{base}_b{b}" in live), base)
+
+    def _live_mtp_tier(self, pos: int) -> str:
+        live = self.sess._captured_traces
+        return next((f"mtp_step_b{b}" for b in self._mtp_buckets if pos < b and f"mtp_step_b{b}" in live), "mtp_step")
+
     def step_m1(self, token_id: int, pos: int, return_logits: bool = False, return_minp: bool = False):
         th = ttnn.from_torch(torch.tensor([[token_id]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         ttnn.copy_host_to_device_tensor(th, self.tok_m1)
         ttnn.copy_host_to_device_tensor(self._get_pos_h(pos), self.pos_m1)
         ttnn.copy_host_to_device_tensor(self._get_pos_f(pos), self.pos_f_m1)
 
-        t_name = "decode_m1"
-        if self._short_kv_len is not None and pos < self._short_kv_len and "decode_m1_short" in self.sess._captured_traces:
-            t_name = "decode_m1_short"
-        else:
-            for b in self._sparse_buckets:
-                if pos < b and f"decode_m1_b{b}" in self.sess._captured_traces:
-                    t_name = f"decode_m1_b{b}"
-                    break
+        t_name = self._live_tier("decode_m1", pos + 1)
         if t_name not in self.sess._captured_traces:
             self._release_own_traces()
             need_s = (self._short_kv_len is not None) and (pos < self._short_kv_len - 128)
@@ -1205,14 +1165,7 @@ class NemoChonkSpecRunner:
             ttnn.copy_host_to_device_tensor(th, self.tok_m1)
             ttnn.copy_host_to_device_tensor(self._get_pos_h(pos), self.pos_m1)
             ttnn.copy_host_to_device_tensor(self._get_pos_f(pos), self.pos_f_m1)
-            t_name = "decode_m1"
-            if self._short_kv_len is not None and pos < self._short_kv_len and "decode_m1_short" in self.sess._captured_traces:
-                t_name = "decode_m1_short"
-            else:
-                for b in self._sparse_buckets:
-                    if pos < b and f"decode_m1_b{b}" in self.sess._captured_traces:
-                        t_name = f"decode_m1_b{b}"
-                        break
+            t_name = self._live_tier("decode_m1", pos + 1)
         self.sess.execute_trace(t_name, cq_id=0, blocking=False)
 
         if return_logits:
@@ -1270,14 +1223,7 @@ class NemoChonkSpecRunner:
         pb_h = ttnn.from_torch(torch.tensor([start_pos + r for r in range(M)], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         ttnn.copy_host_to_device_tensor(pb_h, vb["pos_B"])
 
-        t_name = f"verify_m{M}"
-        if self._short_kv_len is not None and start_pos + M <= self._short_kv_len and f"verify_m{M}_short" in self.sess._captured_traces:
-            t_name = f"verify_m{M}_short"
-        else:
-            for b in self._sparse_buckets:
-                if start_pos + M <= b and f"verify_m{M}_b{b}" in self.sess._captured_traces:
-                    t_name = f"verify_m{M}_b{b}"
-                    break
+        t_name = self._live_tier(f"verify_m{M}", start_pos + M)
         if t_name not in self.sess._captured_traces:
             self._release_own_traces()
             need_s = (self._short_kv_len is not None) and (start_pos + M <= self._short_kv_len - 128)
@@ -1290,14 +1236,7 @@ class NemoChonkSpecRunner:
             for r in range(M):
                 ttnn.copy_host_to_device_tensor(self._get_pos_h(start_pos + r), vb["pos_list"][r])
             ttnn.copy_host_to_device_tensor(pb_h, vb["pos_B"])
-            t_name = f"verify_m{M}"
-            if self._short_kv_len is not None and start_pos + M <= self._short_kv_len and f"verify_m{M}_short" in self.sess._captured_traces:
-                t_name = f"verify_m{M}_short"
-            else:
-                for b in self._sparse_buckets:
-                    if start_pos + M <= b and f"verify_m{M}_b{b}" in self.sess._captured_traces:
-                        t_name = f"verify_m{M}_b{b}"
-                        break
+            t_name = self._live_tier(f"verify_m{M}", start_pos + M)
         self.sess.execute_trace(t_name, cq_id=0, blocking=False)
 
         if return_logits:
@@ -1353,7 +1292,7 @@ class NemoChonkSpecRunner:
         self.sess.execute_trace(f"rollback_{row_idx}", cq_id=0, blocking=False)
 
     def _set_mtp_h_from_m1(self):
-        self.sess.execute_trace("set_mtp_h_m1", cq_id=0, blocking=False)
+        self._run_set_mtp_h_m1()  # one launch into a fixed buffer: no trace, and nothing allocated
 
     def _set_mtp_h_from_verify(self, M: int, row_idx: int):
         self.sess.execute_trace(f"set_mtp_h_v{M}_{row_idx}", cq_id=0, blocking=False)
@@ -1367,6 +1306,9 @@ class NemoChonkSpecRunner:
         th = ttnn.from_torch(torch.tensor([[token_id]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         ttnn.copy_host_to_device_tensor(th, self.mtp_tok)
         ttnn.copy_host_to_device_tensor(self._get_pos_h(mtp_pos), self.mtp_pos)
+        if "mtp_kv_only" not in self.sess._captured_traces:
+            with self.sess.capture_trace("mtp_kv_only", cq_id=0):  # writes the row that the replay writes again
+                self._run_mtp_kv_only_graph()
         self.sess.execute_trace("mtp_kv_only", cq_id=0, blocking=False)
 
     def step_mtp(self, token_id: int, mtp_pos: int) -> int:
@@ -1375,11 +1317,7 @@ class NemoChonkSpecRunner:
         ttnn.copy_host_to_device_tensor(self._get_pos_h(mtp_pos), self.mtp_pos)
         ttnn.copy_host_to_device_tensor(self._get_pos_f(mtp_pos), self.mtp_pos_f)
 
-        tname = "mtp_step"
-        for b in self._mtp_captured_buckets:
-            if mtp_pos < b:
-                tname = f"mtp_step_b{b}"
-                break
+        tname = self._live_mtp_tier(mtp_pos)
         if tname not in self.sess._captured_traces:
             self._release_own_traces()
             need_s = (self._short_kv_len is not None) and (mtp_pos < self._short_kv_len - 128)
@@ -1387,11 +1325,7 @@ class NemoChonkSpecRunner:
             ttnn.copy_host_to_device_tensor(th, self.mtp_tok)
             ttnn.copy_host_to_device_tensor(self._get_pos_h(mtp_pos), self.mtp_pos)
             ttnn.copy_host_to_device_tensor(self._get_pos_f(mtp_pos), self.mtp_pos_f)
-            tname = "mtp_step"
-            for b in self._mtp_captured_buckets:
-                if mtp_pos < b:
-                    tname = f"mtp_step_b{b}"
-                    break
+            tname = self._live_mtp_tier(mtp_pos)
         self.sess.execute_trace(tname, cq_id=0, blocking=False)
 
         raw4 = ttnn.to_torch(self.mtp_am_out, mesh_composer=self._am_comp).reshape(4, -1).to(torch.int64).tolist()

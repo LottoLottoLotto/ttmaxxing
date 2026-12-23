@@ -603,10 +603,13 @@ class TraceScratchArena:
 
         When `shape_key` is provided, gates `GetMemoryView` identically to yield accounting:
         runs on first prefill per shape, on any `prog_cache_grew`, after any recapture, and
-        always under `strict_accounting`. Cheap address disjointness always runs.
+        always under `strict_accounting`. Cheap address disjointness always runs, against the
+        scratch of every persistent trace, since any of them may be replayed next.
         """
         if not self.entries:
             return
+        for name in self.entries:
+            self.assert_live_disjoint(name, extra_live_tensors)
         first_name = next(iter(self.entries.keys()))
         self.assert_yield_accounting(
             first_name,

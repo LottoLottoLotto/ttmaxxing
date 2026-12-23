@@ -1718,3 +1718,8 @@
     - `S1-4` (`k1_experts` kernel `204 -> ~310 GB/s`, true `28×` = `1.15 ms`): **`-0.35 to -0.40 ms`**
     - Combined: `-2.00 to -2.30 ms` -> **`~12.9–13.2 ms` (`~76–77.5 tok/s` plain)**!
 - **Step 1 Task Accuracy Running (`task-15504`):** `200 GSM8K (1024) / 164 HumanEval (1536, --network none Docker) / 200 IFEval (2048)`, release then BFP8, paired stats + truncation accounting, `cpu_ref` paused by PID.
+
+## 2026-12-23 — Short prompts, one user, on `p1-short-ttft` (CPU-tested, card gates pending)
+- **The first token is sent before the decode traces are captured.** The capture time moves from the prompt to the first decode step, so `prompt_ms` drops and the reported decode tok/s of a single request drops with it when a capture is needed. The time to the second token should not grow; `run_short_ttft_http.py` measures both.
+- **Servers with several slots capture nothing for a lone request up to 2,048 tokens.** Its traces are captured once at startup and live in the same guarded arena as the batched ones. The trace region grows from 192 to 256 MiB per chip, about 1.6% of the KV pool. `/health` shows how much of it is used (`trace_arena.trace_region_mib_per_chip`).
+- **Fixed for one user with MTP on:** prompts of 2 to 16 tokens, and reused prefixes on a single-slot server, failed because a trace was missing.

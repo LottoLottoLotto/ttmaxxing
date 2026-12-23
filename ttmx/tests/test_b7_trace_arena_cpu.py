@@ -28,6 +28,7 @@ if not hasattr(torch.jit, "script"):
 from ttmx.api.server import InProcessEngine
 from ttmx.backend.fake import FakeModelAdapter
 from ttmx.backend.ttnn import trace_arena as ta
+from ttmx.backend.ttnn.lifecycle import DeviceSession
 from ttmx.core.interfaces import SamplingConfig, StepCmd, StepResult
 from ttmx.core.scheduler import compute_yield_policy
 from ttmx.tests.arena_health import assert_arena_guard_active
@@ -340,6 +341,58 @@ def test_arena_holds_the_long_tier() -> None:
     assert arena_bytes(513, (2048, 4096)) == 32 * 2**20
 
 
+SOLO_TRACES = ("decode_m1_short", "verify_m4_short", "rollback_0")
+
+
+def _capture_like_the_server(scratch: Dict[str, List[dict]]):
+    """The real `capture_persistent_traces` with one batched trace and three solo traces on a fake ttnn."""
+    from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
+
+    arena, fake_ttnn = _make_live_arena([])
+    sess = DeviceSession(fabric_config="stub")
+    sess.mesh_device = SimpleNamespace(num_program_cache_entries=lambda: 100)
+    sess.release_trace = lambda name: sess._captured_traces.pop(name, None)
+    runner = object.__new__(NemoChonkBatchedRunner)
+    vars(runner).update(
+        session=sess, md=None, rep=None, batch_buckets=(2,), kv_tiers=(2048,), _trace_names={}, _trace_arena=arena,
+    )
+    batched = [_alloc_node(LIVE_ARENA, 4096)]
+    runner._run_batched_graph = lambda B, K: setattr(fake_ttnn, "_graph_nodes", batched)
+    solo = [(n, lambda n=n: setattr(fake_ttnn, "_graph_nodes", scratch[n])) for n in SOLO_TRACES]
+    region = SimpleNamespace(total_bytes_allocated_per_bank=0, total_bytes_per_bank=0, num_banks=8)
+    with patch("ttmx.models.nemochonk.batched_runner.ttnn.device", SimpleNamespace(get_memory_view=lambda *a: region),
+               create=True):
+        kept = runner.capture_persistent_traces(solo)
+    return arena, fake_ttnn, sess, kept
+
+
+def _solo_scratch(**changed: List[dict]) -> Dict[str, List[dict]]:
+    return {**{n: [_alloc_node(LIVE_ARENA + 0x10000 * (i + 1), 8192)] for i, n in enumerate(SOLO_TRACES)}, **changed}
+
+
+def test_solo_traces_are_guarded_like_batched_ones() -> None:
+    arena, fake_ttnn, sess, kept = _capture_like_the_server(_solo_scratch())
+    assert kept and set(sess._captured_traces) == {"m3a_batched_B2_K2048", *SOLO_TRACES}
+    assert set(arena.arena_protected_trace_names()) == set(sess._captured_traces)
+    st = assert_arena_guard_active({"trace_arena": arena.stats()})
+    assert st["scratch_range_counts"]["rollback_0"] == 1 and st["arena_placeholder_bytes_per_chip"] == 32 * 2**20
+    # after a prefill: a tensor that overlaps only the last solo trace's scratch, and only on chip 3
+    addrs = [0xE0000000] * 3 + [LIVE_ARENA + 0x30000 + 0x800]
+    listed = [("conv_tail3", _FakeMultiChipTensor([_FakeDeviceTensor(a, 8, 2048) for a in addrs]))]
+    fake_ttnn.dram_bytes_per_bank += 2048
+    _expect("(rollback_0, chip=3)", lambda: arena.assert_post_prefill_zero_leak(extra_live_tensors=listed))
+    _expect("DRAM live-at-yield accounting mismatch", arena.assert_post_prefill_zero_leak)
+    fake_ttnn.dram_bytes_per_bank -= 2048
+    arena.assert_post_prefill_zero_leak()
+    fake_ttnn.l1_bytes_per_bank += 64
+    _expect("L1 live-at-yield delta", arena.assert_post_prefill_zero_leak)
+    # a solo trace whose scratch is not recorded, or lies outside the arena, fails the start
+    _expect("CAPTURE FAIL (verify_m4_short): no DRAM scratch",
+            lambda: _capture_like_the_server(_solo_scratch(verify_m4_short=[])))
+    _expect("CAPTURE FAIL (decode_m1_short): chip=0", lambda: _capture_like_the_server(
+        _solo_scratch(decode_m1_short=[_alloc_node(LIVE_ARENA + 4_194_304 - 64, 128)])))
+
+
 def _expect(text: str, fn) -> None:
     try:
         fn()
@@ -570,6 +623,13 @@ def test_mutations_catch_guard_removals() -> None:
     # Mutation 6: accept a trace without recorded scratch
     orig_check = ta.TraceScratchArena._check_scratch
 
+    # Mutation 7: check the live tensors against the first trace only
+    orig_disjoint = ta.TraceScratchArena.assert_live_disjoint
+
+    def _first_only(self, name, live):
+        if name == next(iter(self.entries)):
+            orig_disjoint(self, name, live)
+
     def _accept_empty(name, ranges, arena_per_chip, release):
         if ranges:
             orig_check(name, ranges, arena_per_chip, release)
@@ -577,6 +637,15 @@ def test_mutations_catch_guard_removals() -> None:
     for obj, name, mutant, test in (
         (ta, "extract_graph_allocs", _old_limit, test_live_layout_records_scratch_near_the_trace_region),
         (ta.TraceScratchArena, "_check_scratch", staticmethod(_accept_empty), test_nothing_recorded_or_checked_raises),
+        (ta.TraceScratchArena, "assert_live_disjoint", _first_only, test_solo_traces_are_guarded_like_batched_ones),
+        # Mutations 1-6 again, for the persistent solo traces
+        (ta, "get_dram_allocated_per_bank", lambda *a, **kw: 0, test_solo_traces_are_guarded_like_batched_ones),
+        (ta, "tensor_dram_ranges_per_chip", lambda t, **kw: orig_per_chip(t, **kw)[:1],
+         test_solo_traces_are_guarded_like_batched_ones),
+        (ta, "get_l1_allocated_per_bank", lambda *a, **kw: 0, test_solo_traces_are_guarded_like_batched_ones),
+        (ta, "extract_graph_allocs", _old_limit, test_solo_traces_are_guarded_like_batched_ones),
+        (ta.TraceScratchArena, "_check_scratch", staticmethod(_accept_empty), test_solo_traces_are_guarded_like_batched_ones),
+        (ta.TraceScratchArena, "_check_scratch", staticmethod(lambda *a: None), test_solo_traces_are_guarded_like_batched_ones),
     ):
         with patch.object(obj, name, mutant):
             try:
@@ -585,8 +654,8 @@ def test_mutations_catch_guard_removals() -> None:
                 continue
         raise AssertionError(f"mutation of {name} NOT caught!")
 
-    print("  [mutations] 6/6 guard-removal mutations CAUGHT (unlisted-tensor, chip3-only, L1-capture, containment, "
-          "address-limit, empty-ranges)", flush=True)
+    print("  [mutations] 7/7 guard-removal mutations CAUGHT, 7 on the solo traces (unlisted-tensor, chip3-only, L1-capture, "
+          "containment, address-limit, empty-ranges, first-trace-only)", flush=True)
 
 
 def test_shared_single_arena_6_persistent_traces() -> None:
@@ -625,7 +694,6 @@ def test_option1_arena_only_prog_refresh_and_mutations() -> None:
        exceeding bound -> HARD ERROR.
     3. Persistent DRAM buffer inside the arena range -> HARD ERROR.
     """
-    from ttmx.backend.ttnn.lifecycle import DeviceSession
 
     # --- Test 1: Solo trace live blocks baseline refresh ---
     class _FakeMD:
@@ -726,13 +794,14 @@ def main() -> int:
     test_live_layout_records_scratch_near_the_trace_region()
     test_nothing_recorded_or_checked_raises()
     test_arena_holds_the_long_tier()
+    test_solo_traces_are_guarded_like_batched_ones()
     test_4chip_overlap_only_on_chip3_raises()
     test_no_swallowed_exceptions_in_trace_arena()
     test_dynamic_yield_policy_adapts_to_measured_step_ms()
     test_server_traced_yield_achieved_share_and_fallback()
     test_mutations_catch_guard_removals()
     test_option1_arena_only_prog_refresh_and_mutations()
-    print("B7 TRACE ARENA CPU TESTS + 9 MUTATIONS PASSED", flush=True)
+    print("B7 TRACE ARENA CPU TESTS + 17 MUTATIONS PASSED", flush=True)
     return 0
 
 
