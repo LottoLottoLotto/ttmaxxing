@@ -73,7 +73,11 @@ def test_every_dialect() -> None:
                     assert call(f"v1/{path}", {**body, "reasoning_effort": None})[:2] == (200, [default]), (path, stream)
                     for effort in ("low", "high", "max", "none", "medium"):
                         assert call(f"v1/{path}", {**body, "reasoning_effort": effort})[:2] == (200, [effort]), (path, stream, effort)
-                for wrong in ("minimal", "HIGH", "", 3, True, ["high"]):
+                for sent, effort in (("minimal", "low"), ("xhigh", "max")):
+                    with contextlib.redirect_stderr(io.StringIO()) as log:
+                        assert call(f"v1/{path}", {**body, "reasoning_effort": sent})[:2] == (200, [effort]), (path, sent)
+                    assert f"reasoning_effort {sent} -> {effort}\n" in log.getvalue(), log.getvalue()
+                for wrong in ("ultra", "HIGH", "", 3, True, ["high"]):
                     status, efforts, text = call(f"v1/{path}", {**body, "reasoning_effort": wrong})
                     assert status == 400 and not efforts and "low, high or max" in text, (path, wrong, status, text)
 

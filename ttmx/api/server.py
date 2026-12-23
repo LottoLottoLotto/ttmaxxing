@@ -63,6 +63,7 @@ _VISION_PART_TYPES = frozenset({
 # The efforts the model was trained with, and what clients have been sending before: these go into the prompt as they are.
 REASONING_EFFORTS = ("low", "high", "max", "none", "medium")
 DEFAULT_REASONING_EFFORT = "high"  # the model card's
+REASONING_EFFORT_ALIASES = {"minimal": "low", "xhigh": "max"}  # other names that clients send
 
 
 def _validate_request_params(req: Dict[str, Any], allowed: frozenset[str]) -> Optional[str]:
@@ -77,8 +78,8 @@ def _validate_request_params(req: Dict[str, Any], allowed: frozenset[str]) -> Op
     if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < -1):
         return f"invalid parameter: top_k must be an integer >= -1 (0 and -1 turn it off), got {top_k!r}"
     effort = req.get("reasoning_effort")
-    if effort is not None and effort not in REASONING_EFFORTS:
-        return f"invalid parameter: reasoning_effort must be low, high or max (none and medium also work), got {effort!r}"
+    if effort is not None and effort not in (*REASONING_EFFORTS, *REASONING_EFFORT_ALIASES):
+        return f"invalid parameter: reasoning_effort must be low, high or max (none, minimal, medium and xhigh also work), got {effort!r}"
     if "stream_options" in req and req["stream_options"] is not None:
         so = req["stream_options"]
         if not isinstance(so, dict):
@@ -1415,9 +1416,14 @@ class TTMXHTTPServer(ThreadingHTTPServer):
         super().__init__(addr, _Handler)
 
     def reasoning_effort_of(self, req: Dict[str, Any]) -> str:
-        """The request's effort; the server's default if it leaves the field out or sends null."""
+        """The request's effort as the model gets it; the server's default if it leaves the field out or sends null."""
         effort = req.get("reasoning_effort")
-        return self.default_reasoning_effort if effort is None else effort
+        if effort is None:
+            return self.default_reasoning_effort
+        if effort in REASONING_EFFORT_ALIASES:
+            sys.stderr.write(f"[ttmx.http] reasoning_effort {effort} -> {REASONING_EFFORT_ALIASES[effort]}\n")
+            return REASONING_EFFORT_ALIASES[effort]
+        return effort
 
 
 class _Handler(BaseHTTPRequestHandler):
