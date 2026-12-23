@@ -51,6 +51,7 @@ from ttmx.core.chunk_plan import prefill_chunks  # noqa: E402
 from ttmx.core.fast_prefill import enable_fast_prefill  # noqa: E402
 from ttmx.core.interfaces import SamplingConfig, StepCmd  # noqa: E402
 from ttmx.models.nemochonk.adapter import NemoChonkAdapter  # noqa: E402
+from ttmx.models.nemochonk.traced_prefill import read_candidates  # noqa: E402
 
 NOISE = SamplingConfig(temperature=1.0, seed=7)  # a sampled first token shows its logits to `draw_token`
 GREEDY = SamplingConfig(temperature=0.0)
@@ -326,25 +327,26 @@ def timed_route(traced: Any, spent: Dict[str, float]) -> Callable:
     """`_route`, with the wait for the device apart from the work of the host."""
     route = traced._route
 
-    def call(layer, C: int, tokens: int) -> None:
+    def call(layer, C: int, tokens: int, candidates: Callable) -> None:
         t0 = time.perf_counter()
-        ttnn.to_torch(ttnn.get_device_tensors(traced.out[C]["logits"])[0])
+        got = candidates()
         t1 = time.perf_counter()
-        route(layer, C, tokens)
+        route(layer, C, tokens, lambda: got)
         spent["device, waited for"] += (t1 - t0) * 1e3
         spent["host: choosing experts"] += (time.perf_counter() - t1) * 1e3
     return call
 
 
 def layer_times(s: Server, C: int, runs: int) -> Dict[str, Any]:
-    """Device ms of each trace alone. A trace holds the experts of one MoE layer and the layers up to the next router."""
+    """Device ms of each trace alone. One holds the shared expert of a MoE layer, the next one its other
+    experts and the layers up to the next router."""
     traced, sess, md = s.ad._traced_prefill, s.ad.sess, s.ad.sess.mesh_device
     text, names = s.prompt(C - 5), traced._names(C)
     kinds: List[str] = [""]
     for blk in s.ad.model.blocks:
         kinds[-1] += "R" if blk.mixer_type == "M" else "A"
         if blk.ffn_type == "E":
-            kinds.append("E")
+            kinds += ["S", "E"]
         elif blk.ffn_idx is not None:
             kinds[-1] += "D"
     kinds[-1] += "L"  # the last norm and the logits
@@ -356,13 +358,13 @@ def layer_times(s: Server, C: int, runs: int) -> Dict[str, Any]:
             t0 = time.perf_counter()
             sess.execute_trace(name, blocking=True)
             ms[i].append((time.perf_counter() - t0) * 1e3)
-            if i < len(traced.moe_layers):
-                traced._route(traced.moe_layers[i], C, len(text))
+            if i % 2 == 1:
+                traced._route(traced.moe_layers[i // 2], C, len(text), read_candidates(md, traced.out[C]))
     each = [statistics.median(x) for x in ms]
     by_kind: Dict[str, List[float]] = {}
     for kind, x in zip(kinds, each, strict=True):
         by_kind.setdefault(kind, []).append(x)
-    return {"sum": round(sum(each), 1), "legend": "E experts, R recurrent, A attention, D dense, L logits; in the order they run",
+    return {"sum": round(sum(each), 1), "legend": "S shared expert, E other experts, R recurrent, A attention, D dense, L logits; in the order they run",
             "traces": {k: {"count": len(v), "ms": round(statistics.mean(v), 2)} for k, v in by_kind.items()}}
 
 

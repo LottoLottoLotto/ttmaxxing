@@ -32,7 +32,7 @@ from ttmx.kernels.gdp_conv_split import run_gdp_conv_silu_split
 from ttmx.kernels.grouped_experts import PrefillRouteBuffers, max_group_rows
 from ttmx.kernels.kv_block_copy import copy_blocks_of
 from ttmx.models.nemochonk.prefill import _dsa_output, embed_tokens, moe_grouped_output, moe_route_inputs, sublayer_input
-from ttmx.models.nemochonk.traced_prefill import DraftRows, Trace, host_inputs
+from ttmx.models.nemochonk.traced_prefill import DraftRows, Trace, host_inputs, read_candidates
 
 ROWS = 64  # of a place
 PLACES = (2, 4)
@@ -205,7 +205,7 @@ class _Chunk:
         return p if getattr(ffn, "rep_shared_bfp8", False) else reduce_by_place(p)
 
     def graph(self) -> Iterator[None]:
-        """All device ops. Yields where the host must route a MoE layer, with the candidates in `out`."""
+        """All device ops. Yields twice for each MoE layer, as `TracedPrefill._graph` does."""
         m, x, C, out = self.model, self.x, self.C, self.out
         for mi in self.g.gdp_ids:
             ttnn.copy(self.zero_S, self.S[mi])
@@ -234,6 +234,7 @@ class _Chunk:
                     t.deallocate(True)
                 yield
                 shared = self._shared_expert(ffn, ffn_in)
+                yield
                 y = moe_grouped_output(ffn, z, self.route.device_buffers(C), G, shared, C, linear=linear)
             else:
                 y = ffn.forward(ffn_in, linear=linear)
@@ -308,16 +309,21 @@ class GroupPrefill:
     # --- start-up ---
 
     def _names(self, places: int) -> List[str]:
-        return [f"group{places}_{i:02d}" for i in range(len(self.moe_layers) + 1)]
+        return [f"group{places}_{i:02d}" for i in range(2 * len(self.moe_layers) + 1)]
 
     def run_graphs(self, load_slot: Callable[[int, Dict[int, Tuple[Any, Any]], int], None]) -> None:
         """Run everything untraced once, so that a capture compiles nothing. Dirties slot 0 and the first blocks."""
         for places, chunk in self.chunks.items():
             prompts = [[1] * (ROWS - 1)] * places
             self._write(chunk, prompts)
-            layers = iter(self.moe_layers)
-            for _ in chunk.graph():
-                self._route(chunk, next(layers), prompts)
+            graph = chunk.graph()
+            for layer in self.moe_layers:
+                next(graph)
+                candidates = read_candidates(self.md, chunk.out)
+                next(graph)
+                self._route(chunk, layer, prompts, candidates)
+            for _ in graph:
+                raise RuntimeError("the group graph has more parts than MoE layers")
             chunk.draft_graph()
             for used in range(1, places + 1):  # the number of tensors of a launch may be part of its program
                 for drafts in range(used + 1):
@@ -348,9 +354,10 @@ class GroupPrefill:
         for name, t in group_inputs(prompts, chunk.places, self.idx_head_dim).items():
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(t, **self._format(t)), chunk.x[name])
 
-    def _route(self, chunk: _Chunk, layer: Any, prompts: Sequence[Sequence[int]]) -> None:
+    def _route(self, chunk: _Chunk, layer: Any, prompts: Sequence[Sequence[int]],
+               candidates: Callable[[], Tuple[torch.Tensor, torch.Tensor]]) -> None:
         where = torch.cat([torch.arange(u * ROWS, u * ROWS + len(p)) for u, p in enumerate(prompts)])
-        ids, logits = (ttnn.to_torch(ttnn.get_device_tensors(chunk.out[name])[0])[0, 0] for name in ("ids", "logits"))
+        ids, logits = candidates()
         ids = ids.contiguous().view(torch.int16)[where].view(torch.uint16)  # torch cannot index UINT16
         self.topk[layer.idx].build(ids, logits[where], chunk.out["router"], where)
         self.route.upload(chunk.C)
@@ -378,9 +385,11 @@ class GroupPrefill:
         chunk = self.chunks[next(p for p in self.places if len(prompts) <= p)]
         self._write(chunk, prompts)
         *routed, last = self._names(chunk.places)
-        for name, layer in zip(routed, self.moe_layers, strict=True):
+        for name, shared, layer in zip(routed[::2], routed[1::2], self.moe_layers, strict=True):
             self.sess.execute_trace(name, blocking=False)
-            self._route(chunk, layer, prompts)
+            candidates = read_candidates(self.md, chunk.out)
+            self.sess.execute_trace(shared, blocking=False)
+            self._route(chunk, layer, prompts, candidates)
         self.sess.execute_trace(last, blocking=False)
         if any(rows is not None for rows in drafts):
             self.sess.execute_trace(f"group{chunk.places}_drafts", blocking=False)

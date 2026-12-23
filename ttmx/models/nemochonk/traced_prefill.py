@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prefill of short prompts from traces (`TTMX_TRACED_PREFILL`): whole prompts of 17 to 128 tokens, from an empty slot.
 
-The device ops are those of `prefill_chunked`. The host has work after every MoE router, so a prompt is one trace per MoE
-layer and one for the rest: 29 for each prepared size. One set of traces serves every length of a size, because nothing in
+The device ops are those of `prefill_chunked`. The host has work after every MoE router, and meanwhile the device runs the
+shared expert. So a prompt is two traces per MoE layer and one for the rest: 57 for each prepared size. One set of traces serves every length of a size, because nothing in
 them depends on the length:
   - tokens and the masks of padded rows come from fixed buffers, and the masks are applied also when nothing is padded
   - the experts get buffers for the largest number of groups; the kernels read the real one from the metadata
@@ -57,6 +57,20 @@ def host_inputs(tokens: Sequence[int], C: int, idx_head_dim: int) -> Dict[str, t
     }
 
 
+def read_candidates(md: Any, out: Dict[str, Any]) -> Callable[[], Tuple[torch.Tensor, torch.Tensor]]:
+    """Start reading the candidates of a MoE layer. The call that is returned waits for (ids, logits) [rows, candidates],
+    but not for what the device does after the read."""
+    hosts = [ttnn.get_device_tensors(out[name])[0].cpu(blocking=False) for name in ("ids", "logits")]
+    done = ttnn.record_event(md)
+
+    def wait() -> Tuple[torch.Tensor, torch.Tensor]:
+        ttnn.event_synchronize(done)
+        ids, logits = (ttnn.to_torch(t)[0, 0] for t in hosts)
+        return ids, logits
+
+    return wait
+
+
 class TracedPrefill:
     ARENA_BYTES = 128 * 1024 * 1024  # room for the DRAM scratch of the traces, per chip (100 MiB on the mock device)
 
@@ -107,8 +121,8 @@ class TracedPrefill:
     # --- the graph ---
 
     def _graph(self, C: int) -> Iterator[None]:
-        """The device ops for C rows. Yields where the host must route the tokens of a MoE layer: in the order of
-        `moe_layers`, with the candidates in `out[C]`."""
+        """The device ops for C rows. Yields twice for each of the `moe_layers`: when the candidates are in `out[C]`, and,
+        after the shared expert, where the host must have routed the tokens. So it routes while the shared expert runs."""
         m, x, out = self.model, self.inputs[C], self.out[C]
         for mi in self.runner.gdp_ids:
             st = self.states[mi]
@@ -149,6 +163,7 @@ class TracedPrefill:
                     t.deallocate(True)
                 yield
                 shared = moe_shared_expert(ffn, ffn_in, C)
+                yield
                 y = moe_grouped_output(ffn, z, self.route.device_buffers(C), G, shared, C)
             else:
                 y = ffn.forward(ffn_in)
@@ -181,16 +196,21 @@ class TracedPrefill:
     # --- start-up ---
 
     def _names(self, C: int) -> List[str]:
-        return [f"prefill_c{C}_{i:02d}" for i in range(len(self.moe_layers) + 1)]
+        return [f"prefill_c{C}_{i:02d}" for i in range(2 * len(self.moe_layers) + 1)]
 
     def run_graphs(self) -> None:
         """Run everything untraced once, so that a capture compiles nothing. Dirties the lone runner's states."""
         for C in SIZES:
             tokens = [1] * (C - 1)
             self._write(C, tokens)
-            layers = iter(self.moe_layers)
-            for _ in self._graph(C):
-                self._route(next(layers), C, len(tokens))
+            graph = self._graph(C)
+            for layer in self.moe_layers:
+                next(graph)
+                candidates = read_candidates(self.md, self.out[C])
+                next(graph)
+                self._route(layer, C, len(tokens), candidates)
+            for _ in graph:
+                raise RuntimeError("the prefill graph has more parts than MoE layers")
             self._draft_graph(C)
             blocks = range(1, 1 + C // BLOCK_ROWS)
             for drafts in (None, (self.mtp.k_cache_paged, self.mtp.v_cache_paged, blocks)):
@@ -220,11 +240,10 @@ class TracedPrefill:
         for name, t in host_inputs(tokens, C, self.idx_head_dim).items():
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(t, **self._format(t)), self.inputs[C][name])
 
-    def _route(self, layer: Any, C: int, tokens: int) -> None:
-        """Read a layer's candidates, choose the experts and give the next trace their metadata."""
-        out, topk = self.out[C], self.topk[layer.idx]
-        ids, logits = (ttnn.to_torch(ttnn.get_device_tensors(out[name])[0])[0, 0, :tokens] for name in ("ids", "logits"))
-        topk.build(ids, logits, out["router"])
+    def _route(self, layer: Any, C: int, tokens: int, candidates: Callable[[], Tuple[torch.Tensor, torch.Tensor]]) -> None:
+        """Wait for a layer's candidates, choose the experts and give the next trace their metadata."""
+        ids, logits = candidates()
+        self.topk[layer.idx].build(ids[:tokens], logits[:tokens], self.out[C]["router"])
         self.route.upload(C)
 
     def _copy_kv(self, C: int, tokens: int, blocks: Sequence[int], drafts: Optional[DraftRows]) -> None:
@@ -249,9 +268,11 @@ class TracedPrefill:
         C = next(size for size in SIZES if n <= size)
         self._write(C, tokens)
         *routed, last = self._names(C)
-        for name, layer in zip(routed, self.moe_layers, strict=True):
+        for name, shared, layer in zip(routed[::2], routed[1::2], self.moe_layers, strict=True):
             self.sess.execute_trace(name, blocking=False)
-            self._route(layer, C, n)
+            candidates = read_candidates(self.md, self.out[C])
+            self.sess.execute_trace(shared, blocking=False)
+            self._route(layer, C, n, candidates)
         self.sess.execute_trace(last, blocking=False)
         if drafts is not None:
             self.sess.execute_trace(f"prefill_c{C}_drafts", blocking=False)
