@@ -1054,7 +1054,6 @@ class NemoChonkSpecRunner:
         aligned_wy_split: bool = True,
         timers: Optional[Dict[str, float]] = None,
         snapshot_gdp: bool = False,
-        use_prepared_ladder: bool = False,
         pad_to_prepared_ladder: bool = False,
         moe_shape_log: Optional[List] = None,
         capture_spec: bool = True,
@@ -1086,7 +1085,6 @@ class NemoChonkSpecRunner:
                 return_last_h_norm=return_last_h_norm,
                 compute_logits=compute_logits,
                 timers=timers,
-                use_prepared_ladder=use_prepared_ladder,
                 pad_to_prepared_ladder=pad_to_prepared_ladder,
                 moe_shape_log=moe_shape_log,
             )

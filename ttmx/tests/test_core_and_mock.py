@@ -91,7 +91,7 @@ def test_kv_pool_snapshots_scheduler() -> None:
     assert store.evict_tenant("tenant_a") == 1
     assert pool.evict_tenant("tenant_a") == 4
 
-    sched = HybridScheduler(max_slots=2, chunk_align=2048, short_prompt_threshold=256, decode_steps_per_prefill_chunk=2)
+    sched = HybridScheduler(max_slots=2, short_prompt_threshold=256, decode_steps_per_prefill_chunk=2)
     r_long = ScheduledRequest("r1", "t1", [1] * 4096, 16, SamplingConfig())
     r_short = ScheduledRequest("r2", "t1", [1] * 64, 16, SamplingConfig())
     sched.submit(r_long)

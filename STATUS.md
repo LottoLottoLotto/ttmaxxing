@@ -1717,3 +1717,8 @@
     - `S1-4` (`k1_experts` kernel `204 -> ~310 GB/s`, true `28×` = `1.15 ms`): **`-0.35 to -0.40 ms`**
     - Combined: `-2.00 to -2.30 ms` -> **`~12.9–13.2 ms` (`~76–77.5 tok/s` plain)**!
 - **Step 1 Task Accuracy Running (`task-15504`):** `200 GSM8K (1024) / 164 HumanEval (1536, --network none Docker) / 200 IFEval (2048)`, release then BFP8, paired stats + truncation accounting, `cpu_ref` paused by PID.
+
+## 2026-12-23 — Correctness fixes on `master-correctness-fixes` (CPU-tested, card gates pending)
+- **A prompt gives the same answer alone and next to other users.** The two cases cut the prompt into different prefill chunks for most lengths from 65 tokens on. Both now follow one plan (`ttmx/core/chunk_plan.py`): blocks of 4,096 tokens, then a rest of up to 2,048 tokens in one chunk, or 2,048 plus one chunk. `TTMX_CONCURRENT_CHUNK` is gone.
+- **Answers that can change once:** prompts next to other users, and lone prompts of 4,096+ tokens whose last block holds more than 2,048 tokens.
+- **Prefix reuse (single-slot servers) resumes only where a full run would cut too:** at multiples of 4,096, and at 2,048 for prompts below 4,096 tokens. The cached part is at most 4,095 tokens shorter than before; prefixes below 2,048 tokens are no longer reused.

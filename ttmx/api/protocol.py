@@ -152,6 +152,7 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out) -> int:
                 and live_snap[0] == tenant_id
                 and len(prompt_ids) > live_snap[1].length
                 and tuple(prompt_ids[: live_snap[1].length]) == live_snap[1].owner_tokens
+                and adapter.can_resume(live_snap[1].length, len(prompt_ids))
             ):
                 adapter.restore_state(0, live_snap[1], prompt_ids, spec_k=sampling.spec_k)
                 reused = live_snap[1].length

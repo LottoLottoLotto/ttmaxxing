@@ -22,6 +22,7 @@ from ttmx.core.lookup_drafter import (
     DraftStats,
     SuffixLookupDrafter,
 )
+from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT, is_chunk_cut, snapshot_point
 from ttmx.core.scheduler import select_batch_bucket
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
@@ -44,9 +45,6 @@ from ttmx.core.interfaces import (
 
 EOS_ID = 2
 MODEL_ID = "NemoChonk-Nano-95B-A7B-Preview"
-PREFILL_CHUNKED_CROSSOVER = 17
-PREFILL_CHUNK_SIZE = 2048
-PREFILL_LARGE_CHUNK_SIZE = 4096
 DEFAULT_BFP8_CLASSES = frozenset({
     "lm_head", "gdp_qkvgdb", "dense_ffn", "shared_ffn",
     "dsa_proj", "latent_proj", "gdp_wo", "router_gate", "mtp_head",
@@ -284,7 +282,6 @@ class NemoChonkAdapter(TTModelAdapter):
                         self.runner.prefill_chunked_suffix(
                             [1] * warm_L,
                             mtp_next_tokens=([1] * (warm_L - 1) if do_lg else None),
-                            chunk_size=self._choose_chunk_size(warm_L),
                             return_last_h_norm=do_lg,
                             compute_logits=do_lg,
                             aligned_wy_split=True,
@@ -296,7 +293,6 @@ class NemoChonkAdapter(TTModelAdapter):
                     self.runner.prefill_chunked_suffix(
                         [1] * 4196,
                         mtp_next_tokens=[1] * 4195,
-                        chunk_size=4096,
                         return_last_h_norm=True,
                         compute_logits=True,
                         aligned_wy_split=True,
@@ -337,7 +333,6 @@ class NemoChonkAdapter(TTModelAdapter):
                     self.runner.prefill_chunked_suffix(
                         [1] * warm_L,
                         mtp_next_tokens=([1] * (warm_L - 1) if do_lg else None),
-                        chunk_size=self._choose_chunk_size(warm_L),
                         return_last_h_norm=do_lg,
                         compute_logits=do_lg,
                         aligned_wy_split=True,
@@ -350,7 +345,6 @@ class NemoChonkAdapter(TTModelAdapter):
                 self.runner.prefill_chunked_suffix(
                     [1] * 4196,
                     mtp_next_tokens=[1] * 4195,
-                    chunk_size=4096,
                     return_last_h_norm=True,
                     compute_logits=True,
                     aligned_wy_split=True,
@@ -370,11 +364,6 @@ class NemoChonkAdapter(TTModelAdapter):
             self.runner.reset_states()
 
         self.startup_s = round(time.perf_counter() - t0, 2)
-
-    def _choose_chunk_size(self, suffix_len: int) -> int:
-        if suffix_len >= PREFILL_LARGE_CHUNK_SIZE and self.max_seq_len >= PREFILL_LARGE_CHUNK_SIZE:
-            return PREFILL_LARGE_CHUNK_SIZE
-        return PREFILL_CHUNK_SIZE
 
     def loaded_runtime_info(self) -> Dict[str, Any]:
         """Return actual LOADED runtime configuration (never CLI flags or env vars)."""
@@ -533,6 +522,9 @@ class NemoChonkAdapter(TTModelAdapter):
         payload = _NemoPrefixPayload(mtp_mask_pt=self.runner._mtp_mask_pt.clone(), last_h_norm=last_h)
         return StateSnapshot(length=len(owner_tokens), owner_tokens=owner_tokens, payload=payload, nbytes=last_h.nbytes)
 
+    def can_resume(self, length: int, prompt_len: int) -> bool:
+        return is_chunk_cut(length, prompt_len)
+
     def restore_state(self, slot: int, snap: StateSnapshot, new_tokens: Sequence[int], spec_k: int = -1) -> None:
         assert len(new_tokens) > snap.length
         assert tuple(new_tokens[: snap.length]) == snap.owner_tokens, "Prefix ownership mismatch!"
@@ -562,7 +554,6 @@ class NemoChonkAdapter(TTModelAdapter):
         sampling: SamplingConfig,
         *,
         is_final: bool = True,
-        finalize_to_decode: bool = False,
         use_solo_spec: bool = False,
         block_yield_cb: Optional[Callable[[], None]] = None,
         block_yield_budget_s: float = 0.045,
@@ -587,7 +578,7 @@ class NemoChonkAdapter(TTModelAdapter):
             recap_ms = 0.0
             chunked_prefill_ms = 0.0
             full_len = len(full_prompt_ids) if full_prompt_ids is not None else (start_pos + len(toks_chunk))
-            if full_len < PREFILL_CHUNKED_CROSSOVER:
+            if full_len < ONE_ROW_PROMPT_LIMIT:
                 B_pre = select_batch_bucket(max(2, slot + 1), self._batched.batch_buckets)
                 recap_ms = self._batched.ensure_trace(B_pre) * 1000.0
                 if start_pos == 0:
@@ -642,12 +633,10 @@ class NemoChonkAdapter(TTModelAdapter):
                 bt_tup = tuple(int(x) for x in block_table)
                 for mi in self._batched.dsa_ids:
                     st_pf[mi].block_table = bt_tup
-            sync_dev = bool(is_final or finalize_to_decode)
             lg = prefill_chunked(
                 self.model, toks_chunk, st_pf,
-                chunk_size=self._choose_chunk_size(len(toks_chunk)),
                 session=self.sess,
-                sync_final_device_state=sync_dev,
+                sync_final_device_state=is_final,
                 compute_logits=is_final,
                 aligned_wy_split=True,
                 pad_to_prepared_ladder=True,
@@ -656,7 +645,7 @@ class NemoChonkAdapter(TTModelAdapter):
             )
             chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0
             cur_tok = -1
-            if sync_dev:
+            if is_final:
                 self._batched.load_slot_from_states(slot, st_pf, copy_dsa=False)
                 self._free_gdp_only_states(st_pf)
                 self._slot_prefill_states.pop(slot, None)
@@ -678,7 +667,6 @@ class NemoChonkAdapter(TTModelAdapter):
 
         prompt_ids = list(full_prompt_ids) if full_prompt_ids is not None else list(token_ids)
         reused = int(start_pos)
-        full_suffix_len = len(prompt_ids) - reused
         sampled = sampling.temperature > 0.0
         is_auto = (sampling.spec_k < 0)
         adaptive_k = is_auto and (self._default_mtp_policy == "adaptive")
@@ -700,13 +688,12 @@ class NemoChonkAdapter(TTModelAdapter):
         t_pre0 = time.perf_counter()
         cur_tok = -1
         last_lg = None
-        snap_point = len(prompt_ids) - 1
         pos = reused
         prefill_path = "decode_m4"
         recap_ms = 0.0
         chunked_prefill_ms = 0.0
 
-        if full_suffix_len < PREFILL_CHUNKED_CROSSOVER and len(prompt_ids) < 2048:
+        if len(prompt_ids) < ONE_ROW_PROMPT_LIMIT:
             self.ensure_short_traces()
 
         # Policy-driven verify widths (zero mid-stream recapture; no M=4 TTFT tax unless needed)
@@ -741,22 +728,31 @@ class NemoChonkAdapter(TTModelAdapter):
             req_verify_widths = (2,)
             st.supported_verify_k = (1,)
 
-        if full_suffix_len >= PREFILL_CHUNKED_CROSSOVER:
+        if len(prompt_ids) >= ONE_ROW_PROMPT_LIMIT:
             prefill_path = "chunked"
-            mtp_next = prompt_ids[reused + 1 : len(prompt_ids)] if need_mtp else None
             t_cp0 = time.perf_counter()
-            last_lg, last_h_pt, recap_s = self.runner.prefill_chunked_suffix(
-                prompt_ids[reused:],
-                mtp_next_tokens=mtp_next,
-                chunk_size=self._choose_chunk_size(full_suffix_len),
-                return_last_h_norm=True,
-                compute_logits=True,
-                aligned_wy_split=True,
-                snapshot_gdp=(snapshot_cb is not None),
-                pad_to_prepared_ladder=True,
-                capture_spec=(need_mtp or bool(req_verify_widths)),
-                verify_widths_override=req_verify_widths,
-            )
+            save_at = snapshot_point(len(prompt_ids)) if snapshot_cb is not None else 0
+
+            def prefill(start: int, end: int, **kw):
+                return self.runner.prefill_chunked_suffix(
+                    prompt_ids[start:end],
+                    mtp_next_tokens=prompt_ids[start + 1 : end + 1] if need_mtp else None,
+                    return_last_h_norm=True,
+                    compute_logits=True,
+                    aligned_wy_split=True,
+                    pad_to_prepared_ladder=True,
+                    capture_spec=(need_mtp or bool(req_verify_widths)),
+                    verify_widths_override=req_verify_widths,
+                    snapshot_gdp=(end == save_at),
+                    **kw,
+                )
+
+            if reused < save_at < len(prompt_ids):
+                _, last_h_pt, _ = prefill(reused, save_at, skip_recapture=True)
+                snapshot_cb(save_at, self.capture_state(slot, tuple(prompt_ids[:save_at]), last_h_override=last_h_pt, skip_gdp_snap=True))
+                last_lg, last_h_pt, recap_s = prefill(save_at, len(prompt_ids))
+            else:
+                last_lg, last_h_pt, recap_s = prefill(reused, len(prompt_ids))
             cur_tok = int(last_lg.argmax().item())
             recap_ms = recap_s * 1000.0
             chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0 - recap_ms
@@ -767,27 +763,12 @@ class NemoChonkAdapter(TTModelAdapter):
                 self.runner.h_norm_m1,
             )
             pos = len(prompt_ids)
-            if snapshot_cb is not None:
-                snapshot_cb(
-                    len(prompt_ids),
-                    self.capture_state(slot, tuple(prompt_ids), last_h_override=last_h_pt, skip_gdp_snap=True),
-                )
-
-        while pos + 4 <= snap_point and ("verify_m4" in self.runner.sess._captured_traces):
-            self.runner.step_verify_M(prompt_ids[pos : pos + 4], pos, 4, return_logits=False)
-            if K > 0:
-                for r_i in range(4):
-                    self.runner._set_mtp_h_from_verify(4, r_i)
-                    self.runner.step_mtp_kv_only(prompt_ids[pos + r_i + 1], pos + r_i)
-            pos += 4
-            if pos == snap_point and snapshot_cb is not None:
-                snapshot_cb(snap_point, self.capture_state(slot, tuple(prompt_ids[:snap_point])))
+            if save_at == len(prompt_ids):
+                snapshot_cb(save_at, self.capture_state(slot, tuple(prompt_ids), last_h_override=last_h_pt, skip_gdp_snap=True))
 
         while pos < len(prompt_ids):
             is_last = (pos == len(prompt_ids) - 1)
             cur_tok, last_lg = self.runner.step_m1(prompt_ids[pos], pos, return_logits=(is_last and sampled))
-            if pos == snap_point - 1 and snapshot_cb is not None:
-                snapshot_cb(snap_point, self.capture_state(slot, tuple(prompt_ids[:snap_point])))
             if not is_last and K > 0:
                 self.runner._set_mtp_h_from_m1()
                 self.runner.step_mtp_kv_only(prompt_ids[pos + 1], pos)

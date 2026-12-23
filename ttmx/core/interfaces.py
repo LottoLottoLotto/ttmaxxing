@@ -266,6 +266,10 @@ class TTModelAdapter(ABC):
     def capture_state(self, slot: int, owner_tokens: Tuple[int, ...]) -> StateSnapshot:
         ...
 
+    def can_resume(self, length: int, prompt_len: int) -> bool:
+        """Whether a prompt of `prompt_len` tokens may start from a snapshot of its first `length` tokens."""
+        return True
+
     @abstractmethod
     def restore_state(self, slot: int, snap: StateSnapshot, new_tokens: Sequence[int], spec_k: int = -1) -> None:
         ...

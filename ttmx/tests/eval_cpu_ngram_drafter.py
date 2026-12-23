@@ -126,7 +126,7 @@ def main() -> int:
     # Realistic code-editing task: prompt = ttmx/core/scheduler.py, target = same file with 1 function edited
     sched_src = (ROOT / "ttmx" / "core" / "scheduler.py").read_text()
     sched_edited = sched_src.replace("decode_steps_per_prefill_chunk: int = 128", "decode_steps_per_prefill_chunk: int = 8")
-    sched_edited = sched_edited.replace("chunk_align_concurrent: int = 512", "chunk_align_concurrent: int = 256")
+    sched_edited = sched_edited.replace("short_prompt_threshold: int = 256", "short_prompt_threshold: int = 512")
     p_code = tok.encode_text(f"Refactor scheduler.py:\n```python\n{sched_src}\n```\nOutput the updated file:")
     t_code = tok.encode_text(f"```python\n{sched_edited}\n```")
     summary["code_editing_real"] = eval_stream(p_code, t_code, k=3)

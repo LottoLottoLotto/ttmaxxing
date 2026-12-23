@@ -61,17 +61,22 @@ def check_lone_lengths(base_url: str) -> Dict[str, Any]:
 
 
 def check_reused_prefix(base_url: str, single_slot: bool) -> Dict[str, Any]:
-    """The same two requests per draft setting: a prompt, then the prompt with more tokens."""
+    """A prompt, then the prompt with more tokens; the second answer must equal the one without reuse.
+
+    A prefix is reused up to a cut of the chunk plan (`ttmx/core/chunk_plan.py`), so short ones are not.
+    """
     failures: Dict[str, Any] = {}
-    for base, more in ((40, 5), (300, 40), (2100, 12)):
+    for base, more, reused in ((300, 40, 0), (2100, 12, 2048), (2100, 2500, 0), (4100, 300, 4096), (8200, 9, 8192)):
         first = make_prompt(base, base)
-        runs = {}
+        longer = first + make_prompt(more, base + 1)
+        runs = {"no reuse": complete(base_url, longer, 0, reuse=False, max_tokens=128)}
         for k in DRAFTS:
             complete(base_url, first, k, reuse=True, max_tokens=2)
-            runs[str(k)] = complete(base_url, first + make_prompt(more, base + 1), k, reuse=True)
-        ref = runs["0"]
+            runs[str(k)] = complete(base_url, longer, k, reuse=True, max_tokens=128)
+        ref = runs["no reuse"]
         if any(
-            r["status"] != 200 or r["text"] != ref["text"] or (single_slot and r["cached"] < 1) for r in runs.values()
+            r["status"] != 200 or r["text"] != ref["text"] or (single_slot and r is not ref and r["cached"] != reused)
+            for r in runs.values()
         ):
             failures[f"{base}+{more}"] = runs
     return {"passed": not failures, "prefix_was_reused": single_slot, "failures": failures}
