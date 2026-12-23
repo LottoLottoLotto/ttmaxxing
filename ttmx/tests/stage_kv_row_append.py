@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""Stage check of the one-launch cache append (`TTMX_FUSED_KV_APPEND`) against today's per-lane updates.
+"""Stage check of the one-launch cache append against tt-metal's update, one row at a time.
 
 Two sets of K, V and indexer caches start with the same random contents. For B = 2, 4 and 8 users, with scattered
 blocks and one unused lane at B >= 4, both paths append the same rows for 70 steps, which takes every user across tile
-(32), block (64) and page-table (1,024) borders; then the whole caches must be bit-equal. A last case appends four
-consecutive positions of one user in one step, as verify steps do. Also reports traced ms per append of one DSA layer.
+(32), block (64) and page-table (1,024) borders; then the whole caches must be bit-equal. Then one, two and four
+consecutive positions of one user in one step, as plain and verify steps do, in a shared pool and in the cache of a server
+with one slot, which begins with block 0. Also reports traced ms per append of one DSA layer.
 
 Run with --chips 1 first. Every launch is killed after --deadline seconds.
 """
@@ -81,17 +82,17 @@ def main() -> int:
             DSALayerTT._append_per_lane(layer, *rows, *pools, B, buf["pos_rows"], buf["table_rows"])
 
         def fused(rows, pools, B, buf):
-            append_kv_rows(list(zip(rows, pools)), buf["pos"], buf["table"], rows=B)
+            append_kv_rows(list(zip(rows, pools)), buf["pos"], buf["table"], rows=B, first_block=buf["first_block"])
             for t in rows:
                 t.deallocate(True)
 
-        def buffers(positions: List[int], tables: List[List[int]]):
-            return {"pos": ints(positions), "table": ints(tables), "pos_rows": [ints([p]) for p in positions],
+        def buffers(positions: List[int], tables: List[List[int]], first_block: int):
+            return {"first_block": first_block, "pos": ints(positions), "table": ints(tables), "pos_rows": [ints([p]) for p in positions],
                     "table_rows": [ints([t]) for t in tables]}
 
         def free(buf) -> None:
-            for v in buf.values():
-                for t in v if isinstance(v, list) else [v]:
+            for name, v in buf.items():
+                for t in v if isinstance(v, list) else [v] if name != "first_block" else []:
                     t.deallocate(True)
 
         def guarded(fn) -> None:
@@ -100,8 +101,9 @@ def main() -> int:
             ttnn.synchronize_device(dev)
             signal.alarm(0)
 
-        cases = [(f"B={B}", B, False) for B in (2, 4, 8)] + [("4 rows of one user", 4, True)]
-        for name, B, one_user in cases:
+        cases = [(f"B={B}", B, False, 1) for B in (2, 4, 8)] + [(f"{B} rows of one user", B, True, 1) for B in (1, 2, 4)]
+        cases += [(f"{B} rows of one user, own cache", B, True, 0) for B in (1, 2, 4)]
+        for name, B, one_user, first_block in cases:
             start = [random_rows(BLOCKS, 1, 64, w) for w in WIDTHS]
             pools = {k: [tile(t, ttnn.DRAM_MEMORY_CONFIG) for t in start] for k in ("today", "fused")}
             order = (torch.randperm(BLOCKS - 1, generator=g) + 1).tolist()
@@ -110,12 +112,12 @@ def main() -> int:
             stride = B if one_user else 1
             for b in range(B):
                 for blk in range(first[b] // 64, (first[b] + args.steps * stride) // 64 + 1):
-                    tables[b][blk] = tables[0][blk] if one_user and tables[0][blk] else order.pop()
+                    tables[b][blk] = blk if first_block == 0 else tables[0][blk] if one_user and tables[0][blk] else order.pop()
             for step in range(args.steps):
                 positions = [p + step * stride for p in first]
                 if not one_user and B >= 4:
                     positions[2] = -1
-                buf = buffers(positions, tables)
+                buf = buffers(positions, tables, first_block)
                 new = [random_rows(1, 1, B, w) for w in WIDTHS]
                 for which, append in (("today", today), ("fused", fused)):
                     guarded(lambda: append([tile(t, ttnn.L1_MEMORY_CONFIG) for t in new], pools[which], B, buf))
@@ -127,7 +129,7 @@ def main() -> int:
                 changed |= not torch.equal(a[0], start[i])
 
             # Traced, as in the engine: TRACED appends of the same rows (each path frees its own copy of them).
-            buf = buffers([p + 1 for p in first], tables)
+            buf = buffers([p + 1 for p in first], tables, first_block)
             source = [tile(random_rows(1, 1, B, w), ttnn.L1_MEMORY_CONFIG) for w in WIDTHS]
             ms = {}
             clones = {"clone only": lambda rows, *_: [t.deallocate(True) for t in rows], "today": today, "fused": fused}

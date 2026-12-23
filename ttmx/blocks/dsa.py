@@ -735,6 +735,7 @@ class DSALayerTT:
         direct_mask_buf=None,
         direct_row_offset: int = 0,
         fused_append: bool = False,
+        first_block: int = 1,
     ):
         """LC1 Unified On-Device Sparse Top-2048 Exact FP32 MQA Decode for ALL callers
         (B=1 plain, M=2/4 verify, and B=2/4/8 batched lanes) and ALL context lengths (0..262K).
@@ -744,6 +745,7 @@ class DSALayerTT:
           order, gathers K/V from fragmented paged pools, and runs exact FP32 MQA in O(2048).
         - 0.0 bit-identical across B=1, verify M=2/4, and B=2/4/8!
         - `fused_append` writes the new K, V and indexer rows of all lanes in one launch instead of 9 per lane.
+          `first_block`: see `append_kv_rows`.
         """
         cfg = self.cfgs["hifi4_fp32"]
         q_flat = ttnn.linear(
@@ -761,7 +763,7 @@ class DSALayerTT:
         ik_tok = self.compute_indexer_k_decode(x_bf16)
 
         if fused_append:
-            append_kv_rows([(k_tok, k_pool), (v_tok, v_pool), (ik_tok, idx_k_pool)], pos_B_buf, pt_B_buf, rows=B)
+            append_kv_rows([(k_tok, k_pool), (v_tok, v_pool), (ik_tok, idx_k_pool)], pos_B_buf, pt_B_buf, rows=B, first_block=first_block)
             k_tok.deallocate(True); v_tok.deallocate(True); ik_tok.deallocate(True)
         else:
             self._append_per_lane(k_tok, v_tok, ik_tok, k_pool, v_pool, idx_k_pool, B, pos_bufs, pt_rows)

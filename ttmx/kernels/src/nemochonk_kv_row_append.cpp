@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: © 2026 Lottolabs
 // SPDX-License-Identifier: Apache-2.0
 //
-// Appends one row per user to a paged BF16 cache (TTMX_FUSED_KV_APPEND). BRISC only; each core serves one cache.
+// Appends one row per user, or several of one user, to a paged BF16 cache. BRISC only; each core serves one cache.
 // Row b of the source tile row goes to position pos[b] of the cache, through block page_table[b][pos[b] / 64].
 //
 // Only the 32-byte face rows that change are written. Nothing is read back, so rows that share a tile, or are written by
 // other cores at the same time, cannot overwrite each other. 32-byte writes at 32-byte offsets meet Blackhole's 16-byte
-// DRAM write alignment. Rows with pos < 0 and blocks outside 1..num_blocks-1 (0 is the padding block) are skipped.
+// DRAM write alignment. Rows with pos < 0 and blocks outside first_block..num_blocks-1 are skipped: in a
+// shared pool block 0 is the padding block, in the cache of a server with one slot it holds the first rows.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
@@ -28,6 +29,7 @@ void kernel_main() {
     const uint32_t raw_rows = get_arg_val<uint32_t>(5);
     const uint32_t table_width = get_arg_val<uint32_t>(6);  // blocks per user
     const uint32_t num_blocks = get_arg_val<uint32_t>(7);
+    const uint32_t first_block = get_arg_val<uint32_t>(8);
     const uint32_t width = raw_width <= kMaxWidth ? raw_width : kMaxWidth;
     const uint32_t rows = raw_rows <= kMaxRows ? raw_rows : kMaxRows;
 
@@ -62,7 +64,7 @@ void kernel_main() {
         const uint32_t p = static_cast<uint32_t>(pos[b]);
         const uint32_t block =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1 + kBlocksAt + b * kChunk)[(p >> 6) & 15u];
-        if (block == 0 || block >= num_blocks) continue;
+        if (block < first_block || block >= num_blocks) continue;
         const uint32_t tile = (block * 2 + ((p >> 5) & 1u)) * width;  // a block is two tile rows
         const uint32_t from = l1 + kTilesAt + row_offset(b), to = row_offset(p & 31u);
         for (uint32_t w = 0; w < width; ++w) {

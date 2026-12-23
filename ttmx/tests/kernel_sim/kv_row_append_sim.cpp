@@ -73,7 +73,7 @@ int main(int, char** argv) {
     for (auto t : {sim::SRC, sim::POS, sim::TABLE, sim::DST})
         if (std::fread(sim::tensors[t].data(), 1, sim::tensors[t].size(), stdin) != sim::tensors[t].size())
             sim::fail("short input", t);
-    sim::args = {sim::SRC, sim::DST, sim::POS, sim::TABLE, width, rows, table, blocks};
+    sim::args = {sim::SRC, sim::DST, sim::POS, sim::TABLE, width, rows, table, blocks, uint32_t(std::atoi(argv[6]))};
     kernel_main();
     std::fwrite(sim::tensors[sim::DST].data(), 1, sim::tensors[sim::DST].size(), stdout);
 }

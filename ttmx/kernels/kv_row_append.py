@@ -17,11 +17,13 @@ def _accessor_args(t: ttnn.Tensor) -> list:
 
 
 def append_kv_rows(
-    caches: Sequence[Tuple[ttnn.Tensor, ttnn.Tensor]], positions: ttnn.Tensor, page_table: ttnn.Tensor, *, rows: int
+    caches: Sequence[Tuple[ttnn.Tensor, ttnn.Tensor]], positions: ttnn.Tensor, page_table: ttnn.Tensor, *, rows: int,
+    first_block: int = 1,
 ) -> None:
     """For each (new rows [1, 1, rows, D], cache [blocks, 1, 64, D]), both BF16 tiles, write row b to `positions[b]`.
 
-    `positions` is INT32 [rows] (-1: skip the row), `page_table` INT32 [rows, blocks per user], both row-major.
+    `positions` is INT32 [rows] (-1: skip the row), `page_table` INT32 [rows, blocks per user], both row-major. Rows that
+    would go to a block before `first_block` are skipped: 1 for a shared pool, 0 for a cache of one user.
     """
     pos_page, table_width = int(positions.shape[-1]), int(page_table.shape[-1])
     if not 1 <= rows <= 32 or pos_page != rows or int(page_table.shape[0]) != rows:
@@ -40,7 +42,7 @@ def append_kv_rows(
             raise ValueError(f"append_kv_rows: cache {tuple(dst.shape)} does not fit rows of {width}")
         runtime.append((core, [
             src.buffer_address(), dst.buffer_address(), positions.buffer_address(), page_table.buffer_address(),
-            width // 32, rows, table_width, int(dst.shape[0]),
+            width // 32, rows, table_width, int(dst.shape[0]), first_block,
         ]))
     kernel = ttnn.KernelDescriptor(
         kernel_source=str(_KERNEL),

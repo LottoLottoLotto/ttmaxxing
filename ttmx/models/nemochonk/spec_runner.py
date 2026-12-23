@@ -99,6 +99,8 @@ class NemoChonkSpecRunner:
         # Pre-allocate M=1 buffers (LC1 unified sparse top-2048 FP32-MQA is default; dense paged_sdpa is opt-in only!)
         self.use_paged_sdpa: bool = (os.environ.get("NEMOCHONK_EXPERIMENTAL_DENSE_PAGED_SDPA", "0") == "1")
         self.use_lc1_sparse: bool = not self.use_paged_sdpa
+        self.use_fused_append: bool = self.use_lc1_sparse and env_flag("TTMX_LONE_FUSED_APPEND", default=True)
+        self._first_block = 0 if external_dsa_states is None else 1  # block 0 of a shared pool is the padding block
         self._short_kv_len: Optional[int] = (2048 if (max_seq_len > 2048 and not self.use_paged_sdpa) else None)
         self._sparse_buckets: List[int] = [b for b in (8192, 32768, 65536, 131072) if b < max_seq_len] if self.use_lc1_sparse else []
         self._verify_max_len: int = min(max_seq_len, 33024) if self.use_lc1_sparse else max_seq_len
@@ -404,6 +406,7 @@ class NemoChonkSpecRunner:
                             self.lc1_bufs[1], kv_len_limit=kv_len_limit, layer_key=mi,
                             direct_mask_buf=(mask_buf if d_off is not None else None),
                             direct_row_offset=(d_off or 0),
+                            fused_append=self.use_fused_append, first_block=self._first_block,
                         )
                     else:
                         mixer_out = m.mixers[mi].forward_decode_inplace(in0, self.states[mi], self.pos_m1, mask_buf, kv_len_limit=kv_len_limit, use_paged_sdpa=self.use_paged_sdpa)
@@ -555,6 +558,7 @@ class NemoChonkSpecRunner:
                             self.lc1_bufs[M], kv_len_limit=kv_len_limit, layer_key=mi,
                             direct_mask_buf=(mask_buf if d_off is not None else None),
                             direct_row_offset=(d_off or 0),
+                            fused_append=self.use_fused_append, first_block=self._first_block,
                         )
                     else:
                         mixer_out = m.mixers[mi].forward_verify_M_inplace(in0, self.states[mi], M, vb["pos_list"], mask_buf, kv_len_limit=kv_len_limit, use_paged_sdpa=self.use_paged_sdpa)
@@ -1302,7 +1306,7 @@ class NemoChonkSpecRunner:
         th = ttnn.from_torch(torch.tensor([token_ids], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         ttnn.copy_host_to_device_tensor(th, vb["toks"])
         ttnn.copy_host_to_device_tensor(self._get_pos_f(start_pos), vb["pos_f"])
-        for r in range(M):
+        for r in range(M) if not self.use_fused_append else ():  # the fused append reads pos_B
             ttnn.copy_host_to_device_tensor(self._get_pos_h(start_pos + r), vb["pos_list"][r])
         pb_h = ttnn.from_torch(torch.tensor([start_pos + r for r in range(M)], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         ttnn.copy_host_to_device_tensor(pb_h, vb["pos_B"])
@@ -1317,7 +1321,7 @@ class NemoChonkSpecRunner:
             )
             ttnn.copy_host_to_device_tensor(th, vb["toks"])
             ttnn.copy_host_to_device_tensor(self._get_pos_f(start_pos), vb["pos_f"])
-            for r in range(M):
+            for r in range(M) if not self.use_fused_append else ():
                 ttnn.copy_host_to_device_tensor(self._get_pos_h(start_pos + r), vb["pos_list"][r])
             ttnn.copy_host_to_device_tensor(pb_h, vb["pos_B"])
             t_name = self._tier_trace(f"verify_m{M}", start_pos + M, self._verify_rows)

@@ -562,6 +562,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 "group_prefill": bool(self._group_prefill is not None and self._group_prefill.live),
                 "traced_prefill": bool(self._traced_prefill is not None and self._traced_prefill.live),
                 "fused_ffn_act": env_flag("TTMX_FUSED_FFN_ACT"),
+                "lone_fused_append": bool(self.runner is not None and self.runner.use_fused_append),
                 "coupled_drafts": bool(self.runner is not None and self.runner.coupled_drafts),
                 "draft_window": bool(self.runner is not None and self.runner._mtp_window),
                 "pack_lanes": self._lanes is not None,

@@ -50,7 +50,7 @@ def make(slots: int = 1) -> Tuple[NemoChonkAdapter, List[str]]:
         mtp=SimpleNamespace(reset_state=lambda: None), states={DSA: SimpleNamespace(cur_len=0)}, max_seq_len=262144,
         _short_kv_len=2048, _sparse_buckets=[8192, 32768, 65536, 131072], _verify_sparse_buckets=[8192],
         _verify_max_len=33024, _mtp_buckets=[2048, 8192], _external_dsa_states=None,
-        _last_block_table=None, _highest_block=[], coupled_drafts=False, _pos_h_cache={}, _pos_f_cache={}, _minp_margin=5.5, _mtp_mask_pt=torch.zeros(1, 1, 1, 4),
+        _last_block_table=None, _highest_block=[], coupled_drafts=False, use_fused_append=True, _pos_h_cache={}, _pos_f_cache={}, _minp_margin=5.5, _mtp_mask_pt=torch.zeros(1, 1, 1, 4),
         _mask_m1_pt=torch.zeros(1, 1, 1, 32), h_norm_m1=SimpleNamespace(dtype=ttnn.bfloat16),
         _deferred_capture=None, _last_h_host=None, persistent=frozenset(), _num_kv_blocks=4096, _pt_m1=None,
         vbufs={M: dict(pos_f=0, pos_list=[0] * M, pos_B=0, toks=0, minp_out=("minp", M), mask_pt=torch.zeros(1),

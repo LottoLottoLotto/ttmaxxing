@@ -59,12 +59,12 @@ def padded(row) -> bytes:
     return raw + b"\xff" * (-len(raw) % 64)
 
 
-def append(exe: Path, new, positions, tables, cache) -> torch.Tensor:
+def append(exe: Path, new, positions, tables, cache, first_block: int = 1) -> torch.Tensor:
     width, rows = new.shape[1], new.shape[0]
     src = torch.full((32, width), 0x7FC1, dtype=torch.int16)  # unused rows of the source tile are NaN
     src[:rows] = new
     data = tile_bytes(src) + padded(positions) + b"".join(map(padded, tables)) + tile_bytes(cache)
-    done = subprocess.run([str(exe), *map(str, (width // 32, rows, TABLE, BLOCKS, kv._L1_BYTES))], input=data,
+    done = subprocess.run([str(exe), *map(str, (width // 32, rows, TABLE, BLOCKS, kv._L1_BYTES, first_block))], input=data,
                           capture_output=True, timeout=60)
     if done.returncode:
         raise RuntimeError(done.stderr.decode())
@@ -131,6 +131,21 @@ def test_bad_tables_and_positions_write_nothing():
     print("PASS test_bad_tables_and_positions_write_nothing")
 
 
+def test_a_cache_of_one_user_starts_at_block_0():
+    """A server with one slot: position p is in block p // 64."""
+    g = torch.Generator().manual_seed(4)
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = build(Path(tmp), kv._KERNEL.read_text())
+        for rows in (1, 2, 4):
+            for first in (0, 30, 62, 1022, 1276):
+                positions, tables = [first + b for b in range(rows)], [list(range(TABLE))] * rows
+                new, _, cache = random_case(g, rows, 256, [-1] * rows)
+                assert torch.equal(append(exe, new, positions, tables, cache, first_block=0), expected(new, positions, tables, cache)), first
+                if first < 60:
+                    assert torch.equal(append(exe, new, positions, tables, cache), cache), "block 0 of a shared pool was written"
+    print("PASS test_a_cache_of_one_user_starts_at_block_0")
+
+
 def test_simulator_catches_wrong_offsets():
     g = torch.Generator().manual_seed(3)
     source = kv._KERNEL.read_text()
@@ -165,7 +180,7 @@ def test_wrapper_builds_one_launch_and_checks_shapes():
         assert fake.generic_op.call_count == 1
         assert fake.generic_op.call_args.args[0][-3:] == [dst for _, dst in caches]
         args = [a for _, a in fake.KernelDescriptor.call_args.kwargs["runtime_args"]]
-        assert [a[4:] for a in args] == [[8, 8, 516, 4000], [8, 8, 516, 4000], [4, 8, 516, 4000]]
+        assert [a[4:] for a in args] == [[8, 8, 516, 4000, 1], [8, 8, 516, 4000, 1], [4, 8, 516, 4000, 1]]
         for bad in (
             dict(caches=[(tensor((1, 1, 4, 256), 1), caches[0][1])]),  # another number of rows
             dict(caches=[(caches[0][0], caches[2][1])]),  # widths differ
@@ -185,6 +200,7 @@ if __name__ == "__main__":
     test_rows_land_and_nothing_else_changes()
     test_rows_of_one_tile_do_not_overwrite_each_other()
     test_bad_tables_and_positions_write_nothing()
+    test_a_cache_of_one_user_starts_at_block_0()
     test_simulator_catches_wrong_offsets()
     test_wrapper_builds_one_launch_and_checks_shapes()
     print("ALL PASSED")

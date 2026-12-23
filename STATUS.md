@@ -1823,3 +1823,7 @@
 - It applies to chat completions, messages and responses whose last message is the user's, with any effort but `none`. Texts in `/v1/completions` and prompts given as token ids are never touched.
 - **While the host chooses the experts of a prompt of up to 128 tokens, the cards already run the shared expert.** This does not change a bit. One user with 43 tokens: prefill 81.5 -> 75.9 ms.
 - **Time to the first token on cards,** sparkDash with 1 / 2 / 4 / 8 streams: 110 / 159 / 207 / 292 -> 91 / 120 / 164 / 259 ms, before the shared expert change. Decode 83.3 / 145.3 / 241.4 / 351.3 tok/s.
+
+## 2026-12-23 — `lone-append`: one user's new KV rows are written in one launch too (not run on cards yet)
+- **A step of one user, plain or with drafts, now writes its rows as a batch already does:** one launch per attention layer instead of nine for every row. The bits should not change; `stage_kv_row_append.py` compares the caches and `stage_lone_append_4chip.py` whole answers, with 8 slots and with one.
+- On by default for the test; `TTMX_LONE_FUSED_APPEND=0` goes back. `/health` shows `lone_fused_append` in the flags.
