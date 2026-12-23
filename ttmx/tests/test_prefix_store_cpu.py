@@ -215,6 +215,7 @@ def check_reuse(model: Model, engine: InProcessEngine) -> None:
         (first, 4096), (first[:4500] + text(3000, 1), 4096), (first[:4096], 0), (first[:4000], 0), (text(5000, 2), 0),
     ):
         model.prefilled.clear()
+        model._kv_mem.clear()  # a request often gets the blocks of the last one, whose rows would hide that some are missing
         assert ask(engine, prompt) == (cold(prompt), want), (len(prompt), want)
         assert model.prefilled[0][0] == want and model.prefilled[-1][1] == len(prompt)
         settle(engine)
