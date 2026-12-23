@@ -696,9 +696,9 @@ class NemoChonkSpecRunner:
     def _run_mtp_kv_only_graph(self):
         self.mtp.forward_kv_only_inplace(self.mtp_tok, self.mtp_h_in, self.mtp_pos)
 
-    def _compile_all_traces(self):
-        t0 = time.perf_counter()
-        # 1. Warmup compile ALL graphs untraced
+    def run_all_graphs(self) -> None:
+        """Run the graph of every trace this runner can capture, and what runs between traces. Dirties the states."""
+        prev_bt, self._last_block_table = self._last_block_table, None  # short contexts away from the home blocks
         self.sess.check_health("spec_warmup_m1")
         self._run_m1_graph()
         if self._short_kv_len is not None:
@@ -725,12 +725,11 @@ class NemoChonkSpecRunner:
             self._run_rollback_graph(r)
         if self._external_dsa_states is not None and self._short_kv_len is not None:
             # Warm the direct short-context path on the home blocks
-            prev_bt = self._last_block_table
             self._last_block_table = tuple(range(1, 33))
             self._run_m1_graph(kv_len_limit=self._short_kv_len)
             for M in self.verify_widths:
                 self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
-            self._last_block_table = prev_bt
+        self._last_block_table = prev_bt
         ttnn.synchronize_device(self.md)
 
         # The row copy runs between traces, so it must be compiled before any is captured.
@@ -738,6 +737,11 @@ class NemoChonkSpecRunner:
         for M in self.verify_widths:
             self._read_logit_row(self.vbufs[M]["logits"], 0)
         ttnn.synchronize_device(self.md)
+
+    def _compile_all_traces(self):
+        t0 = time.perf_counter()
+        # 1. Warmup compile ALL graphs untraced
+        self.run_all_graphs()
 
         # 2. Zero-trace allocation audit on M=2 verify (or first width)
         if self.verify_widths:

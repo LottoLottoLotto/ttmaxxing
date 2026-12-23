@@ -393,6 +393,35 @@ def test_solo_traces_are_guarded_like_batched_ones() -> None:
         _solo_scratch(decode_m1_short=[_alloc_node(LIVE_ARENA + 4_194_304 - 64, 128)])))
 
 
+def test_graphs_are_compiled_for_the_l1_memory_of_the_capture() -> None:
+    """tt-metal picks a matmul program by the free L1 memory; buffers allocated after a warmup must not break a capture."""
+    device = SimpleNamespace(l1=0, programs=set())
+    device.num_program_cache_entries = lambda: len(device.programs)
+    sess = DeviceSession(fabric_config="stub")
+    sess.mesh_device = device
+
+    def graph() -> None:
+        program = ("matmul", 8 if device.l1 < 100 else 4)
+        if sess._capturing_trace_id is not None:
+            assert program in device.programs, "Cannot load new binaries during trace capture"
+        device.programs.add(program)
+
+    def capture() -> None:
+        with sess.capture_trace("m3a_batched_B2_K262144"):
+            graph()
+
+    graph()  # when the batched runner is built
+    device.l1 = 200  # the solo runner's buffers
+    _expect("Cannot load new binaries", capture)
+    runs = []
+    sess.compile_for_capture(lambda: (runs.append(1), graph()))
+    assert len(runs) == 2, "a run that compiled something is repeated"
+    capture()
+    _expect("are active", lambda: sess.compile_for_capture(graph))
+    sess._captured_traces.clear()
+    _expect("compile new programs on every run", lambda: sess.compile_for_capture(lambda: device.programs.add(len(device.programs))))
+
+
 def _expect(text: str, fn) -> None:
     try:
         fn()
@@ -794,6 +823,7 @@ def main() -> int:
     test_nothing_recorded_or_checked_raises()
     test_arena_holds_the_long_tier()
     test_solo_traces_are_guarded_like_batched_ones()
+    test_graphs_are_compiled_for_the_l1_memory_of_the_capture()
     test_4chip_overlap_only_on_chip3_raises()
     test_no_swallowed_exceptions_in_trace_arena()
     test_dynamic_yield_policy_adapts_to_measured_step_ms()
