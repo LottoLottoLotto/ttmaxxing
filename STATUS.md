@@ -1768,3 +1768,8 @@
 - **The pool is only 1% smaller, 6,491 blocks (415,000 tokens) with the default flags:** the lone user's runner had 222 MiB of buffers that nothing used. With `--no-fast-prefill` it has about 5,990 blocks.
 - **The server now checks at the start** that prompts in prefill find enough free memory, and refuses to start with a `--kv-pool-blocks` that leaves too little. `/health` shows both numbers under `kv_pool_sizing`.
 - **A request that fails for lack of device memory no longer breaks the ones after it.** Before, they failed as well.
+
+## 2026-12-23 — `batched-tiers`: several users above 2,048 tokens no longer score the whole KV pool (CPU-tested, card gates pending)
+- **A batched step above 2,048 tokens scores the first 32K or 128K rows of the pool** when all blocks in use lie there, and the whole pool otherwise. Before, it always scored the whole pool, which took about 14 ms per step.
+- **The answers must not change;** `stage_batched_tiers_4chip.py` compares every tier with the whole pool bit for bit and gives the time of each, and `run_neighbour_gate.py --only scan_tiers` crosses the limits on a server.
+- `/health` counts the steps of each tier under `batched_steps_by_tier`. Requests with a large `max_tokens` reserve many blocks, which pushes later users into a higher tier.

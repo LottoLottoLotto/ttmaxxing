@@ -142,7 +142,7 @@ class Rig:
         pos = [u.pos if (u := x and x[1]) else 0 for x in rows]
         extra: Dict[str, Any] = {}
         if during_prefill:
-            tier = r.kv_tier_for_pos(max(pos))
+            tier = r.tier_for_step([x[0] if x else -1 for x in rows], pos, [list(x[1].blocks) if x else [] for x in rows])
             r.assert_yield_safe(B, tier, self.ad._yield_live_tensors, shape_key=self.ad._yield_shape_key)
             extra = dict(allow_capture=False)
         _, logits = r.step_batched(
