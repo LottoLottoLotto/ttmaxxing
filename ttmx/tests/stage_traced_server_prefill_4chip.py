@@ -244,8 +244,11 @@ def check_garbage(s: Server, lone: bool, lengths: Sequence[int], new: int = 80) 
                         s.fill(range(4), n - 1, garbage=kind != "zeros", drafts=True)
                     got, at = [token], n
                     while len(got) < new:
-                        got += [t for step in s.steps([slot], got[-1:], [at], [table], 1, mode, PLAIN if mode == "plain" else GREEDY) for t in step]
+                        # the last steps without drafts: other drafts may be accepted, but both runs must end at the same token
+                        now = mode if new - len(got) >= 8 else "plain"
+                        got += [t for step in s.steps([slot], got[-1:], [at], [table], 1, now, PLAIN if now == "plain" else GREEDY) for t in step]
                         at = n + len(got) - 1
+                    assert len(got) == new, len(got)
                     end = s.state(slot, at, table, lone)
                     ends.append((got, {k: v[:, :, : max(0, at - 64 * int(k.split(" block ")[1]))] if " block " in k else v for k, v in end.items()}))
                 (tokens, want), (tokens2, mine), *control = ends
