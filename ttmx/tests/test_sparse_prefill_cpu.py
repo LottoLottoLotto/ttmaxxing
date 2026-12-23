@@ -46,6 +46,8 @@ class Program(SimpleNamespace):
 
 
 class Tensor(MeshTensor):
+    layout = "tile"
+
     def buffer_address(self) -> int:
         return id(self)
 
@@ -187,10 +189,10 @@ class FakeTTNN(FakeMeshTTNN):
         for a, b in zip(src.shards, dst.shards):
             a, b = a.reshape(-1, 64, a.shape[-1]), b.view(-1, 64, b.shape[-1])
             for _, args in kernel.runtime_args:
-                assert args[:2] == [src.buffer_address(), dst.buffer_address()]
-                col, width = args[4] * 32, args[2] * 32
-                for i in range(args[5]):
-                    b[args[7 + 2 * i], :, col : col + width] = a[args[6 + 2 * i]]
+                assert args[:2] == [src.buffer_address(), dst.buffer_address()] and args[4] == 0
+                col, width = args[6] * 32, args[2] * 32
+                for i in range(args[7]):
+                    b[args[9 + 2 * i], :, col : col + width] = a[args[8 + 2 * i]]
 
 
 def patched(tt):
@@ -398,22 +400,33 @@ def kernel_matches(source: str) -> bool:
         g = torch.Generator().manual_seed(3)
         with tempfile.TemporaryDirectory() as tmp:
             exes = {room: compile_kernel(Path(tmp), room, source) for room in bc.PAIRS_PER_CORE}
-            for width, dst_width, col, n in ((256, 512, 256, 64), (256, 512, 0, 1), (128, 128, 0, 500), (256, 256, 0, 110)):
+            for src_width, src_col, dst_width, col, n, raw_side in (
+                (256, 0, 512, 256, 64, ""), (256, 0, 512, 0, 1, ""), (128, 0, 128, 0, 500, ""), (256, 0, 256, 0, 110, ""),
+                (256, 0, 640, 256, 32, "dst"), (640, 512, 128, 0, 128, "src"),
+            ):
+                width = min(src_width, dst_width)
                 blocks, targets = 600, max(n, 64)
-                src, dst = torch.zeros((blocks, 1, 64, width)), torch.zeros((1, 1, targets * 64, dst_width))
+                src, dst = torch.zeros((blocks, 1, 64, src_width)), torch.zeros((1, 1, targets * 64, dst_width))
+                given = {}
+                if raw_side:  # one tile in every row, as in a buffer of `raw_tiles`
+                    src, dst = (t.reshape(1, 1, -1, 1024) if side == raw_side else t for t, side in ((src, "src"), (dst, "dst")))
+                    given = {f"{raw_side}_width": src_width if raw_side == "src" else dst_width}
                 a, b = (tt.new([t] * CHIPS, "bfloat16") for t in (src, dst))
+                if raw_side:
+                    (a if raw_side == "src" else b).layout = "rm"
                 pairs = list(zip(torch.randperm(blocks, generator=g)[:n].tolist(), torch.randperm(targets, generator=g)[:n].tolist()))
                 programs = []
                 with patch.object(tt, "generic_op", lambda tensors, program: programs.append(program), create=True):
-                    bc.copy_blocks(a, b, pairs, dst_col=col)
+                    bc.copy_blocks(a, b, pairs, src_col=src_col, dst_col=col, **given)
                 kernel = programs[0].kernels[0]
                 raw = lambda rows, w: torch.randint(0, 256, (rows // 32 * (w // 32), 2048), dtype=torch.uint8, generator=g)
-                s_raw, d_raw = raw(blocks * 64, width), raw(targets * 64, dst_width)
-                want, W, D = d_raw.clone(), width // 32, dst_width // 32
+                s_raw, d_raw = raw(blocks * 64, src_width), raw(targets * 64, dst_width)
+                want, W, S, D = d_raw.clone(), width // 32, src_width // 32, dst_width // 32
                 for s, d in pairs:
                     for r in range(2):
                         at = (2 * d + r) * D + col // 32
-                        want[at : at + W] = s_raw[(2 * s + r) * W : (2 * s + r + 1) * W]
+                        start = (2 * s + r) * S + src_col // 32
+                        want[at : at + W] = s_raw[start : start + W]
                 stdin = s_raw.numpy().tobytes() + d_raw.numpy().tobytes()
                 for _, args in kernel.runtime_args:
                     args = [0, 1, *args[2:]]  # the simulator addresses tensors by number
@@ -429,7 +442,8 @@ def kernel_matches(source: str) -> bool:
 def test_kernel() -> None:
     source = bc._KERNEL.read_text()
     assert kernel_matches(source)
-    for old, new in (("dst_col + w)", "w)"), ("(to + r) * dst_width", "(to + r) * width"), ("* 2;  // first", ";  // first")):
+    for old, new in (("dst_col + w)", "w)"), ("(to + r) * dst_width", "(to + r) * width"),
+                     ("(from + r) * src_width", "(from + r) * width"), ("src_col + w)", "w)"), ("* 2;  // first", ";  // first")):
         assert source.count(old) == 1, old
         assert not kernel_matches(source.replace(old, new)), f"not noticed: {old} -> {new}"
 

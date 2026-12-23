@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 
 import ttnn
 
@@ -15,29 +15,73 @@ _KERNEL = Path(__file__).resolve().parent / "src" / "nemochonk_kv_block_copy.cpp
 _L1_BYTES = 2 * 8 * 2048  # one block of at most 8 tiles width
 
 
-def _blocks(t: ttnn.Tensor) -> int:
-    return math.prod(int(n) for n in tuple(t.shape)[:-1]) // BLOCK_ROWS
+Pairs = Sequence[Tuple[int, int]]
 
 
-def copy_blocks(src: ttnn.Tensor, dst: ttnn.Tensor, pairs: Sequence[Tuple[int, int]], *, dst_col: int = 0) -> None:
-    """For each (s, d) copy block s of `src` to block d of `dst`, starting at column `dst_col`.
+class PerChip(list):
+    """One list of block pairs for each chip."""
 
-    Both are interleaved BF16 tile tensors, paged caches [blocks, 1, 64, D] or flat ones [1, 1, rows, D]. Block numbers
-    and their count are runtime arguments of a fixed length on a fixed set of cores, so no list needs a new program.
+
+def raw_tiles(md, blocks: int, width: int) -> ttnn.Tensor:
+    """A device buffer for `blocks` blocks of `width` columns whose tiles the host reads and writes as they are.
+
+    It is row-major with one tile in every row, so a transfer converts nothing. `copy_blocks` needs its `width`.
     """
-    width, dst_width = int(src.shape[-1]), int(dst.shape[-1])
-    if (src.dtype, dst.dtype) != (ttnn.bfloat16, ttnn.bfloat16) or width % 32 or width > 256 or dst_width % 32:
-        raise ValueError(f"copy_blocks: need BF16 tiles, got {src.dtype} {tuple(src.shape)} -> {dst.dtype} {tuple(dst.shape)}")
-    if dst_col % 32 or not 0 <= dst_col <= dst_width - width:
-        raise ValueError(f"copy_blocks: {width} columns do not fit at column {dst_col} of {dst_width}")
-    src_blocks, dst_blocks = _blocks(src), _blocks(dst)
-    if any(not 0 <= s < src_blocks or not 0 <= d < dst_blocks for s, d in pairs):
+    return ttnn.empty([1, 1, blocks * 2 * width // 32, 1024], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=md,
+                      memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+
+def _columns(t: ttnn.Tensor, raw_width: Optional[int]) -> int:
+    shape = tuple(int(n) for n in t.shape)
+    want = (ttnn.ROW_MAJOR_LAYOUT, 1024) if raw_width else (ttnn.TILE_LAYOUT, shape[-1])
+    if t.dtype != ttnn.bfloat16 or (t.layout, shape[-1]) != want or (raw_width or shape[-1]) % 32:
+        raise ValueError(f"copy_blocks: need BF16 tiles, got {t.dtype} {shape}, raw width {raw_width}")
+    return raw_width or shape[-1]
+
+
+def copy_blocks(src: ttnn.Tensor, dst: ttnn.Tensor, pairs: Union[Pairs, PerChip], *, src_col: int = 0, dst_col: int = 0,
+                src_width: Optional[int] = None, dst_width: Optional[int] = None) -> None:
+    """For each (s, d) copy block s of `src`, from column `src_col`, to block d of `dst`, at column `dst_col`.
+
+    Both are interleaved BF16 tile tensors, paged caches [blocks, 1, 64, D] or flat ones [1, 1, rows, D], or buffers of
+    `raw_tiles`, whose width must be given. The narrower one sets how many columns are copied. Block numbers and their
+    count are runtime arguments of a fixed length on a fixed set of cores, so no list needs a new program.
+    """
+    from_width, to_width = _columns(src, src_width), _columns(dst, dst_width)
+    width = min(from_width, to_width)
+    if width > 256:
+        raise ValueError(f"copy_blocks: {width} columns are more than the kernel's buffer holds")
+    for col, total in ((src_col, from_width), (dst_col, to_width)):
+        if col % 32 or not 0 <= col <= total - width:
+            raise ValueError(f"copy_blocks: {width} columns do not fit at column {col} of {total}")
+    src_blocks, dst_blocks = _blocks(src, from_width), _blocks(dst, to_width)
+    lists: List[Pairs] = list(pairs) if isinstance(pairs, PerChip) else [pairs]
+    if any(not 0 <= s < src_blocks or not 0 <= d < dst_blocks for chip in lists for s, d in chip):
         raise ValueError(f"copy_blocks: a block lies outside the source (of {src_blocks}) or the target (of {dst_blocks})")
+    head = [src.buffer_address(), dst.buffer_address(), width // 32, from_width // 32, src_col // 32, to_width // 32, dst_col // 32]
+    room = next((n for n in PAIRS_PER_CORE if max(map(len, lists)) <= n * _cores(src)), 0)
+    if not room:
+        raise ValueError(f"copy_blocks: {max(map(len, lists))} blocks are more than {_cores(src)} cores can take")
+    programs = [_program(src, dst, head, chip, room) for chip in lists]
+    if isinstance(pairs, PerChip):
+        at = [ttnn.MeshCoordinate(0, chip) for chip in range(len(programs))]
+        ttnn.generic_op([src, dst], ttnn.MeshProgramDescriptor({ttnn.MeshCoordinateRange(c, c): p for c, p in zip(at, programs)}))
+    else:
+        ttnn.generic_op([src, dst], programs[0])
+
+
+def _blocks(t: ttnn.Tensor, width: int) -> int:
+    return math.prod(int(n) for n in tuple(t.shape)) // (BLOCK_ROWS * width)
+
+
+def _cores(t: ttnn.Tensor) -> int:
+    grid = t.device().compute_with_storage_grid_size()
+    return grid.x * grid.y
+
+
+def _program(src: ttnn.Tensor, dst: ttnn.Tensor, head: List[int], pairs: Pairs, room: int) -> ttnn.ProgramDescriptor:
     grid = src.device().compute_with_storage_grid_size()
     cores = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
-    room = next((n for n in PAIRS_PER_CORE if len(pairs) <= n * len(cores)), 0)
-    if not room:
-        raise ValueError(f"copy_blocks: {len(pairs)} blocks are more than {len(cores)} cores can take")
     core_set = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
     base, extra = divmod(len(pairs), len(cores))
     runtime, at = [], 0
@@ -45,10 +89,7 @@ def copy_blocks(src: ttnn.Tensor, dst: ttnn.Tensor, pairs: Sequence[Tuple[int, i
         mine = pairs[at : at + base + (i < extra)]
         at += len(mine)
         numbers = [int(n) for pair in mine for n in pair]
-        runtime.append((core, [
-            src.buffer_address(), dst.buffer_address(), width // 32, dst_width // 32, dst_col // 32, len(mine),
-            *numbers, *[0] * (2 * room - len(numbers)),
-        ]))
+        runtime.append((core, [*head, len(mine), *numbers, *[0] * (2 * room - len(numbers))]))
     kernel = ttnn.KernelDescriptor(
         kernel_source=str(_KERNEL),
         core_ranges=core_set,
@@ -61,4 +102,4 @@ def copy_blocks(src: ttnn.Tensor, dst: ttnn.Tensor, pairs: Sequence[Tuple[int, i
         total_size=_L1_BYTES, core_ranges=core_set,
         format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.bfloat16, _L1_BYTES)],
     )
-    ttnn.generic_op([src, dst], ttnn.ProgramDescriptor(kernels=[kernel], cbs=[cb], semaphores=[]))
+    return ttnn.ProgramDescriptor(kernels=[kernel], cbs=[cb], semaphores=[])
