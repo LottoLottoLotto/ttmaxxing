@@ -15,11 +15,16 @@ import http.client
 import json
 import statistics
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ttmx.tests.arena_health import assert_arena_guard_active  # noqa: E402
 
 
 def _host_load() -> Dict[str, Any]:
@@ -216,6 +221,8 @@ def _run_concurrent(
 def run_single(base_url: str, mode: str, label: str, out_path: Path) -> int:
     load0 = _host_load()
     h0 = _get_json(base_url, "/health")
+    if not label.startswith("master"):  # master has no arena
+        assert_arena_guard_active(h0)
     pf_8k = _make_prompt(8192, 8192)
     pf_32k = _make_prompt(32768, 32768)
 

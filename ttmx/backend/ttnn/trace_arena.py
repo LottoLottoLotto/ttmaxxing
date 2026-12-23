@@ -54,76 +54,30 @@ class CapturedArenaEntry:
     capture_l1_per_bank: int = 0                  # L1 bytes/bank allocated at END of capture
 
 
-def extract_graph_allocs(
-    trace_json: Any,
-    *,
-    num_dram_banks: int = 8,
-    trace_region_cutoff: int = 0xF0000000,
-) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
+# `buffer_type` in graph nodes (tt::tt_metal::BufferType). Trace command buffers are also reported as type "DRAM".
+_BUFFER_TYPE_DRAM = 0
+
+
+def _graph_buffer(node: Dict[str, Any]) -> Optional[Tuple[str, int, int]]:
+    """(kind, address, size) of a `buffer_allocate` node, kind "DRAM" (size per bank) or "L1".
+
+    None for trace command buffers: they live in the reserved trace region, not where tensors are allocated. They are
+    told apart by their buffer type. An address limit cannot do that: with a full KV pool, tensors reach up to the
+    trace region, and a limit below it hides the scratch it is supposed to show.
+    """
+    p = node["params"]
+    if p["type"] == "L1":
+        return "L1", int(p["address"]), int(p["size"])
+    if int(p["buffer_type"]) != _BUFFER_TYPE_DRAM:
+        return None
+    return "DRAM", int(p["address"]), int(p["max_size_per_bank"])
+
+
+def extract_graph_allocs(trace_json: Any) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
     """Parse `ttnn.graph.end_graph_capture()` into `(dram_ranges, l1_ranges)`."""
     nodes = json.loads(trace_json) if isinstance(trace_json, str) else trace_json
-    dram: List[Tuple[int, int]] = []
-    l1: List[Tuple[int, int]] = []
-    for n in nodes:
-        if n.get("node_type") != "buffer_allocate":
-            continue
-        p = n.get("params") or {}
-        try:
-            addr = int(p.get("address", 0))
-            size = int(p.get("size", 0))
-        except Exception:
-            continue
-        if size <= 0:
-            continue
-        btype = str(p.get("type", "")).upper()
-        if "DRAM" in btype:
-            if addr >= trace_region_cutoff:
-                continue
-            per_bank_sz = ((size + num_dram_banks - 1) // num_dram_banks + 63) & ~63
-            dram.append((addr, per_bank_sz))
-        elif "L1" in btype:
-            l1.append((addr, size))
-    return dram, l1
-
-
-def extract_live_at_end(
-    trace_json: Any,
-    *,
-    num_dram_banks: int = 8,
-    trace_region_cutoff: int = 0xF0000000,
-) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
-    """Mechanically compute buffers allocated and STILL LIVE (not deallocated) at end of graph capture."""
-    nodes = json.loads(trace_json) if isinstance(trace_json, str) else trace_json
-    live_dram: Dict[int, int] = {}
-    live_l1: Dict[int, int] = {}
-    for n in nodes:
-        nt = n.get("node_type")
-        p = n.get("params") or {}
-        if nt == "buffer_allocate":
-            try:
-                addr = int(p.get("address", 0))
-                size = int(p.get("size", 0))
-            except Exception:
-                continue
-            if size <= 0:
-                continue
-            btype = str(p.get("type", "")).upper()
-            if "DRAM" in btype:
-                if addr >= trace_region_cutoff:
-                    continue
-                per_bank_sz = ((size + num_dram_banks - 1) // num_dram_banks + 63) & ~63
-                live_dram[addr] = per_bank_sz
-            elif "L1" in btype:
-                live_l1[addr] = size
-        elif nt == "buffer_deallocate":
-            if "address" in p:
-                try:
-                    addr = int(p["address"])
-                except Exception:
-                    continue
-                live_dram.pop(addr, None)
-                live_l1.pop(addr, None)
-    return sorted(live_dram.items()), sorted(live_l1.items())
+    found = [_graph_buffer(n) for n in nodes if n.get("node_type") == "buffer_allocate"]
+    return tuple([(addr, size) for kind, addr, size in filter(None, found) if kind == want] for want in ("DRAM", "L1"))
 
 
 def get_dram_allocated_per_bank(mesh_device: Any, *, ttnn_mod: Any = None) -> int:
@@ -291,6 +245,48 @@ class TraceScratchArena:
             kw["mesh_mapper"] = rep_mapper
         return self._ttnn.from_torch(torch.zeros(self.arena_shape, dtype=torch.bfloat16), **kw)
 
+    @staticmethod
+    def _check_scratch(
+        trace_name: str,
+        dram_ranges: Sequence[Tuple[int, int]],
+        arena_per_chip: Sequence[Tuple[int, int]],
+        release_on_fail: Optional[Callable[[], None]],
+    ) -> None:
+        """Fail the capture unless the trace's DRAM scratch was recorded and lies inside the arena on every chip.
+
+        A decode graph always allocates DRAM. If nothing was recorded, every later check against the recorded ranges
+        would pass without having checked anything.
+        """
+        problem = ""
+        if not arena_per_chip:
+            problem = "the arena covers 0 chips"
+        elif not dram_ranges:
+            problem = "no DRAM scratch was recorded"
+        else:
+            top = max(s0 + size for s0, size in dram_ranges)
+            for chip_i, (lo, size) in enumerate(arena_per_chip):
+                outside = [(s0, n) for s0, n in dram_ranges if s0 < lo or s0 + n > lo + size]
+                if outside:
+                    s0, n = outside[0]
+                    problem = (
+                        f"chip={chip_i}: {len(outside)} of {len(dram_ranges)} recorded DRAM scratch buffers landed "
+                        f"outside arena [{lo:#x}, {lo + size:#x}), first [{s0:#x}, {s0 + n:#x}); "
+                        f"the scratch ends {top - lo} B/bank after the arena starts, the arena has {size} B/bank"
+                    )
+                    break
+        if problem:
+            if release_on_fail is not None:
+                release_on_fail()
+            raise RuntimeError(f"CAPTURE FAIL ({trace_name}): {problem}!")
+
+    def _ranges_on_every_chip(self, trace_name: str, name: str, t: Any, chips: int) -> List[Tuple[int, int]]:
+        per_chip = tensor_dram_ranges_per_chip(t, num_dram_banks=self.num_dram_banks, ttnn_mod=self._ttnn)
+        if len(per_chip) != chips:
+            raise RuntimeError(
+                f"HARD GUARD ({trace_name}): tensor '{name}' was found on {len(per_chip)} chips, the arena on {chips}!"
+            )
+        return per_chip
+
     def capture_with_arena(
         self,
         trace_name: str,
@@ -319,19 +315,10 @@ class TraceScratchArena:
             g_nodes = self._ttnn.graph.end_graph_capture()
         cap_ms = (time.perf_counter() - t_cap0) * 1000.0
 
-        dram_ranges, l1_ranges = extract_graph_allocs(g_nodes, num_dram_banks=self.num_dram_banks)
+        dram_ranges, l1_ranges = extract_graph_allocs(g_nodes)
 
         # Condition 1: fail capture if ANY recorded DRAM scratch allocation landed outside the arena!
-        for chip_i, (alo, asz) in enumerate(arena_per_chip):
-            ahi = alo + asz
-            for s0, s_sz in dram_ranges:
-                if not (s0 >= alo and s0 + s_sz <= ahi):
-                    if release_on_fail is not None:
-                        release_on_fail()
-                    raise RuntimeError(
-                        f"CAPTURE FAIL ({trace_name}, chip={chip_i}): recorded DRAM scratch "
-                        f"[{s0:#x}, {s0 + s_sz:#x}) landed outside arena [{alo:#x}, {ahi:#x})!"
-                    )
+        self._check_scratch(trace_name, dram_ranges, arena_per_chip, release_on_fail)
 
         t_ph0 = time.perf_counter()
         with corruptible_allocation_scope(self.md, self._ttnn):
@@ -405,18 +392,9 @@ class TraceScratchArena:
             finally:
                 g_nodes = self._ttnn.graph.end_graph_capture()
             cap_ms = (time.perf_counter() - t_cap0) * 1000.0
-            dram_ranges, l1_ranges = extract_graph_allocs(g_nodes, num_dram_banks=self.num_dram_banks)
+            dram_ranges, l1_ranges = extract_graph_allocs(g_nodes)
 
-            for chip_i, (alo, asz) in enumerate(arena_per_chip):
-                ahi = alo + asz
-                for s0, s_sz in dram_ranges:
-                    if not (s0 >= alo and s0 + s_sz <= ahi):
-                        if release_on_fail is not None:
-                            release_on_fail()
-                        raise RuntimeError(
-                            f"CAPTURE FAIL ({trace_name}, chip={chip_i}): recorded DRAM scratch "
-                            f"[{s0:#x}, {s0 + s_sz:#x}) landed outside shared arena [{alo:#x}, {ahi:#x})!"
-                        )
+            self._check_scratch(trace_name, dram_ranges, arena_per_chip, release_on_fail)
             captured_meta.append((trace_name, dram_ranges, l1_ranges, cap_ms))
 
         t_ph0 = time.perf_counter()
@@ -473,7 +451,7 @@ class TraceScratchArena:
         for tname, t in live_tensors_named:
             if t is None:
                 continue
-            per_chip = tensor_dram_ranges_per_chip(t, num_dram_banks=self.num_dram_banks, ttnn_mod=self._ttnn)
+            per_chip = self._ranges_on_every_chip(trace_name, tname, t, len(entry.arena_ranges_per_chip))
             for chip_i, (t0, t_sz) in enumerate(per_chip):
                 for s0, s_sz in entry.dram_scratch_ranges:
                     if ranges_overlap(t0, t_sz, s0, s_sz):
@@ -540,7 +518,7 @@ class TraceScratchArena:
         for tname, t in live_tensors_named:
             if t is None:
                 continue
-            per_chip = tensor_dram_ranges_per_chip(t, num_dram_banks=self.num_dram_banks, ttnn_mod=self._ttnn)
+            per_chip = self._ranges_on_every_chip(trace_name, tname, t, len(entry.arena_ranges_per_chip))
             for chip_i, (t0, t_sz) in enumerate(per_chip):
                 for s0, s_sz in entry.dram_scratch_ranges:
                     if ranges_overlap(t0, t_sz, s0, s_sz):
@@ -618,14 +596,24 @@ class TraceScratchArena:
         *,
         extra_live_tensors: Sequence[Tuple[str, Any]] = (),
         prog_cache_grew: bool = False,
+        shape_key: Optional[Any] = None,
     ) -> None:
         """Mechanically verify 0 unlisted DRAM bytes (or bounded outside-arena prog-cache DRAM
-        when `prog_cache_grew=True`) and 0 L1 bytes remain allocated vs capture baseline."""
+        when `prog_cache_grew=True`) and 0 L1 bytes remain allocated vs capture baseline.
+
+        When `shape_key` is provided, gates `GetMemoryView` identically to yield accounting:
+        runs on first prefill per shape, on any `prog_cache_grew`, after any recapture, and
+        always under `strict_accounting`. Cheap address disjointness always runs.
+        """
         if not self.entries:
             return
         first_name = next(iter(self.entries.keys()))
         self.assert_yield_accounting(
-            first_name, extra_live_tensors, force_mem_view=True, prog_cache_grew=prog_cache_grew
+            first_name,
+            extra_live_tensors,
+            shape_key=shape_key,
+            force_mem_view=(shape_key is None),
+            prog_cache_grew=prog_cache_grew,
         )
 
     def assert_l1_zero_delta(self, baseline_l1_per_bank: int) -> None:
@@ -655,6 +643,11 @@ class TraceScratchArena:
             "shared_arena_active": self._shared_placeholder is not None,
             "strict_accounting": self.strict_accounting,
             "scratch_range_counts": {k: len(v.dram_scratch_ranges) for k, v in self.entries.items()},
+            "chips_checked": {k: len(v.arena_ranges_per_chip) for k, v in self.entries.items()},
+            "scratch_span_bytes_per_chip": {
+                k: (max(a + n for a, n in v.dram_scratch_ranges) - v.arena_ranges_per_chip[0][0]) * self.num_dram_banks
+                for k, v in self.entries.items()
+            },
             "hole_plug_count": len(self._hole_plugs),
             "hole_plug_bytes_per_chip": plug_bytes,
             "arena_placeholder_bytes_per_chip": arena_bytes,

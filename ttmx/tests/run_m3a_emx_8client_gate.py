@@ -24,11 +24,16 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ttmx.tests.arena_health import assert_arena_guard_active  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 EMX_REPO = Path("/home/ttuser/work/upstream/endpointmaxxing")
@@ -207,6 +212,7 @@ def main() -> int:
         health_be = get_json(f"{backend_url}/health")
         assert health_be.get("status") == "ok", f"backend /health not ok: {health_be}"
         assert int(health_be.get("total_slots", 0)) == 8, f"backend /health total_slots != 8: {health_be}"
+        assert_arena_guard_active(health_be)
         results["health"] = health_be
         models_gw = get_json(f"{gw_url}/v1/models")
         models_be = get_json(f"{backend_url}/v1/models")

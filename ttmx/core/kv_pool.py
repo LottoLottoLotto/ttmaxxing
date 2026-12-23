@@ -35,11 +35,12 @@ def size_kv_pool_from_free_dram(
     block_size: int = 64,
     reserve_bytes: int = 0,
     max_blocks_cap: Optional[int] = None,
+    scratch_bytes_per_block: int = 0,
 ) -> Dict[str, object]:
     """Model-free startup KV pool sizing & validation from live per-chip free DRAM.
 
     Computes the maximum usable KV blocks (excluding sentinel block 0) that fit in
-    `free_dram_bytes - reserve_bytes`, optionally capped by `max_blocks_cap` (e.g. --kv-pool-blocks).
+    `free_dram_bytes - reserve_bytes` (`scratch_bytes_per_block` more must stay free per block), optionally capped by `max_blocks_cap` (e.g. --kv-pool-blocks).
     Raises RuntimeError loudly if:
       - one `max_seq_len` request cannot fit in the resulting pool, OR
       - `max_blocks_cap` explicitly exceeds what live free DRAM can hold.
@@ -48,11 +49,12 @@ def size_kv_pool_from_free_dram(
         raise ValueError(f"bytes_per_block must be > 0, got {bytes_per_block}")
     min_needed = max(1, (int(max_seq_len) + int(block_size) - 1) // int(block_size))
     usable_bytes = int(free_dram_bytes) - int(reserve_bytes)
-    max_fit_blocks = max(0, (usable_bytes // int(bytes_per_block)) - 1)  # -1 for sentinel block 0
+    full_bytes_per_block = int(bytes_per_block) + int(scratch_bytes_per_block)
+    max_fit_blocks = max(0, (usable_bytes // full_bytes_per_block) - 1)  # -1 for sentinel block 0
     if max_blocks_cap is not None:
         cap = int(max_blocks_cap)
         if cap > max_fit_blocks:
-            need_b = (cap + 1) * int(bytes_per_block)
+            need_b = (cap + 1) * full_bytes_per_block
             raise RuntimeError(
                 f"Startup KV pool DRAM check failed: requested pool_blocks={cap} "
                 f"requires {need_b / (1024 ** 3):.3f} GiB/chip > available "

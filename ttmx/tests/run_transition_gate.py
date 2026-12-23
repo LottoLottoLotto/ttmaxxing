@@ -14,10 +14,15 @@ import argparse
 import concurrent.futures
 import http.client
 import json
+import sys
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ttmx.tests.arena_health import assert_arena_guard_active  # noqa: E402
 
 
 def _get_json(base_url: str, path: str) -> Dict[str, Any]:
@@ -118,6 +123,7 @@ def main() -> int:
     args = ap.parse_args()
 
     h_start = _get_json(args.base_url, "/health")
+    assert_arena_guard_active(h_start)
     prompts = [_make_prompt(24 + i * 3, 100 + i) for i in range(8)]
     max_toks = 64
 

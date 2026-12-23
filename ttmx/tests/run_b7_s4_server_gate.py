@@ -21,10 +21,16 @@ import http.client
 import json
 import os
 import subprocess
+import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ttmx.tests.arena_health import assert_arena_guard_active  # noqa: E402
 
 
 def _host_load_snapshot() -> Dict[str, Any]:
@@ -70,6 +76,7 @@ def _stream_req(
     *,
     timeout_s: float = 120.0,
     cancel_after_tokens: Optional[int] = None,
+    first_token: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Streaming /v1/completions with strict per-token socket timeout and optional mid-stream cancel."""
     host_port = base_url.replace("http://", "").replace("https://", "")
@@ -114,6 +121,8 @@ def _stream_req(
                 if txt != "" or ch.get("finish_reason") is None:
                     tok_times.append(time.perf_counter())
                     texts.append(txt)
+                    if first_token is not None:
+                        first_token.set()
                     if cancel_after_tokens is not None and len(texts) >= cancel_after_tokens:
                         cancelled = True
                         break
@@ -157,6 +166,7 @@ def _make_prompt_ids(length: int, seed_offset: int) -> List[int]:
 
 def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int:
     health_start = _http_get_json(base_url, "/health")
+    assert_arena_guard_active(health_start)
     load_start = _host_load_snapshot()
     print(f"[S4-exact] start health: kv_free={health_start.get('kv_blocks_free')}/{health_start.get('kv_blocks_total')} "
           f"share_target={health_start.get('concurrent_decode_share_target')} "
@@ -309,12 +319,47 @@ def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int
         if not churn_row["passed"]:
             stopped_early = True
 
+    # 3b. Decoders above 2,048 tokens: their steps replay the long-tier traces while the prompt is prefilled
+    if not stopped_early:
+        n_dec, L, long_toks = 4, 8192, 512
+        long_prompts = [_make_prompt_ids(2100 + i * 64, 50 + i) for i in range(n_dec)]
+        long_solo = [_stream_req(base_url, p, long_toks, timeout_s=120.0) for p in long_prompts]
+        _ensure_solo_pf(L)
+        h0 = _http_get_json(base_url, "/health")
+        started = [threading.Event() for _ in long_prompts]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_dec + 1) as ex:
+            dec_futs = [
+                ex.submit(_stream_req, base_url, p, long_toks, timeout_s=240.0, first_token=ev)
+                for p, ev in zip(long_prompts, started)
+            ]
+            all_started = all([ev.wait(timeout=120.0) for ev in started])
+            decoding = not any(f.done() for f in dec_futs)
+            pf_res = ex.submit(_stream_req, base_url, pf_prompts[L], pf_max_toks, timeout_s=240.0).result(timeout=270.0)
+            dec_res = [f.result(timeout=270.0) for f in dec_futs]
+        h1 = _http_get_json(base_url, "/health")
+        checks = {
+            "no_errors": not any(r["error"] for r in (*long_solo, *dec_res, pf_res)),
+            "all_decoding_when_prompt_arrived": all_started and decoding,
+            "decoders_exact": [r["text"] == s["text"] for r, s in zip(dec_res, long_solo)],
+            "pf_exact": pf_res["text"] == solo_pf[L]["text"],
+            "zero_kv_leaks": h1.get("kv_blocks_free") == h1.get("kv_blocks_total"),
+            "no_untraced_fallback": h1.get("mid_prefill_untraced_fallbacks") == h0.get("mid_prefill_untraced_fallbacks"),
+        }
+        long_row = {
+            "scenario": "4dec_above_2048_tokens_8192", "checks": checks, "pf_ttft_ms": pf_res["ttft_ms"],
+            "passed": all(all(v) if isinstance(v, list) else v for v in checks.values()),
+        }
+        scenarios.append(long_row)
+        print(f"[S4-exact] {json.dumps(long_row)}", flush=True)
+        stopped_early = not long_row["passed"]
+
     # 4. 239K row LAST (only if all 8K, 32K, and churn rows passed!)
     if not stopped_early and (not skip_239k):
         row_239k = _run_dec_plus_pf("4dec_239000", 4, 239000)
         scenarios.append(row_239k)
 
     health_end = _http_get_json(base_url, "/health")
+    assert_arena_guard_active(health_end)
     load_end = _host_load_snapshot()
     git_commit = subprocess.check_output(
         ["git", "-c", "safe.directory=*", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--short", "HEAD"],
@@ -347,6 +392,7 @@ def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int
 
 def run_timing(base_url: str, out_path: Path, share_label: str) -> int:
     health_start = _http_get_json(base_url, "/health")
+    assert_arena_guard_active(health_start)
     load_start = _host_load_snapshot()
     dec_prompts = [_make_prompt_ids(32 + i * 5, i + 1) for i in range(4)]
     pf_8k = _make_prompt_ids(8192, 999)
@@ -370,6 +416,7 @@ def run_timing(base_url: str, out_path: Path, share_label: str) -> int:
         dec_res = [f.result(timeout=130.0) for f in dec_futs]
 
     health_end = _http_get_json(base_url, "/health")
+    assert_arena_guard_active(health_end)
     load_end = _host_load_snapshot()
     conc_4_tok_s = round(sum(r["decode_tok_s"] for r in dec_res) / 4.0, 2)
     loss_pct = round((1.0 - conc_4_tok_s / base_4_tok_s) * 100.0, 1) if base_4_tok_s > 0 else 0.0
