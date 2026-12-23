@@ -599,15 +599,18 @@ class NemoChonkBatchedRunner:
             with self.session.capture_trace(tname):
                 self._run_batched_graph(B, kv_lim)
 
-    def _compile_all_traces(self) -> None:
-        t0 = time.perf_counter()
-        # 1. Warmup ALL (B, kv_lim) pairs first so ALL program-cache buffers allocate BEFORE trace capture!
+    def run_all_graphs(self) -> None:
+        """Run the graph of every (B, kv_lim) trace, and what runs between traces. Dirties the slots."""
         for B in self.batch_buckets:
             for kv_lim in self.kv_tiers:
                 self._run_batched_graph(B, kv_lim)
                 ttnn.synchronize_device(self.md)
             if self.use_minp:
                 self._read_logit_row(B, 0)
+
+    def _compile_all_traces(self) -> None:
+        t0 = time.perf_counter()
+        self.run_all_graphs()  # program-cache buffers must be allocated before any capture
         if not self._defer_trace_capture:
             self.capture_persistent_traces()
         for s in range(self.max_slots):

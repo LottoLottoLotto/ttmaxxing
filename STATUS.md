@@ -1746,3 +1746,4 @@
 - **Fast prefill can change answers above 2,048 prompt tokens.** The sparse ops compute in HiFi4 with FP32 accumulation, plain prefill in HiFi2. The answer still does not depend on other users or on where the KV blocks lie.
 - **Fast prefill takes 324 MiB per chip** for a workspace, so the KV pool of a multi-slot server has about 520 blocks (33,000 tokens) less.
 - **Lane packing (`TTMX_PACK_LANES`) is off by default** until it has passed on cards.
+- **Fixed: servers with several slots did not start with some KV pool sizes**, among them the one `--fast-prefill` leaves ("Cannot load new binaries during trace capture"). tt-metal chooses the program of the scoring matmul by the free L1 memory, which had changed since the warmup. The server now runs all graphs once more when its L1 buffers are in place, which makes the start a little longer.

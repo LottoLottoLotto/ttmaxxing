@@ -333,6 +333,8 @@ class NemoChonkAdapter(TTModelAdapter):
                         skip_recapture=True,
                     )
                 self._warm_sparse_chunk_sizes()
+            self.sess.compile_for_capture(self._run_all_graphs)
+            if warmup:
                 # Warm solo block-1 direct-offset short traces + sparse long trace BEFORE persistent batched traces go live!
                 self.runner.set_block_table(list(range(1, min(135, self._batched._blocks_per_slot + 1))))
                 self.runner.reset_states()
@@ -413,6 +415,7 @@ class NemoChonkAdapter(TTModelAdapter):
                     skip_recapture=True,
                 )
             self._warm_sparse_chunk_sizes()
+            self.sess.compile_for_capture(self._run_all_graphs)
             # Capture short-prompt traces (verify_m2_short + verify_m4_short) at end of warmup
             # so the first real request does not pay the one-time +31..45 ms first short capture.
             self.runner.reset_states()
@@ -426,6 +429,16 @@ class NemoChonkAdapter(TTModelAdapter):
             self.runner.reset_states()
 
         self.startup_s = round(time.perf_counter() - t0, 2)
+
+    def _run_all_graphs(self) -> None:
+        """Run the graph of every trace this server can capture, now or on demand, then clear what they wrote."""
+        if self._batched is not None:
+            self._batched.run_all_graphs()
+            for slot in range(self.max_slots):
+                self._batched.zero_slot(slot)
+        self.runner._write_dummy_inputs()
+        self.runner.run_all_graphs()
+        self.runner.reset_states()
 
     def _warm_sparse_chunk_sizes(self) -> None:
         """Compile sparse prefill for the chunk sizes that the other warmups reach only below 2,048 tokens."""

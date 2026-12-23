@@ -151,6 +151,21 @@ class DeviceSession:
                 f"{sorted(self._captured_traces.keys())} are active!"
             )
 
+    def compile_for_capture(self, run_graphs: Callable[[], None]) -> None:
+        """Run the graphs of all traces, again until no run compiles a program. A capture cannot compile one.
+
+        tt-metal sizes the blocks of some matmuls by the L1 memory that is free when they run, so a graph compiled at
+        one point of the startup may need another program later. Call this when everything that stays in L1 exists.
+        """
+        self.assert_no_active_trace("compile_for_capture")
+        for _ in range(3):
+            before = self._read_prog_cache_entries()
+            run_graphs()
+            ttnn.synchronize_device(self.mesh_device)
+            if self._read_prog_cache_entries() == before:
+                return
+        raise RuntimeError("the graphs of the traces compile new programs on every run, so they cannot be captured")
+
     def _read_prog_cache_entries(self) -> Optional[int]:
         md = self.mesh_device
         if md is None:
