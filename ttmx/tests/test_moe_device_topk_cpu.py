@@ -28,7 +28,7 @@ if not hasattr(torch.jit, "script"):
 import ttmx.blocks.moe as moe_mod  # noqa: E402
 import ttmx.kernels.grouped_experts as ge  # noqa: E402
 import ttmx.models.nemochonk.prefill as pf  # noqa: E402
-from ttmx.core.scheduler import PREPARED_CHUNK_LADDER  # noqa: E402
+from ttmx.core.chunk_plan import PREPARED_CHUNK_LADDER  # noqa: E402
 
 E, K, SCALE = 512, 10, 3.16
 DEVICE_KEY_NOISE = 1e-6

@@ -17,7 +17,7 @@ import torch
 import ttnn
 
 from ttmx.blocks.ops import env_flag
-from ttmx.core.scheduler import PREPARED_CHUNK_LADDER
+from ttmx.core.chunk_plan import PREPARED_CHUNK_LADDER
 from ttmx.kernels.host_build import LIBRARY
 from ttmx.kernels.unified_kernel_descriptor import (
     PerCoreRuntimeArgsDescriptor,

@@ -33,7 +33,7 @@ sys.path.insert(0, str(ROOT))
 
 import ttmx.blocks.ops as ops  # noqa: E402
 from ttmx.backend.ttnn.lifecycle import DeviceSession  # noqa: E402
-from ttmx.core.scheduler import PREPARED_CHUNK_LADDER  # noqa: E402
+from ttmx.core.chunk_plan import PREPARED_CHUNK_LADDER  # noqa: E402
 
 DIM, EPS = 3072, 1e-5
 MODES = ("0", "1", "rows")
