@@ -24,10 +24,18 @@ from ttmx.backend.ttnn.lifecycle import DeviceSession, get_free_dram_bytes
 from ttmx.backend.ttnn.trace_arena import TraceScratchArena
 from ttmx.blocks.dsa import DSAStateTT, alloc_lc1_scratch_bufs
 from ttmx.blocks.moe import ShortcutMoETT
-from ttmx.blocks.ops import all_gather_tp, rep_mapper
+from ttmx.blocks.ops import all_gather_tp, env_flag, rep_mapper
 from ttmx.kernels.d2_wide import NemoChonkWideRMSNorm
-from ttmx.kernels.d3_ops import NemoChonkClampedRelu2, NemoChonkShardArgmax
+from ttmx.kernels.d3_ops import (
+    NemoChonkClampedRelu2,
+    NemoChonkLogitRow,
+    NemoChonkShardArgmax,
+    NemoChonkShardMinPFilter,
+    decode_minp_rows,
+)
 from ttmx.kernels.k1_moe import NemoChonkFusedRouter
+from ttmx.blocks.spec_sample import candidates_suffice
+from ttmx.core.interfaces import SamplingConfig
 from ttmx.core.kv_pool import coalesce_block_runs, size_kv_pool_from_free_dram
 from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
 from ttmx.kernels.pool_slot_op import run_pool_slot_op
@@ -37,6 +45,9 @@ from ttmx.models.nemochonk.prefill import prefill_chunked
 
 class NemoChonkBatchedRunner:
     """Traced multi-sequence decode runner for B in {2, 4, 8} with max_slots=8."""
+
+    # min_p candidates reach this far below the largest logit; the same as in NemoChonkSpecRunner.
+    MINP_MARGIN = 5.5
 
     def __init__(
         self,
@@ -63,6 +74,10 @@ class NemoChonkBatchedRunner:
         self.slot_ctx_len = int(slot_ctx_len)
         self.use_batched_paged_sdpa = bool(use_batched_paged_sdpa)
         self.use_lc1_sparse = not self.use_batched_paged_sdpa
+        # Sampled rows read a short candidate list instead of all logits of all rows (TTMX_BATCHED_MINP).
+        self.use_minp = env_flag("TTMX_BATCHED_MINP")
+        # All lanes append their K, V and indexer rows in one launch per DSA layer (TTMX_FUSED_KV_APPEND).
+        self.use_fused_append = env_flag("TTMX_FUSED_KV_APPEND") and self.use_lc1_sparse
         self.use_trace_arena = bool(use_trace_arena)
         self._defer_trace_capture = bool(defer_trace_capture)
         strict_acc = (
@@ -387,13 +402,29 @@ class NemoChonkBatchedRunner:
                     dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
                     mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 ),
-                "argmax_k": NemoChonkShardArgmax(self.md, vocab_shard=65536, rows=B, grid_x=8, grid_y=2),
-                "argmax_out": ttnn.from_torch(
-                    torch.zeros(1, 1, 1, 16, dtype=torch.int32),
-                    dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md,
-                    mesh_mapper=self.rep, memory_config=ttnn.L1_MEMORY_CONFIG,
-                ),
             }
+            if self.use_minp:
+                # Twice the cores of the argmax, because it scans the logits twice.
+                pick_k = NemoChonkShardMinPFilter(
+                    self.md, vocab_shard=65536, rows=B, margin=self.MINP_MARGIN, grid_x=8, grid_y=4)
+                pick_shape = (1, 1, B, 256)
+            else:
+                pick_k = NemoChonkShardArgmax(self.md, vocab_shard=65536, rows=B, grid_x=8, grid_y=2)
+                pick_shape = (1, 1, 1, 16)
+            self.bufs[B]["pick_k"] = pick_k
+            self.bufs[B]["pick_out"] = ttnn.from_torch(
+                torch.zeros(pick_shape, dtype=torch.int32),
+                dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md,
+                mesh_mapper=self.rep, memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+
+        if self.use_minp:
+            self._logit_row_k = NemoChonkLogitRow()
+            self._logit_row = ttnn.from_torch(
+                torch.zeros(self._logit_row_k.shape, dtype=torch.float32),
+                dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md,
+                mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
 
         # Pre-warm DSA KV zeroing + on-device pool_slot_op BEFORE trace capture (0 alloc warns!)
         first_dsa = next(b.mixer_idx for b in model.blocks if b.mixer_type != "M")
@@ -510,6 +541,7 @@ class NemoChonkBatchedRunner:
                         in0, self.dsa_k_pool[mi], self.dsa_v_pool[mi], self.dsa_idx_k_pool[mi],
                         B, vb["pos_list"], vb["pt_rows"], vb["pos_B"], vb["pt_B"],
                         self.lc1_bufs[B], kv_len_limit=(2048 if kv_lim <= 2048 else None), layer_key=mi,
+                        fused_append=self.use_fused_append,
                     )
                 else:
                     slot_states = [self.dsa_states[b][mi] for b in range(B)]
@@ -544,7 +576,7 @@ class NemoChonkBatchedRunner:
             vb["h_norm"], m.lm_head_w, dtype=ttnn.float32,
             program_config=m.pc_lm_head, compute_kernel_config=m.cfgs["hifi4_fp32"],
         )
-        vb["argmax_k"].run(lg_sh, vb["argmax_out"])
+        vb["pick_k"].run(lg_sh, vb["pick_out"])
         ttnn.copy(lg_sh, vb["logits"])
         lg_sh.deallocate(True)
 
@@ -571,6 +603,8 @@ class NemoChonkBatchedRunner:
             for kv_lim in self.kv_tiers:
                 self._run_batched_graph(B, kv_lim)
                 ttnn.synchronize_device(self.md)
+            if self.use_minp:
+                self._read_logit_row(B, 0)
         if not self._defer_trace_capture:
             self.capture_persistent_traces()
         for s in range(self.max_slots):
@@ -816,6 +850,32 @@ class NemoChonkBatchedRunner:
                     st.block_table = None
         ttnn.synchronize_device(self.md)
 
+    def read_logits(self, B: int) -> torch.Tensor:
+        """The full logits [B, V] of the last step (8 MB per chip, whatever B is)."""
+        return torch.cat(
+            [ttnn.to_torch(t)[0, 0, :B, :].float() for t in ttnn.get_device_tensors(self.bufs[B]["logits"])], dim=-1)
+
+    def _read_logit_row(self, B: int, row: int) -> torch.Tensor:
+        """The full logits [V] of one row of the last step. Allocates nothing, so it is safe under live traces."""
+        self._logit_row_k.run(self.bufs[B]["logits"], row, self._logit_row)
+        return torch.cat([ttnn.to_torch(t).reshape(-1) for t in ttnn.get_device_tensors(self._logit_row)]).float()
+
+    def _read_picks(
+        self, B: int, row_sampling: Sequence[Optional[SamplingConfig]]
+    ) -> Tuple[List[int], List[Optional[Tuple[str, object]]]]:
+        """Argmax of every row and what each sampled row needs: ("sparse", (ids, logits)) or ("dense", logits [V])."""
+        raw = [ttnn.to_torch(t).reshape(B, 256).tolist() for t in ttnn.get_device_tensors(self.bufs[B]["pick_out"])]
+        rows = decode_minp_rows(raw, B, self.MINP_MARGIN)
+        payloads: List[Optional[Tuple[str, object]]] = []
+        for r, (row, sampling) in enumerate(zip(rows, row_sampling)):
+            if sampling is None:
+                payloads.append(None)
+            elif not row.overflow and candidates_suffice(row.values, sampling, self.MINP_MARGIN):
+                payloads.append(("sparse", (row.ids, row.values)))
+            else:
+                payloads.append(("dense", self._read_logit_row(B, r)))
+        return [row.top1 for row in rows], payloads
+
     def step_batched(
         self,
         B: int,
@@ -825,11 +885,15 @@ class NemoChonkBatchedRunner:
         *,
         block_tables: Optional[Sequence[Sequence[int]]] = None,
         return_logits: bool = False,
+        row_sampling: Optional[Sequence[Optional[SamplingConfig]]] = None,
         skip_trace: bool = False,
         allow_capture: bool = True,
-    ) -> Tuple[List[int], Optional[torch.Tensor]]:
+    ) -> Tuple[List[int], object]:
         """Execute one B-row decode step (traced by default; untraced when skip_trace=True
-        or when allow_capture=False and no trace exists for (B, kv_lim) mid-prefill)."""
+        or when allow_capture=False and no trace exists for (B, kv_lim) mid-prefill).
+
+        Returns the argmax of every row and None, all logits [B, V] with `return_logits`, or, with TTMX_BATCHED_MINP
+        and `row_sampling` (None for rows that need only the argmax), what `_read_picks` returns for each row."""
         assert len(slot_ids) == B and len(token_ids) == B and len(positions) == B
         max_pos = max((int(p) for s, p in zip(slot_ids, positions) if int(s) >= 0), default=0)
         kv_lim = self.kv_tier_for_pos(max_pos)
@@ -895,13 +959,16 @@ class NemoChonkBatchedRunner:
             self._run_batched_graph(B, kv_lim)
 
         if return_logits:
-            shards = [ttnn.to_torch(t)[0, 0, :B, :].float() for t in ttnn.get_device_tensors(vb["logits"])]
-            full_lg = torch.cat(shards, dim=-1)  # [B, 262144]
+            full_lg = self.read_logits(B)
             toks_out = [int(full_lg[b].argmax().item()) for b in range(B)]
             return toks_out, full_lg
 
+        if self.use_minp:
+            toks_out, payloads = self._read_picks(B, row_sampling or [None] * B)
+            return toks_out, payloads if row_sampling is not None else None
+
         # Fast path: on-device NemoChonkShardArgmax (64 B x 4 chips = 256 B D2H instead of 8 MB!)
-        shard_u32 = [ttnn.to_torch(t).reshape(-1).tolist() for t in ttnn.get_device_tensors(vb["argmax_out"])]
+        shard_u32 = [ttnn.to_torch(t).reshape(-1).tolist() for t in ttnn.get_device_tensors(vb["pick_out"])]
         toks_out = []
         for b in range(B):
             best_v = float("-inf")

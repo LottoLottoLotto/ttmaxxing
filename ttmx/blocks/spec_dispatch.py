@@ -3,7 +3,6 @@
 """Reusable solo speculative-decode dispatcher (host lookup -> on-device MTP -> plain M=1)."""
 from __future__ import annotations
 
-import math
 import time
 from typing import Any, List, Optional, Sequence, Tuple
 
@@ -84,32 +83,9 @@ def execute_spec_decode_step(
 
     t_cyc0 = time.perf_counter()
     if dec.source == "none":
-        use_fast_minp_m1 = (
-            sampled
-            and (sampling.min_p > 0.0)
-            and (sampling.temperature > 0.0)
-            and (sampling.temperature * (-math.log(sampling.min_p)) <= runner._minp_margin)
-        )
-        if use_fast_minp_m1:
-            nxt, m1_pay = runner.step_m1(cur_tok, cur_pos, return_minp=True)
-            if m1_pay[0] == "sparse":
-                c_ids, c_vals = m1_pay[1]
-                ids_t, p_t = _sampling.filter_sparse_to_probs(
-                    c_ids, c_vals, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
-                )
-                nxt = _sampling.sample_position_keyed_sparse(ids_t, p_t, seed=sampling.seed, abs_pos=cur_pos)
-            else:
-                p = _sampling.filter_logits_to_probs(
-                    m1_pay[1], temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
-                )
-                nxt = _sampling.sample_position_keyed(p, seed=sampling.seed, abs_pos=cur_pos)
-        else:
-            nxt, lg = runner.step_m1(cur_tok, cur_pos, return_logits=sampled)
-            if sampled:
-                p = _sampling.filter_logits_to_probs(
-                    lg, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
-                )
-                nxt = _sampling.sample_position_keyed(p, seed=sampling.seed, abs_pos=cur_pos)
+        nxt, read = runner.step_m1(cur_tok, cur_pos, sampling=sampling if sampled else None)
+        if sampled:
+            nxt = _sampling.draw_token(read(0), sampling, abs_pos=cur_pos)
         drafter.feed([nxt])
         stats.plain_cycles += 1
         stats.plain_time_s += time.perf_counter() - t_cyc0
@@ -129,7 +105,7 @@ def execute_spec_decode_step(
         drafts = []
         d_in = cur_tok
         for d_i in range(cur_K):
-            d_tok = runner.step_mtp(d_in, cur_pos - 1 + d_i)
+            d_tok = runner.step_mtp(d_in, cur_pos - 1 + d_i, sampling)
             drafts.append(d_tok)
             if d_i + 1 < cur_K:
                 runner._chain_mtp_h()
@@ -139,36 +115,14 @@ def execute_spec_decode_step(
     while len(v_in) < M:
         v_in.append(eos_id)
 
-    use_fast_minp = (
-        sampled
-        and (sampling.min_p > 0.0)
-        and (sampling.temperature > 0.0)
-        and (sampling.temperature * (-math.log(sampling.min_p)) <= runner._minp_margin)
-    )
-    if use_fast_minp:
-        top1s, v_payload = runner.step_verify_M(v_in, cur_pos, M, return_minp=True)
-    else:
-        top1s, v_logits = runner.step_verify_M(v_in, cur_pos, M, return_logits=sampled)
-
-    if not sampled:
-        n_acc = 0
-        for d_i in range(cur_K):
-            if top1s[d_i] == drafts[d_i]:
-                n_acc += 1
-            else:
-                break
-        committed = drafts[:n_acc] + [top1s[n_acc]]
-    elif use_fast_minp and v_payload[0] == "sparse":
-        committed, n_acc = _sampling.verify_draft_position_keyed_sparse(
-            drafts, v_payload[1][: cur_K + 1], seed=sampling.seed, start_pos=cur_pos,
-            temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p,
-        )
-    else:
-        lg_dense = v_payload[1] if use_fast_minp else v_logits
-        committed, n_acc = _sampling.verify_draft_position_keyed(
-            drafts, lg_dense[: cur_K + 1], seed=sampling.seed, start_pos=cur_pos,
-            temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p,
-        )
+    top1s, read = runner.step_verify_M(v_in, cur_pos, M, sampling=sampling if sampled else None)
+    committed = []
+    for row in range(cur_K + 1):  # up to the first draft that is not the target's own token, or one token past the last
+        committed.append(
+            _sampling.draw_token(read(row), sampling, abs_pos=cur_pos + row) if sampled else int(top1s[row]))
+        if row == cur_K or committed[row] != drafts[row]:
+            break
+    n_acc = len(committed) - 1
 
     if n_acc < M - 1:
         runner.rollback_gdp(n_acc)

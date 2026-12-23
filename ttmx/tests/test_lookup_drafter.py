@@ -71,22 +71,20 @@ class _MockSpecRunner:
             lg[tgt] += 6.0
         return lg
 
-    def step_m1(self, tok: int, pos: int, return_logits: bool = False, return_minp: bool = False):
+    def step_m1(self, tok: int, pos: int, sampling=None):
         self.m1_calls += 1
         self.history.append(int(tok))
         lg = self._logits_for_state(self.history)
         nxt = int(lg.argmax().item())
-        if return_minp:
-            return nxt, ("dense", lg)
-        return nxt, (lg if return_logits else None)
+        return nxt, (lambda _row: ("dense", lg)) if sampling else None
 
-    def step_mtp(self, tok: int, pos: int) -> int:
+    def step_mtp(self, tok: int, pos: int, sampling=None) -> int:
         self.mtp_calls += 1
         # Imperfect drafter: agrees ~50% with oracle
         return (int(tok) + 1) % self.vocab_size
 
     def step_verify_M(
-        self, v_in: List[int], pos: int, M: int, return_logits: bool = False, return_minp: bool = False
+        self, v_in: List[int], pos: int, M: int, sampling=None
     ):
         self.verify_calls += 1
         self._snaps = []
@@ -98,10 +96,7 @@ class _MockSpecRunner:
             lg = self._logits_for_state(self.history)
             top1s.append(int(lg.argmax().item()))
             lgs.append(lg)
-        lg_stack = torch.stack(lgs, dim=0)
-        if return_minp:
-            return top1s, ("dense", lg_stack)
-        return top1s, (lg_stack if return_logits else None)
+        return top1s, (lambda row: ("dense", lgs[row])) if sampling else None
 
     def rollback_gdp(self, r: int) -> None:
         self.rollback_calls += 1

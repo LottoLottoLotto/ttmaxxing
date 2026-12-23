@@ -167,7 +167,7 @@ class MemoryPlan:
 class SamplingConfig:
     temperature: float = 0.0
     top_p: float = 1.0
-    top_k: int = 0
+    top_k: int = 0  # 0 = off; order of the filters: temperature, top_k, top_p, min_p
     min_p: float = 0.005
     seed: int = 42
     spec_k: int = -1  # -1 = adaptive, 0 = plain M=1, 1..3 = fixed K

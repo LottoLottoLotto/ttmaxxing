@@ -543,7 +543,7 @@ def test_a3_a4_a5_a6_a7_http_all_dialects_and_batched() -> None:
         # A6: Table-driven sweep of EVERY accepted key in all 4 dialects + invalid values -> 400
         chat_full = {
             "model": "fake-model", "messages": [{"role": "user", "content": "hi"}],
-            "max_tokens": 4, "max_completion_tokens": 4, "temperature": 0.0, "top_p": 0.9,
+            "max_tokens": 4, "max_completion_tokens": 4, "temperature": 0.0, "top_k": 40, "top_p": 0.9,
             "min_p": 0.05, "seed": 123, "spec_k": 0, "prefix_reuse": False, "stream": False,
             "stream_options": {"include_usage": False}, "reasoning_effort": "low",
             "stop": ["ZZZ"], "n": 1, "user": "u1",
@@ -554,10 +554,18 @@ def test_a3_a4_a5_a6_a7_http_all_dialects_and_batched() -> None:
         assert _post(f"{base}/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "n": True})[0] == 400
         assert _post(f"{base}/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "stream_options": {"bad": 1}})[0] == 400
         assert _post(f"{base}/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "unknown_xyz": 1})[0] == 400
+        for path, body in (
+            ("chat/completions", {"messages": [{"role": "user", "content": "hi"}]}), ("completions", {"prompt": "hi"}),
+            ("messages", {"messages": [{"role": "user", "content": "hi"}]}), ("responses", {"input": "hi"}),
+        ):
+            for bad in (-2, 1.5, True, "40"):
+                assert _post(f"{base}/v1/{path}", {**body, "max_tokens": 4, "top_k": bad})[0] == 400, (path, bad)
+            for off in (0, -1, None):
+                assert _post(f"{base}/v1/{path}", {**body, "max_tokens": 4, "top_k": off})[0] == 200, (path, off)
 
         comp_full = {
             "model": "fake-model", "prompt": "hi", "max_tokens": 4, "temperature": 0.0,
-            "top_p": 0.9, "min_p": 0.05, "seed": 123, "spec_k": 0, "prefix_reuse": False,
+            "top_k": 40, "top_p": 0.9, "min_p": 0.05, "seed": 123, "spec_k": 0, "prefix_reuse": False,
             "stream": False, "stop": ["ZZZ"], "n": 1, "user": "u1",
         }
         assert set(comp_full.keys()) | {"prompt_token_ids"} == set(_SUPPORTED_COMPLETIONS_KEYS)
@@ -565,7 +573,7 @@ def test_a3_a4_a5_a6_a7_http_all_dialects_and_batched() -> None:
 
         msg_full = {
             "model": "fake-model", "system": "sys", "messages": [{"role": "user", "content": "hi"}],
-            "max_tokens": 4, "temperature": 0.0, "top_p": 0.9, "min_p": 0.05, "seed": 123,
+            "max_tokens": 4, "temperature": 0.0, "top_k": 40, "top_p": 0.9, "min_p": 0.05, "seed": 123,
             "spec_k": 0, "prefix_reuse": False, "stream": False, "reasoning_effort": "low",
             "stop_sequences": ["ZZZ"], "metadata": {"user_id": "u1"},
         }
@@ -574,7 +582,7 @@ def test_a3_a4_a5_a6_a7_http_all_dialects_and_batched() -> None:
 
         resp_full = {
             "model": "fake-model", "instructions": "sys", "input": "hi", "max_output_tokens": 4,
-            "max_tokens": 4, "temperature": 0.0, "top_p": 0.9, "min_p": 0.05, "seed": 123,
+            "max_tokens": 4, "temperature": 0.0, "top_k": 40, "top_p": 0.9, "min_p": 0.05, "seed": 123,
             "spec_k": 0, "prefix_reuse": False, "reasoning_effort": "low", "stream": False,
             "stop": ["ZZZ"], "user": "u1",
         }

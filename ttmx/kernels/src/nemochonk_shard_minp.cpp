@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // D4b: 16-Core Exact IEEE-754 FP32 Shard Argmax + min_p Candidate Filter (BRISC-only).
-// Pass 1: Scans 65,536 FP32 logits (128 tiles/core x 16 cores) for M rows (M=1..4),
+// Pass 1: Scans 65,536 FP32 logits (split evenly over the cores) for M rows (M=1..16),
 //         reduces shard-global (max_idx, max_bits) on core 0, computes thresh = max - margin,
-//         and broadcasts thresh_key[0..M-1] to all 16 cores.
+//         and broadcasts thresh_key[0..M-1] to all cores.
 // Pass 2: Scans 128 tiles/core and collects all (idx, bits) with val >= shard_max - margin
 //         (guaranteed superset of global min_p survivors since shard_max <= global_max!).
 // Output: [1, 1, M, 256] uint32 ROW_MAJOR L1 (1024 bytes/row):
@@ -44,6 +44,11 @@ void kernel_main() {
     constexpr bool lg_dram = get_compile_time_arg_val(3) == 1;
     constexpr bool out_dram = get_compile_time_arg_val(4) == 1;
     constexpr uint32_t kMarginBits = get_compile_time_arg_val(5);
+    // Layout of CB 1, from the host: one kSlotBytes slot of (idx, bits) pairs per core, then thresholds.
+    constexpr uint32_t kSlotBytes = get_compile_time_arg_val(6);
+    constexpr uint32_t kThreshOffset = get_compile_time_arg_val(7);
+    constexpr uint32_t kThreshBytes = (kM * 4u + 15u) & ~15u;
+    static_assert(kM >= 1u && kM <= 16u && kSlotBytes >= kM * 8u && kThreshOffset >= kNumCores * kSlotBytes);
 
     const uint32_t cid = get_arg_val<uint32_t>(0);
     const uint32_t red_x = get_arg_val<uint32_t>(1);
@@ -61,9 +66,9 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* sem1_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem1_addr);
 
     // CB 0: 2 tiles double-buffer (8 KB)
-    // CB 1: gather_l1 for Pass 1 (4 KB) + thresh_l1 at offset 2048 (64 B)
-    // CB 2: send_l1 (kM * 1024 B = up to 4 KB)
-    // CB 3: cand_gather_l1 on core 0 (kNumCores * kM * 1024 B = up to 64 KB)
+    // CB 1: gather_l1 for Pass 1, thresh_l1 (64 B), then shard maxima on core 0 (128 B)
+    // CB 2: send_l1 (kM * 1024 B)
+    // CB 3: cand_gather_l1 on core 0 (kNumCores * kM * 1024 B)
     cb_reserve_back(0, 2);
     cb_reserve_back(1, 1);
     cb_reserve_back(2, 1);
@@ -71,13 +76,13 @@ void kernel_main() {
     const uint32_t buf0 = get_write_ptr(0);
     const uint32_t buf1 = buf0 + kFp32TileBytes;
     const uint32_t gather_l1 = get_write_ptr(1);
-    const uint32_t thresh_l1 = gather_l1 + 2048u;
+    const uint32_t thresh_l1 = gather_l1 + kThreshOffset;
     const uint32_t send_l1 = get_write_ptr(2);
     const uint32_t cand_gather_l1 = get_write_ptr(3);
 
-    int32_t best_key[4];
-    uint32_t best_bits[4];
-    uint32_t best_idx[4];
+    int32_t best_key[kM];
+    uint32_t best_bits[kM];
+    uint32_t best_idx[kM];
     for (uint32_t r = 0; r < kM; ++r) {
         best_key[r] = static_cast<int32_t>(0x80000000u);
         best_bits[r] = 0xFF800000u;
@@ -131,13 +136,12 @@ void kernel_main() {
         sp[2u * r + 0u] = best_idx[r];
         sp[2u * r + 1u] = best_bits[r];
     }
-    noc_async_write(send_l1, get_noc_addr(red_x, red_y, gather_l1 + cid * 64u), 32);
+    noc_async_write(send_l1, get_noc_addr(red_x, red_y, gather_l1 + cid * kSlotBytes), (kM * 8u + 31u) & ~31u);
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(red_x, red_y, sem0_addr), 1);
     noc_async_atomic_barrier();
 
-    uint32_t shard_max_idx[4];
-    uint32_t shard_max_bits[4];
+    auto* shard_max = reinterpret_cast<volatile uint32_t*>(thresh_l1 + 64u);  // (idx, bits) per row, core 0 only
     if (cid == 0) {
         noc_semaphore_wait(sem0_ptr, kNumCores);
         noc_semaphore_set(sem0_ptr, 0);
@@ -147,23 +151,23 @@ void kernel_main() {
             uint32_t bb = 0xFF800000u;
             uint32_t bi = 0u;
             for (uint32_t c = 0; c < kNumCores; ++c) {
-                auto* slot = reinterpret_cast<volatile uint32_t*>(gather_l1 + c * 64u);
+                auto* slot = reinterpret_cast<volatile uint32_t*>(gather_l1 + c * kSlotBytes);
                 const uint32_t idx_c = slot[2u * r + 0u];
                 const uint32_t bits_c = slot[2u * r + 1u];
                 const int32_t k = f32_bits_to_key(bits_c);
                 if (k > bk) { bk = k; bb = bits_c; bi = idx_c; }
             }
-            shard_max_idx[r] = bi;
-            shard_max_bits[r] = bb;
+            shard_max[2u * r] = bi;
+            shard_max[2u * r + 1u] = bb;
             const uint32_t tb = f32_sub_bits(bb, kMarginBits);
             tp[r] = static_cast<uint32_t>(f32_bits_to_key(tb));
         }
-        // Broadcast thresh_key[0..3] (16 B) to all worker cores and release sem1
+        // Broadcast thresh_key[0..kM-1] to all worker cores and release sem1
         for (uint32_t c = 0; c < kNumCores; ++c) {
             const uint32_t wx = get_arg_val<uint32_t>(5u + 2u * c);
             const uint32_t wy = get_arg_val<uint32_t>(5u + 2u * c + 1u);
             if (c != 0) {
-                noc_async_write(thresh_l1, get_noc_addr(wx, wy, thresh_l1), 16);
+                noc_async_write(thresh_l1, get_noc_addr(wx, wy, thresh_l1), kThreshBytes);
             }
         }
         noc_async_write_barrier();
@@ -178,7 +182,7 @@ void kernel_main() {
     noc_semaphore_wait(sem1_ptr, 1);
     noc_semaphore_set(sem1_ptr, 0);
 
-    int32_t thresh_key[4];
+    int32_t thresh_key[kM];
     {
         auto* tp = reinterpret_cast<volatile uint32_t*>(thresh_l1);
         for (uint32_t r = 0; r < kM; ++r) {
@@ -187,8 +191,12 @@ void kernel_main() {
     }
 
     // --- PASS 2: collect all (idx, bits) with key >= thresh_key[r] ---
-    uint32_t local_cnt[4] = {0, 0, 0, 0};
-    uint32_t local_ovf[4] = {0, 0, 0, 0};
+    // Counts and overflow flags live in words 2 and 3 of each row's send page.
+    for (uint32_t r = 0; r < kM; ++r) {
+        auto* dst = reinterpret_cast<volatile uint32_t*>(send_l1 + r * kRowBytes);
+        dst[2u] = 0u;
+        dst[3u] = 0u;
+    }
     {
         const uint64_t noc = get_noc_addr(tile0, lg_acc);
         noc_async_read(noc, buf0, row_bytes);
@@ -210,8 +218,8 @@ void kernel_main() {
             auto* f1 = reinterpret_cast<volatile uint32_t*>(cur_buf + off + 1024u);
             auto* dst = reinterpret_cast<volatile uint32_t*>(send_l1 + r * kRowBytes);
             const int32_t tk = thresh_key[r];
-            uint32_t cnt = local_cnt[r];
-            uint32_t ovf = local_ovf[r];
+            uint32_t cnt = dst[2u];
+            uint32_t ovf = dst[3u];
             for (uint32_t c = 0; c < 16u; ++c) {
                 const uint32_t u = f0[c];
                 if (f32_bits_to_key(u) >= tk) {
@@ -236,16 +244,14 @@ void kernel_main() {
                     }
                 }
             }
-            local_cnt[r] = cnt;
-            local_ovf[r] = ovf;
+            dst[2u] = cnt;
+            dst[3u] = ovf;
         }
     }
 
     for (uint32_t r = 0; r < kM; ++r) {
         auto* dst = reinterpret_cast<volatile uint32_t*>(send_l1 + r * kRowBytes);
-        dst[2u] = local_cnt[r];
-        dst[3u] = local_ovf[r];
-        const uint32_t send_bytes = ((16u + local_cnt[r] * 8u) + 15u) & ~15u;
+        const uint32_t send_bytes = ((16u + dst[2u] * 8u) + 15u) & ~15u;
         noc_async_write(
             send_l1 + r * kRowBytes,
             get_noc_addr(red_x, red_y, cand_gather_l1 + (cid * kM + r) * kRowBytes),
@@ -276,8 +282,8 @@ void kernel_main() {
                     }
                 }
             }
-            out_p[0u] = shard_max_idx[r];
-            out_p[1u] = shard_max_bits[r];
+            out_p[0u] = shard_max[2u * r];
+            out_p[1u] = shard_max[2u * r + 1u];
             out_p[2u] = tot;
             out_p[3u] = ovf;
             noc_async_write(send_l1 + r * kRowBytes, get_noc_addr(r, out_acc), kRowBytes);

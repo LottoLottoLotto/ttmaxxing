@@ -124,6 +124,9 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out) -> int:
             if len(prompt_ids) < 2:
                 _emit("ERR prompt must have at least 2 tokens")
                 continue
+            if int(kv.get("top_k", "0")) < 0:
+                _emit("ERR top_k must be >= 0 (0 turns it off)")
+                continue
             if len(prompt_ids) + max_new > max_ctx:
                 _emit(f"ERR prompt ({len(prompt_ids)}) + max_new ({max_new}) > max_ctx ({max_ctx})")
                 continue

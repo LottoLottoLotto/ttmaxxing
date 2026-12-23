@@ -1727,3 +1727,9 @@
 - **Drafts of such a user stop** when its blocks lie above pool row 33,024, because verify steps score no more than that. The text does not change, only the speed.
 - **An engine error during a stream now reaches the client** as an error event (`error` in the OpenAI APIs, `event: error` in the Messages API). Before, the stream just ended after a status 200.
 - **New gate:** `ttmx/tests/run_neighbour_gate.py` (server with 6+ slots) compares answers next to other users, on scattered KV blocks and across tier limits with a lone reference. `/health` counts lone requests that did not get the first KV blocks (`lone_requests_off_first_blocks`).
+
+## 2026-12-23 — Sampling changes on `p1-batched-mtp` (CPU-tested, card gates pending)
+- **`top_p` output of a single user changes once.** Single-user decode cut `top_p` from the renormalized `min_p` candidates, batched decode from the full distribution, so the same request could get other tokens alone than in a batch. Both now use the full distribution. Requests without `top_p` keep their output.
+- **`top_p` ties:** among tokens with equal logits at the cut, the lower ids are kept. The choice was arbitrary before, so batched `top_p` output can change too when such a tie occurs.
+- **`top_k` works.** All four HTTP APIs accept an integer (0, -1 or null = off, anything else below 0 = 400); they answered 400 for every `top_k` before. The `GEN` line accepted and ignored it; it now applies it and answers `ERR` for a negative value. Order of the filters: temperature, `top_k` (then renormalize), `top_p`, `min_p`.
+- **Cost:** a `top_p` step reads one row of logits (256 KB per chip) for each token it draws, not the whole 8 MB tile row. With `top_k` the read is needed only when the k best tokens are not all among the candidates the device returns.

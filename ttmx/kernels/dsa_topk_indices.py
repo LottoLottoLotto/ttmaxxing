@@ -11,7 +11,7 @@ _IW_PACK_KERNEL = str(_SRC_DIR / "nemochonk_dsa_iw_pack.cpp")
 _WORKERS_KERNEL = str(_SRC_DIR / "nemochonk_dsa_topk_workers.cpp")
 _COORD_KERNEL = str(_SRC_DIR / "nemochonk_dsa_topk_indices.cpp")
 _COARSE_BINS = 1024
-_MAX_WORKER_CAND = 2048
+MAX_WORKER_CAND = 2048
 _MAX_TOTAL_CAND = 32768
 
 
@@ -117,8 +117,8 @@ def run_dsa_topk_pipeline(
                 ttnn.CBDescriptor(total_size=256, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(off + 3, ttnn.uint32, 256)]),
             ])
         cbs1.extend([
-            ttnn.CBDescriptor(total_size=_MAX_WORKER_CAND * 8, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(8, ttnn.uint32, _MAX_WORKER_CAND * 8)]),
-            ttnn.CBDescriptor(total_size=_MAX_WORKER_CAND * 8, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(9, ttnn.uint32, _MAX_WORKER_CAND * 8)]),
+            ttnn.CBDescriptor(total_size=MAX_WORKER_CAND * 8, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(8, ttnn.uint32, MAX_WORKER_CAND * 8)]),
+            ttnn.CBDescriptor(total_size=MAX_WORKER_CAND * 8, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(9, ttnn.uint32, MAX_WORKER_CAND * 8)]),
         ])
         k1_b = ttnn.KernelDescriptor(
             kernel_source=_WORKERS_KERNEL, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -151,7 +151,7 @@ def run_dsa_topk_pipeline(
             ttnn.CBDescriptor(total_size=meta2_bytes, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, meta2_bytes)]),
             ttnn.CBDescriptor(total_size=5 * _COARSE_BINS * 4, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint32, 5 * _COARSE_BINS * 4)]),
             ttnn.CBDescriptor(total_size=_MAX_TOTAL_CAND * 8, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(2, ttnn.uint32, _MAX_TOTAL_CAND * 8)]),
-            ttnn.CBDescriptor(total_size=4 * _MAX_WORKER_CAND * 8, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(3, ttnn.uint32, 4 * _MAX_WORKER_CAND * 8)]),
+            ttnn.CBDescriptor(total_size=4 * MAX_WORKER_CAND * 8, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(3, ttnn.uint32, 4 * MAX_WORKER_CAND * 8)]),
         ]
         k2 = ttnn.KernelDescriptor(
             kernel_source=_COORD_KERNEL, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -177,7 +177,7 @@ def run_dsa_topk_pipeline(
         for off in (0, 4):
             cbs3.extend([
                 ttnn.CBDescriptor(total_size=16 * 128, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(off + 0, ttnn.uint32, 2048)]),
-                ttnn.CBDescriptor(total_size=_MAX_WORKER_CAND * 8, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(off + 1, ttnn.uint32, _MAX_WORKER_CAND * 8)]),
+                ttnn.CBDescriptor(total_size=MAX_WORKER_CAND * 8, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(off + 1, ttnn.uint32, MAX_WORKER_CAND * 8)]),
                 ttnn.CBDescriptor(total_size=pt_bytes, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(off + 2, ttnn.uint32, pt_bytes)]),
                 ttnn.CBDescriptor(total_size=256, core_ranges=w_cs, format_descriptors=[ttnn.CBFormatDescriptor(off + 3, ttnn.uint32, 256)]),
             ])
@@ -215,8 +215,7 @@ def run_dsa_topk_pipeline(
     cbs4 = [
         ttnn.CBDescriptor(total_size=meta_bytes, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, meta_bytes)]),
         ttnn.CBDescriptor(total_size=int(K) * 4, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint32, int(K) * 4)]),
-        ttnn.CBDescriptor(total_size=_MAX_TOTAL_CAND * 8, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(2, ttnn.uint32, _MAX_TOTAL_CAND * 8)]),
-        ttnn.CBDescriptor(total_size=4 * _MAX_WORKER_CAND * 8, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(3, ttnn.uint32, 4 * _MAX_WORKER_CAND * 8)]),
+        ttnn.CBDescriptor(total_size=4 * MAX_WORKER_CAND * 8, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(3, ttnn.uint32, 4 * MAX_WORKER_CAND * 8)]),
         ttnn.CBDescriptor(total_size=512 * 4, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(4, ttnn.uint32, 2048)]),
     ]
     k4 = ttnn.KernelDescriptor(
