@@ -167,6 +167,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("planner_and_eval", [sys.executable, str(root / "ttmx/tests/test_planner_and_eval.py")]),
             ("idx_k_tail_sync", [sys.executable, str(root / "ttmx/tests/test_idx_k_tail_sync_regression.py")]),
             ("step_a_serving", [sys.executable, str(root / "ttmx/tests/test_step_a_serving_fixes.py")]),
+            ("stream_text", [sys.executable, str(root / "ttmx/tests/test_stream_text_cpu.py")]),
+            ("token_delivery", [sys.executable, str(root / "ttmx/tests/test_token_delivery_cpu.py")]),
             ("step_b1_page_tables", [sys.executable, str(root / "ttmx/tests/test_step_b1_page_tables_cpu.py")]),
             ("step_b2_shared_262k", [sys.executable, str(root / "ttmx/tests/test_step_b2_shared_262k_cpu.py")]),
             ("padded_prefill", [sys.executable, str(root / "ttmx/tests/test_padded_prefill_cpu.py")]),
