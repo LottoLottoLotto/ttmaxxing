@@ -439,6 +439,7 @@ class NemoChonkAdapter(TTModelAdapter):
             "fused_wide_prefill": fused_wide_prefill_mode(),
             "fused_gdp_prefill": env_flag("TTMX_FUSED_GDP_PREFILL"),
             "expert_batch": expert_batch(),
+            "fused_ffn_act": env_flag("TTMX_FUSED_FFN_ACT"),
             "prog_cache_guard": self.sess.prog_cache_guard_stats(),
         }
         if self._batched is not None and getattr(self._batched, "kv_pool_sizing_info", None):

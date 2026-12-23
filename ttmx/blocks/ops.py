@@ -604,6 +604,8 @@ def exact_layernorm(x, weight_fp32, bias_fp32, eps: float, out_dtype=ttnn.float3
 
 def clamped_relu2_tt(x, clamp_scale: float = 16.0, out_dtype=ttnn.bfloat16):
     """Stock-op tanh-clamped squared-ReLU in FP32: relu(16 * tanh(x / 16))^2."""
+    if x.shape[2] >= 64 and env_flag("TTMX_FUSED_FFN_ACT"):  # prefill only: decode never has this many rows
+        return _clamped_relu2_fused(x, clamp_scale, out_dtype)
     if x.dtype != ttnn.float32:
         x_f = ttnn.typecast(x, ttnn.float32)
         own_x = True
@@ -626,6 +628,19 @@ def clamped_relu2_tt(x, clamp_scale: float = 16.0, out_dtype=ttnn.bfloat16):
         t5.deallocate(True)
         return out
     return t5
+
+
+def _clamped_relu2_fused(x, clamp_scale: float, out_dtype):
+    """The same arithmetic with everything after the first multiply applied before its result is packed."""
+    x_f = ttnn.typecast(x, ttnn.float32) if x.dtype != ttnn.float32 else x
+    op = ttnn.UnaryOpType
+    out = ttnn.mul(
+        x_f, 1.0 / clamp_scale, dtype=out_dtype,
+        activations=activation(op.TANH, 0.0) + scaled_by(clamp_scale) + activation(op.RELU) + activation(op.SQUARE),
+    )
+    if x_f is not x:
+        x_f.deallocate(True)
+    return out
 
 
 def precompute_read_factors(read_logit: torch.Tensor) -> List[float]:
