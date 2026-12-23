@@ -15,6 +15,7 @@ import http.client
 import json
 import statistics
 import subprocess
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -71,7 +72,13 @@ def _pct(vals: List[float], p: float) -> float:
     return round(s[idx], 2)
 
 
-def _stream_hc(base_url: str, prompt_ids: List[int], max_tokens: int, timeout_s: float = 180.0) -> Dict[str, Any]:
+def _stream_hc(
+    base_url: str,
+    prompt_ids: List[int],
+    max_tokens: int,
+    timeout_s: float = 180.0,
+    stop_event: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
     hp = base_url.replace("http://", "")
     host, port_s = hp.split(":")
     conn = http.client.HTTPConnection(host, int(port_s), timeout=timeout_s)
@@ -93,6 +100,9 @@ def _stream_hc(base_url: str, prompt_ids: List[int], max_tokens: int, timeout_s:
             err = f"HTTP {resp.status}: {resp.read().decode('utf-8', errors='replace')}"
         else:
             while True:
+                if stop_event is not None and stop_event.is_set():
+                    finish_reason = "client_stop"
+                    break
                 raw = resp.readline()
                 if not raw:
                     break
@@ -164,14 +174,18 @@ def _run_concurrent(
     pf_prompt: List[int],
     pf_toks: int = 16,
     to_s: float = 240.0,
+    stop_after_pf: bool = False,
 ) -> Dict[str, Any]:
     dec_prompts = [_make_prompt(64, 10 + i) for i in range(n_dec)]
+    stop_ev = threading.Event() if stop_after_pf else None
     with concurrent.futures.ThreadPoolExecutor(max_workers=n_dec + 1) as ex:
-        dec_futs = [ex.submit(_stream_hc, base_url, dec_prompts[i], dec_toks, to_s) for i in range(n_dec)]
+        dec_futs = [ex.submit(_stream_hc, base_url, dec_prompts[i], dec_toks, to_s, stop_ev) for i in range(n_dec)]
         time.sleep(1.5)  # Wait until ALL decoders are solidly in steady decode!
         t_pf_start = time.perf_counter()
         pf_fut = ex.submit(_stream_hc, base_url, pf_prompt, pf_toks, to_s)
         pf_res = pf_fut.result(timeout=to_s + 30.0)
+        if stop_ev is not None:
+            stop_ev.set()
         dec_res = [f.result(timeout=to_s + 30.0) for f in dec_futs]
     errs = {f"dec_{i}": r["error"] for i, r in enumerate(dec_res) if r["error"]}
     if pf_res["error"]:
@@ -223,7 +237,7 @@ def run_single(base_url: str, mode: str, label: str, out_path: Path) -> int:
         r_7_8k = _run_concurrent(base_url, 7, 240, pf_8k, 16, 180.0)
         if r_7_8k["errors"]:
             raise RuntimeError(f"[{label}] 7dec_8k failed: {r_7_8k['errors']}")
-        r_4_32k = _run_concurrent(base_url, 4, 600, pf_32k, 16, 360.0)
+        r_4_32k = _run_concurrent(base_url, 4, 720, pf_32k, 16, 360.0)
         if r_4_32k["errors"]:
             raise RuntimeError(f"[{label}] 4dec_32k failed: {r_4_32k['errors']}")
 
@@ -250,6 +264,16 @@ def run_single(base_url: str, mode: str, label: str, out_path: Path) -> int:
             "7dec_8k": r_7_8k,
             "4dec_32k": r_4_32k,
         })
+    elif mode == "pf239k":
+        b4 = _run_idle_batch(base_url, 4, 160)
+        if b4["errors"]:
+            raise RuntimeError(f"[{label}] base_4dec failed: {b4['errors']}")
+        pf_239k = _make_prompt(239000, 239000)
+        r_4_239k = _run_concurrent(base_url, 4, 12000, pf_239k, 32, 1200.0, stop_after_pf=True)
+        if r_4_239k["errors"]:
+            raise RuntimeError(f"[{label}] 4dec_239k failed: {r_4_239k['errors']}")
+        r_4_239k["kept_pct"] = round(100.0 * r_4_239k["dec_tok_s_mean"] / b4["per_stream_tok_s"], 1) if b4["per_stream_tok_s"] > 0 else 0.0
+        data.update({"base_4dec": b4, "4dec_239k": r_4_239k})
     else:
         b4 = _run_idle_batch(base_url, 4, 160)
         if b4["errors"]:
@@ -365,7 +389,7 @@ def aggregate(raw_dir: Path, out_path: Path) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=("full", "curve", "agg"), required=True)
+    ap.add_argument("--mode", choices=("full", "curve", "pf239k", "agg"), required=True)
     ap.add_argument("--base-url", default="http://127.0.0.1:8019")
     ap.add_argument("--label", default="")
     ap.add_argument("--raw-dir", default="/home/ttuser/work/nemochonk-b7/raw")
