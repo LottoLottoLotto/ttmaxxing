@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""Full-model comparison of the wide-residual prefill modes (`TTMX_FUSED_WIDE_PREFILL` = 0, 1, rows) on 4 chips.
+"""Full-model comparison of one prefill flag's values on 4 chips.
 
-Exactness: logits, last hidden state, the MTP hand-over and every GDP state must be bit-equal to mode 0.
-Speed: unsynchronized wall time per prompt, modes alternating in a rotating order; the table reports the median and
+    run_prefill_flag_gate.py                                                        # TTMX_FUSED_GDP_PREFILL 0 vs 1
+    run_prefill_flag_gate.py --with TTMX_FUSED_WIDE_PREFILL=1                       # the same, with another flag held
+    run_prefill_flag_gate.py --flag TTMX_FUSED_WIDE_PREFILL --values 0 1 rows
+
+Exactness: logits, last hidden state, the MTP hand-over and every GDP state must be bit-equal to the first value.
+Speed: unsynchronized wall time per prompt, values alternating in a rotating order; the table reports the median and
 every single run, because the differences are close to the run-to-run spread.
 """
 from __future__ import annotations
@@ -30,10 +34,10 @@ from ttmx.backend.ttnn.lifecycle import DeviceSession  # noqa: E402
 from ttmx.models.nemochonk.adapter import DEFAULT_BFP8_CLASSES, DEFAULT_Q4_WEIGHTS_CANDIDATES  # noqa: E402
 from ttmx.models.nemochonk.model import NemoChonkModelTT  # noqa: E402
 from ttmx.models.nemochonk.prefill import prefill_chunked  # noqa: E402
-from ttmx.tests.stage_wide_rows_4chip import MODES, bits_equal, shards  # noqa: E402
+from ttmx.tests.stage_wide_rows_4chip import bits_equal, shards  # noqa: E402
 
 
-def prefill(model, sess, tokens: List[int], mode: str, capture: bool):
+def prefill(model, sess, tokens: List[int], env: Dict[str, str], capture: bool):
     """Return (wall ms, tensors to compare). `capture` adds readbacks, so do not time those runs."""
     out: Dict[str, torch.Tensor] = {}
 
@@ -44,7 +48,7 @@ def prefill(model, sess, tokens: List[int], mode: str, capture: bool):
     states = model.init_states(max_seq_len=model.max_seq_len)
     try:
         ttnn.synchronize_device(model.md)
-        with patch.dict("os.environ", {"TTMX_FUSED_WIDE_PREFILL": mode}):
+        with patch.dict("os.environ", env):
             t0 = time.perf_counter()
             logits, last_h = prefill_chunked(
                 model, tokens, states, chunk_size=4096, session=sess, aligned_wy_split=True,
@@ -66,13 +70,21 @@ def prefill(model, sess, tokens: List[int], mode: str, capture: bool):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--lengths", type=int, nargs="+", default=[1024, 4096, 8192, 8292])
-    ap.add_argument("--runs", type=int, default=5, help="timed runs per mode and length")
-    ap.add_argument("--out", default=str(ROOT / "raw" / "wide_rows_full_model.json"))
+    ap.add_argument("--flag", default="TTMX_FUSED_GDP_PREFILL")
+    ap.add_argument("--values", nargs="+", default=["0", "1"], help="the first value is the reference")
+    ap.add_argument("--with", dest="held", nargs="*", default=[], metavar="NAME=VALUE", help="flags held for all runs")
+    ap.add_argument("--runs", type=int, default=5, help="timed runs per value and length")
+    ap.add_argument("--out", default="")
     ap.add_argument("--deadline", type=float, default=600.0)
     args = ap.parse_args()
 
-    res: Dict[str, Any] = {"load_average": os.getloadavg(), "lengths": {}}
-    path = Path(args.out)
+    modes = tuple(args.values)
+    held = dict(h.split("=", 1) for h in args.held)
+    envs = {m: {**held, args.flag: m} for m in modes}
+    res: Dict[str, Any] = {
+        "flag": args.flag, "values": modes, "held": held, "load_average": os.getloadavg(), "lengths": {},
+    }
+    path = Path(args.out or ROOT / "raw" / f"prefill_gate_{args.flag.lower()}.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     g = torch.Generator().manual_seed(123)
     with DeviceSession(deadline_s=args.deadline) as sess:
@@ -85,18 +97,18 @@ def main() -> int:
         )
         for n in args.lengths:
             tokens = torch.randint(100, 30000, (n,), generator=g).tolist()
-            _, ref = prefill(model, sess, tokens, MODES[0], capture=True)
+            _, ref = prefill(model, sess, tokens, envs[modes[0]], capture=True)
             exact = {}
-            for mode in MODES[1:]:  # these passes also compile every program before timing
-                _, got = prefill(model, sess, tokens, mode, capture=True)
+            for mode in modes[1:]:  # these passes also compile every program before timing
+                _, got = prefill(model, sess, tokens, envs[mode], capture=True)
                 assert got.keys() == ref.keys()
                 diffs = {k: float((ref[k].float() - got[k].float()).abs().max()) for k in ref
                          if not bits_equal(ref[k], got[k])}
                 exact[mode] = {"compared": len(ref), "bit_equal": not diffs, "differing": dict(list(diffs.items())[:8])}
-            ms: Dict[str, List[float]] = {m: [] for m in MODES}
+            ms: Dict[str, List[float]] = {m: [] for m in modes}
             for i in range(args.runs):
-                for mode in MODES[i % 3:] + MODES[: i % 3]:
-                    ms[mode].append(round(prefill(model, sess, tokens, mode, capture=False)[0], 1))
+                for mode in modes[i % len(modes):] + modes[: i % len(modes)]:
+                    ms[mode].append(round(prefill(model, sess, tokens, envs[mode], capture=False)[0], 1))
                     sess.check_health(f"L={n} run {i} {mode}")
             row = {
                 "exact": exact, "ms_runs": ms,
@@ -105,11 +117,11 @@ def main() -> int:
             }
             res["lengths"][str(n)] = row
             path.write_text(json.dumps(res, indent=2))
-            print(f"[wide-rows-full] L={n}: {json.dumps(row)}", flush=True)
+            print(f"[prefill-gate] L={n}: {json.dumps(row)}", flush=True)
         model.deallocate()
     res["all_exact"] = all(e["bit_equal"] for r in res["lengths"].values() for e in r["exact"].values())
     path.write_text(json.dumps(res, indent=2))
-    print(f"[wide-rows-full] all_exact={res['all_exact']} -> {path}", flush=True)
+    print(f"[prefill-gate] all_exact={res['all_exact']} -> {path}", flush=True)
     return 0 if res["all_exact"] else 1
 
 

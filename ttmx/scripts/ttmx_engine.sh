@@ -67,6 +67,7 @@ exec docker run -i --rm --init --name "$CNAME" \
   -e NEMOCHONK_Q4_WEIGHTS="${NEMOCHONK_Q4_WEIGHTS:-}" \
   -e TTMX_MOE_DEVICE_TOPK="${TTMX_MOE_DEVICE_TOPK:-0}" \
   -e TTMX_FUSED_WIDE_PREFILL="${TTMX_FUSED_WIDE_PREFILL:-0}" \
+  -e TTMX_FUSED_GDP_PREFILL="${TTMX_FUSED_GDP_PREFILL:-0}" \
   --entrypoint "$PY" \
   "$IMAGE" \
   -m ttmx.engine --adapter nemochonk --max-seq-len "${NEMOCHONK_MAX_SEQ_LEN:-32768}" "$@"

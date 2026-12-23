@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
+
 import ttnn
 from ttmx.blocks.ops import ttmx_v86_defines
 
@@ -14,8 +16,8 @@ def _build_grid_cores(device):
 
 
 def run_wy_scan_fused(
-    U: ttnn.Tensor,            # [H_local, nb, L, Dv] FP32 TILE
-    W: ttnn.Tensor,            # [H_local, nb, L, Dk] FP32 TILE
+    U: ttnn.Tensor,            # [H_local, nb, L, Dv] FP32 TILE, or [U | W] as [H_local, nb, L, Dv + Dk]
+    W: Optional[ttnn.Tensor],  # [H_local, nb, L, Dk] FP32 TILE, or None when U holds both
     q_decay: ttnn.Tensor,      # [H_local, nb, B, Dk] FP32 TILE
     intra: ttnn.Tensor,        # [H_local, nb, B, L]  FP32 TILE
     k_dec_t: ttnn.Tensor,      # [H_local, nb, Dk, L] FP32 TILE
@@ -33,8 +35,16 @@ def run_wy_scan_fused(
     assert B % 32 == 0 and L % 32 == 0
     Bt = B // 32
     Lt = L // 32
-    Dvt = 2
+    Dkt, Dvt = 4, 2
     n_cores = H_local * Dvt
+    inputs = [U, q_decay, intra, k_dec_t, g_last_exp, S_in]
+    if W is None:
+        W = U
+        u_stride = w_stride = Dvt + Dkt
+        w_col0 = Dvt
+    else:
+        inputs.insert(1, W)
+        u_stride, w_stride, w_col0 = Dvt, Dkt, 0
 
     device = U.device()
     cores = _build_grid_cores(device)[:n_cores]
@@ -54,7 +64,10 @@ def run_wy_scan_fused(
     for idx, c in enumerate(cores):
         h = idx // Dvt
         dv = idx % Dvt
-        rt_ncrisc.append((c, [h, dv, nb, Bt, Lt, addr_U, addr_W, addr_qd, addr_intra, addr_kdec, addr_gl, addr_Sin]))
+        rt_ncrisc.append((c, [
+            h, dv, nb, Bt, Lt, addr_U, addr_W, addr_qd, addr_intra, addr_kdec, addr_gl, addr_Sin,
+            u_stride, w_stride, w_col0,
+        ]))
         rt_brisc.append((c, [h, dv, nb, Bt, addr_Oout, addr_Sout]))
         rt_trisc.append((c, [nb, Bt, Lt]))
 
@@ -141,4 +154,4 @@ def run_wy_scan_fused(
         semaphores=[],
         cbs=cbs,
     )
-    ttnn.generic_op([U, W, q_decay, intra, k_dec_t, g_last_exp, S_in, O_out, S_out], prog)
+    ttnn.generic_op(inputs + [O_out, S_out], prog)
