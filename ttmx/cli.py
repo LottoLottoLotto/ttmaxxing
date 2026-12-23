@@ -193,6 +193,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("fused_wide_prefill", [sys.executable, str(root / "ttmx/tests/test_fused_wide_prefill_cpu.py")]),
             ("wide_rows_prefill", [sys.executable, str(root / "ttmx/tests/test_wide_rows_prefill_cpu.py")]),
             ("fused_gdp_prefill", [sys.executable, str(root / "ttmx/tests/test_fused_gdp_prefill_cpu.py")]),
+            ("batched_drafts", [sys.executable, str(root / "ttmx/tests/test_batched_drafts_cpu.py")]),
             ("prefix_store", [sys.executable, str(root / "ttmx/tests/test_prefix_store_cpu.py")]),
             ("prefix_io", [sys.executable, str(root / "ttmx/tests/test_prefix_io_cpu.py")]),
             ("sparse_prefill", [sys.executable, str(root / "ttmx/tests/test_sparse_prefill_cpu.py")]),

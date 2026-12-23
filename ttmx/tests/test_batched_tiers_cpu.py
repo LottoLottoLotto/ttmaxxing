@@ -41,10 +41,10 @@ class Replayed(Exception):
 def make_runner(pool: int = POOL, tiers: Sequence[int] = TIERS) -> NemoChonkBatchedRunner:
     r = object.__new__(NemoChonkBatchedRunner)
     vars(r).update(
-        kv_tiers=tuple(tiers), steps_by_tier=Counter(), _top_blocks={}, _total_pool_blocks=pool + 1, rep=None,
-        use_batched_paged_sdpa=True, use_lc1_sparse=True, _use_shared_dsa_pool=False, _trace_arena=None,
+        kv_tiers=tuple(tiers), steps_by_tier=Counter(), _top_blocks={}, _total_pool_blocks=pool + 1,
+        _state_of=list(range(8)), _write_inputs=lambda *a: None, _trace_arena=None, use_lc1_sparse=True,
         _trace_names={(B, k): (B, k) for B in (2, 4, 8) for k in tiers}, use_minp=False, session=MagicMock(),
-        bufs={B: {"toks": None, "slot_ids": None, "pos_list": [None] * B} for B in (2, 4, 8)})
+        bufs={B: {"uses": 0} for B in (2, 4, 8)})
     r.read_logits = MagicMock(side_effect=lambda B: torch.zeros(B, 4))
     return r
 
@@ -128,6 +128,8 @@ def test_the_tiers_of_a_pool() -> None:
     assert tiers(POOL, CTX) == TIERS
     assert tiers(4100, 262144) == TIERS and tiers(2047, 131072) == (2048, 32768, 131072)
     assert tiers(4096, 32768) == (2048, 32768)  # there, 32,768 stands for the whole pool
+    with patch.dict("os.environ", TTMX_SCAN_TIERS="0"):
+        assert tiers(POOL, CTX) == (2048, CTX)
     assert tiers(511, 32000) == (2048, 32000) and tiers(300, 2048) == (2048,)
 
 

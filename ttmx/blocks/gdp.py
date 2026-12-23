@@ -1088,10 +1088,10 @@ class GDPLayerTT:
         yp = ttnn.linear(bufs["d3_norm"], self.wo, dtype=ttnn.float32, program_config=pc_wo, memory_config=mem_act, compute_kernel_config=cfg)
         return all_reduce_tp(yp, num_links=ar_links if is_small else 2, memory_config=mem_act, consume_input=True)
 
-    def get_s6_super_batched(self, B: int, max_slots: int) -> NemoChonkGDPSuper:
+    def get_s6_super_batched(self, B: int, max_slots: int, first_row: int = 0) -> NemoChonkGDPSuper:
         if not hasattr(self, "_s6_super_batched"):
             self._s6_super_batched = {}
-        key = (int(B), int(max_slots))
+        key = (int(B), int(max_slots), int(first_row))
         op = self._s6_super_batched.get(key)
         if op is None:
             op = NemoChonkGDPSuper(
@@ -1109,6 +1109,7 @@ class GDPLayerTT:
                 norm_eps=self.norm_eps,
                 batch_size=B,
                 max_slots=max_slots,
+                first_row=first_row,
             )
             self._s6_super_batched[key] = op
         return op
@@ -1123,17 +1124,26 @@ class GDPLayerTT:
         max_slots: int,
         bufs: dict,
         ar_links: int = 1,
+        slot_ids_out_tt=None,
+        users: Optional[int] = None,
     ):
-        """M3a batched decode GDP: wqkvgdb + B*12-core indexed NemoChonkGDPSuper + wo + all_reduce."""
+        """M3a batched decode GDP: wqkvgdb + B*12-core indexed NemoChonkGDPSuper + wo + all_reduce.
+
+        Row b starts from state `slot_ids[b]` of the pools and stores its state as `slot_ids_out[b]` (default: the same).
+        With `users`, rows 0..users-1 hold one token per user and the next `users` rows the token after it. These run
+        after the first ones, so they can start from the states that those have stored.
+        """
         cfg = self.cfgs["hifi4_fp32"]
         qkvgdb = ttnn.linear(
             x_bf16, self.wqkvgdb, dtype=ttnn.float32,
             program_config=self.pc_qkvgdb, memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=cfg,
         )
-        self.get_s6_super_batched(B, max_slots).run(
-            qkvgdb, self.conv_w_k2, conv_pool, S_pool, self.db_params_tt, self.o_norm_w,
-            bufs["d3_norm"], slot_ids=slot_ids_tt,
-        )
+        lanes = users or B
+        for first_row in range(0, B, lanes):
+            self.get_s6_super_batched(lanes, max_slots, first_row).run(
+                qkvgdb, self.conv_w_k2, conv_pool, S_pool, self.db_params_tt, self.o_norm_w,
+                bufs["d3_norm"], slot_ids=slot_ids_tt, slot_ids_out=slot_ids_out_tt,
+            )
         qkvgdb.deallocate(False)
         yp = ttnn.linear(
             bufs["d3_norm"], self.wo, dtype=ttnn.float32,

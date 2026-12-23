@@ -78,7 +78,7 @@ def make(slots: int = 1) -> Tuple[NemoChonkAdapter, List[str]]:
                     graph()
         r.persistent = frozenset(name for name, _ in traces)
         a._batched = SimpleNamespace(
-            _trace_names={(2, 2048): "m3a_batched_B2_K2048"}, _trace_arena=None, load_slot_from_states=lambda *x, **k: None,
+            _trace_names={(2, 2048): "m3a_batched_B2_K2048"}, live_trace_names=lambda: ["m3a_batched_B2_K2048"], drafts=None, _trace_arena=None, load_slot_from_states=lambda *x, **k: None,
         )
         log.clear()
     return a, log

@@ -241,6 +241,26 @@ def check_state(tt) -> None:
                     assert torch.equal(a[:, :n], b[:, :n]) and (b[:, n:] == a[:, n:] + 5_000_000).all()
 
 
+def check_pool(tt) -> None:
+    """The draft head's rows of a user in a batch: saved from its blocks, resumed into others or by a lone user."""
+    r, cut = make_runner(True), 8192 + 4096
+    n, last_h = cut // 64, torch.zeros(1, 1, 1, 3072, dtype=torch.bfloat16)
+    pool = (cache(95, POOL, 256), cache(96, POOL, 256))
+    source, target = shuffled(n, 5), shuffled(n, 6)
+    parts = [read() for read in io.PrefixIO(r, pool).state_reads(cut, last_h, source)]
+    other = tuple(cache(tag, POOL, 256) for tag in (97, 98))
+    io.PrefixIO(make_runner(True), other).resume_draft_rows(cut, parts, target)
+    lone = make_runner(True)
+    io.PrefixIO(lone).resume_drafts(cut, parts, next_token=5)
+    for mine, batch, single in zip(pool, other, (lone.mtp.k_cache_paged, lone.mtp.v_cache_paged)):
+        for i, (s, d) in enumerate(zip(source, target)):
+            assert torch.equal(rows_of(mine, s), rows_of(batch, d)) and torch.equal(rows_of(mine, s), rows_of(single, i))
+
+
+def test_draft_rows_of_a_batch() -> None:
+    on_fake_device(check_pool)
+
+
 def test_the_state_comes_back() -> None:
     on_fake_device(check_state)
 
@@ -285,7 +305,7 @@ def test_mutations() -> None:
 
 
 def main() -> int:
-    for test in (test_kv_rows_come_back, test_the_state_comes_back, test_the_warm_up_compiles_everything, test_mutations):
+    for test in (test_kv_rows_come_back, test_the_state_comes_back, test_draft_rows_of_a_batch, test_the_warm_up_compiles_everything, test_mutations):
         test()
         print(f"PASS {test.__name__}", flush=True)
     print("ALL PASSED")

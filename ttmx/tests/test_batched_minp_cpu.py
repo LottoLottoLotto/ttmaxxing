@@ -220,11 +220,12 @@ def test_filter_order_and_top_k():
 
 
 class FakeRunner:
-    """step_batched over given logits [B, V]; `read` runs the real `_read_picks` on the real kernels' output."""
+    """step_batched over given logits [B, V]; `read` runs the real `_read_picks` and `_pick` on the real kernels' output."""
 
     batch_buckets = (2, 4, 8)
     MINP_MARGIN = MARGIN
     _trace_names: dict = {}
+    drafts = None
     last_step_traced = True
 
     def __init__(self, logits: torch.Tensor, use_minp: bool, kernel=None) -> None:
@@ -242,7 +243,9 @@ class FakeRunner:
         runner.bufs = {B: {"pick_out": raw}}
         runner._read_logit_row = lambda B, row: self.dense_reads.append(row) or self.logits[row]
         with patch.object(batched_runner, "ttnn", fake):
-            return runner._read_picks(B, row_sampling)
+            picks = runner._read_picks(B)
+            return [p.top1 for p in picks], [
+                runner._pick(B, r, picks, sc) if sc is not None else None for r, sc in enumerate(row_sampling)]
 
 
 def test_mixed_requests_get_the_tokens_of_the_full_logits():

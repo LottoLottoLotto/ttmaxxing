@@ -55,7 +55,7 @@ inline uint8_t* access(uint64_t noc, uint32_t address, uint32_t bytes) {
 
 #define tt_l1_ptr
 template <class T> T get_arg_val(int i) { return sim::args.at(i); }
-namespace tt { namespace CBIndex { enum { c_0, c_1, c_2, c_3, c_4, c_5, c_6, c_7, c_8, c_9 }; } }
+namespace tt { namespace CBIndex { enum { c_0, c_1, c_2, c_3, c_4, c_5, c_6, c_7, c_8, c_9, c_10 }; } }
 inline uint32_t get_write_ptr(uint32_t cb) {
     return sim::cb_bytes[cb] ? sim::cb_base[cb] : 0;  // some kernels ask for buffers that only another stage uses
 }

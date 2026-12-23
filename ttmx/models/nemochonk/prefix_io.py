@@ -27,7 +27,9 @@ Copy = Tuple[Any, int, List[Tuple[int, int]]]  # (cache, column in the buffer, [
 
 
 class PrefixIO:
-    def __init__(self, runner) -> None:
+    def __init__(self, runner, draft_pool: Optional[Tuple[Any, Any]] = None) -> None:
+        """`draft_pool`: keys and values of the draft head for batches, if these draft."""
+        self.pool = draft_pool
         self.runner, self.md = runner, runner.md
         self._out = raw_tiles(self.md, SLOTS // CHIPS, WIDTH)
         self._in = raw_tiles(self.md, SLOTS, WIDTH)
@@ -52,10 +54,12 @@ class PrefixIO:
                 copies += [(state.k_cache_paged, 0, pairs), (state.v_cache_paged, 256, pairs), (state.idx_k_cache_paged, 512, pairs)]
         return copies
 
-    def _mtp_copies(self, cut: int, part: int) -> List[Copy]:
+    def _mtp_copies(self, cut: int, part: int, blocks: Optional[Sequence[int]] = None) -> List[Copy]:
+        """The draft head's rows, of its single user, or of the user of a batch whose `blocks` are given."""
         rows = range(part * SLOTS, min(cut // 64, (part + 1) * SLOTS))
-        pairs = [(block, block - rows.start) for block in rows]
-        return [(self.runner.mtp.k_cache_paged, 0, pairs), (self.runner.mtp.v_cache_paged, 256, pairs)]
+        pairs = [(row if blocks is None else int(blocks[row]), row - rows.start) for row in rows]
+        k, v = (self.runner.mtp.k_cache_paged, self.runner.mtp.v_cache_paged) if blocks is None else self.pool
+        return [(k, 0, pairs), (v, 256, pairs)]
 
     def _read(self, copies: List[Copy]) -> Part:
         for cache, col, pairs in copies:
@@ -83,10 +87,13 @@ class PrefixIO:
 
     # --- the state after a cut ---
 
-    def state_reads(self, cut: int, last_h: Optional[torch.Tensor]) -> List[Callable[[], Part]]:
+    def state_reads(
+        self, cut: int, last_h: Optional[torch.Tensor], blocks: Optional[Sequence[int]] = None
+    ) -> List[Callable[[], Part]]:
         """The reads that bring the state to the host which `snapshot_gdp_on_device` has set aside.
 
-        `last_h` is the hidden state of the last token if the draft head has followed the prompt, else None.
+        `last_h` is the hidden state of the last token if the draft head has followed the prompt, else None. `blocks` are
+        the user's if it was the head for batches.
         """
         layers = self.runner.gdp_ids
         reads: List[Callable[[], Part]] = [lambda: Part(last_h, 0 if last_h is None else last_h.nbytes)]
@@ -94,7 +101,7 @@ class PrefixIO:
             reads.append(lambda ids=layers[at : at + LAYERS_PER_PART]: self._read_layers(ids))
         if last_h is not None:
             for part in range(-(-cut // (64 * SLOTS))):
-                reads.append(lambda part=part: self._read(self._mtp_copies(cut, part)))
+                reads.append(lambda part=part: self._read(self._mtp_copies(cut, part, blocks)))
         return reads
 
     def _read_layers(self, layers: Sequence[int]) -> Part:
@@ -131,15 +138,20 @@ class PrefixIO:
         return parts[0].data is not None
 
     def resume_drafts(self, cut: int, parts: Sequence[Part], next_token: int) -> None:
-        """Bring the draft head to the same point. Needs `has_draft_rows`."""
+        """Bring the single-user draft head to the same point. Needs `has_draft_rows`."""
         r = self.runner
-        n_layers = -(-len(r.gdp_ids) // LAYERS_PER_PART)
-        for part, data in enumerate(parts[1 + n_layers :]):
-            self._write(self._mtp_copies(cut, part), data)
+        self.resume_draft_rows(cut, parts)
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(parts[0].data, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=r.rep), r.mtp_h_in)
         ttnn.synchronize_device(self.md)
         r.step_mtp_kv_only(next_token, cut - 1)  # the row of the last saved token also depends on the token after it
+
+    def resume_draft_rows(self, cut: int, parts: Sequence[Part], blocks: Optional[Sequence[int]] = None) -> None:
+        """Bring back the draft head's rows, for a batch to the user's `blocks`. The last one is wrong: it depends on the
+        token after the cut."""
+        n_layers = -(-len(self.runner.gdp_ids) // LAYERS_PER_PART)
+        for part, data in enumerate(parts[1 + n_layers :]):
+            self._write(self._mtp_copies(cut, part, blocks), data)
 
     def warm_up(self) -> None:
         """Compile every program. Reads and writes back what the caches hold."""

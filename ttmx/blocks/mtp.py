@@ -172,8 +172,8 @@ class MTPHeadTT:
         self.rep = rep_mapper(mesh_device)
         self.eps = params["norm_eps"]
         self.clamp_scale = params["squared_relu_tanh_clamp_scale"]
-        self.n_heads_local = params["n_heads"] // 4  # 8 heads/chip
-        self.head_dim = params["head_dim"]           # 128
+        self.n_heads_local = params["n_heads"] // 4  # 4 heads/chip
+        self.head_dim = params["head_dim"]           # 256
         self.scale = 1.0 / math.sqrt(self.head_dim)
         self.num_experts = params["moe"]["num_experts"]       # 512
         self.topk = params["moe"]["num_experts_per_tok"]      # 10
@@ -338,27 +338,9 @@ class MTPHeadTT:
         """Reset MTP host-side metadata (causal mask masks all pos >= cur_pos; KV written on device)."""
         self._host_synced_len = 0
 
-    def prefill_kv_chunk(
-        self,
-        tok_ids_next: list,
-        h_in_bf16,
-        pos_start: int,
-        sync_paged: bool = True,
-    ) -> None:
-        """100% on-device chunked MTP KV-cache prefill (ZERO host KV round-trip!).
-
-        MTPHeadTT has no recurrent state; its only cross-position state is (k_cache_paged, v_cache_paged),
-        which depends only on (tok_ids[p+1], target_h_norm[p]) through the input norms + mtp_linear + attn_norm + wk/wv.
-        """
+    def prompt_rows(self, tok_ids_next: list, h_in_bf16):
+        """(K, V) [1, 1, rows, head_dim] for hidden states of a prompt and the tokens after them. Rows past them are padding."""
         C = len(tok_ids_next)
-        if C == 0:
-            return
-        pos_end = pos_start + C
-        if pos_end > self._kv_cap:
-            raise ValueError(f"MTP prefill pos_end={pos_end} exceeds kv_cap={self._kv_cap}")
-
-        from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
-
         h_rows = int(h_in_bf16.shape[2])
         h_src = h_in_bf16
         own_h = False
@@ -404,6 +386,30 @@ class MTPHeadTT:
         k_chunk = ttnn.linear(normed_attn, self.wk, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
         v_chunk = ttnn.linear(normed_attn, self.wv, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
         normed_attn.deallocate(True)
+        return k_chunk, v_chunk
+
+    def prefill_kv_chunk(
+        self,
+        tok_ids_next: list,
+        h_in_bf16,
+        pos_start: int,
+        sync_paged: bool = True,
+    ) -> None:
+        """100% on-device chunked MTP KV-cache prefill (ZERO host KV round-trip!).
+
+        MTPHeadTT has no recurrent state; its only cross-position state is (k_cache_paged, v_cache_paged),
+        which depends only on (tok_ids[p+1], target_h_norm[p]) through the input norms + mtp_linear + attn_norm + wk/wv.
+        """
+        C = len(tok_ids_next)
+        if C == 0:
+            return
+        pos_end = pos_start + C
+        if pos_end > self._kv_cap:
+            raise ValueError(f"MTP prefill pos_end={pos_end} exceeds kv_cap={self._kv_cap}")
+
+        from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
+
+        k_chunk, v_chunk = self.prompt_rows(tok_ids_next, h_in_bf16)
 
         # Write directly into k_cache_paged / v_cache_paged on device (ZERO D2H/H2D!)
         if pos_start % 32 == 0:

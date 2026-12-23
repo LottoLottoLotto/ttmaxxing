@@ -28,6 +28,7 @@ from ttmx.core.lookup_drafter import (
 from ttmx.core.fast_prefill import fast_prefill_enabled
 from ttmx.core.chunk_plan import HALF_BLOCK, ONE_ROW_PROMPT_LIMIT, PREPARED_CHUNK_LADDER
 from ttmx.core.scheduler import LaneAssigner, select_batch_bucket
+from ttmx.models.nemochonk.batched_drafts import draft_bytes_per_block
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.mtp import MTPHeadTT
@@ -72,6 +73,7 @@ class _SlotDecodeState:
     sampling: SamplingConfig = SamplingConfig()
     supported_verify_k: Tuple[int, ...] = (1,)
     mtp_ready: bool = True  # whether the draft head knows the whole prompt
+    mtp_rows: bool = False  # whether the single-user draft head has a row for every token of the prompt
     drafter: SuffixLookupDrafter = field(default_factory=SuffixLookupDrafter)
     draft_stats: DraftStats = field(default_factory=DraftStats)
 
@@ -111,6 +113,7 @@ class NemoChonkAdapter(TTModelAdapter):
     """Wraps our verified NemoChonk runtime behind TTModelAdapter (single source of truth)."""
 
     _lanes: Optional[LaneAssigner] = None  # None: a slot's row in a batched step is its slot number
+    _solo_h: Optional[torch.Tensor] = None  # hidden state of a lone user who was moved into the batch
 
     def __init__(
         self,
@@ -255,6 +258,7 @@ class NemoChonkAdapter(TTModelAdapter):
             # then reads GetMemoryView(DRAM) and sizes the shared DSA KV pool from true layer dims
             # (655,360 B/block: K=256 + V=256 + idx_K=128 BF16 x 64 x 8 layers).
             mem_plan = self.plan_memory(self.device_group, self.max_slots, slot_ctx)
+            batched_mtp = env_flag("TTMX_BATCHED_MTP")
             buckets = tuple(b for b in (2, 4, 8) if b <= max(2, self.max_slots))
             self._batched = NemoChonkBatchedRunner(
                 self.model,
@@ -264,8 +268,9 @@ class NemoChonkAdapter(TTModelAdapter):
                 batch_buckets=buckets,
                 pool_blocks=self._kv_pool_blocks_cap,
                 auto_size_reserve_bytes=self._prefill_reserve_bytes(),
-                bytes_per_block=mem_plan.kv_bytes_per_block_per_chip,
+                bytes_per_block=mem_plan.kv_bytes_per_block_per_chip + (draft_bytes_per_block(self.mtp) if batched_mtp else 0),
                 defer_trace_capture=True,
+                mtp=self.mtp if batched_mtp else None,
             )
             if env_flag("TTMX_PACK_LANES"):
                 self._lanes = LaneAssigner(buckets)
@@ -283,7 +288,8 @@ class NemoChonkAdapter(TTModelAdapter):
                 defer_trace_capture=True,
             )
             if slot_ctx > HALF_BLOCK:
-                self._prefix_io = PrefixIO(self.runner)
+                self._prefix_io = PrefixIO(
+                    self.runner, (self._batched.mtp_k_pool, self._batched.mtp_v_pool) if batched_mtp else None)
             if warmup:
                 # Set block_table BEFORE prefill warmup so pooled copy_tiles_to_paged_kv
                 # (head_dim=256 and head_dim=128) warms before persistent batched traces go live!
@@ -503,6 +509,8 @@ class NemoChonkAdapter(TTModelAdapter):
                 "pack_lanes": self._lanes is not None,
                 "batched_minp": bool(self._batched is not None and self._batched.use_minp),
                 "fast_norms": env_flag("TTMX_FAST_NORMS"),
+                "scan_tiers": bool(self._batched is not None and len(self._batched.kv_tiers) > 2),
+                "batched_mtp": bool(self._batched is not None and self._batched.drafts is not None),
                 "fused_kv_append": bool(self._batched is not None and self._batched.use_fused_append),
             },
             "prog_cache_guard": self.sess.prog_cache_guard_stats(),
@@ -598,7 +606,7 @@ class NemoChonkAdapter(TTModelAdapter):
         if self._batched is None:
             self.sess.release_all_traces()
             return
-        keep = set(self._batched._trace_names.values())
+        keep = set(self._batched.live_trace_names())
         if self.runner is not None:
             keep |= self.runner.persistent
         for name in list(self.sess._captured_traces.keys()):
@@ -617,6 +625,11 @@ class NemoChonkAdapter(TTModelAdapter):
     def supports_traced_yield(self) -> bool:
         return self._batched is not None and getattr(self._batched, "_trace_arena", None) is not None
 
+    @property
+    def batches_draft(self) -> bool:
+        """Whether batched steps can write a drafted token's KV row after the current one."""
+        return self._batched is not None and self._batched.drafts is not None
+
     def is_solo_spec_active(self) -> bool:
         return self._solo_active
 
@@ -627,6 +640,10 @@ class NemoChonkAdapter(TTModelAdapter):
         self._release_solo_traces_only()
         self.runner.drop_deferred_traces()
         self._batched.load_slot_from_states(0, self.runner.states, copy_dsa=False)
+        st = self._slot_state.get(0)
+        if self._batched.drafts is not None and st is not None and st.mtp_rows:
+            h = self.runner.mtp_h_in if st.mtp_h_primed else self.runner.h_norm_m1
+            self._solo_h = ttnn.to_torch(ttnn.get_device_tensors(h)[0])[0, 0, 0].float()
         self._solo_active = False
 
     def prepare_blocks(self, block_ids: Sequence[int]) -> None:
@@ -646,6 +663,8 @@ class NemoChonkAdapter(TTModelAdapter):
             if st_pf is not None:  # cancelled in the middle of its prompt
                 self._free_gdp_only_states(st_pf)
             self._slot_extra_live.pop(slot, None)
+            if slot == 0:
+                self._solo_h = None
             if slot == 0 and self._solo_active and self.runner is not None:
                 self.runner.reset_states()
                 self._solo_active = False
@@ -793,6 +812,12 @@ class NemoChonkAdapter(TTModelAdapter):
                         st_new[mi] = dsa_st
                 if prefix_state is not None:
                     self._prefix_io.resume(st_new, start_pos, prefix_state)
+                if self._batched.drafts is not None and sampling.spec_k != 0 and full_len < self._draft_policy.mtp_disable_pos:
+                    if prefix_state is None:
+                        self._batched.drafts.follow(slot)
+                    elif self._prefix_io.has_draft_rows(prefix_state):
+                        self._prefix_io.resume_draft_rows(start_pos, prefix_state, block_table)
+                        self._batched.drafts.follow(slot)
                 self._slot_prefill_states[slot] = st_new
                 if extra_live:
                     self._slot_extra_live[slot] = extra_live
@@ -820,6 +845,12 @@ class NemoChonkAdapter(TTModelAdapter):
 
                 eff_yield_cb = _arena_guarded_yield
             pf_scope = corruptible_allocation_scope(self.model.md, ttnn) if keep_live_traces else contextlib.nullcontext()
+            last_h = None
+            draft_kw: Dict[str, Any] = {}
+            if self._batched.drafts is not None and self._batched.drafts.follows(slot):
+                draft_kw = dict(
+                    mtp_head=self._batched.drafts.prefill_sink(block_table), return_last_h_norm=is_final or bool(save_at),
+                    mtp_next_tokens=list(full_prompt_ids[start_pos + 1 : start_pos + len(toks_chunk) + 1]))
             try:
                 with pf_scope:
                     lg = prefill_chunked(
@@ -831,14 +862,17 @@ class NemoChonkAdapter(TTModelAdapter):
                         pad_to_prepared_ladder=True,
                         block_yield_cb=eff_yield_cb,
                         block_yield_budget_s=block_yield_budget_s,
+                        **draft_kw,
                     )
+                    if draft_kw.get("return_last_h_norm"):
+                        lg, last_h = lg
             finally:
                 self._yield_live_tensors = None
                 self._yield_shape_key = None
             chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0
             for cut in save_at:  # the server passes one chunk at a time, so this is its end
                 self.runner.snapshot_gdp_on_device(st_pf)
-                on_saved(cut, self._prefix_io.state_reads(cut, None))
+                on_saved(cut, self._prefix_io.state_reads(cut, last_h, block_table))
             cur_tok = -1
             if is_final:
                 self._batched.load_slot_from_states(slot, st_pf, copy_dsa=False)
@@ -852,6 +886,8 @@ class NemoChonkAdapter(TTModelAdapter):
                     cur_tok = _sampling.draw_token(("dense", lg.float()), sampling, abs_pos=start_pos + len(toks_chunk) - 1)
                 else:
                     cur_tok = int(lg.argmax().item())
+                if last_h is not None:
+                    self._batched.drafts.start(slot, full_len, last_h, cur_tok)
             return cur_tok, {
                 "prefill_path": "batched_chunked",
                 "prefill_ms": (time.perf_counter() - t_pre0) * 1000.0,
@@ -899,6 +935,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 need_mtp, st.mtp_ready = False, False
             elif need_mtp:
                 self._prefix_io.resume_drafts(reused, prefix_state, prompt_ids[reused])
+        st.mtp_rows = need_mtp
         lookup_on = verify_allowed and is_auto and self._draft_policy.enable_lookup
         if not need_mtp and not lookup_on:
             req_verify_widths: Tuple[int, ...] = ()
@@ -1016,6 +1053,14 @@ class NemoChonkAdapter(TTModelAdapter):
                 self._release_dangling_solo_traces()
             t0 = time.perf_counter()
             B, lanes = self._assign_lanes(cmd.slot_ids)
+            if self._solo_h is not None and 0 in cmd.slot_ids:  # its first step in the batch, whatever kind that is
+                i = cmd.slot_ids.index(0)
+                self._batched.drafts.take_over(cmd.block_tables[i], int(cmd.logical_pos[i]))
+                self._batched.drafts.start(0, int(cmd.logical_pos[i]), self._solo_h, int(cmd.token_ids[i]))
+                self._solo_h = None
+            drafted = self._draft_cycle(cmd, B, lanes, t0)
+            if drafted is not None:
+                return drafted
             sids = [-1] * B
             tids = [0] * B
             poss = [0] * B
@@ -1059,6 +1104,9 @@ class NemoChonkAdapter(TTModelAdapter):
             emitted = [
                 (self._pick_token(b, out_toks[b], lgs, rows[b], abs_pos=poss[b]),) for b in lanes
             ]
+            if self._batched.drafts is not None:
+                for s, b, toks in zip(cmd.slot_ids, lanes, emitted):
+                    self._batched.drafts.commit(s, poss[b], B, [b], toks)
             return StepResult(
                 slot_ids=tuple(cmd.slot_ids),
                 emitted_tokens=tuple(emitted),
@@ -1110,6 +1158,38 @@ class NemoChonkAdapter(TTModelAdapter):
             drafted_counts=(cur_K,),
             accepted_counts=(n_acc,),
             next_draft_k=(st.cur_k,),
+            device_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    def _draft_cycle(self, cmd: StepCmd, B: int, lanes: Sequence[int], t0: float) -> Optional[StepResult]:
+        """A batched step in which users with drafts can get two tokens. None if plain decode must do it: too many users,
+        nobody has a draft state, or a trace is missing."""
+        drafts = self._batched.drafts
+        yielding = cmd.mode == "plain_yield_traced"
+        if drafts is None or B not in drafts.sizes or not (yielding or cmd.mode == "plain"):
+            return None
+        rows, room = [], cmd.max_new_remaining or [self.max_seq_len] * len(lanes)
+        for i, (slot, lane) in enumerate(zip(cmd.slot_ids, lanes)):
+            token, pos, table = int(cmd.token_ids[i]), int(cmd.logical_pos[i]), cmd.block_tables[i]
+            sampling = cmd.sampling[i]
+            wanted = (
+                sampling.spec_k != 0 and room[i] > 1 and pos < self._draft_policy.mtp_disable_pos
+                and pos + 1 < min(self.max_seq_len, 64 * len(table)) and drafts.ready(slot, pos, token)
+            )
+            rows.append((lane, slot, token, pos, table, sampling, wanted))
+        traces = self._batched.draft_traces(B, rows)
+        if traces is None or not any(r[-1] for r in rows) or (yielding and self._yield_live_tensors is None):
+            return None
+        if yielding:
+            self._batched.assert_traces_safe(traces, self._yield_live_tensors, shape_key=self._yield_shape_key)
+        got = self._batched.step_drafts(B, rows, on_launched=cmd.on_launched)
+        self.last_step_traced = True
+        return StepResult(
+            slot_ids=tuple(cmd.slot_ids),
+            emitted_tokens=tuple(tokens for tokens, _ in got),
+            drafted_counts=tuple(n for _, n in got),
+            accepted_counts=tuple(len(tokens) - 1 for tokens, _ in got),
+            next_draft_k=(1,) * len(got),
             device_ms=(time.perf_counter() - t0) * 1000.0,
         )
 

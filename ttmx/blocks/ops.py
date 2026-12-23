@@ -15,9 +15,9 @@ import torch
 import ttnn
 
 
-def env_flag(name: str) -> bool:
-    """Whether an opt-in environment flag is set (default off)."""
-    return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes", "on")
+def env_flag(name: str, default: bool = False) -> bool:
+    """Whether an environment flag is set."""
+    return os.environ.get(name, "1" if default else "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def col_mapper(mesh_device):

@@ -45,7 +45,7 @@ class LoneUser:
         for vb in r.vbufs.values():
             vb.update(pt_row=0, pt_B=0, mask_pt=torch.zeros(1))
         self.a.max_seq_len = MAX_SEQ_LEN
-        self.a._batched = SimpleNamespace(_trace_names={}, release_all_traces=lambda: None)
+        self.a._batched = SimpleNamespace(_trace_names={}, live_trace_names=list, drafts=None, release_all_traces=lambda: None)
         self.table = tuple(table)
         self.captures = 0
         real = self.a.sess.capture_trace

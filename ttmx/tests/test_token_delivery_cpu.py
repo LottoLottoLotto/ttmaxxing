@@ -320,8 +320,7 @@ def test_the_model_reports_the_launch() -> None:
         runner = NemoChonkBatchedRunner.__new__(NemoChonkBatchedRunner)
         names = {(2, 2048): "t"} if captured else {}
         vars(runner).update(
-            _trace_names=names, rep=None, use_batched_paged_sdpa=True, _use_shared_dsa_pool=False,
-            bufs={2: {"toks": None, "slot_ids": None, "pos_list": [None] * 2}},
+            _trace_names=names, bufs={2: {"uses": 0}}, _state_of=[0, 1], _write_inputs=lambda *a: None,
             session=SimpleNamespace(execute_trace=lambda *a, **k: log.append("launch")),
             tier_for_step=lambda *a: 2048, steps_by_tier={2048: 0},
             ensure_trace=lambda B, tier: (log.append("capture"), names.update({(B, tier): "t"})),

@@ -1763,6 +1763,15 @@
 - Model plugins need `interface_version = 2`: `capture_state` and `restore_state` are replaced by `read_kv`, `write_kv` and three arguments of `prefill_chunk`.
 - **Card checks:** `stage_prefix_store_4chip.py` (copies bit for bit, logits of resumed prompts, gaps between tokens while a prefix is saved) and `run_neighbour_gate.py --reuse`, which runs every scenario twice with prefixes on. Start the server with `--prefix-cache-gb 0` for timing runs that repeat their prompts.
 
+## 2026-12-23 — `batched-mtp-2`: two to four users get drafted tokens (CPU-tested, not yet run on cards)
+- **`TTMX_BATCHED_MTP=1`** lets the draft head propose one token per step for each user while two to four users decode. Five to eight users decode without drafts for now. Off by default; `/health` shows `batched_mtp`.
+- **The text is the one of plain decode**, greedy and sampled: a draft counts only if it is the token the model picks itself. `spec_k: 0` in a request turns drafts off for it.
+- Needs lane packing (`TTMX_PACK_LANES=1`) to be useful: without it, a user in slot 5 puts everybody into the step for eight.
+- **The KV pool gets about 9% smaller**, because each block also holds the draft head's keys and values. The recurrent state is kept twice per user, about 8 MiB more per slot and chip.
+- Users above 32,768 tokens and users whose prompt the draft head did not follow take part in the same steps without drafts.
+- A prefix that was saved next to other users now contains the draft head's rows, if this flag is on, so a later lone user drafts at full strength.
+- **Card check:** `stage_batched_drafts_4chip.py`, then `run_neighbour_gate.py` on a server with the flag.
+
 ## 2026-12-23 — KV pool reserve corrected after an out-of-memory error on cards (card gates pending)
 - **The reserve of 1.2 GiB was too small:** the server ran out of device memory with several prompts in prefill at once. What the server allocates after the KV pool was not counted in full.
 - **The pool is only 1% smaller, 6,491 blocks (415,000 tokens) with the default flags:** the lone user's runner had 222 MiB of buffers that nothing used. With `--no-fast-prefill` it has about 5,990 blocks.
@@ -1772,7 +1781,8 @@
 ## 2026-12-23 — `batched-tiers`: several users above 2,048 tokens no longer score the whole KV pool (CPU-tested, card gates pending)
 - **A batched step above 2,048 tokens scores the first 32K or 128K rows of the pool** when all blocks in use lie there, and the whole pool otherwise. Before, it always scored the whole pool, which took about 14 ms per step.
 - **The answers must not change;** `stage_batched_tiers_4chip.py` compares every tier with the whole pool bit for bit and gives the time of each, and `run_neighbour_gate.py --only scan_tiers` crosses the limits on a server.
-- `/health` counts the steps of each tier under `batched_steps_by_tier`. Requests with a large `max_tokens` reserve many blocks, which pushes later users into a higher tier.
+- On by default; `TTMX_SCAN_TIERS=0` goes back to scoring the whole pool. With `TTMX_BATCHED_MTP=1` the steps with drafts use the same tiers.
+- `/health` shows `scan_tiers` and counts the steps of each tier under `batched_steps_by_tier`. Requests with a large `max_tokens` reserve many blocks, which pushes later users into a higher tier.
 
 ## 2026-12-23 — `fast-norms`: the wide norms of a decode step without soft floats (CPU-tested, card gates pending)
 - **`TTMX_FAST_NORMS=1`** moves the sums of the norms from soft floats on the RISC cores to the SFPU. Off by default; `/health` shows `fast_norms`. It applies to every decode path at once: alone, verify, batched and the draft head. Prefill has its own norm.

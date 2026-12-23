@@ -288,6 +288,7 @@ class InProcessEngine(_ServedRequests):
             int(wipe_slice_idle) if wipe_slice_idle is not None else int(os.environ.get("TTMX_WIPE_SLICE_IDLE_BLOCKS", "512")),
         )
         budget = prefix_cache_gb * 1e9 if adapter.supports_prefix_cache else 0
+        self._batches_draft = bool(getattr(adapter, "batches_draft", False))
         self._prefixes = PrefixCache(PrefixStore(int(budget)), adapter, self._kv_pool)
         self._req_n = 0
         self.lone_requests_off_first_blocks = 0  # lone users whose KV blocks are not 1..n (see run_neighbour_gate.py)
@@ -369,6 +370,8 @@ class InProcessEngine(_ServedRequests):
             else:
                 # A2: Device verify always writes the full 1+K span regardless of rem_new!
                 span = max_verify if spec_mode else 1
+                if not spec_mode and self._batches_draft and r.sampling.spec_k != 0 and r.decode_pos + 1 < bs * len(r.block_ids):
+                    span = 2
                 p0, p1 = r.decode_pos, r.decode_pos + span - 1
             for bi in range(p0 // bs, p1 // bs + 1):
                 if bi >= len(r.block_ids):
@@ -812,7 +815,7 @@ class InProcessEngine(_ServedRequests):
                 pos_in.append(r.prefill_pos)
                 is_last_pf = (r.prefill_pos == len(r.prompt_ids) - 1)
                 samp_in.append(r.sampling if is_last_pf else SamplingConfig(temperature=0.0))
-                rem_in.append(r.max_new_tokens)
+                rem_in.append(1)
             else:
                 toks_in.append(r.generated_ids[-1])
                 pos_in.append(r.decode_pos)

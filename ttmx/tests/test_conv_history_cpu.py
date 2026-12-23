@@ -72,7 +72,7 @@ def make() -> Tuple[NemoChonkAdapter, Gdp]:
     vars(a).update(
         model=model, sess=MagicMock(), runner=None, _solo_active=False, _slot_prefill_states={}, _slot_extra_live={}, _slot_state={},
         _pf_gdp_pool={0: gdp.init_state()}, _pf_z0_S=None, _pf_z0_cp=None,
-        _batched=MagicMock(batch_buckets=(2, 4), dsa_ids=[], dsa_states=[{} for _ in range(4)], _trace_names={}, _trace_arena=MagicMock(unsafe=True)),
+        _batched=MagicMock(batch_buckets=(2, 4), dsa_ids=[], dsa_states=[{} for _ in range(4)], _trace_names={}, drafts=None, _trace_arena=MagicMock(unsafe=True)),
     )
     return a, gdp
 
