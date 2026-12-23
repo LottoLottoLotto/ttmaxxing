@@ -147,6 +147,12 @@ Every custom kernel was audited for any loop bound, count, index, or DMA offset 
 
 
 ---
+8. **`ttnn.rms_norm` can switch kernels, and so change its output bits, with the amount of free L1**:
+   - **Measured on 1 chip** (`ttmx/tests/stage_fused_wide_1chip.py`, L1 block trial, `raw/fused_wide_1chip.json`): read + norm of a `[1, 1, 4096, 3072]` FP32 tensor in blocks of 1,024 or 2,048 rows, with the intermediates in interleaved L1, is not bit-equal to the DRAM version (`max_abs = 0.03125`). The same ops with DRAM intermediates are bit-equal.
+   - **Likely cause, from upstream source `e3718346`** (newer than our image, whose host code we cannot read, so this is an inference): `ttnn/cpp/ttnn/operations/normalization/layernorm/device/layernorm_op_multi_core.cpp:288-290` sizes the plan by the L1 that is free at call time ("Live allocator occupancy intentionally participates in planning"). If the circular buffers do not fit (`:322`), `:343-349` select the streaming (`large_tensor`) kernel and `:373-377` shrink its blocks. For 96 FP32 tiles per row, input, squares and weight alone take 1.18 MB per core.
+   - The choice is part of the program hash (`layernorm_device_operation.cpp:47-51`), so a changed L1 state gives a second program, not a stale one.
+   - **Consequence:** do not keep tensors in L1 across a 3,072-wide `rms_norm`, and repeat the bit-equality gates after any change to what the engine keeps in L1.
+
 
 ## 6. Circular-Buffer Size Audit for Runtime-Arg Grouped-MoE Kernels (N4)
 
