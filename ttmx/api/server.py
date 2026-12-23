@@ -1179,6 +1179,7 @@ class EngineClient:
             "max_ctx": int(self.max_ctx),
             "ttnn_version": self.info.get("ttnn_version", "unknown"),
             "tt_metal_pin": self.info.get("tt_metal_pin", "unknown"),
+            "flags": json.loads(self.info.get("flags", "{}")),
         }
 
     def generate(
@@ -1352,6 +1353,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "prog_cache_guard": rt.get("prog_cache_guard"),
                     "moe_meta_fast_loaded": rt.get("moe_meta_fast_loaded"),
                     "trace_arena": rt.get("trace_arena"),
+                    "flags": rt.get("flags", {}),
                     "concurrent_decode_share_target": getattr(srv.engine, "_concurrent_decode_share", None),
                     "concurrent_decode_share_achieved": achieved_share,
                     "last_decode_step_ms": round(float(getattr(srv.engine, "_last_decode_step_ms", 0.0)), 3),

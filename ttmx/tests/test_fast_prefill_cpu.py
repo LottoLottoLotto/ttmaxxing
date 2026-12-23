@@ -1,21 +1,57 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""CPU test for `ttmx serve --fast-prefill`: one switch, every flag of the set on, each visible in /health."""
+"""CPU test for `ttmx serve --fast-prefill`: one switch, every flag of the set on, each visible in /health.
+
+Both ways to run a server are covered: the engine in the server's process, and behind the stdin/stdout protocol.
+"""
 from __future__ import annotations
 
+import json
 import os
 import sys
+import threading
+import urllib.request
 from typing import Any, Dict, List
 from unittest.mock import MagicMock, patch
 
 from ttmx.tests import test_dangling_solo_trace_fix as _stub  # noqa: F401  (installs the ttnn stub)
 
 import ttmx.cli as cli
+from ttmx.api.server import EngineClient, InProcessEngine, TTMXHTTPServer
+from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.backend.ttnn.lifecycle import DeviceSession
 from ttmx.core.fast_prefill import FAST_PREFILL
 from ttmx.models.nemochonk.adapter import NemoChonkAdapter
 from ttmx.models.nemochonk.model import NemoChonkModelTT
+
+
+class Fake(FakeModelAdapter):
+    """A fake model that reports the flags of the real adapter."""
+
+    def loaded_runtime_info(self) -> Dict[str, Any]:
+        real = MagicMock()
+        real.model.moe_device_topk = False
+        return {"flags": NemoChonkAdapter.loaded_runtime_info(real)["flags"]}
+
+
+def health(engine) -> Dict[str, Any]:
+    srv = TTMXHTTPServer(("127.0.0.1", 0), engine, FakeTokenizer(), model_name="fake")
+    srv.RequestHandlerClass.log_message = lambda *a: None
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/health", timeout=20.0) as resp:
+            return json.loads(resp.read())
+    finally:
+        srv.shutdown()
+        engine.close()
+
+
+def behind_the_protocol() -> EngineClient:
+    code = ("import sys; from ttmx.tests.test_fast_prefill_cpu import Fake; from ttmx.api.protocol import run_protocol_loop; "
+            "run_protocol_loop(Fake(max_seq_len=4096), sys.stdin, sys.stdout)")
+    return EngineClient([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, ready_timeout_s=60.0)
+
 
 SHOWN = {  # what /health must say for the flags of the set, and without them
     "sparse_prefill": (True, False), "fused_wide_prefill": ("rows", "off"), "fused_gdp_prefill": (True, False),
@@ -24,11 +60,13 @@ SHOWN = {  # what /health must say for the flags of the set, and without them
 
 
 def serve(*flags: str, **env: str) -> Dict[str, Any]:
-    """Start the server up to the point where it would listen; returns what the real adapter reports there."""
+    """Start the server up to the point where it would listen; returns the flags that /health shows there."""
     seen: List[Dict[str, Any]] = []
 
     def listen(*a, **k) -> int:
-        seen.append(NemoChonkAdapter.loaded_runtime_info(MagicMock()))
+        seen.append(health(InProcessEngine(Fake(max_seq_len=4096)))["flags"])
+        if flags or env:  # the other cases take a new process each for nothing new
+            assert health(behind_the_protocol())["flags"] == seen[-1]
         return 0
 
     clean = {k: v for k, v in os.environ.items() if not k.startswith("TTMX_")}

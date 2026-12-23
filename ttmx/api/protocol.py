@@ -4,6 +4,7 @@
 """Strata-compatible stdin/stdout engine protocol loop (depends ONLY on ttmx.core)."""
 from __future__ import annotations
 
+import json
 import queue
 import signal
 import sys
@@ -94,7 +95,8 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out) -> int:
         f"INFO engine={__version__} model={info.model_id} startup_s={startup_s:.2f} "
         f"spec_max={info.max_draft_k} precision={rt_prec} bfp8_classes={rt_cls} "
         f"weight_override_sha256={rt_sha} total_slots={rt_slots} "
-        f"ttnn_version={rt_ver} tt_metal_pin={rt_pin}"
+        f"ttnn_version={rt_ver} tt_metal_pin={rt_pin} "
+        f"flags={json.dumps(rt.get('flags', {}), separators=(',', ':'))}"
     )
     _emit(f"READY {max_ctx} stop")
 
