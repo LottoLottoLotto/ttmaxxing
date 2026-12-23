@@ -31,6 +31,7 @@ from ttmx.core.prefix_store import DEFAULT_BUDGET_GB, PrefixCache, PrefixStore
 from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT
 from ttmx.core.scheduler import HybridScheduler, ScheduledRequest, compute_yield_policy
 from ttmx.core.stop import StopMatcher, normalize_stop_strings
+from ttmx.core.stream_text import AnswerText, StreamText
 
 
 _SUPPORTED_CHAT_KEYS = frozenset({
@@ -124,10 +125,14 @@ def _check_multimodal_parts(req: Dict[str, Any], has_vision: bool) -> Optional[s
 
 
 class TokenizerLike(Protocol):
+    THINK_START: Optional[int]
+    THINK_END: Optional[int]
+
     def format_chat(self, messages: List[Dict[str, Any]], reasoning_effort: str = "medium") -> List[int]: ...
     def encode_text(self, text: str) -> List[int]: ...
     def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str: ...
     def split_thinking_and_final(self, gen_ids: List[int]) -> Tuple[List[int], List[int]]: ...
+    def stream_text(self) -> StreamText: ...
 
 
 class EngineDriver(Protocol):
@@ -1593,6 +1598,7 @@ class _Handler(BaseHTTPRequestHandler):
         t_first_tok = 0.0
         matcher = StopMatcher(stops)
         is_completions = (path == "/v1/completions")
+        answer = AnswerText(srv.tok, split=not is_completions)
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens,
             temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
@@ -1608,14 +1614,10 @@ class _Handler(BaseHTTPRequestHandler):
                         ttft_ms = (t_first_tok - t_req0) * 1000.0
                     generated.append(int(val))
                     if stops:
-                        if is_completions:
-                            match_src = srv.tok.decode(generated, skip_special_tokens=True)
-                        else:
-                            # A3: chat matches stop strings ONLY on final answer, never hidden reasoning
-                            _, f_ids = srv.tok.split_thinking_and_final(generated)
-                            match_src = srv.tok.decode(f_ids, skip_special_tokens=True) if f_ids else ""
-                        if match_src:
-                            _, hit_stop = matcher.feed(match_src)
+                        # A3: chat matches stop strings ONLY on final answer, never hidden reasoning
+                        answer.add(int(val))
+                        if answer.final:
+                            _, hit_stop = matcher.feed(answer.final)
                             if hit_stop:
                                 break
                 elif kind == "done":
@@ -1740,6 +1742,7 @@ class _Handler(BaseHTTPRequestHandler):
         reused_tokens = 0
         matcher = StopMatcher(stops)
         think_matcher = StopMatcher(())  # U+FFFD holdback only; never stops on hidden reasoning
+        answer = AnswerText(srv.tok, split=not is_completions)
         full_final = ""
         full_think = ""
         gen_iter = srv.engine.generate(
@@ -1753,8 +1756,9 @@ class _Handler(BaseHTTPRequestHandler):
                     reused_tokens = int(val)
                 elif kind == "tok":
                     generated.append(int(val))
+                    answer.add(int(val))
                     if is_completions:
-                        full_final = srv.tok.decode(generated, skip_special_tokens=True)
+                        full_final = answer.final
                         delta, hit_stop = matcher.feed(full_final)
                         if delta:
                             _sse(
@@ -1769,9 +1773,8 @@ class _Handler(BaseHTTPRequestHandler):
                         if hit_stop:
                             break
                     else:
-                        t_ids, f_ids = srv.tok.split_thinking_and_final(generated)
-                        if t_ids:
-                            full_think = srv.tok.decode(t_ids, skip_special_tokens=True)
+                        if answer.think is not None:
+                            full_think = answer.think
                             t_delta, _ = think_matcher.feed(full_think)
                             if t_delta:
                                 _sse(
@@ -1783,8 +1786,8 @@ class _Handler(BaseHTTPRequestHandler):
                                         "choices": [{"index": 0, "delta": {"reasoning_content": t_delta}, "finish_reason": None}],
                                     }
                                 )
-                        if f_ids:
-                            full_final = srv.tok.decode(f_ids, skip_special_tokens=True)
+                        if answer.final is not None:
+                            full_final = answer.final
                             delta, hit_stop = matcher.feed(full_final)
                             if delta:
                                 _sse(
@@ -1960,6 +1963,7 @@ class _Handler(BaseHTTPRequestHandler):
             generated: List[int] = []
             done_meta: Dict[str, Any] = {}
             reused_tokens = 0
+            answer = AnswerText(srv.tok)
             full_final = ""
             gen_iter = srv.engine.generate(
                 prompt_ids, max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
@@ -1972,9 +1976,9 @@ class _Handler(BaseHTTPRequestHandler):
                     elif kind == "tok":
                         generated.append(int(val))
                         # A3: messages matches stop_sequences ONLY on final answer, never hidden reasoning
-                        _, f_ids = srv.tok.split_thinking_and_final(generated)
-                        if f_ids:
-                            full_final = srv.tok.decode(f_ids, skip_special_tokens=True)
+                        answer.add(int(val))
+                        if answer.final is not None:
+                            full_final = answer.final
                             delta, hit_stop = matcher.feed(full_final)
                             if delta:
                                 _ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": delta}})
@@ -2026,6 +2030,7 @@ class _Handler(BaseHTTPRequestHandler):
         generated = []
         done_meta = {}
         reused_tokens = 0
+        answer = AnswerText(srv.tok)
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
             seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
@@ -2037,9 +2042,9 @@ class _Handler(BaseHTTPRequestHandler):
                 elif kind == "tok":
                     generated.append(int(val))
                     if stops:
-                        _, f_ids = srv.tok.split_thinking_and_final(generated)
-                        if f_ids:
-                            _, hit_stop = matcher.feed(srv.tok.decode(f_ids, skip_special_tokens=True))
+                        answer.add(int(val))
+                        if answer.final:
+                            _, hit_stop = matcher.feed(answer.final)
                             if hit_stop:
                                 break
                 elif kind == "done":
@@ -2132,6 +2137,7 @@ class _Handler(BaseHTTPRequestHandler):
         generated: List[int] = []
         done_meta: Dict[str, Any] = {}
         reused_tokens = 0
+        answer = AnswerText(srv.tok)
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
             seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
@@ -2143,9 +2149,9 @@ class _Handler(BaseHTTPRequestHandler):
                 elif kind == "tok":
                     generated.append(int(val))
                     if stops:
-                        _, f_ids = srv.tok.split_thinking_and_final(generated)
-                        if f_ids:
-                            _, hit_stop = matcher.feed(srv.tok.decode(f_ids, skip_special_tokens=True))
+                        answer.add(int(val))
+                        if answer.final:
+                            _, hit_stop = matcher.feed(answer.final)
                             if hit_stop:
                                 break
                 elif kind == "done":

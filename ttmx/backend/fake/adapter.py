@@ -21,6 +21,7 @@ from ttmx.core.interfaces import (
     TTModelAdapter,
 )
 from ttmx.core.prefix_store import Part
+from ttmx.core.stream_text import RedecodedText
 
 _MASK64 = 0xFFFFFFFFFFFFFFFF
 
@@ -55,6 +56,7 @@ class FakeTokenizer:
     """Zero-dependency byte-level tokenizer for cardless CI and emx contract tests."""
 
     EOS_ID = 2
+    THINK_START = THINK_END = None  # every token belongs to the final answer
 
     def __init__(self, *_args: Any, **_kwargs: Any) -> None:
         pass
@@ -69,6 +71,9 @@ class FakeTokenizer:
     def decode(self, ids: Sequence[int], skip_special_tokens: bool = False) -> str:
         out = [f"t{int(i)}" for i in ids if not (skip_special_tokens and int(i) < 10)]
         return " ".join(out)
+
+    def stream_text(self) -> RedecodedText:
+        return RedecodedText(self)
 
     def split_thinking_and_final(self, gen_ids: Sequence[int]) -> Tuple[List[int], List[int]]:
         return [], list(gen_ids)
