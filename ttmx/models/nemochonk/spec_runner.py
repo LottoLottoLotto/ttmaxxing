@@ -33,7 +33,6 @@ from ttmx.kernels.d3_ops import (
 )
 from ttmx.kernels.k1_moe import NemoChonkFusedRouter
 from ttmx.blocks.dsa import alloc_lc1_scratch_bufs
-from ttmx.blocks.gdp import GDPStateTT
 from ttmx.backend.ttnn.lifecycle import TraceAllocationAuditor
 from ttmx.backend.ttnn.trace_arena import corruptible_allocation_scope
 from ttmx.models.nemochonk.model import NemoChonkModelTT
@@ -87,20 +86,15 @@ class NemoChonkSpecRunner:
             for blk in model.blocks:
                 mi = blk.mixer_idx
                 if blk.mixer_type == "M":
-                    self.states[mi] = model.mixers[mi].init_state()
+                    self.states[mi] = model.mixers[mi].init_state(include_legacy_conv=False)
                 else:
                     self.states[mi] = external_dsa_states[mi]
         else:
-            self.states = model.init_states(max_seq_len=max_seq_len)
+            self.states = {
+                blk.mixer_idx: model.mixers[blk.mixer_idx].init_state(include_legacy_conv=False) if blk.mixer_type == "M"
+                else model.mixers[blk.mixer_idx].init_state(max_seq_len=max_seq_len, block_size=64) for blk in model.blocks}
         self.gdp_ids = [blk.mixer_idx for blk in model.blocks if blk.mixer_type == "M"]
         self.dsa_ids = [blk.mixer_idx for blk in model.blocks if blk.mixer_type == "*"]
-
-        # GDP snapshots for rollback (max_M - 1 snapshots: snaps[0 .. max_M - 2])
-        self.gdp_snaps: Dict[int, List[GDPStateTT]] = {}
-        for mi in self.gdp_ids:
-            self.gdp_snaps[mi] = [
-                model.mixers[mi].init_state() for _ in range(max(self.max_M - 1, 1))
-            ]
 
         # Pre-allocate M=1 buffers (LC1 unified sparse top-2048 FP32-MQA is default; dense paged_sdpa is opt-in only!)
         self.use_paged_sdpa: bool = (os.environ.get("NEMOCHONK_EXPERIMENTAL_DENSE_PAGED_SDPA", "0") == "1")
@@ -287,7 +281,6 @@ class NemoChonkSpecRunner:
         self.k1_bufs[1]["mtp_am_out"] = self.mtp_am_out
 
         # Pre-allocated K2/D3 GDP L1 scratch buffers per width M (shared across all 32 GDP layers)
-        self.use_k2 = True
         self.use_d3_gdp = True
         self.k2_bufs: Dict[int, dict] = {}
         for M in (1, *self.verify_widths):
@@ -395,10 +388,8 @@ class NemoChonkSpecRunner:
                 if blk.mixer_type == "M":
                     if self.use_d3_gdp:
                         mixer_out = m.mixers[mi].forward_d3_inplace(in0, self.states[mi], 1, self.k2_bufs[1], save_snaps=False)
-                    elif self.use_k2:
-                        mixer_out = m.mixers[mi].forward_k2_k3_inplace(in0, self.states[mi], 1, self.k2_bufs[1], save_snaps=False)
                     else:
-                        mixer_out = m.mixers[mi].forward_step_inplace(in0, self.states[mi])
+                        mixer_out = m.mixers[mi].forward_k2_k3_inplace(in0, self.states[mi], 1, self.k2_bufs[1], save_snaps=False)
                 else:
                     if self.use_lc1_sparse:
                         st = self.states[mi]
@@ -454,10 +445,7 @@ class NemoChonkSpecRunner:
                     sc_read.deallocate(True)
 
                 if blk.mixer_type == "M":
-                    if self.use_k2:
-                        mixer_out = m.mixers[mi].forward_k2_k3_inplace(attn_in, self.states[mi], 1, self.k2_bufs[1], save_snaps=False)
-                    else:
-                        mixer_out = m.mixers[mi].forward_step_inplace(attn_in, self.states[mi])
+                    mixer_out = m.mixers[mi].forward_k2_k3_inplace(attn_in, self.states[mi], 1, self.k2_bufs[1], save_snaps=False)
                 else:
                     mixer_out = m.mixers[mi].forward_decode_inplace(attn_in, self.states[mi], self.pos_m1, self.mask_m1)
                 attn_in.deallocate(True)
@@ -548,13 +536,11 @@ class NemoChonkSpecRunner:
                             in0, self.states[mi], M, self.k2_bufs[M],
                             save_snaps=True, snaps_S=self.gdp_snaps_S[mi], snaps_conv=self.gdp_snaps_C[mi],
                         )
-                    elif self.use_k2:
+                    else:
                         mixer_out = m.mixers[mi].forward_k2_k3_inplace(
                             in0, self.states[mi], M, self.k2_bufs[M],
                             save_snaps=True, snaps_S=self.gdp_snaps_S[mi], snaps_conv=self.gdp_snaps_C[mi],
                         )
-                    else:
-                        mixer_out = m.mixers[mi].forward_verify_M_inplace(in0, self.states[mi], M, self.gdp_snaps[mi])
                 else:
                     if self.use_lc1_sparse:
                         st = self.states[mi]
@@ -610,13 +596,10 @@ class NemoChonkSpecRunner:
                     sc_read.deallocate(True)
 
                 if blk.mixer_type == "M":
-                    if self.use_k2:
-                        mixer_out = m.mixers[mi].forward_k2_k3_inplace(
-                            attn_in, self.states[mi], M, self.k2_bufs[M],
-                            save_snaps=True, snaps_S=self.gdp_snaps_S[mi], snaps_conv=self.gdp_snaps_C[mi],
-                        )
-                    else:
-                        mixer_out = m.mixers[mi].forward_verify_M_inplace(attn_in, self.states[mi], M, self.gdp_snaps[mi])
+                    mixer_out = m.mixers[mi].forward_k2_k3_inplace(
+                        attn_in, self.states[mi], M, self.k2_bufs[M],
+                        save_snaps=True, snaps_S=self.gdp_snaps_S[mi], snaps_conv=self.gdp_snaps_C[mi],
+                    )
                 else:
                     mixer_out = m.mixers[mi].forward_verify_M_inplace(attn_in, self.states[mi], M, vb["pos_list"], vb["mask"])
                 attn_in.deallocate(True)
@@ -680,18 +663,10 @@ class NemoChonkSpecRunner:
     def _run_rollback_graph(self, r: int):
         for mi in self.gdp_ids:
             st = self.states[mi]
-            if self.use_k2:
-                s_r = ttnn.slice(self.gdp_snaps_S[mi], [r, 0, 0, 0], [r + 1, 6, 128, 64])
-                ttnn.copy(s_r, st.S); s_r.deallocate(False)
-                c_r = ttnn.slice(self.gdp_snaps_C[mi], [r, 0, 0, 0], [r + 1, 6, 96, 32])
-                ttnn.copy(c_r, st.conv_packed); c_r.deallocate(False)
-            else:
-                sn = self.gdp_snaps[mi][r]
-                ttnn.copy(sn.S, st.S)
-                for c_i in range(3):
-                    ttnn.copy(sn.conv_q[c_i], st.conv_q[c_i])
-                    ttnn.copy(sn.conv_k[c_i], st.conv_k[c_i])
-                    ttnn.copy(sn.conv_v[c_i], st.conv_v[c_i])
+            s_r = ttnn.slice(self.gdp_snaps_S[mi], [r, 0, 0, 0], [r + 1, 6, 128, 64])
+            ttnn.copy(s_r, st.S); s_r.deallocate(False)
+            c_r = ttnn.slice(self.gdp_snaps_C[mi], [r, 0, 0, 0], [r + 1, 6, 96, 32])
+            ttnn.copy(c_r, st.conv_packed); c_r.deallocate(False)
 
     def _run_mtp_kv_only_graph(self):
         self.mtp.forward_kv_only_inplace(self.mtp_tok, self.mtp_h_in, self.mtp_pos)
@@ -1560,9 +1535,6 @@ class NemoChonkSpecRunner:
             self._mtp_mask_b[b].deallocate(True)
         for t in (self.mtp_tok, self.mtp_pos, self.mtp_pos_f, self.mtp_mask, self.mtp_h_in, self.mtp_h_out, self.mtp_logits, self.mtp_am_idx, self.mtp_am_val, self.mtp_am_out):
             t.deallocate(True)
-        for mi in self.gdp_ids:
-            for sn in self.gdp_snaps[mi]:
-                sn.deallocate()
         if self._external_dsa_states is not None:
             for mi in self.gdp_ids:
                 self.states[mi].deallocate()
