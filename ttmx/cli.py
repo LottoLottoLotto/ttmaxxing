@@ -13,7 +13,12 @@ from typing import List, Optional, Sequence, Tuple
 from ttmx import __version__
 from ttmx.api.server import serve_in_process, serve_subprocess
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
-from ttmx.core.fast_prefill import enable_fast_prefill
+from ttmx.core.fast_prefill import (
+    disable_fast_decode,
+    disable_fast_prefill,
+    enable_fast_decode,
+    enable_fast_prefill,
+)
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB
 from ttmx.core.registry import default_registry
 
@@ -118,7 +123,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp.add_argument("--stock-cache", default=os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache"))
     sp.add_argument("--k1-cache", default=os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache"))
     sp.add_argument("--no-warmup", action="store_true")
-    sp.add_argument("--fast-prefill", action="store_true", help="Turn on the approved prefill flags together (see ttmx/core/fast_prefill.py; /health shows each)")
+    sp.add_argument(
+        "--fast-prefill",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Turn on/off the approved prefill flags together (default: on; --no-fast-prefill turns all off)",
+    )
+    sp.add_argument(
+        "--fast-decode",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Turn on/off the four decode flags together (default: on; --no-fast-decode turns all off)",
+    )
     sp.add_argument("--precision", choices=("bfp8", "release"), default=os.environ.get("NEMOCHONK_PRECISION", "bfp8"))
     sp.add_argument("--tt-metal-pin", choices=("pinned", "cand"), default=os.environ.get("TTMX_TT_METAL_PIN", "cand"))
     sp.add_argument("--kv-pool-blocks", type=int, default=None, help="Cap shared KV pool usable blocks (default: auto from live GetMemoryView DRAM)")
@@ -309,8 +325,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if rep["all_pass"] else 1
 
     if args.cmd == "serve":
-        if args.fast_prefill:
-            enable_fast_prefill()
+        if args.fast_prefill is False:
+            disable_fast_prefill()
+        elif args.fast_prefill is True:
+            enable_fast_prefill(override=True)
+        else:
+            enable_fast_prefill(override=False)
+        if args.fast_decode is False:
+            disable_fast_decode()
+        elif args.fast_decode is True:
+            enable_fast_decode(override=True)
+        else:
+            enable_fast_decode(override=False)
         api_key = os.environ.get("TTMX_API_KEY", "")
         if args.backend == "fake":
             served_name = args.served_model_name or args.model
