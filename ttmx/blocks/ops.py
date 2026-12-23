@@ -15,6 +15,11 @@ import torch
 import ttnn
 
 
+def env_flag(name: str) -> bool:
+    """Whether an opt-in environment flag is set (default off)."""
+    return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 def col_mapper(mesh_device):
     return ttnn.ShardTensor2dMesh(mesh_device, mesh_device.shape, dims=(None, -1))
 
@@ -599,6 +604,8 @@ def exact_layernorm(x, weight_fp32, bias_fp32, eps: float, out_dtype=ttnn.float3
 
 def clamped_relu2_tt(x, clamp_scale: float = 16.0, out_dtype=ttnn.bfloat16):
     """Stock-op tanh-clamped squared-ReLU in FP32: relu(16 * tanh(x / 16))^2."""
+    if x.shape[2] >= 64 and env_flag("TTMX_FUSED_FFN_ACT"):  # prefill only: decode never has this many rows
+        return _clamped_relu2_fused(x, clamp_scale, out_dtype)
     if x.dtype != ttnn.float32:
         x_f = ttnn.typecast(x, ttnn.float32)
         own_x = True
@@ -621,6 +628,19 @@ def clamped_relu2_tt(x, clamp_scale: float = 16.0, out_dtype=ttnn.bfloat16):
         t5.deallocate(True)
         return out
     return t5
+
+
+def _clamped_relu2_fused(x, clamp_scale: float, out_dtype):
+    """The same arithmetic with everything after the first multiply applied before its result is packed."""
+    x_f = ttnn.typecast(x, ttnn.float32) if x.dtype != ttnn.float32 else x
+    op = ttnn.UnaryOpType
+    out = ttnn.mul(
+        x_f, 1.0 / clamp_scale, dtype=out_dtype,
+        activations=activation(op.TANH, 0.0) + scaled_by(clamp_scale) + activation(op.RELU) + activation(op.SQUARE),
+    )
+    if x_f is not x:
+        x_f.deallocate(True)
+    return out
 
 
 def precompute_read_factors(read_logit: torch.Tensor) -> List[float]:
@@ -667,6 +687,112 @@ def wide_write_tt(streams: List, update, write_factors: List[float], ret_factors
     if own_u:
         u_f.deallocate(True)
     return new_streams
+
+
+def activation(op, *params: float) -> List:
+    """A one-op activation list for a binary op's operand or result."""
+    return [ttnn.UnaryWithParam(op, *params)]
+
+
+def scaled_by(factor: float) -> List:
+    """Operand activation that multiplies by `factor` in FP32, rounded before the binary op reads it."""
+    return activation(ttnn.UnaryOpType.MUL_UNARY_SFPU, factor)
+
+
+def wide_read_fused_tt(streams: List, read_factors: List[float]):
+    """`wide_read_tt` in 2 launches instead of 5: the same FP32 products and sums in the same order, but the scaled
+    streams stay in L1 instead of going through DRAM (302 MB of DRAM traffic instead of 604 MB at M=4096)."""
+    m01 = ttnn.add(
+        streams[0], streams[1],
+        input_tensor_a_activations=scaled_by(read_factors[0]),
+        input_tensor_b_activations=scaled_by(read_factors[1]),
+    )
+    out = ttnn.add(m01, streams[2], input_tensor_b_activations=scaled_by(read_factors[2]))
+    m01.deallocate(True)
+    return out
+
+
+def wide_write_fused_tt(streams: List, update, write_factors: List[float], ret_factors: List[float]) -> List:
+    """`wide_write_tt` in 3 launches instead of 9, with the same FP32 rounding steps (453 MB instead of 1,057 MB)."""
+    own_u = update.dtype != ttnn.float32  # a BF16 operand would also round its product to BF16
+    u_f = ttnn.typecast(update, ttnn.float32) if own_u else update
+    new_streams = []
+    for s, w, ret in zip(streams, write_factors, ret_factors):
+        new_streams.append(ttnn.add(
+            s, u_f, input_tensor_a_activations=scaled_by(ret), input_tensor_b_activations=scaled_by(w)
+        ))
+        s.deallocate(True)
+    if own_u:
+        u_f.deallocate(True)
+    return new_streams
+
+
+def fused_wide_prefill_mode() -> str:
+    """TTMX_FUSED_WIDE_PREFILL: "off" (default), "fused" (1) or "rows" (fused, and rows split over the chips)."""
+    raw = os.environ.get("TTMX_FUSED_WIDE_PREFILL", "0").strip().lower()
+    if raw == "rows":
+        return "rows"
+    if raw in ("", "0", "false", "no", "off"):
+        return "off"
+    if raw in ("1", "true", "yes", "on"):
+        return "fused"
+    raise ValueError(f"TTMX_FUSED_WIDE_PREFILL={raw!r}: expected 0, 1 or rows")
+
+
+# Below this chunk size the gathers and partitions eat what the row split saves. Estimated from the 1-chip op times
+# in raw/fused_wide_1chip.json (about even at 512); stage_wide_rows_4chip.py measures it.
+ROW_SPLIT_MIN_C = 1024
+
+
+class PrefillWide:
+    """The wide-residual streams of one prefill chunk.
+
+    With `split`, each chip keeps C/n_chips rows of the streams, so reads, norms and writes do 1/n_chips of the work.
+    Everything outside this class still sees full [1, 1, C, D] tensors that are equal on all chips: sublayer inputs
+    pass through `full_rows`, and `write` takes the sublayer's all-reduced output and keeps this chip's rows.
+    Reads and writes are elementwise and `ttnn.rms_norm` works row by row, so the split does not change a bit as long
+    as both paths leave the same L1 free: rms_norm switches to a streaming kernel, with other rounding, when its
+    buffers do not fit. All tensors here therefore stay in DRAM.
+    """
+
+    def __init__(self, mesh_device, C: int, mode: Optional[str] = None):
+        mode = fused_wide_prefill_mode() if mode is None else mode
+        chips = int(tuple(mesh_device.shape)[1]) if mode == "rows" else 1
+        self.split = chips > 1 and C >= ROW_SPLIT_MIN_C and C % (32 * chips) == 0
+        self.read = wide_read_tt if mode == "off" else wide_read_fused_tt
+        self._write = wide_write_tt if mode == "off" else wide_write_fused_tt
+
+    def start(self, emb_fp32) -> List:
+        """The 3 initial streams; consumes `emb_fp32`."""
+        first = emb_fp32
+        if self.split:
+            first = self._own_rows(emb_fp32)
+            emb_fp32.deallocate(True)
+        return [first, ttnn.clone(first), ttnn.clone(first)]
+
+    def write(self, streams: List, update, write_factors: List[float], ret_factors: List[float]) -> List:
+        """Add a full-row sublayer output (still owned by the caller) into the streams."""
+        if not self.split:
+            return self._write(streams, update, write_factors, ret_factors)
+        rows = self._own_rows(update)
+        new_streams = self._write(streams, rows, write_factors, ret_factors)
+        rows.deallocate(True)
+        return new_streams
+
+    def full_rows(self, t):
+        """All C rows of a tensor derived from the streams, on every chip; consumes `t`."""
+        return all_gather_tp(t, dim=2) if self.split else t
+
+    def call_hook(self, hook: Callable, name: str, stream, rows: int) -> None:
+        """Pass a full-row view of `stream` to a debug hook."""
+        full = self.full_rows(ttnn.clone(stream)) if self.split else stream
+        hook(name, full, rows)
+        if self.split:
+            full.deallocate(True)
+
+    @staticmethod
+    def _own_rows(t):
+        return ttnn.mesh_partition(t, 2, 1)
 
 
 def pcc(a: torch.Tensor, b: torch.Tensor) -> float:

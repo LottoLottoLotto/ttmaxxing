@@ -19,6 +19,7 @@ import torch
 import ttnn
 
 from nemochonk_ref import decode_mxfp4, sigmoid_bias_topk
+from ttmx.kernels.grouped_experts import NemoChonkExpertBatches, PrefillRouteBuffers, moe_meta_backend
 from ttmx.kernels.k1_moe import (
     NemoChonkBatchedExperts,
     NemoChonkFusedRouter,
@@ -76,6 +77,144 @@ class DenseFFNTT:
         self.w2.deallocate(True)
 
 
+def _sigmoid_without_tail(numel: int) -> bool:
+    """Whether torch.sigmoid over `numel` contiguous floats runs its vector body on every element.
+
+    torch splits the range into equal shares of at least 32768 elements, one per thread, and handles the last
+    `share % (2 * vector width)` elements of a share with scalar code, whose last bit can differ.
+    """
+    shares = min(torch.get_num_threads(), -(-numel // 32768))
+    return -(-numel // shares) % 32 == 0
+
+
+class PrefillRouterTopk:
+    """Prefill routing for one MoE layer that reads back 32 candidates per row instead of all 512 logits.
+
+    The device only proposes candidates: it ranks experts by its own sigmoid(logits) + bias and gathers the raw
+    logits of its top 32. The host recomputes the keys from those raw logits, so ids, id order and weights are
+    bit-identical to `sigmoid_bias_topk` on the full logits. Rows where 32 candidates cannot prove that are re-read
+    in full:
+      - equal keys within the top k+1: torch.topk's choice and order then depend on the whole row;
+      - rank-k key within device error of the weakest candidate: a better expert may have been left out.
+
+    The host work stays on the calling thread. Torch's thread pool costs more than it saves here, and stalls for
+    milliseconds when another process holds one of the cores.
+    """
+
+    # Bound on |device key - host key|. stage_moe_device_topk_1chip.py measured 1.2e-7 on real logits.
+    KEY_ERR = 2.0 ** -16
+    # Above this many tile rows, one read of the whole span is cheaper than one read per tile row.
+    MAX_SEPARATE_READS = 32
+
+    def __init__(
+        self, mesh_device, router_biases: torch.Tensor, topk: int, routed_scale: float, buffers: PrefillRouteBuffers
+    ):
+        self._grouped_topk = ttnn.experimental.deepseek_prefill.moe_grouped_topk
+        self.router_biases = router_biases.contiguous()
+        self.topk = topk
+        self.routed_scale = routed_scale
+        self.buffers = buffers
+        self.reread_rows = 0
+        num_experts = router_biases.shape[0]
+        max_c = max(buffers.chunk_sizes)
+        # The op does not broadcast the bias. One buffer (8 MB per layer and chip) holds the largest chunk; smaller
+        # chunks are zero-copy views of it.
+        self._bias_full_tt = ttnn.from_torch(
+            router_biases.view(1, 1, 1, num_experts).expand(1, 1, max_c, num_experts).contiguous(),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=rep_mapper(mesh_device),
+        )
+        self.bias_tt = {c: ttnn.narrow(self._bias_full_tt, 2, 0, c) for c in buffers.chunk_sizes}
+
+    def launch_candidates(self, rl_tt):
+        """Enqueue the search on router logits [1, 1, C, E] FP32; return (ids UINT16, raw logits FP32) [1, 1, C, 32]."""
+        w_tt, ids_tt = self._grouped_topk(
+            rl_tt, self.bias_tt[rl_tt.shape[2]],
+            n_groups=1, summed_experts_per_group=1, topk_groups=1,
+            n_activated_experts=self.buffers.candidates, score_func="sigmoid",
+        )
+        w_tt.deallocate(True)
+        return ids_tt, ttnn.gather(rl_tt, -1, ids_tt)
+
+    def read_candidates(self, rl_tt, valid_len: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return host (ids uint16, raw logits FP32), both [valid_len, 32]."""
+        ids_tt, logits_tt = self.launch_candidates(rl_tt)
+        ids = ttnn.to_torch(ttnn.get_device_tensors(ids_tt)[0])[0, 0, :valid_len, :]
+        logits = ttnn.to_torch(ttnn.get_device_tensors(logits_tt)[0])[0, 0, :valid_len, :]
+        ids_tt.deallocate(True)
+        logits_tt.deallocate(True)
+        return ids, logits
+
+    def build(self, cand_ids: torch.Tensor, cand_logits: torch.Tensor, rl_tt) -> int:
+        """Route the candidate rows into `self.buffers` (ids, weights, group metadata); return the padded group count.
+
+        `rl_tt` is only read for rows the candidates cannot decide.
+        """
+        buf = self.buffers
+        rows, C = cand_ids.shape[0], rl_tt.shape[2]
+        # Scores must have the bits of a sigmoid over the full [rows, E] logits.
+        in_place = not _sigmoid_without_tail(rows * buf.num_experts)
+        if in_place:
+            ids64 = cand_ids.to(torch.int64)
+            full = buf.full_logits[:rows].scatter_(1, ids64, cand_logits)  # other entries are stale and never read
+            buf.cand_scores[:rows] = torch.sigmoid(full).gather(1, ids64)
+        else:
+            for r in range(0, rows, 512):  # small enough that torch stays on this thread
+                torch.sigmoid(cand_logits[r : r + 512], out=buf.cand_scores[r : min(r + 512, rows)])
+
+        if moe_meta_backend() == "c":
+            unproven, G = buf.route(cand_ids, self.router_biases, C, 2 * self.KEY_ERR, self.routed_scale)
+            if not unproven.numel():
+                return G
+        else:
+            unproven = self._select_numpy(cand_ids)
+        if unproven.numel():
+            logits = self._read_full_rows(rl_tt, unproven)
+            if in_place:
+                full[unproven] = logits
+                scores = torch.sigmoid(full)[unproven]
+            else:
+                scores = torch.cat([torch.sigmoid(x) for x in logits.split(32)])
+            ids = torch.topk(scores + self.router_biases, self.topk, dim=-1, sorted=True).indices
+            buf.ids[unproven] = ids.to(torch.int32)
+            buf.scores[unproven] = scores.gather(1, ids)
+            self.reread_rows += unproven.numel()
+        return buf.finish(rows, C, self.routed_scale)
+
+    def _select_numpy(self, cand_ids: torch.Tensor) -> torch.Tensor:
+        """`moe_select_c` without the C helper: fill `ids` and `scores`, return the undecided rows."""
+        buf, k = self.buffers, self.topk
+        ids, scores = cand_ids.to(torch.int64), buf.cand_scores[: cand_ids.shape[0]]
+        keys = scores + self.router_biases[ids]
+        top = torch.topk(keys, k + 1, dim=-1, sorted=True)
+        best = top.indices[:, :k]
+        buf.ids[: len(ids)] = ids.gather(1, best).to(torch.int32)
+        buf.scores[: len(ids)] = scores.gather(1, best)
+        distinct = (top.values[:, :-1] > top.values[:, 1:]).all(dim=-1)
+        covered = top.values[:, k - 1] > keys.amin(dim=-1) + 2 * self.KEY_ERR
+        return (~(distinct & covered)).nonzero().flatten()
+
+    def _read_full_rows(self, rl_tt, rows: torch.Tensor) -> torch.Tensor:
+        """Read the full logits of some rows, [len(rows), E], through `ttnn.narrow` views (no device program)."""
+        def read(first: int, count: int) -> torch.Tensor:
+            view = ttnn.narrow(rl_tt, 2, first * 32, count * 32)  # shares rl_tt's buffer: nothing to free
+            return ttnn.to_torch(ttnn.get_device_tensors(view)[0])[0, 0]
+
+        tile_rows, where = torch.unique(rows // 32, return_inverse=True)
+        if tile_rows.numel() > self.MAX_SEPARATE_READS:
+            first = int(tile_rows[0])
+            return read(first, int(tile_rows[-1]) - first + 1)[rows - first * 32]
+        tiles = torch.stack([read(t, 1) for t in tile_rows.tolist()])
+        return tiles[where, rows % 32]
+
+    def deallocate(self):
+        self.bias_tt.clear()
+        self._bias_full_tt.deallocate(True)
+
+
 class ShortcutMoETT:
     """Shortcut Latent MoE with 512 BFP8_B experts (TP=4) + BF16 shared expert + FP32 router."""
 
@@ -91,6 +230,7 @@ class ShortcutMoETT:
         k1_cache_dir: Optional[str] = None,
         bfp8_classes: Optional[set] = None,
         rep_shared_bfp8: bool = False,
+        route_buffers: Optional[PrefillRouteBuffers] = None,
     ):
         self.md = mesh_device
         self.idx = layer_idx
@@ -177,8 +317,14 @@ class ShortcutMoETT:
         self.router_biases_tt = None
         self.k1_router = None
         self.k1_experts = None
+        self.prefill_router_topk: Optional[PrefillRouterTopk] = None
+        self._expert_batches: Dict[Tuple[int, bool], NemoChonkExpertBatches] = {}
 
         if use_k1:
+            if route_buffers is not None:
+                self.prefill_router_topk = PrefillRouterTopk(
+                    mesh_device, self.router_biases, self.topk, self.routed_scale, route_buffers
+                )
             self.router_biases_tt = ttnn.from_torch(
                 self.router_biases.view(1, 1, 1, self.num_experts),
                 dtype=ttnn.float32,
@@ -436,6 +582,15 @@ class ShortcutMoETT:
             )
         return self._grouped_experts
 
+    def get_expert_batches(self, max_batch: int, rows: bool) -> NemoChonkExpertBatches:
+        """The expert kernel for TTMX_EXPERT_BATCH and TTMX_EXPERT_ROWS, kept so that its program is built once."""
+        if (max_batch, rows) not in self._expert_batches:
+            self._expert_batches[max_batch, rows] = NemoChonkExpertBatches(
+                self.md, self.w1_bank, self.w2_bank, max_batch=max_batch,
+                latent=768, intermediate=1024, num_experts=self.num_experts, rows=rows,
+            )
+        return self._expert_batches[max_batch, rows]
+
     def forward_k1_verify_M_inplace(self, ffn_in_bf16, shortcut_in_bf16, M: int, k1_bufs: dict):
         """Fully on-device M-row S6-MoE / K1 ShortcutMoE verify (M in {1, 2, 4}; 10 launches/layer)."""
         cfg = self.cfgs["hifi4_fp32"]
@@ -505,3 +660,5 @@ class ShortcutMoETT:
         for t in (self.w1_bank, self.w2_bank, self.router_biases_tt, getattr(self, "router_biases_32_tt", None)):
             if t is not None:
                 t.deallocate(True)
+        if self.prefill_router_topk is not None:
+            self.prefill_router_topk.deallocate()

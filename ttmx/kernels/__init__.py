@@ -20,6 +20,7 @@ class KernelMeta:
 
 KERNELS: Tuple[KernelMeta, ...] = (
     KernelMeta("k1_moe_experts", "nemochonk_experts_kernel.cpp"),
+    KernelMeta("expert_batches", "nemochonk_expert_batches.cpp"),
     KernelMeta("k2_gdp_step", "nemochonk_gdp_step.cpp"),
     KernelMeta("wy_scan", "nemochonk_wy_scan.cpp"),
     KernelMeta("wy_tinv", "nemochonk_wy_tinv.cpp"),

@@ -28,6 +28,8 @@ from ttmx.core.scheduler import select_batch_bucket
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.mtp import MTPHeadTT
+from ttmx.blocks.ops import env_flag, fused_wide_prefill_mode
+from ttmx.kernels.grouped_experts import expert_batch, expert_rows, moe_meta_backend
 from ttmx.models.nemochonk.prefill import prefill_chunked
 from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
 from ttmx.backend.ttnn import ChipLockManager, DeviceSession
@@ -126,6 +128,7 @@ class NemoChonkAdapter(TTModelAdapter):
         precision: Optional[str] = None,
         kv_pool_blocks: Optional[int] = None,
         enable_lookup_draft: Optional[bool] = None,
+        moe_device_topk: Optional[bool] = None,
     ) -> None:
         eff_prec = (precision or os.environ.get("NEMOCHONK_PRECISION", "bfp8")).strip().lower()
         if eff_prec not in ("bfp8", "release"):
@@ -211,6 +214,7 @@ class NemoChonkAdapter(TTModelAdapter):
             bfp8_classes=bfp8_classes,
             rep_shared_bfp8=rep_shared_bfp8,
             q4_weights_path=q4_weights_path,
+            moe_device_topk=moe_device_topk,
         )
         self._batched: Optional[NemoChonkBatchedRunner] = None
         self._slot_prefill_states: Dict[int, dict] = {}
@@ -419,6 +423,13 @@ class NemoChonkAdapter(TTModelAdapter):
             "max_ctx": int(self.max_seq_len),
             "ttnn_version": self._loaded_ttnn_version,
             "tt_metal_pin": self._loaded_tt_metal_pin,
+            "moe_device_topk": self.model.moe_device_topk,
+            "moe_meta_backend": moe_meta_backend(),
+            "fused_wide_prefill": fused_wide_prefill_mode(),
+            "fused_gdp_prefill": env_flag("TTMX_FUSED_GDP_PREFILL"),
+            "expert_batch": expert_batch(),
+            "expert_rows": expert_rows(),
+            "fused_ffn_act": env_flag("TTMX_FUSED_FFN_ACT"),
             "prog_cache_guard": self.sess.prog_cache_guard_stats(),
             "moe_meta_fast_loaded": (_MOE_META_LIB is not None),
         }
