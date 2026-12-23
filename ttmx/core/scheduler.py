@@ -8,6 +8,7 @@ import heapq
 from dataclasses import dataclass, field
 from typing import Deque, Dict, List, Literal, Optional, Sequence, Tuple
 
+from .chunk_plan import next_prefill_chunk
 from .interfaces import SamplingConfig
 
 
@@ -21,55 +22,6 @@ class StepPlan:
     batch_bucket: int = 0
     next_decode_turns_since_prefill: int = 0
     next_prefill_rr_cursor: int = 0
-
-
-PREPARED_CHUNK_LADDER: Tuple[int, ...] = (4096, 2048, 1024, 512, 256, 128, 64)
-
-
-def select_padded_prepared_chunk_size(
-    remaining: int,
-    cap: int,
-    ladder: Tuple[int, ...] = PREPARED_CHUNK_LADDER,
-) -> Tuple[int, int]:
-    """Return `(valid_len, C_pad)` for a prepared ladder chunk.
-
-    - If `remaining >= cap`, returns `(c, c)` where `c` is the largest ladder size <= `cap`.
-    - If `remaining < cap`, returns `(remaining, C_pad)` where `C_pad` is the smallest ladder
-      size >= `remaining` (so short prompts and final tails execute in a single prepared launch
-      with zero serve-time JIT compiles).
-    """
-    rem = int(remaining)
-    lim = int(cap)
-    if rem <= 0:
-        return 0, 0
-    if rem >= lim:
-        c = select_prepared_chunk_size(rem, lim, ladder=ladder)
-        if c > 0:
-            return c, c
-    # Pick smallest ladder size >= min(rem, lim)
-    target = min(rem, lim)
-    for c in reversed(ladder):
-        if c >= target:
-            return target, c
-    return target, ladder[0]
-
-
-def select_prepared_chunk_size(
-    remaining: int,
-    cap: int,
-    ladder: Tuple[int, ...] = PREPARED_CHUNK_LADDER,
-) -> int:
-    """Select the largest prepared chunk size <= min(remaining, cap) from `ladder`.
-
-    Returns 0 when `remaining < min(ladder)` (e.g. < 64 tokens), signalling that the
-    tail should be co-batched directly into the active traced decode step (zero serve-time
-    compiles, zero ITL pause).
-    """
-    lim = min(int(remaining), int(cap))
-    for c in ladder:
-        if c <= lim:
-            return c
-    return 0
 
 
 def select_batch_bucket(n_active: int, buckets: Tuple[int, ...] = (1, 2, 4, 8)) -> int:
@@ -110,20 +62,16 @@ def plan_step(
     *,
     decode_turns_since_prefill: int,
     decode_steps_per_prefill_chunk: int,
-    chunk_align: int,
-    solo_large_chunk: int,
-    max_seq_len: int,
     prefill_rr_cursor: int = 0,
-    chunk_align_concurrent: Optional[int] = None,
     batch_buckets: Tuple[int, ...] = (1, 2, 4, 8),
 ) -> StepPlan:
     """Pure function returning the next StepPlan without mutating any request or scheduler state.
 
     Policy (M3a / survey A3):
       - One permanent slot per request, no preemption.
-      - Decode first with trace bucket selection B in {1, 2, 4, 8}; prefill round-robins one
-        aligned chunk per session, capped to chunk_align_concurrent (512 in HybridScheduler) while
-        decode is active so p99 ITL stays <= 600 ms.
+      - Decode first with trace bucket selection B in {1, 2, 4, 8}; prefill round-robins one chunk of
+        `chunk_plan` per session. Its size never depends on the other requests; decode steps run in
+        between the blocks of a chunk.
     """
     prefilling = sorted(
         [r for r in active_requests if r.is_prefilling and not r.cancelled and not r.pending_wipe_blocks],
@@ -139,18 +87,10 @@ def plan_step(
     if prefilling and (not decoding or decode_turns_since_prefill >= decode_steps_per_prefill_chunk):
         idx = prefill_rr_cursor % len(prefilling)
         chosen = prefilling[idx]
-        rem = len(chosen.prompt_ids) - chosen.prefill_pos
-        if decoding:
-            c_cap = chunk_align_concurrent if chunk_align_concurrent is not None else chunk_align
-            c_sz = min(rem, c_cap)
-        elif rem >= solo_large_chunk and max_seq_len >= solo_large_chunk:
-            c_sz = solo_large_chunk
-        else:
-            c_sz = min(rem, chunk_align)
         return StepPlan(
             kind="prefill",
             slot_ids=(chosen.slot,),
-            chunk_sizes=(c_sz,),
+            chunk_sizes=(next_prefill_chunk(chosen.prefill_pos, len(chosen.prompt_ids))[0],),
             batch_bucket=1,
             next_decode_turns_since_prefill=0,
             next_prefill_rr_cursor=(idx + 1) % max(len(prefilling), 1),
@@ -195,7 +135,7 @@ class HybridScheduler:
     """Strict prefill-or-decode turn scheduler (NATIVE_ENGINE_DESIGN.md §1).
 
     - Short prompts (<= short_prompt_threshold) are admitted ahead of queued long prefills.
-    - Non-final prefill chunks align to `chunk_align` (2048 default; 4096 when solo and >= 4096).
+    - Prefill chunks come from `chunk_plan`.
     - While decode requests are active, interleaves `decode_steps_per_prefill_chunk` (default 128)
       decode turns per prefill chunk so active users never stall behind long prompts.
     - Assigns stable physical slot IDs [0..max_slots-1] with zero row-shifting condensation.
@@ -204,19 +144,13 @@ class HybridScheduler:
     def __init__(
         self,
         max_slots: int = 1,
-        chunk_align: int = 2048,
-        solo_large_chunk: int = 4096,
         short_prompt_threshold: int = 256,
         decode_steps_per_prefill_chunk: int = 128,
-        chunk_align_concurrent: int = 512,
         batch_buckets: Tuple[int, ...] = (1, 2, 4, 8),
     ) -> None:
         self.max_slots = int(max_slots)
-        self.chunk_align = int(chunk_align)
-        self.solo_large_chunk = int(solo_large_chunk)
         self.short_prompt_threshold = int(short_prompt_threshold)
         self.decode_steps_per_prefill_chunk = max(1, int(decode_steps_per_prefill_chunk))
-        self.chunk_align_concurrent = int(chunk_align_concurrent)
         self.batch_buckets = tuple(int(b) for b in batch_buckets)
 
         # Min-heap of free slots so we ALWAYS allocate the lowest free slot (0, 1, 2, ...),
@@ -377,41 +311,31 @@ class HybridScheduler:
                 rem_blocks = max(0, rem_blocks - max(0, int(req.need_blocks)))
         return admitted
 
-    def plan(self, max_seq_len: int = 33024) -> StepPlan:
+    def plan(self) -> StepPlan:
         """Pure planning helper: returns StepPlan for current active requests."""
         return plan_step(
             list(self.active.values()),
             decode_turns_since_prefill=self._decode_turns_since_prefill,
             decode_steps_per_prefill_chunk=self.decode_steps_per_prefill_chunk,
-            chunk_align=self.chunk_align,
-            solo_large_chunk=self.solo_large_chunk,
-            max_seq_len=max_seq_len,
             prefill_rr_cursor=self._prefill_rr_cursor,
-            chunk_align_concurrent=self.chunk_align_concurrent,
             batch_buckets=self.batch_buckets,
         )
 
     def next_turn(
         self,
-        max_seq_len: int = 33024,
         *,
         free_blocks: Optional[int] = None,
         max_bypass: int = 4,
     ) -> Tuple[Literal["idle", "prefill", "decode"], List[ScheduledRequest]]:
         self._admit_waiting(free_blocks=free_blocks, max_bypass=max_bypass)
-        sp = self.plan(max_seq_len=max_seq_len)
+        sp = self.plan()
         self._decode_turns_since_prefill = sp.next_decode_turns_since_prefill
         self._prefill_rr_cursor = sp.next_prefill_rr_cursor
         return (sp.kind, [self.active[s] for s in sp.slot_ids if s in self.active])
 
-    def chunk_size_for(self, req: ScheduledRequest, max_seq_len: int) -> int:
-        remaining = len(req.prompt_ids) - req.prefill_pos
-        has_active_decode = any(not r.is_prefilling and not r.finished for r in self.active.values())
-        if has_active_decode:
-            return min(remaining, self.chunk_align_concurrent)
-        if remaining >= self.solo_large_chunk and max_seq_len >= self.solo_large_chunk:
-            return self.solo_large_chunk
-        return min(remaining, self.chunk_align)
+    def chunk_size_for(self, req: ScheduledRequest) -> int:
+        """Tokens of the request's next prefill chunk."""
+        return next_prefill_chunk(req.prefill_pos, len(req.prompt_ids))[0]
 
     def release(self, slot: int) -> Optional[ScheduledRequest]:
         req = self.active.pop(slot, None)

@@ -6,6 +6,7 @@
     "ttmx/backend/ttnn/trace_arena.py",
     "ttmx/blocks/gdp.py",
     "ttmx/cli.py",
+    "ttmx/core/chunk_plan.py",
     "ttmx/core/kv_pool.py",
     "ttmx/core/scheduler.py",
     "ttmx/models/nemochonk/adapter.py",

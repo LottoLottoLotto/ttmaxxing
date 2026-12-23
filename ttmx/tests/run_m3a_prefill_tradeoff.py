@@ -41,7 +41,7 @@ def run_concurrent_case(
     dec_max_new: int = 240,
 ) -> dict:
     assert eng._sched is not None
-    eng._sched.chunk_align_concurrent = chunk_size
+    eng._sched.chunk_size_for = lambda req: min(chunk_size, len(req.prompt_ids) - req.prefill_pos)
     eng._sched.decode_steps_per_prefill_chunk = decode_quantum
 
     dec_prompts = [

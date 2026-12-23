@@ -171,7 +171,6 @@ class FakeModelAdapter(TTModelAdapter):
         sampling: SamplingConfig,
         *,
         is_final: bool = True,
-        finalize_to_decode: bool = False,
         use_solo_spec: bool = False,
         block_yield_cb: Optional[Callable[[], None]] = None,
         block_yield_budget_s: float = 0.045,

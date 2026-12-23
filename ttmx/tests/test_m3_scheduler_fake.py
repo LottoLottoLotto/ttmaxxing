@@ -34,26 +34,22 @@ def test_batch_buckets_and_concurrent_prefill_cap() -> None:
     # Decode turn picks bucket 4 for 3 active decoding slots
     sp_dec = plan_step(
         reqs, decode_turns_since_prefill=0, decode_steps_per_prefill_chunk=4,
-        chunk_align=2048, solo_large_chunk=4096, max_seq_len=33024, chunk_align_concurrent=512,
     )
     assert sp_dec.kind == "decode"
     assert sp_dec.slot_ids == (0, 1, 2)
     assert sp_dec.batch_bucket == 4
 
-    # When prefill turn triggers with active decode, chunk is capped to 512 (p99 ITL <= 600 ms)
+    # The chunk is the same with and without active decode
     sp_pf = plan_step(
         reqs, decode_turns_since_prefill=4, decode_steps_per_prefill_chunk=4,
-        chunk_align=2048, solo_large_chunk=4096, max_seq_len=33024, chunk_align_concurrent=512,
     )
     assert sp_pf.kind == "prefill"
     assert sp_pf.slot_ids == (3,)
-    assert sp_pf.chunk_sizes == (512,)
+    assert sp_pf.chunk_sizes == (4096,)
     assert sp_pf.batch_bucket == 1
 
-    # Solo prefill (no active decode) gets full 4096 chunk
     sp_solo = plan_step(
         [reqs[3]], decode_turns_since_prefill=0, decode_steps_per_prefill_chunk=4,
-        chunk_align=2048, solo_large_chunk=4096, max_seq_len=33024, chunk_align_concurrent=512,
     )
     assert sp_solo.kind == "prefill"
     assert sp_solo.chunk_sizes == (4096,)

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
@@ -26,12 +27,8 @@ from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tupl
 from ttmx import __version__
 from ttmx.core.interfaces import SamplingConfig, StateSnapshot, StepCmd, TTModelAdapter
 from ttmx.core.kv_pool import KVBlockPool
-from ttmx.core.scheduler import (
-    HybridScheduler,
-    ScheduledRequest,
-    compute_yield_policy,
-    select_prepared_chunk_size,
-)
+from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT
+from ttmx.core.scheduler import HybridScheduler, ScheduledRequest, compute_yield_policy
 from ttmx.core.snapshots import SnapshotStore, make_compat_hash
 from ttmx.core.stop import StopMatcher, normalize_stop_strings
 
@@ -248,13 +245,13 @@ class InProcessEngine:
         )
         self._snaps = SnapshotStore(align=2048, max_snapshots=1)
         self._req_n = 0
+        self.lone_requests_off_first_blocks = 0  # lone users whose KV blocks are not 1..n (see run_neighbour_gate.py)
         self._closed = False
         self._sched: Optional[HybridScheduler] = None
         self._sched_cond = threading.Condition()
         self._req_meta: Dict[str, dict] = {}
         self._worker: Optional[threading.Thread] = None
         if self.total_slots > 1:
-            c_chunk = int(os.environ.get("TTMX_CONCURRENT_CHUNK", "2048"))
             d_quant = int(os.environ.get("TTMX_DECODE_QUANTUM", "1"))
             if self._yield_budget_override_s is not None:
                 self._block_yield_budget_s = self._yield_budget_override_s
@@ -265,9 +262,6 @@ class InProcessEngine:
                 )
             self._sched = HybridScheduler(
                 max_slots=self.total_slots,
-                chunk_align=2048,
-                solo_large_chunk=4096,
-                chunk_align_concurrent=c_chunk,
                 decode_steps_per_prefill_chunk=d_quant,
             )
             self._worker = threading.Thread(target=self._batched_worker_loop, name="ttmx-batched-sched", daemon=True)
@@ -427,7 +421,6 @@ class InProcessEngine:
                     if r.cancelled:
                         self._finish_batched_req(r, "cancelled")
                 kind, batch = self._sched.next_turn(
-                    max_seq_len=self.max_ctx,
                     free_blocks=self._kv_pool.num_free_blocks,
                 )
                 for r in list(self._sched.active.values()):
@@ -477,6 +470,8 @@ class InProcessEngine:
                     )
                 if is_truly_solo:
                     req = batch[0]
+                    if req.block_ids != list(range(1, len(req.block_ids) + 1)):
+                        self.lone_requests_off_first_blocks += 1
                     meta = self._req_meta.get(req.req_id)
                     if meta is not None and meta["t_pre0"] == 0.0:
                         meta["t_pre0"] = time.perf_counter()
@@ -518,24 +513,22 @@ class InProcessEngine:
                             self._finish_batched_req(req, done_reason)
                     continue
 
-            # Align short-prompt co-batching threshold (17) with NemoChonkAdapter PREFILL_CHUNKED_CROSSOVER
-            # so solo and batched lanes ALWAYS execute the exact same prefill path (0.0 bit-identity)!
-            _SHORT_COBATCH_LIMIT = 17
-
-            def _is_tail_cobatch(r: ScheduledRequest) -> bool:
+            # Short prompts join the decode steps row by row, as they do alone. The tail of a longer prompt must not:
+            # alone it is a chunk.
+            def _is_short_cobatch(r: ScheduledRequest) -> bool:
                 return (
                     r.is_prefilling
                     and not r.cancelled
                     and not r.finished
                     and not r.pending_wipe_blocks
-                    and (len(r.prompt_ids) - r.prefill_pos) < _SHORT_COBATCH_LIMIT
+                    and len(r.prompt_ids) < ONE_ROW_PROMPT_LIMIT
                 )
 
-            if kind == "prefill" and _is_tail_cobatch(batch[0]):
+            if kind == "prefill" and _is_short_cobatch(batch[0]):
                 with self._sched_cond:
                     long_pf = [
                         r for r in self._sched.active.values()
-                        if r.is_prefilling and not r.cancelled and not r.finished and not r.pending_wipe_blocks and (len(r.prompt_ids) - r.prefill_pos) >= _SHORT_COBATCH_LIMIT
+                        if r.is_prefilling and not r.cancelled and not r.finished and not r.pending_wipe_blocks and len(r.prompt_ids) >= ONE_ROW_PROMPT_LIMIT
                     ]
                     if long_pf:
                         batch = [long_pf[0]]
@@ -543,13 +536,13 @@ class InProcessEngine:
                         kind = "decode"
                         batch = [
                             r for r in self._sched.active.values()
-                            if not r.cancelled and not r.finished and not r.pending_wipe_blocks and (not r.is_prefilling or _is_tail_cobatch(r))
+                            if not r.cancelled and not r.finished and not r.pending_wipe_blocks and (not r.is_prefilling or _is_short_cobatch(r))
                         ]
             elif kind == "decode":
                 with self._sched_cond:
                     short_pf = [
                         r for r in self._sched.active.values()
-                        if _is_tail_cobatch(r)
+                        if _is_short_cobatch(r)
                     ]
                 if short_pf:
                     seen = {r.req_id for r in batch}
@@ -565,22 +558,15 @@ class InProcessEngine:
                 if meta is not None and meta["t_pre0"] == 0.0:
                     meta["t_pre0"] = time.perf_counter()
                     self.queue_wait_s_total += meta["t_pre0"] - meta["t_sub"]
-                raw_cap = self._sched.chunk_size_for(req, self.max_ctx)
-                rem_toks = len(req.prompt_ids) - req.prefill_pos
-                c_sz = select_prepared_chunk_size(rem_toks, raw_cap)
-                if c_sz <= 0:
-                    c_sz = rem_toks
-                chunk = req.prompt_ids[req.prefill_pos : req.prefill_pos + c_sz]
-                rem_after = rem_toks - len(chunk)
-                is_final = (rem_after <= 0)
-                finalize_to_decode = (rem_after < _SHORT_COBATCH_LIMIT)
+                chunk = req.prompt_ids[req.prefill_pos : req.prefill_pos + self._sched.chunk_size_for(req)]
+                is_final = req.prefill_pos + len(chunk) == len(req.prompt_ids)
 
                 yield_dec_s = [0.0]
                 last_yield_end_t = [time.perf_counter()]
 
                 eff_share = (
                     min(self._concurrent_decode_share, 0.35)
-                    if rem_toks > 32768
+                    if len(req.prompt_ids) - req.prefill_pos > 32768
                     else self._concurrent_decode_share
                 )
                 if self._yield_budget_override_s is not None:
@@ -615,7 +601,7 @@ class InProcessEngine:
                                 and not r.cancelled
                                 and not r.finished
                                 and not r.pending_wipe_blocks
-                                and (not r.is_prefilling or _is_tail_cobatch(r))
+                                and (not r.is_prefilling or _is_short_cobatch(r))
                             ]
                         if not decs:
                             break
@@ -646,7 +632,6 @@ class InProcessEngine:
                         req.block_ids,
                         req.sampling,
                         is_final=is_final,
-                        finalize_to_decode=finalize_to_decode,
                         block_yield_cb=(_yield_to_decoders if allow_mid_chunk_yield else None),
                         block_yield_budget_s=cur_yield_budget_s,
                         full_prompt_ids=req.prompt_ids,
@@ -962,7 +947,8 @@ class InProcessEngine:
             need_blocks = max(1, (total_pos + bs - 1) // bs)
             hit = (
                 self._snaps.lookup(
-                    tenant_id, self.info.model_id, prompt_ids, self._kv_pool, compat_hash=self._compat_hash
+                    tenant_id, self.info.model_id, prompt_ids, self._kv_pool, compat_hash=self._compat_hash,
+                    usable=lambda length: self.adapter.can_resume(length, len(prompt_ids)),
                 )
                 if prefix_reuse
                 else None
@@ -1365,6 +1351,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "mid_prefill_untraced_fallbacks": int(getattr(srv.engine, "mid_prefill_untraced_fallbacks", 0)),
                     "startup_s": srv.engine.startup_s,
                     "requests_served": srv.engine.requests_served,
+                    "lone_requests_off_first_blocks": getattr(srv.engine, "lone_requests_off_first_blocks", 0),
                 },
             )
             return
@@ -1832,6 +1819,14 @@ class _Handler(BaseHTTPRequestHandler):
                 pass
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except Exception as exc:  # status 200 is already sent, so only an event can tell the client
+            traceback.print_exc()
+            try:
+                _sse({"error": {"message": f"{type(exc).__name__}: {exc}", "type": "server_error", "code": 500}})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         finally:
             gen_iter.close()
 
@@ -1968,6 +1963,12 @@ class _Handler(BaseHTTPRequestHandler):
                     pass
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except Exception as exc:
+                traceback.print_exc()
+                try:
+                    _ev("error", {"type": "error", "error": {"type": "api_error", "message": f"{type(exc).__name__}: {exc}"}})
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             finally:
                 gen_iter.close()
             return

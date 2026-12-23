@@ -21,6 +21,7 @@ import torch.nn.functional as F
 import ttnn
 
 from nemochonk_ref import sigmoid_bias_topk
+from ttmx.core.chunk_plan import prefill_chunks
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.ops import (
     all_gather_tp,
@@ -1125,6 +1126,22 @@ def _collect_yield_live_tensors(
     return out
 
 
+def _chunk_spans(
+    tokens: int, base_pos: int, chunk_size: int, aligned_wy_split: bool, pad_to_prepared_ladder: bool
+) -> List[Tuple[int, int, int]]:
+    """(start, stop, prepared size) of every chunk, relative to `base_pos`."""
+    if pad_to_prepared_ladder:
+        return [(a - base_pos, b - base_pos, size) for a, b, size in prefill_chunks(base_pos, base_pos + tokens)]
+    spans, pos = [], 0
+    while pos < tokens:
+        size = min(chunk_size, tokens - pos)
+        if aligned_wy_split and size > 64:
+            size -= size % 32
+        spans.append((pos, pos + size, size))
+        pos += size
+    return spans
+
+
 def prefill_chunked(
     model: NemoChonkModelTT,
     token_ids: List[int],
@@ -1145,14 +1162,14 @@ def prefill_chunked(
     compute_logits: bool = True,
     block_yield_cb=None,
     block_yield_budget_s: float = 0.045,
-    use_prepared_ladder: bool = False,
     pad_to_prepared_ladder: bool = False,
     moe_shape_log: Optional[List[Tuple[int, int, int, int]]] = None,
     pad_token_id: int = 1,
 ):
     """Prefill `token_ids` in chunks of `chunk_size`, updating `states`, and return last-position FP32 logits [262144].
     When use_k3=True (default): GDP conv1d + 3x Householder recurrence runs 100% on-device via K3 (zero host CPU!).
-    When pad_to_prepared_ladder=True: pads any final chunk (or short prompt) up to the smallest prepared ladder
+    When pad_to_prepared_ladder=True: cuts where `chunk_plan` says (`chunk_size` is ignored) and pads the final chunk
+    up to the smallest prepared ladder
     size C_pad in (64, 128, 256, 512, 1024, 2048, 4096) with exact valid_len masking across GDP, DSA, MoE,
     LM head, and MTP (zero serve-time JIT compiles, single-launch short/tail prefill).
     """
@@ -1193,30 +1210,7 @@ def prefill_chunked(
 
     last_logits = None
     all_logits_chunks = [] if return_all_logits else None
-    spans: List[Tuple[int, int, int]] = []
-    pos_s = 0
-    while pos_s < T:
-        rem = min(chunk_size, T - pos_s)
-        if pad_to_prepared_ladder:
-            from ttmx.core.scheduler import select_padded_prepared_chunk_size
-            v_sel, c_pad = select_padded_prepared_chunk_size(T - pos_s, chunk_size)
-            spans.append((pos_s, pos_s + v_sel, c_pad))
-            pos_s += v_sel
-            continue
-        if use_prepared_ladder:
-            from ttmx.core.scheduler import select_prepared_chunk_size
-            c_sel = select_prepared_chunk_size(T - pos_s, chunk_size)
-            if c_sel > 0:
-                spans.append((pos_s, pos_s + c_sel, c_sel))
-                pos_s += c_sel
-                continue
-        if aligned_wy_split and rem > 64 and (rem % 32 != 0):
-            aligned = (rem // 32) * 32
-            spans.append((pos_s, pos_s + aligned, aligned))
-            pos_s += aligned
-        else:
-            spans.append((pos_s, pos_s + rem, rem))
-            pos_s += rem
+    spans = _chunk_spans(T, base_pos, chunk_size, aligned_wy_split, pad_to_prepared_ladder)
     if timers is not None:
         for _tk in ("embed", "wide_norm", "gdp_32", "dsa_8", "dense_4", "moe_28", "lm_head", "write_paged_kv", "mtp_prefill"):
             timers.setdefault(_tk, 0.0)
@@ -1471,13 +1465,9 @@ def prefill_chunked(
             for t in bd.values():
                 t.deallocate(True)
         for blk in model.blocks:
-            if blk.mixer_type == "M":
-                if not sync_final_device_state:
-                    st_g = states[blk.mixer_idx]
-                    if getattr(st_g, "conv_tail3_rm", None) is not None:
-                        st_g.conv_tail3_rm.deallocate(True)
-                        st_g.conv_tail3_rm = None
-            else:
+            # The GDP states keep `conv_tail3_rm`: without it the next chunk of the prompt would run another conv kernel,
+            # with other bits. It goes when the state is reset or freed.
+            if blk.mixer_type != "M":
                 st = states[blk.mixer_idx]
                 for attr in ("_k_dev_chunks", "_v_dev_chunks", "_ik_dev_chunks"):
                     lst = getattr(st, attr, None)

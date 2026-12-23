@@ -424,7 +424,6 @@ class _TracedYieldFakeAdapter(FakeModelAdapter):
         sampling: SamplingConfig,
         *,
         is_final: bool = True,
-        finalize_to_decode: bool = False,
         use_solo_spec: bool = False,
         block_yield_cb=None,
         block_yield_budget_s: float = 0.045,
@@ -438,7 +437,7 @@ class _TracedYieldFakeAdapter(FakeModelAdapter):
             block_yield_cb([])
         return super().prefill_chunk(
             slot, token_ids, start_pos, block_table, sampling,
-            is_final=is_final, finalize_to_decode=finalize_to_decode,
+            is_final=is_final,
             use_solo_spec=use_solo_spec, block_yield_cb=None,
             block_yield_budget_s=block_yield_budget_s,
             full_prompt_ids=full_prompt_ids, snapshot_cb=snapshot_cb,

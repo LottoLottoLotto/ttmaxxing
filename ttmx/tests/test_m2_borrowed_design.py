@@ -134,9 +134,6 @@ def test_pure_scheduler_plan() -> None:
         [r0, r1, r2],
         decode_turns_since_prefill=0,
         decode_steps_per_prefill_chunk=4,
-        chunk_align=2048,
-        solo_large_chunk=4096,
-        max_seq_len=33024,
         prefill_rr_cursor=0,
     )
     assert sp0.kind == "decode" and sp0.slot_ids == (2,) and sp0.next_decode_turns_since_prefill == 1
@@ -147,22 +144,16 @@ def test_pure_scheduler_plan() -> None:
         [r0, r1, r2],
         decode_turns_since_prefill=4,
         decode_steps_per_prefill_chunk=4,
-        chunk_align=2048,
-        solo_large_chunk=4096,
-        max_seq_len=33024,
         prefill_rr_cursor=0,
     )
     sp2 = plan_step(
         [r0, r1, r2],
         decode_turns_since_prefill=4,
         decode_steps_per_prefill_chunk=4,
-        chunk_align=2048,
-        solo_large_chunk=4096,
-        max_seq_len=33024,
         prefill_rr_cursor=sp1.next_prefill_rr_cursor,
     )
-    assert sp1.kind == "prefill" and sp1.slot_ids == (0,) and sp1.chunk_sizes == (2048,)
-    assert sp2.kind == "prefill" and sp2.slot_ids == (1,) and sp2.chunk_sizes == (2048,)
+    assert sp1.kind == "prefill" and sp1.slot_ids == (0,) and sp1.chunk_sizes == (4096,)
+    assert sp2.kind == "prefill" and sp2.slot_ids == (1,) and sp2.chunk_sizes == (4096,)
     print("  [PASS] pure-function scheduler plan_step: zero side effects, decode-first, round-robin prefill")
 
 

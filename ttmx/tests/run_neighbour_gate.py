@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: © 2026 Lottolabs
+# SPDX-License-Identifier: Apache-2.0
+"""Situations of a multi-slot server that must not change an answer. Every text is compared with a lone reference.
+
+    run_neighbour_gate.py --base-url http://127.0.0.1:8019 --out raw/neighbour_gate.json [--only fragmented_pool ...]
+
+A reference is one greedy request without drafts on an otherwise empty server, so its KV blocks are 1..n.
+
+  arrival          prompts of 65..4,200 tokens arrive while another user decodes
+  short_arrival    prompts of 2..16 tokens arrive while another user decodes
+  crossing         answers that cross 2,048 and 8,192 tokens: alone with drafts, and next to another user
+  long_neighbour   a user above 2,048 tokens next to three short ones
+  two_users        exactly two users
+  join             other users join while a lone answer with drafts is running
+  sampled          several sampled users with different settings, against each one alone
+  fragmented_pool  a lone user of 3,000 and of 9,000 tokens whose blocks are scattered, and mostly high in the pool
+
+Engine errors in a stream cannot be provoked from outside; test_neighbour_gate_cpu.py covers them.
+"""
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from ttmx.tests.arena_health import assert_arena_guard_active  # noqa: E402
+
+TOKENS = 128
+Answer = Dict[str, Any]
+
+
+class Request(threading.Thread):
+    """One streamed completion in the background."""
+
+    def __init__(self, gate: "Gate", prompt: List[int], max_tokens: int = TOKENS, **options: Any) -> None:
+        super().__init__(daemon=True)
+        self.address, self.body = gate.address, {
+            "model": "nemochonk", "prompt_token_ids": prompt, "max_tokens": max_tokens, "temperature": 0.0,
+            "prefix_reuse": False, "stream": True, **options,
+        }
+        self.text: List[str] = []
+        self.error: Optional[str] = None
+        self.finished = False
+        self.tokens = threading.Semaphore(0)
+        self._stop_reading = threading.Event()
+        self.start()
+
+    def run(self) -> None:
+        conn = http.client.HTTPConnection(*self.address, timeout=600.0)
+        try:
+            conn.request("POST", "/v1/completions", json.dumps(self.body), {"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}: {resp.read()[:300]!r}")
+            for raw in resp:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if self._stop_reading.is_set():
+                    return
+                if not line.startswith("data: ") or line == "data: [DONE]":
+                    continue
+                event = json.loads(line[6:])
+                if "error" in event:
+                    raise RuntimeError(f"stream error: {event['error']}")
+                choice = event["choices"][0]
+                if choice.get("text"):
+                    self.text.append(choice["text"])
+                    self.tokens.release()
+                self.finished = self.finished or choice.get("finish_reason") is not None
+            if not self.finished:
+                raise RuntimeError("the stream ended without a finish reason")
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+        finally:
+            conn.close()
+            for _ in range(10_000):  # nobody waits for a request that is over
+                self.tokens.release()
+
+    def wait_for(self, tokens: int) -> "Request":
+        for _ in range(tokens):
+            if not self.tokens.acquire(timeout=600.0):
+                raise RuntimeError("no token for 600 s")
+        return self
+
+    def cancel(self) -> None:
+        self._stop_reading.set()
+
+    def answer(self) -> Answer:
+        self.join(1200.0)
+        return {"text": "".join(self.text), "error": self.error}
+
+
+class Gate:
+    def __init__(self, base_url: str) -> None:
+        host, port = base_url.split("//")[-1].rstrip("/").split(":")
+        self.address, self.base_url = (host, int(port)), base_url
+        self.references: Dict[str, Answer] = {}
+        self.failures: List[Dict[str, Any]] = []
+
+    def health(self) -> Dict[str, Any]:
+        with urllib.request.urlopen(f"{self.base_url}/health", timeout=30.0) as resp:
+            return json.loads(resp.read())
+
+    def wait_free(self, blocks: Optional[int] = None) -> None:
+        """Until exactly `blocks` KV blocks are free (default: all)."""
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 120.0:
+            h = self.health()
+            if h["kv_blocks_free"] == (h["kv_blocks_total"] if blocks is None else blocks):
+                return
+            time.sleep(0.005)
+        raise RuntimeError(f"KV blocks free: {h['kv_blocks_free']}, expected {blocks if blocks is not None else 'all'}")
+
+    def reference(self, prompt: List[int], max_tokens: int = TOKENS, **options: Any) -> Answer:
+        options.setdefault("spec_k", 0)
+        key = json.dumps([prompt, max_tokens, options])
+        if key not in self.references:
+            self.wait_free()
+            got = Request(self, prompt, max_tokens, **options).answer()
+            if got["error"] or not got["text"]:
+                raise RuntimeError(f"the reference of {len(prompt)} tokens failed: {got}")
+            self.references[key] = got
+        return self.references[key]
+
+    def compare(self, what: str, got: Answer, expected: Answer) -> None:
+        if got["error"] or got["text"] != expected["text"]:
+            a, b = got["text"], expected["text"]
+            same = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+            self.failures.append({
+                "what": what, "error": got["error"], "equal_characters": same, "of": len(b),
+                "got": a[same : same + 60], "expected": b[same : same + 60],
+            })
+
+
+def prompt(n: int, seed: int) -> List[int]:
+    return [250 + (seed * 97 + i * 29) % 15000 for i in range(n)]
+
+
+def neighbour(gate: Gate, seed: int = 900) -> Request:
+    """A short prompt with a long answer that is decoding when this returns; cancel it afterwards."""
+    return Request(gate, prompt(24, seed), 20_000, spec_k=0).wait_for(3)
+
+
+def next_to_a_neighbour(gate: Gate, prompts: Sequence[List[int]], at_once: int, max_tokens: int = TOKENS) -> None:
+    expected = [gate.reference(p, max_tokens) for p in prompts]
+    gate.wait_free()
+    other = neighbour(gate)
+    for i in range(0, len(prompts), at_once):
+        group = [Request(gate, p, max_tokens) for p in prompts[i : i + at_once]]
+        for p, r, e in zip(prompts[i:], group, expected[i:]):
+            gate.compare(f"{len(p)} tokens next to a neighbour", r.answer(), e)
+    if other.error or other.finished:
+        gate.failures.append({"what": "the neighbour ended before the others", "error": other.error})
+    other.cancel()
+
+
+def arrival(gate: Gate) -> None:
+    lengths = (65, 100, 200, 300, 1000, 2047, 2100, 2164, 2228, 2292, 3000, 4095, 4097, 4111, 4200)
+    next_to_a_neighbour(gate, [prompt(n, n) for n in lengths], at_once=5)
+
+
+def short_arrival(gate: Gate) -> None:
+    next_to_a_neighbour(gate, [prompt(n, n) for n in (2, 3, 5, 9, 15, 16, 17)], at_once=4)
+
+
+def crossing(gate: Gate) -> None:
+    prompts = [prompt(n, n) for n in (1980, 8050)]
+    for p in prompts:
+        expected = gate.reference(p, 256)
+        for spec_k in (-1, 1):
+            gate.wait_free()
+            gate.compare(f"{len(p)} tokens alone, spec_k={spec_k}", Request(gate, p, 256, spec_k=spec_k).answer(), expected)
+    next_to_a_neighbour(gate, prompts, at_once=2, max_tokens=256)
+
+
+def together(gate: Gate, prompts: Sequence[List[int]], first_decodes: bool = True, max_tokens: int = TOKENS) -> None:
+    expected = [gate.reference(p, max_tokens) for p in prompts]
+    gate.wait_free()
+    requests = [Request(gate, prompts[0], max_tokens)]
+    if first_decodes:
+        requests[0].wait_for(5)
+    requests += [Request(gate, p, max_tokens) for p in prompts[1:]]
+    for i, (p, r, e) in enumerate(zip(prompts, requests, expected)):
+        gate.compare(f"user {i} of {len(prompts)}, {len(p)} tokens", r.answer(), e)
+
+
+def long_neighbour(gate: Gate) -> None:
+    together(gate, [prompt(3000, 1), prompt(30, 2), prompt(50, 3), prompt(64, 4)], max_tokens=256)
+
+
+def two_users(gate: Gate) -> None:
+    together(gate, [prompt(40, 5), prompt(60, 6)])
+    together(gate, [prompt(2500, 7), prompt(2600, 8)])
+
+
+def join(gate: Gate) -> None:
+    lone, others = prompt(80, 9), [prompt(50, 10), prompt(700, 11)]
+    expected, expected_others = gate.reference(lone, 256), [gate.reference(p) for p in others]
+    for spec_k in (-1, 1):
+        for after in (1, 20):
+            gate.wait_free()
+            first = Request(gate, lone, 256, spec_k=spec_k).wait_for(after)
+            joined = [Request(gate, p) for p in others]
+            what = f"spec_k={spec_k}, joined after {after} tokens"
+            gate.compare(f"lone user, {what}", first.answer(), expected)
+            for p, r, wanted in zip(others, joined, expected_others):
+                gate.compare(f"joining user of {len(p)} tokens, {what}", r.answer(), wanted)
+
+
+def sampled(gate: Gate) -> None:
+    users = [
+        (prompt(30 + 11 * i, 20 + i), dict(temperature=t, min_p=m, seed=100 + i))
+        for i, (t, m) in enumerate(((1.0, 0.005), (0.7, 0.05), (1.0, 0.0), (1.3, 0.02), (0.3, 0.005), (1.0, 0.1)))
+    ]
+    expected = [gate.reference(p, **o) for p, o in users]
+    gate.wait_free()
+    requests = [Request(gate, p, **o) for p, o in users]
+    for (p, o), r, e in zip(users, requests, expected):
+        gate.compare(f"sampled {o}", r.answer(), e)
+
+
+def fragmented_pool(gate: Gate) -> None:
+    """Fill the pool with holders, free two small ones at its start, and leave the rest just before the lone prefill."""
+    total, hole, end_run = gate.health()["kv_blocks_total"], 20, 1200
+    big = (total - 3 * hole - end_run) // 2
+    max_ctx = gate.health()["max_seq_len"]
+    if big * 64 > max_ctx or big <= end_run:
+        raise RuntimeError(f"holders of {big} blocks do not fit this server ({total} blocks, {max_ctx} tokens)")
+    need = end_run + hole + 10  # more than any free run, so the blocks come from both holes and the end of the pool
+    for n in (3000, 9000):
+        target = prompt(n, 30 + n)
+        expected = gate.reference(target)
+        gate.wait_free()
+        before = gate.health()["lone_requests_off_first_blocks"]
+        holders = [
+            Request(gate, prompt(24, 40 + i), blocks * 64 - 24, spec_k=0).wait_for(1)
+            for i, blocks in enumerate((hole, hole, hole, big, total - 3 * hole - end_run - big))
+        ]
+        gate.wait_free(end_run)
+        holders[0].cancel()
+        holders[2].cancel()
+        gate.wait_free(end_run + 2 * hole)
+        lone = Request(gate, target, need * 64 - n, spec_k=0)
+        gate.wait_free(end_run + 2 * hole - need)  # admitted; its blocks are being wiped
+        for h in (holders[1], holders[3], holders[4]):
+            h.cancel()
+        lone.wait_for(TOKENS)
+        lone.cancel()
+        text = "".join(lone.text)[: len(expected["text"])]
+        gate.compare(f"lone user of {n} tokens on scattered blocks", {"text": text, "error": lone.error}, expected)
+        if gate.health()["lone_requests_off_first_blocks"] != before + 1:
+            gate.failures.append({"what": f"{n} tokens: the user was not alone when its prompt started; run it again"})
+
+
+SCENARIOS: Dict[str, Callable[[Gate], None]] = {
+    f.__name__: f for f in (
+        arrival, short_arrival, crossing, long_neighbour, two_users, join, sampled, fragmented_pool,
+    )
+}
+
+
+def run(base_url: str, names: Sequence[str]) -> Dict[str, Any]:
+    gate = Gate(base_url)
+    results: Dict[str, Any] = {}
+    for name in names:
+        gate.failures, t0 = [], time.monotonic()
+        try:
+            SCENARIOS[name](gate)
+            gate.wait_free()
+        except Exception as exc:
+            gate.failures.append({"what": "the scenario did not finish", "error": f"{type(exc).__name__}: {exc}"})
+        results[name] = {"passed": not gate.failures, "seconds": round(time.monotonic() - t0, 1), "failures": gate.failures}
+        print(f"[neighbour-gate] {name}: {json.dumps(results[name])}", flush=True)
+    return results
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base-url", default="http://127.0.0.1:8019")
+    ap.add_argument("--only", nargs="+", choices=list(SCENARIOS), default=list(SCENARIOS))
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+    health = Gate(args.base_url).health()
+    if health["total_slots"] < 6:
+        raise SystemExit(f"this gate needs 6 slots, the server has {health['total_slots']}")
+    assert_arena_guard_active(health)
+    out = {"health": health, "scenarios": run(args.base_url, args.only)}
+    assert_arena_guard_active(Gate(args.base_url).health())
+    out["all_pass"] = all(r["passed"] for r in out["scenarios"].values())
+    path = Path(args.out)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(out, indent=2) + "\n")
+    print(f"[neighbour-gate] all_pass={out['all_pass']} -> {path}", flush=True)
+    return 0 if out["all_pass"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

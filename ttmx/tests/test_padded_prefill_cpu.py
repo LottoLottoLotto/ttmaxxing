@@ -10,31 +10,7 @@ from unittest.mock import MagicMock
 if "ttnn" not in sys.modules:
     sys.modules["ttnn"] = MagicMock()
 
-from ttmx.core.scheduler import PREPARED_CHUNK_LADDER, select_padded_prepared_chunk_size
 from ttmx.kernels.grouped_experts import build_group_metadata_cpu
-
-
-def test_select_padded_prepared_chunk_size():
-    for L in (1, 13, 31, 32, 33, 63, 64, 65, 100, 127, 128, 1000, 4096, 4111, 8175, 8187, 33001):
-        cap = 4096 if L >= 4096 else 2048
-        pos = 0
-        chunks = []
-        while pos < L:
-            vlen, c_pad = select_padded_prepared_chunk_size(L - pos, cap)
-            assert 1 <= vlen <= c_pad
-            assert c_pad in PREPARED_CHUNK_LADDER, f"c_pad={c_pad} not in {PREPARED_CHUNK_LADDER}"
-            chunks.append((vlen, c_pad))
-            pos += vlen
-        assert pos == L
-        # Only the final chunk may have vlen < c_pad
-        for vlen, c_pad in chunks[:-1]:
-            assert vlen == c_pad
-    # Specific expected shapes from design note
-    assert select_padded_prepared_chunk_size(100, 2048) == (100, 128)
-    assert select_padded_prepared_chunk_size(1000, 2048) == (1000, 1024)
-    assert select_padded_prepared_chunk_size(4079, 4096) == (4079, 4096)
-    assert select_padded_prepared_chunk_size(233, 4096) == (233, 256)
-    print("PASS test_select_padded_prepared_chunk_size")
 
 
 def test_moe_metadata_excludes_padded_rows():
@@ -73,6 +49,5 @@ def test_moe_metadata_excludes_padded_rows():
 
 
 if __name__ == "__main__":
-    test_select_padded_prepared_chunk_size()
     test_moe_metadata_excludes_padded_rows()
     print("ALL PASSED")

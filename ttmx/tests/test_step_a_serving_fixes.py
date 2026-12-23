@@ -346,7 +346,7 @@ def test_a1_batched_worker_loop_planted_corruption() -> None:
         # Force chunk_size=64 so a 140-token prompt takes multiple prefill chunks;
         # after chunk 1, corrupt block_ids[1] = 0 before chunk 2!
         assert eng2._sched is not None
-        eng2._sched.chunk_size_for = lambda req, max_seq_len: 64  # type: ignore[method-assign]
+        eng2._sched.chunk_size_for = lambda req: min(64, len(req.prompt_ids) - req.prefill_pos)  # type: ignore[method-assign]
 
         def _corrupt_prefill() -> bool:
             assert eng2._sched is not None

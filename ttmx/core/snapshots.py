@@ -7,7 +7,7 @@ import hashlib
 import struct
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .interfaces import INTERFACE_VERSION, StateSnapshot
 from .kv_pool import KVBlockPool
@@ -129,15 +129,19 @@ class SnapshotStore:
         pool: KVBlockPool,
         *,
         compat_hash: str = "",
+        usable: Callable[[int], bool] = lambda length: True,
     ) -> Optional[Tuple[int, Tuple[int, ...], StateSnapshot]]:
-        """Find longest valid snapshot for (tenant_id, model_id, compat_hash) strictly shorter than len(tokens)."""
+        """Find longest valid snapshot for (tenant_id, model_id, compat_hash) strictly shorter than len(tokens).
+
+        Only lengths that `usable` accepts are considered.
+        """
         self.stats["queries"] += 1
         n = len(tokens)
         if n <= 1 or not self._entries:
             return None
         ch = compat_hash or make_compat_hash(model_id)
         lengths = sorted(
-            {k[3] for k in self._entries if k[0] == tenant_id and k[1] == model_id and k[2] == ch and k[3] < n},
+            {k[3] for k in self._entries if k[0] == tenant_id and k[1] == model_id and k[2] == ch and k[3] < n and usable(k[3])},
             reverse=True,
         )
         for length in lengths:
