@@ -30,43 +30,11 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from ttmx.backend.ttnn.lifecycle import SingleDeviceSession
+from ttmx.backend.ttnn.trace_arena import extract_graph_allocs
 from ttmx.tests.stage_s1_trace_arena_1chip import (
-    _extract_graph_allocs,
     _ranges_overlap,
     _tensor_dram_range,
 )
-
-
-def _extract_live_at_end(
-    trace_json: Any, *, num_dram_banks: int = 8, trace_region_cutoff: int = 0xF0000000
-) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
-    """Mechanically compute buffers allocated and STILL LIVE (not deallocated) at end of graph capture."""
-    nodes = json.loads(trace_json) if isinstance(trace_json, str) else trace_json
-    live_dram: Dict[int, int] = {}
-    live_l1: Dict[int, int] = {}
-    for n in nodes:
-        nt = n.get("node_type")
-        p = n.get("params") or {}
-        if nt == "buffer_allocate":
-            addr = int(p.get("address", 0))
-            size = int(p.get("size", 0))
-            if size <= 0:
-                continue
-            btype = str(p.get("type", "")).upper()
-            if "DRAM" in btype:
-                if addr >= trace_region_cutoff:
-                    continue
-                per_bank_sz = ((size + num_dram_banks - 1) // num_dram_banks + 63) & ~63
-                live_dram[addr] = per_bank_sz
-            elif "L1" in btype:
-                live_l1[addr] = size
-        elif nt == "buffer_deallocate":
-            # Match by address if present, or pop matching size
-            if "address" in p:
-                addr = int(p["address"])
-                live_dram.pop(addr, None)
-                live_l1.pop(addr, None)
-    return sorted(live_dram.items()), sorted(live_l1.items())
 
 
 def _mem_used(dev) -> Tuple[int, int]:
@@ -184,7 +152,7 @@ def main() -> int:
             _run_real_b4_decode(x_b4, w_qkv, w_o, norm_w, out_b4)
         g_trace = ttnn.graph.end_graph_capture()
         ttnn.synchronize_device(dev)
-        trace_dram_ranges, trace_l1_ranges = _extract_graph_allocs(g_trace)
+        trace_dram_ranges, trace_l1_ranges = extract_graph_allocs(g_trace)
         print(f"[S2] B=4 trace recorded allocs: dram={[(hex(a), s) for a, s in trace_dram_ranges]} l1={[(hex(a), s) for a, s in trace_l1_ranges]}", flush=True)
 
         for s0, s_sz in trace_dram_ranges:

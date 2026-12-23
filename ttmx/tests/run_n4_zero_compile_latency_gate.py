@@ -14,10 +14,15 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
 from typing import Dict, List
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ttmx.tests.arena_health import assert_arena_guard_active  # noqa: E402
 
 
 def _http_get_json(url: str, timeout: float = 10.0) -> dict:
@@ -113,6 +118,7 @@ def main():
     health_start = _http_get_json(f"{args.base_url}/health")
     assert health_start.get("status") == "ok", f"Bad /health: {health_start}"
     assert health_start.get("precision") == "bfp8", f"Expected bfp8, got {health_start}"
+    assert_arena_guard_active(health_start)
 
     from ttmx.models.nemochonk.loader import NemoChonkTokenizer
     tok = NemoChonkTokenizer(args.model_dir)

@@ -10,6 +10,7 @@ import threading
 import time
 from types import ModuleType, SimpleNamespace
 from typing import Any, Dict, List, Sequence, Tuple
+from unittest.mock import patch
 
 import torch
 
@@ -21,6 +22,7 @@ from ttmx.backend.fake import FakeModelAdapter
 from ttmx.backend.ttnn import trace_arena as ta
 from ttmx.core.interfaces import SamplingConfig, StepCmd, StepResult
 from ttmx.core.scheduler import compute_yield_policy
+from ttmx.tests.arena_health import assert_arena_guard_active
 
 
 class _FakeDeviceTensor:
@@ -127,16 +129,27 @@ class _FakeTTNN:
         return [t]
 
 
+DRAM, L1, TRACE = 0, 1, 4  # tt::tt_metal::BufferType
+
+
+def _alloc_node(addr: int, bytes_per_bank: int, buffer_type: int = DRAM) -> dict:
+    """A `buffer_allocate` node as ttnn.graph writes it: trace command buffers also have type "DRAM"."""
+    return {"node_type": "buffer_allocate", "params": {
+        "type": "L1" if buffer_type == L1 else "DRAM", "buffer_type": buffer_type, "address": addr,
+        "size": bytes_per_bank * (1 if buffer_type == L1 else 8), "max_size_per_bank": bytes_per_bank,
+    }}
+
+
 def _make_clean_arena(
     *,
     fail_get_device_tensors: bool = False,
     fail_placeholder_dealloc: bool = False,
 ) -> Tuple[ta.TraceScratchArena, _FakeTTNN]:
     graph_nodes = [
-        {"node_type": "buffer_allocate", "params": {"type": "DRAM", "address": 0x200000, "size": 8 * 4096}},
-        {"node_type": "buffer_allocate", "params": {"type": "DRAM", "address": 0x210000, "size": 8 * 8192}},
-        {"node_type": "buffer_allocate", "params": {"type": "DRAM", "address": 0xF8000000, "size": 8 * 65536}},
-        {"node_type": "buffer_allocate", "params": {"type": "L1", "address": 0x10000, "size": 16384}},
+        _alloc_node(0x200000, 4096),
+        _alloc_node(0x210000, 8192),
+        _alloc_node(0xFE000000, 65536, buffer_type=TRACE),
+        _alloc_node(0x10000, 16384, buffer_type=L1),
     ]
     fake_ttnn = _FakeTTNN(
         arena_addrs=[0x200000, 0x200000, 0x200000, 0x200000],
@@ -219,9 +232,7 @@ def test_l1_alloc_between_capture_and_prefill_raises() -> None:
 
 
 def test_scratch_outside_arena_fails_capture() -> None:
-    graph_nodes = [
-        {"node_type": "buffer_allocate", "params": {"type": "DRAM", "address": 0x100000, "size": 8 * 4096}},
-    ]
+    graph_nodes = [_alloc_node(0x100000, 4096)]
     fake_ttnn = _FakeTTNN(arena_addrs=[0x200000, 0x200000, 0x200000, 0x200000], graph_nodes=graph_nodes)
     arena = ta.TraceScratchArena(mesh_device=object(), ttnn_mod=fake_ttnn)
     released = [False]
@@ -235,6 +246,81 @@ def test_scratch_outside_arena_fails_capture() -> None:
     except RuntimeError as exc:
         assert "CAPTURE FAIL" in str(exc) and "outside arena" in str(exc), str(exc)
         assert released[0] is True
+
+
+# Live server: 192 MiB trace region, KV pool filling the rest. The arena starts at 0xF11B4180 (seen with the real
+# allocator); tensors can reach up to the trace region at 0xFD800000.
+LIVE_ARENA = 0xF11B4180
+TRACE_REGION = 0xFD800000
+
+
+def _make_live_arena(nodes: List[dict]) -> Tuple[ta.TraceScratchArena, _FakeTTNN]:
+    fake_ttnn = _FakeTTNN(arena_addrs=[LIVE_ARENA] * 4, graph_nodes=nodes, dram_bytes_per_bank=10_000_000)
+    return ta.TraceScratchArena(mesh_device=object(), ttnn_mod=fake_ttnn), fake_ttnn
+
+
+def _capture(arena: ta.TraceScratchArena, shared: bool, release=None) -> None:
+    if shared:
+        arena.capture_batch_into_shared_arena([("m3a_batched_B4_K2048", lambda: None, release)])
+    else:
+        arena.capture_with_arena("m3a_batched_B4_K2048", lambda: None, release_on_fail=release)
+
+
+def test_live_layout_records_scratch_near_the_trace_region() -> None:
+    for shared in (False, True):
+        arena, fake_ttnn = _make_live_arena([
+            _alloc_node(LIVE_ARENA, 4096), _alloc_node(LIVE_ARENA + 0x10000, 8192),
+            _alloc_node(TRACE_REGION + 0x100000, 65536, buffer_type=TRACE),
+        ])
+        _capture(arena, shared)
+        entry = arena.entries["m3a_batched_B4_K2048"]
+        assert entry.dram_scratch_ranges == [(LIVE_ARENA, 4096), (LIVE_ARENA + 0x10000, 8192)]
+        st = arena.stats()
+        assert st["scratch_span_bytes_per_chip"]["m3a_batched_B4_K2048"] == (0x10000 + 8192) * 8
+        assert assert_arena_guard_active({"trace_arena": st}) is st
+        overlapping = _FakeMultiChipTensor([_FakeDeviceTensor(LIVE_ARENA + 0x10000, 8, 2048) for _ in range(4)])
+        fake_ttnn.dram_bytes_per_bank += 2048
+        _expect("overlaps recorded trace scratch", lambda: arena.assert_yield_accounting(
+            "m3a_batched_B4_K2048", [("streams[0]", overlapping)]))
+
+        # scratch past the end of the arena, still below the trace region
+        arena, _ = _make_live_arena([_alloc_node(LIVE_ARENA, 4096), _alloc_node(LIVE_ARENA + 4_194_304, 4096)])
+        released: List[int] = []
+        _expect("outside arena", lambda: _capture(arena, shared, lambda: released.append(1)))
+        assert released and not arena.entries
+
+
+def test_nothing_recorded_or_checked_raises() -> None:
+    for shared in (False, True):
+        arena, _ = _make_live_arena([_alloc_node(TRACE_REGION, 65536, buffer_type=TRACE), _alloc_node(0x10000, 64, L1)])
+        released: List[int] = []
+        _expect("no DRAM scratch was recorded", lambda: _capture(arena, shared, lambda: released.append(1)))
+        assert released and not arena.entries
+        arena, fake_ttnn = _make_live_arena([_alloc_node(LIVE_ARENA, 4096)])
+        fake_ttnn.get_device_tensors = lambda t: []
+        _expect("empty list", lambda: _capture(arena, shared))
+    # a live tensor that is only looked up on one chip
+    arena, fake_ttnn = _make_clean_arena()
+    _capture(arena, True)
+    fake_ttnn.dram_bytes_per_bank += 2048
+    one_chip = _FakeMultiChipTensor([_FakeDeviceTensor(0x700000, 8, 2048)])
+    _expect("found on 1 chips", lambda: arena.assert_yield_accounting("m3a_batched_B4_K2048", [("x", one_chip)]))
+    # and what the gates check in /health
+    good = arena.stats()
+    for bad in (
+        None, {}, {**good, "active_traces": []}, {**good, "scratch_range_counts": {"m3a_batched_B4_K2048": 0}},
+        {**good, "chips_checked": {"m3a_batched_B4_K2048": 0}},
+    ):
+        _expect("guard is inactive", lambda: assert_arena_guard_active({"trace_arena": bad}))
+
+
+def _expect(text: str, fn) -> None:
+    try:
+        fn()
+    except (RuntimeError, AssertionError) as exc:
+        assert text in str(exc), str(exc)
+        return
+    raise AssertionError(f"expected an error with {text!r}")
 
 
 def test_4chip_overlap_only_on_chip3_raises() -> None:
@@ -450,7 +536,31 @@ def test_mutations_catch_guard_removals() -> None:
     finally:
         ta.extract_graph_allocs = orig_extract
 
-    print("  [mutations] 4/4 guard-removal mutations CAUGHT (unlisted-tensor, chip3-only, L1-capture, containment)", flush=True)
+    # Mutation 5: the address limit that hid all scratch of the live server
+    def _old_limit(nodes):
+        dram, l1 = orig_extract(nodes)
+        return [r for r in dram if r[0] < 0xF0000000], l1
+
+    # Mutation 6: accept a trace without recorded scratch
+    orig_check = ta.TraceScratchArena._check_scratch
+
+    def _accept_empty(name, ranges, arena_per_chip, release):
+        if ranges:
+            orig_check(name, ranges, arena_per_chip, release)
+
+    for obj, name, mutant, test in (
+        (ta, "extract_graph_allocs", _old_limit, test_live_layout_records_scratch_near_the_trace_region),
+        (ta.TraceScratchArena, "_check_scratch", staticmethod(_accept_empty), test_nothing_recorded_or_checked_raises),
+    ):
+        with patch.object(obj, name, mutant):
+            try:
+                test()
+            except (AssertionError, RuntimeError):
+                continue
+        raise AssertionError(f"mutation of {name} NOT caught!")
+
+    print("  [mutations] 6/6 guard-removal mutations CAUGHT (unlisted-tensor, chip3-only, L1-capture, containment, "
+          "address-limit, empty-ranges)", flush=True)
 
 
 def test_shared_single_arena_6_persistent_traces() -> None:
@@ -587,13 +697,15 @@ def main() -> int:
     test_unlisted_live_tensor_raises_accounting_mismatch()
     test_l1_alloc_between_capture_and_prefill_raises()
     test_scratch_outside_arena_fails_capture()
+    test_live_layout_records_scratch_near_the_trace_region()
+    test_nothing_recorded_or_checked_raises()
     test_4chip_overlap_only_on_chip3_raises()
     test_no_swallowed_exceptions_in_trace_arena()
     test_dynamic_yield_policy_adapts_to_measured_step_ms()
     test_server_traced_yield_achieved_share_and_fallback()
     test_mutations_catch_guard_removals()
     test_option1_arena_only_prog_refresh_and_mutations()
-    print("B7 TRACE ARENA CPU TESTS + 7 MUTATIONS PASSED", flush=True)
+    print("B7 TRACE ARENA CPU TESTS + 9 MUTATIONS PASSED", flush=True)
     return 0
 
 

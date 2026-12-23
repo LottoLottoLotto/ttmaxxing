@@ -24,44 +24,10 @@ import torch
 import ttnn
 
 from ttmx.backend.ttnn.lifecycle import SingleDeviceSession
+from ttmx.backend.ttnn.trace_arena import extract_graph_allocs
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-
-
-def _extract_graph_allocs(
-    trace_json: Any, *, num_dram_banks: int = 8, trace_region_cutoff: int = 0xF0000000
-) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
-    """Parse ttnn.graph.end_graph_capture() into (dram_ranges, l1_ranges) of (per_bank_addr, per_bank_size).
-
-    `ttnn.graph` reports total tensor byte size across all DRAM banks in `params["size"]`, while
-    `params["address"]` is the per-bank offset. For interleaved DRAM tensors, divide by `num_dram_banks`
-    (rounding up to 64 B alignment). Ignore the trace command buffer allocated in the reserved top
-    trace region (`addr >= trace_region_cutoff`).
-    """
-    nodes = json.loads(trace_json) if isinstance(trace_json, str) else trace_json
-    dram: List[Tuple[int, int]] = []
-    l1: List[Tuple[int, int]] = []
-    for n in nodes:
-        if n.get("node_type") != "buffer_allocate":
-            continue
-        p = n.get("params") or {}
-        try:
-            addr = int(p.get("address", 0))
-            size = int(p.get("size", 0))
-        except Exception:
-            continue
-        if size <= 0:
-            continue
-        btype = str(p.get("type", "")).upper()
-        if "DRAM" in btype:
-            if addr >= trace_region_cutoff:
-                continue  # Reserved trace command-buffer region (disjoint from general DRAM allocator)
-            per_bank_sz = ((size + num_dram_banks - 1) // num_dram_banks + 63) & ~63
-            dram.append((addr, per_bank_sz))
-        elif "L1" in btype:
-            l1.append((addr, size))
-    return dram, l1
 
 
 def _tensor_dram_range(t: ttnn.Tensor) -> Tuple[int, int]:
@@ -126,7 +92,7 @@ def main() -> int:
             _run_traced_body(x_in, w, out_buf)
         graph_nodes = ttnn.graph.end_graph_capture()
         ttnn.synchronize_device(dev)
-        dram_ranges, l1_ranges = _extract_graph_allocs(graph_nodes)
+        dram_ranges, l1_ranges = extract_graph_allocs(graph_nodes)
         assert len(dram_ranges) >= 2, f"Expected DRAM scratch allocs in trace, got {dram_ranges}"
         print(f"[S1] Captured trace allocs: dram={[(hex(a), s) for a, s in dram_ranges]} l1={len(l1_ranges)}", flush=True)
 
@@ -170,7 +136,7 @@ def main() -> int:
             _run_traced_body(x_in, w, out_buf)
         graph_nodes2 = ttnn.graph.end_graph_capture()
         ttnn.synchronize_device(dev)
-        dram_ranges2, l1_ranges2 = _extract_graph_allocs(graph_nodes2)
+        dram_ranges2, l1_ranges2 = extract_graph_allocs(graph_nodes2)
 
         # Verify EVERY captured DRAM scratch allocation landed inside [arena_lo, arena_hi)
         for s0, s_sz in dram_ranges2:

@@ -35,6 +35,7 @@ from ttmx.models.nemochonk.adapter import DEFAULT_BFP8_CLASSES, DEFAULT_Q4_WEIGH
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.models.nemochonk.prefill import prefill_chunked
+from ttmx.tests.arena_health import assert_arena_guard_active
 
 
 def _git_head() -> str:
@@ -236,7 +237,7 @@ def main() -> int:
             print(f"[S3] {json.dumps(row)}", flush=True)
 
         pc_after = int(md.num_program_cache_entries())
-        arena_stats = runner._trace_arena.stats()
+        arena_stats = assert_arena_guard_active({"trace_arena": runner._trace_arena.stats()})
         report = {
             "stage": "S3_real_4chip_arena",
             "git_commit": _git_head(),

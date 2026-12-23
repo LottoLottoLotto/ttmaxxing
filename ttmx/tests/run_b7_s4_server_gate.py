@@ -21,10 +21,15 @@ import http.client
 import json
 import os
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ttmx.tests.arena_health import assert_arena_guard_active  # noqa: E402
 
 
 def _host_load_snapshot() -> Dict[str, Any]:
@@ -157,6 +162,7 @@ def _make_prompt_ids(length: int, seed_offset: int) -> List[int]:
 
 def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int:
     health_start = _http_get_json(base_url, "/health")
+    assert_arena_guard_active(health_start)
     load_start = _host_load_snapshot()
     print(f"[S4-exact] start health: kv_free={health_start.get('kv_blocks_free')}/{health_start.get('kv_blocks_total')} "
           f"share_target={health_start.get('concurrent_decode_share_target')} "
@@ -315,6 +321,7 @@ def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int
         scenarios.append(row_239k)
 
     health_end = _http_get_json(base_url, "/health")
+    assert_arena_guard_active(health_end)
     load_end = _host_load_snapshot()
     git_commit = subprocess.check_output(
         ["git", "-c", "safe.directory=*", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--short", "HEAD"],
@@ -347,6 +354,7 @@ def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int
 
 def run_timing(base_url: str, out_path: Path, share_label: str) -> int:
     health_start = _http_get_json(base_url, "/health")
+    assert_arena_guard_active(health_start)
     load_start = _host_load_snapshot()
     dec_prompts = [_make_prompt_ids(32 + i * 5, i + 1) for i in range(4)]
     pf_8k = _make_prompt_ids(8192, 999)
@@ -370,6 +378,7 @@ def run_timing(base_url: str, out_path: Path, share_label: str) -> int:
         dec_res = [f.result(timeout=130.0) for f in dec_futs]
 
     health_end = _http_get_json(base_url, "/health")
+    assert_arena_guard_active(health_end)
     load_end = _host_load_snapshot()
     conc_4_tok_s = round(sum(r["decode_tok_s"] for r in dec_res) / 4.0, 2)
     loss_pct = round((1.0 - conc_4_tok_s / base_4_tok_s) * 100.0, 1) if base_4_tok_s > 0 else 0.0
