@@ -53,7 +53,7 @@ def host_inputs(tokens: Sequence[int], C: int, idx_head_dim: int) -> Dict[str, t
     return {
         "tokens": pad(tokens), "next_tokens": pad(tokens[1:]), "mask_g": valid, "mask_b": valid.expand(1, 1, C, 3).contiguous(),
         "mask_kv": valid.to(torch.bfloat16), "mask_ik": valid.expand(1, 1, C, idx_head_dim).contiguous().to(torch.bfloat16),
-        "tail_sel": last_rows, "last_row": last_row,
+        "history_sel": last_rows, "last_row": last_row,
     }
 
 
@@ -116,7 +116,7 @@ class TracedPrefill:
             ttnn.copy(self.runner._z0_cp_dev, st.conv_packed)
         # Any length that is neither full nor a multiple of 32 takes the general path, which is right for all of them.
         masked = dict(valid_len=C - 1)
-        gdp_masks = {name: x[name] for name in ("mask_g", "mask_b", "tail_sel")}
+        gdp_masks = {name: x[name] for name in ("mask_g", "mask_b", "history_sel")}
         G = max_group_rows(C, self.route.topk, self.route.num_experts)
 
         wide = PrefillWide(self.md, C)

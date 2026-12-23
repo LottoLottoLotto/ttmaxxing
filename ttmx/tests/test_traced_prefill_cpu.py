@@ -27,7 +27,7 @@ import ttmx.kernels.kv_block_copy as bc  # noqa: E402
 from ttmx.core.interfaces import SamplingConfig  # noqa: E402
 from ttmx.models.nemochonk.traced_prefill import SIZES, TracedPrefill, host_inputs  # noqa: E402
 
-LENGTHS = (17, 18, 31, 32, 33, 34, 35, 43, 62, 63, 64, 65, 66, 67, 95, 96, 97, 98, 127, 128)
+LENGTHS = (*range(17, 36), 43, 62, 63, 64, 65, 66, 67, 95, 96, 97, 98, 127, 128)
 
 
 def recurrent_layer(C: int, tokens: int, fixed: bool):
@@ -37,9 +37,11 @@ def recurrent_layer(C: int, tokens: int, fixed: bool):
                             S=layer_test.FakeTensor(torch.zeros(1, layer_test.H, layer_test.DK, layer_test.DV), "float32"))
     x = layer_test.FakeTensor(torch.randn((1, 1, C, layer_test.DIM), generator=torch.Generator().manual_seed(tokens)), "bfloat16")
     masks = {n: layer_test.FakeTensor(t, "bfloat16" if t.dtype == torch.bfloat16 else "float32")
-             for n, t in host_inputs([5] * tokens, C, 128).items() if n in ("mask_g", "mask_b", "tail_sel")}
-    options = dict(valid_len=C - 1, valid_masks=masks) if fixed else dict(valid_len=tokens)
+             for n, t in host_inputs([5] * tokens, C, 128).items() if n in ("mask_g", "mask_b", "history_sel")}
     with layer_test.on_stub(tt):
+        # `prefill_chunked` builds these once for all layers
+        options = dict(valid_len=C - 1, valid_masks=masks) if fixed else dict(
+            valid_len=tokens, valid_masks=layer_test.gdp.build_gdp_valid_masks("device", C, tokens))
         out = layer_test.make_layer(tt).forward_k2_k3_inplace(x, state, C, {}, **options)
     return out.data[:, :, :tokens], state.S.data, state.conv_tail3_rm.data[:, :, -3:]
 

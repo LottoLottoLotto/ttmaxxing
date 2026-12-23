@@ -851,10 +851,11 @@ class GDPLayerTT:
             elif vlen >= 32 and (vlen % 32 == 0):
                 new_tail3_rm = ttnn.slice(qkvg, [0, 0, vlen - 32, 0], [1, 1, vlen, 4224])
                 qkvg_tail32_b = ttnn.slice(qkvg, [0, 0, vlen - 32, 0], [1, 1, vlen, 4608])
-            elif valid_masks and valid_masks["tail_sel"] is not None and valid_masks["tail_sel"].shape[-1] == M:
-                # One selection over all rows serves every valid_len, as a trace needs it. A one-hot row copies the bits.
+            elif valid_masks is not None and "history_sel" in valid_masks:
+                # Traced prefill: one selection over all M rows serves every valid_len from 3 on. A one-hot row copies the
+                # bits. (`tail_sel` below counts from another row, depending on valid_len, and can be as wide.)
                 window = ttnn.slice(qkvg, [0, 0, 0, 0], [1, 1, M, 4224])
-                new_tail3_rm = ttnn.matmul(valid_masks["tail_sel"], window, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+                new_tail3_rm = ttnn.matmul(valid_masks["history_sel"], window, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
                 window.deallocate(True)
                 qkvg_tail32_b = ttnn.concat([new_tail3_rm, self._zero_gate32], dim=3)
             else:

@@ -293,6 +293,28 @@ def test_fused_list_is_bit_equal_and_cheaper():
     print(f"PASS test_fused_list_is_bit_equal_and_cheaper ({ref_tt.launches} -> {out_tt.launches} launches)")
 
 
+def test_conv_history_is_the_last_three_rows():
+    """With the masks that `prefill_chunked` builds once for all layers, for every number of rows in the last chunk. The rows
+    before a chunk count as well: after one or two tokens the history reaches into the chunk before."""
+    tt = FakeTTNN()
+    with on_stub(tt):
+        layer, g = make_layer(tt), torch.Generator().manual_seed(2)
+        for C, lengths in ((64, range(1, 65)), (128, (65, 66, 67, 95, 96, 97, 127, 128)), (256, (129, 130, 160, 255))):
+            for valid in lengths:
+                for before in (0, 64):
+                    state = SimpleNamespace(pos=0, conv_tail3_rm=None, conv_packed=None, S=FakeTensor(torch.zeros(1, H, DK, DV), "float32"))
+                    rows = [torch.zeros(3, 4224, dtype=torch.bfloat16)]
+                    for size, n in ((before, before), (C, valid)):
+                        if n:
+                            x = FakeTensor(torch.randn((1, 1, size, DIM), generator=g), "bfloat16")
+                            masks = gdp.build_gdp_valid_masks("device", size, n)
+                            layer.forward_k2_k3_inplace(x, state, size, {}, valid_len=n, valid_masks=masks)
+                            rows.append(tt.linear(x, layer.wqkvg, dtype="bfloat16", compute_kernel_config=None).data[0, 0, :n, :4224])
+                    want, got = torch.cat(rows)[-3:], state.conv_tail3_rm.data[0, 0, -3:]
+                    assert torch.equal(want, got), f"{valid} rows of {C}, after {before}"
+    print("PASS test_conv_history_is_the_last_three_rows")
+
+
 def test_wrong_exp_mode_is_caught():
     real = wy.activation
 
@@ -312,5 +334,6 @@ def test_wrong_exp_mode_is_caught():
 
 if __name__ == "__main__":
     test_fused_list_is_bit_equal_and_cheaper()
+    test_conv_history_is_the_last_three_rows()
     test_wrong_exp_mode_is_caught()
     print("ALL PASSED")
