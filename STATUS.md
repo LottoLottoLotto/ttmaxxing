@@ -1781,6 +1781,7 @@
 ## 2026-12-23 — `batched-tiers`: several users above 2,048 tokens no longer score the whole KV pool (CPU-tested, card gates pending)
 - **A batched step above 2,048 tokens scores the first 32K or 128K rows of the pool** when all blocks in use lie there, and the whole pool otherwise. Before, it always scored the whole pool, which took about 14 ms per step.
 - **The answers must not change;** `stage_batched_tiers_4chip.py` compares every tier with the whole pool bit for bit and gives the time of each, and `run_neighbour_gate.py --only scan_tiers` crosses the limits on a server.
+- **Scores are now summed in the same way for every tier, and for a request alone.** Before, the sum over a key was split into 1, 2 or 4 parts depending on the number of rows, and in rare cases another row was selected. Greedy answers above 2,048 tokens can therefore differ from older versions now and then.
 - On by default; `TTMX_SCAN_TIERS=0` goes back to scoring the whole pool. With `TTMX_BATCHED_MTP=1` the steps with drafts use the same tiers.
 - `/health` shows `scan_tiers` and counts the steps of each tier under `batched_steps_by_tier`. Requests with a large `max_tokens` reserve many blocks, which pushes later users into a higher tier.
 
