@@ -38,6 +38,7 @@ class Fake(FakeModelAdapter):
         real._batched.use_fused_append = env_flag("TTMX_FUSED_KV_APPEND")
         real._batched.drafts = object() if env_flag("TTMX_BATCHED_MTP") else None
         real._traced_prefill = MagicMock(live=True) if env_flag("TTMX_TRACED_PREFILL") else None
+        real._group_prefill = MagicMock(live=True) if real._traced_prefill and env_flag("TTMX_GROUP_PREFILL") else None
         return {"flags": NemoChonkAdapter.loaded_runtime_info(real)["flags"]}
 
 
@@ -62,7 +63,7 @@ def behind_the_protocol() -> EngineClient:
 SHOWN_PREFILL = {  # what /health must say for the prefill flags, on and off
     "fused_wide_prefill": ("rows", "off"), "fused_gdp_prefill": (True, False),
     "expert_batch": (4, 0), "expert_rows": (True, False), "fused_ffn_act": (True, False), "fast_prefill": (True, False),
-    "traced_prefill": (True, False),
+    "traced_prefill": (True, False), "group_prefill": (True, False),
 }
 SHOWN_DECODE = {  # what /health must say for the decode flags, on and off
     "batched_minp": (True, False), "pack_lanes": (True, False),
@@ -117,7 +118,9 @@ def test_switch() -> None:
     one_dec = serve(TTMX_BATCHED_MINP="0")
     assert not one_dec["batched_minp"] and one_dec["pack_lanes"] and one_dec["coupled_drafts"], one_dec
     no_drafts = serve(TTMX_BATCHED_MTP="0", TTMX_TRACED_PREFILL="0")
-    assert no_drafts == {**default, "batched_mtp": False, "traced_prefill": False}, no_drafts
+    assert no_drafts == {**default, "batched_mtp": False, "traced_prefill": False, "group_prefill": False}, no_drafts
+    no_groups = serve(TTMX_GROUP_PREFILL="0")
+    assert no_groups == {**default, "group_prefill": False}, no_groups
 
 
 def test_traces_do_not_change_the_memory_reserve() -> None:
@@ -125,9 +128,9 @@ def test_traces_do_not_change_the_memory_reserve() -> None:
     with patch.dict(os.environ, clean, clear=True):
         plain = NemoChonkAdapter._prefill_reserve_bytes()
         enable_fast_prefill()  # as the card checks do
-        assert "TTMX_TRACED_PREFILL" not in os.environ
+        assert "TTMX_TRACED_PREFILL" not in os.environ and "TTMX_GROUP_PREFILL" not in os.environ
         for value in ("0", "1"):
-            os.environ["TTMX_TRACED_PREFILL"] = value
+            os.environ["TTMX_TRACED_PREFILL"] = os.environ["TTMX_GROUP_PREFILL"] = value
             assert NemoChonkAdapter._prefill_reserve_bytes() < plain
 
 

@@ -122,7 +122,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--fast-prefill",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Turn on/off the approved prefill flags, and prefill of short prompts from traces, together (default: on; --no-fast-prefill turns all off)",
+        help="Turn on/off the approved prefill flags, and prefill of short prompts from traces and in groups, together (default: on; --no-fast-prefill turns all off)",
     )
     sp.add_argument(
         "--fast-decode",
