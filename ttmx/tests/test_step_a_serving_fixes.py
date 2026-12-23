@@ -41,6 +41,7 @@ from ttmx.api.server import (
 from ttmx.backend.fake.adapter import FakeModelAdapter
 from ttmx.core.interfaces import SamplingConfig, StepCmd, StepResult
 from ttmx.core.stop import StopMatcher
+from ttmx.core.stream_text import RedecodedText
 
 
 class _ScriptedTokenizer:
@@ -69,6 +70,7 @@ class _ScriptedTokenizer:
         40: "<utf8_hi>",
         41: "<utf8_lo>",
     }
+    THINK_START, THINK_END = 30, 32
 
     def format_chat(self, messages: List[Dict[str, Any]], reasoning_effort: str = "medium") -> List[int]:
         # Encode message length into prompt tokens so distinct prompts get distinct token IDs
@@ -97,6 +99,9 @@ class _ScriptedTokenizer:
             out.append(self._VOCAB.get(t, f"[{t}]"))
             i += 1
         return "".join(out)
+
+    def stream_text(self) -> RedecodedText:
+        return RedecodedText(self)
 
     def split_thinking_and_final(self, gen_ids: List[int]) -> Tuple[List[int], List[int]]:
         if 32 in gen_ids:
@@ -494,7 +499,7 @@ def test_a3_a4_a5_a6_a7_http_all_dialects_and_batched() -> None:
         usage_chunks = [c for c in chunks if c.get("usage")]
         assert usage_chunks and usage_chunks[-1]["usage"]["prompt_tokens_details"]["cached_tokens"] > 0, usage_chunks
         _, m1_txt = _get(f"{base}/metrics")
-        assert _metric(m1_txt, "ttmx_requests_served_total") >= req_before + 3, "A4 FAILED: requests_served not incremented on early stop!"
+        assert _metric(m1_txt, "ttmx_requests_served_total") == req_before + 3, "A4 FAILED: requests_served is wrong after an early stop!"
 
         # /v1/completions
         rc, body = _post(f"{base}/v1/completions", {
@@ -694,17 +699,18 @@ def test_a3_a4_a5_a6_a7_http_all_dialects_and_batched() -> None:
     base_b = f"http://127.0.0.1:{srv_b.server_address[1]}"
     try:
         results: List[Tuple[int, str, str]] = []
+        n_to_stop = script.index(17) + 1  # with this limit the engine ends the answer at the token that completes the stop
         def _worker(i: int):
             if i % 2 == 0:
                 rc, body = _post(f"{base_b}/v1/chat/completions", {
                     "prompt_token_ids": [1] * 64,
-                    "max_tokens": 32, "temperature": 0.0, "stop": ["STOP_HERE"],
+                    "max_tokens": n_to_stop if i > 1 else 32, "temperature": 0.0, "stop": ["STOP_HERE"],
                 }, headers={"X-EMX-Tenant": f"t{i}"})
                 results.append((rc, body["choices"][0]["message"]["content"], body["choices"][0]["finish_reason"]))
             else:
                 sse = _post_sse(f"{base_b}/v1/chat/completions", {
                     "prompt_token_ids": [1] * 64,
-                    "max_tokens": 32, "temperature": 0.0, "stop": ["STOP_HERE"], "stream": True,
+                    "max_tokens": n_to_stop if i > 1 else 32, "temperature": 0.0, "stop": ["STOP_HERE"], "stream": True,
                 }, headers={"X-EMX-Tenant": f"t{i}"})
                 cks = [json.loads(l[6:]) for l in sse if l.startswith("data: ") and l != "data: [DONE]"]
                 txt = "".join(c["choices"][0]["delta"].get("content", "") for c in cks)
@@ -719,6 +725,7 @@ def test_a3_a4_a5_a6_a7_http_all_dialects_and_batched() -> None:
         for rc, txt, fr in results:
             assert rc == 200 and txt == "Hello world! " and fr == "stop", f"A5 FAILED: {results}"
         time.sleep(0.05)
+        assert eng_b.requests_served == 4, f"A5 FAILED: {eng_b.requests_served} requests counted, not 4"
         assert eng_b._sched is not None and len(eng_b._sched.active) == 0, "A5 FAILED: slot leaked on batched stop!"
         assert eng_b._kv_pool.num_free_blocks == free_b0, "A5 FAILED: KV block leaked on batched stop!"
     finally:

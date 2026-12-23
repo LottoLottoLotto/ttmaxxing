@@ -1006,12 +1006,14 @@ class NemoChonkBatchedRunner:
         row_sampling: Optional[Sequence[Optional[SamplingConfig]]] = None,
         skip_trace: bool = False,
         allow_capture: bool = True,
+        on_launched: Callable[[], None] = lambda: None,
     ) -> Tuple[List[int], object]:
         """Execute one B-row decode step (traced by default; untraced when skip_trace=True
         or when allow_capture=False and no trace exists for (B, kv_lim) mid-prefill).
 
         Returns the argmax of every row and None, all logits [B, V] with `return_logits`, or, with TTMX_BATCHED_MINP
-        and `row_sampling` (None for rows that need only the argmax), what `_pick` returns for each row."""
+        and `row_sampling` (None for rows that need only the argmax), what `_pick` returns for each row.
+        `on_launched`: see `StepCmd`."""
         assert len(slot_ids) == B and len(token_ids) == B and len(positions) == B
         max_pos = max((int(p) for s, p in zip(slot_ids, positions) if int(s) >= 0), default=0)
         kv_lim = self.kv_tier_for_pos(max_pos)
@@ -1021,6 +1023,7 @@ class NemoChonkBatchedRunner:
         elif has_trace:
             use_traced = True
         elif allow_capture:
+            on_launched()
             self.ensure_trace(B, kv_lim)
             use_traced = True
         else:
@@ -1035,7 +1038,9 @@ class NemoChonkBatchedRunner:
         vb["uses"] += 1
         if use_traced:
             self.session.execute_trace(self._trace_names[(B, kv_lim)], blocking=False)
+            on_launched()
         else:
+            on_launched()
             self._run_batched_graph(B, kv_lim)
         for s in slots:
             if s >= 0:
@@ -1080,9 +1085,11 @@ class NemoChonkBatchedRunner:
         self,
         users: int,
         rows: Sequence[Tuple[int, int, int, int, Sequence[int], SamplingConfig, bool]],
+        on_launched: Callable[[], None] = lambda: None,
     ) -> List[Tuple[Tuple[int, ...], int]]:
         """One cycle with drafts: for each user (lane, slot, current token, its position, block table, sampling, whether
-        to draft) its new tokens and how many drafts it had. The tokens are those that plain steps give."""
+        to draft) its new tokens and how many drafts it had. The tokens are those that plain steps give. `on_launched`
+        (see `StepCmd`) is called after the second launch: the host has work between the two."""
         assert self.drafts is not None and self.use_minp
         traces = self.draft_traces(users, [r[3] for r in rows])
         assert traces is not None
@@ -1101,6 +1108,7 @@ class NemoChonkBatchedRunner:
         self._write_inputs(B, states, states_out, toks, pos, tables)
         vb["uses"] += 1
         self.session.execute_trace(traces[1], blocking=False)
+        on_launched()
         self.last_step_traced = True
         picks = self._read_picks(B)
 

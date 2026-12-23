@@ -249,10 +249,13 @@ class Server:
         r.safe = set() if yielding else None
         r.assert_traces_safe = lambda names, live, shape_key: r.safe.update(names)
         r.assert_yield_safe = lambda B, tier, live, shape_key: r.safe.add(("plain", B, tier))
+        launched: List[str] = []
         res = self.ad.decode_step(StepCmd(
+            on_launched=lambda: launched.append(r.steps[-1][0]),
             mode="plain_yield_traced" if yielding else "plain", slot_ids=tuple(slots), token_ids=tuple(toks),
             logical_pos=tuple(x.pos for x in xs), block_tables=tuple(x.blocks for x in xs), max_new_remaining=tuple(room),
             sampling=tuple(self.users[x.u].sampling if l or not f else SamplingConfig() for x, f, l in zip(xs, feeding, last))))
+        assert launched == [r.steps[-1][0]] and launched[0] in ("plain", "verify"), (launched, r.steps[-2:])
         self.drafted += sum(res.drafted_counts)
         self.accepted += sum(res.accepted_counts)
         for s, x, got, f, n in zip(slots, xs, res.emitted_tokens, feeding, room):
@@ -591,8 +594,8 @@ def test_gather_kernel() -> None:
 def test_mutations() -> None:
     real_step, real_commit, real_copy = brn.NemoChonkBatchedRunner.step_drafts, bd.BatchedDrafts.commit, copy_rows
 
-    def keeps_the_state_after_the_draft(self, users, rows):
-        out = real_step(self, users, rows)
+    def keeps_the_state_after_the_draft(self, users, rows, **kw):
+        out = real_step(self, users, rows, **kw)
         for (lane, slot, *_), (tokens, n) in zip(rows, out):
             if n:
                 self._state_of[slot] = slot + self.max_slots

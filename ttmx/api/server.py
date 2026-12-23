@@ -31,6 +31,7 @@ from ttmx.core.prefix_store import DEFAULT_BUDGET_GB, PrefixCache, PrefixStore
 from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT
 from ttmx.core.scheduler import HybridScheduler, ScheduledRequest, compute_yield_policy
 from ttmx.core.stop import StopMatcher, normalize_stop_strings
+from ttmx.core.stream_text import AnswerText, StreamText
 
 
 _SUPPORTED_CHAT_KEYS = frozenset({
@@ -124,10 +125,14 @@ def _check_multimodal_parts(req: Dict[str, Any], has_vision: bool) -> Optional[s
 
 
 class TokenizerLike(Protocol):
+    THINK_START: Optional[int]
+    THINK_END: Optional[int]
+
     def format_chat(self, messages: List[Dict[str, Any]], reasoning_effort: str = "medium") -> List[int]: ...
     def encode_text(self, text: str) -> List[int]: ...
     def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str: ...
     def split_thinking_and_final(self, gen_ids: List[int]) -> Tuple[List[int], List[int]]: ...
+    def stream_text(self) -> StreamText: ...
 
 
 class EngineDriver(Protocol):
@@ -139,6 +144,7 @@ class EngineDriver(Protocol):
     requests_served: int
     lock: threading.Lock
 
+    def count_served(self) -> None: ...
     def generate(self, prompt_ids: List[int], max_new: int, **kwargs: Any) -> Iterator[Tuple[str, Any]]: ...
     def loaded_runtime_info(self) -> Dict[str, Any]:
         """Return actual LOADED runtime configuration from the adapter (never CLI flags)."""
@@ -167,7 +173,41 @@ class AdmissionRejectedError(Exception):
         self.retry_after = retry_after
 
 
-class InProcessEngine:
+class _Events(queue.SimpleQueue):
+    """What a request's client gets. Clients turn tokens into text and send it, and a decode step that is about to be
+    launched would wait for them (Python's global lock). With several users that costs more than a millisecond per step,
+    so their tokens are held until the next step runs on the device. One user would gain nothing."""
+
+    def __init__(self) -> None:
+        self._held: List[Tuple[str, Any]] = []
+
+    def hold(self, item: Tuple[str, Any]) -> None:
+        self._held.append(item)
+
+    def hand_out(self) -> None:
+        for item in self._held:
+            super().put(item)
+        self._held.clear()
+
+    def put(self, item: Optional[Tuple[str, Any]]) -> None:
+        self.hand_out()
+        super().put(item)
+
+
+class _ServedRequests:
+    """Counts every answered request once: when its client takes the end of the answer, or by the HTTP handler when a stop
+    string ends it before. The engine cannot count by itself: it may reach the end while the handler finds the stop."""
+
+    def __init__(self) -> None:
+        self.requests_served = 0
+        self._served_lock = threading.Lock()
+
+    def count_served(self) -> None:
+        with self._served_lock:
+            self.requests_served += 1
+
+
+class InProcessEngine(_ServedRequests):
     """Drives a TTModelAdapter directly in-process (ideal for Docker + emx SIGTERM lifecycle)."""
 
     def __init__(
@@ -191,7 +231,7 @@ class InProcessEngine:
         self.startup_s = float(getattr(adapter, "startup_s", 0.0))
         self.ready = True
         self.health_state = "ready"
-        self.requests_served = 0
+        super().__init__()
         self.queue_wait_s_total = 0.0
         self.prefill_s_total = 0.0
         self.decode_s_total = 0.0
@@ -255,6 +295,7 @@ class InProcessEngine:
         self._sched: Optional[HybridScheduler] = None
         self._sched_cond = threading.Condition()
         self._req_meta: Dict[str, dict] = {}
+        self._holding: List[_Events] = []
         self._worker: Optional[threading.Thread] = None
         if self.total_slots > 1:
             d_quant = int(os.environ.get("TTMX_DECODE_QUANTUM", "1"))
@@ -355,7 +396,6 @@ class InProcessEngine:
             decode_s = max(0.0, time.perf_counter() - meta["t_dec0"]) if meta["t_dec0"] > 0 else 0.0
             self.decode_s_total += decode_s
             self.decode_tokens_total += len(req.generated_ids)
-            self.requests_served += 1
             meta["out_q"].put((
                 "done",
                 {
@@ -441,6 +481,12 @@ class InProcessEngine:
 
         return {"prefix_state": restore.prefix.state if restore is not None else None, "save_at": cuts, "on_saved": on_saved}
 
+    def _hand_out(self) -> None:
+        """Give the clients the tokens of the last step. Called when the next step is launched, or before other work."""
+        for events in self._holding:
+            events.hand_out()
+        self._holding.clear()
+
     def _batched_worker_loop(self) -> None:
         assert self._sched is not None
         bs = self.info.kv_block_size
@@ -454,6 +500,7 @@ class InProcessEngine:
                 while not (self._closed or self._sched.active or self._sched._tenant_order or self._prefixes.saving):
                     self._sched_cond.wait(timeout=0.05)
                 if self._closed:
+                    self._hand_out()
                     break
                 # Step B-2: Expire queued requests whose wait exceeded queue_timeout_s -> HTTP 429
                 expired = self._sched.expire_timed_out_queued(time.monotonic(), self._queue_timeout_s)
@@ -504,6 +551,7 @@ class InProcessEngine:
                         break
                 requests_wait = bool(self._sched._tenant_order)  # perhaps for blocks that a save holds
             if kind == "idle" or not batch:
+                self._hand_out()
                 if wip_req is not None:
                     self._prepare_one_slice(wip_req, self._wipe_slice_idle)
                 else:
@@ -515,6 +563,7 @@ class InProcessEngine:
                 with self._sched_cond:
                     n_live_all = sum(1 for r in self._sched.active.values() if not r.cancelled and not r.finished)
                 if n_live_all > 1:
+                    self._hand_out()
                     self.adapter.demote_solo_spec_to_batched()
 
             # B7-2: Lone request on slot 0 uses NemoChonkSpecRunner directly (100% parity with 1-slot!)
@@ -607,6 +656,7 @@ class InProcessEngine:
                     batch = list(batch) + [r for r in short_pf if r.req_id not in seen]
 
             if kind == "prefill":
+                self._hand_out()
                 req = batch[0]
                 if req.cancelled:
                     with self._sched_cond:
@@ -666,6 +716,7 @@ class InProcessEngine:
                             force_untraced=(not use_traced_yield),
                             yield_traced=use_traced_yield,
                         )
+                    self._hand_out()
                     t_yd1 = time.perf_counter()
                     yield_dec_s[0] += t_yd1 - t_yd0
                     last_yield_end_t[0] = t_yd1
@@ -728,7 +779,10 @@ class InProcessEngine:
                 self._execute_batched_decode_turn(live, force_untraced=False)
             # Step B-2: Interleave at most ONE bounded wipe or restore slice (~12 ms) per active turn
             if wip_req is not None and wip_req.is_preparing:
+                self._hand_out()
                 self._prepare_one_slice(wip_req, self._wipe_slice_concurrent)
+            if self._prefixes.saving:
+                self._hand_out()
             self._prefixes.save_slice(urgent=requests_wait)
 
     def _execute_batched_decode_turn(
@@ -792,6 +846,7 @@ class InProcessEngine:
             block_tables=tuple(tuple(r.block_ids) for r in live),
             sampling=tuple(samp_in),
             max_new_remaining=tuple(rem_in),
+            on_launched=self._hand_out,
         )
         # A1: Validate each request individually first so a corrupted request errors alone
         # without killing clean concurrent clients and WITHOUT calling self.adapter.decode_step!
@@ -830,6 +885,8 @@ class InProcessEngine:
                     r.cancelled = True
                     self._finish_batched_req(r, "error")
             return
+        finally:
+            self._hand_out()
         t_step_done = time.perf_counter()
         for idx_r, r in enumerate(live):
             meta = self._req_meta.get(r.req_id)
@@ -864,10 +921,11 @@ class InProcessEngine:
                 if idx_r < len(res.drafted_counts):
                     meta["drafted"] = meta.get("drafted", 0) + res.drafted_counts[idx_r]
             done_reason = ""
+            hold = len(live) > 1
             for tok_i in res.emitted_tokens[idx_r]:
                 r.generated_ids.append(tok_i)
                 if meta is not None and not r.cancelled:
-                    meta["out_q"].put(("tok", tok_i))
+                    (meta["out_q"].hold if hold else meta["out_q"].put)(("tok", tok_i))
                 if tok_i in self._eos:
                     done_reason = "stop"
                     break
@@ -875,6 +933,11 @@ class InProcessEngine:
                     done_reason = "length"
                     break
             r.decode_pos += len(res.emitted_tokens[idx_r])
+            if meta is not None:
+                if done_reason:
+                    meta["out_q"].hand_out()
+                elif hold:
+                    self._holding.append(meta["out_q"])
             if done_reason or r.cancelled:
                 with self._sched_cond:
                     self._finish_batched_req(r, done_reason or "cancelled")
@@ -922,7 +985,7 @@ class InProcessEngine:
     ) -> Iterator[Tuple[str, Any]]:
         assert self._sched is not None
         need_blocks = self.validate_admission(prompt_ids, max_new, spec_k=spec_k)
-        out_q: "queue.Queue[Optional[Tuple[str, Any]]]" = queue.Queue()
+        out_q = _Events()
         with self._sched_cond:
             if self._closed:
                 raise RuntimeError("engine is closed")
@@ -963,6 +1026,8 @@ class InProcessEngine:
                     break
                 if item[0] == "error":
                     raise item[1]
+                if item[0] == "done":
+                    self.count_served()
                 yield item
         finally:
             if not req.finished:
@@ -1103,7 +1168,7 @@ class InProcessEngine:
                 decode_ms = decode_s * 1000.0
                 self.decode_s_total += decode_s
                 self.decode_tokens_total += generated
-                self.requests_served += 1
+                self.count_served()
                 yield (
                     "done",
                     {
@@ -1163,7 +1228,7 @@ class InProcessEngine:
             self.adapter.close()
 
 
-class EngineClient:
+class EngineClient(_ServedRequests):
     """Drives a resident ttmx.engine subprocess over Strata's stdin/stdout line protocol."""
 
     def __init__(self, cmd: List[str], env: Optional[Dict[str, str]] = None, ready_timeout_s: float = 300.0) -> None:
@@ -1176,7 +1241,7 @@ class EngineClient:
         self.has_vision: bool = False
         self.startup_s: float = 0.0
         self.ready: bool = False
-        self.requests_served: int = 0
+        super().__init__()
         self._closed: bool = False
 
         self.proc = subprocess.Popen(
@@ -1258,7 +1323,7 @@ class EngineClient:
                     yield ("reused", int(s[7:]))
                 elif s.startswith("DONE "):
                     p = s.split()
-                    self.requests_served += 1
+                    self.count_served()
                     yield (
                         "done",
                         {
@@ -1596,6 +1661,7 @@ class _Handler(BaseHTTPRequestHandler):
         t_first_tok = 0.0
         matcher = StopMatcher(stops)
         is_completions = (path == "/v1/completions")
+        answer = AnswerText(srv.tok, split=not is_completions)
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens,
             temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
@@ -1611,14 +1677,10 @@ class _Handler(BaseHTTPRequestHandler):
                         ttft_ms = (t_first_tok - t_req0) * 1000.0
                     generated.append(int(val))
                     if stops:
-                        if is_completions:
-                            match_src = srv.tok.decode(generated, skip_special_tokens=True)
-                        else:
-                            # A3: chat matches stop strings ONLY on final answer, never hidden reasoning
-                            _, f_ids = srv.tok.split_thinking_and_final(generated)
-                            match_src = srv.tok.decode(f_ids, skip_special_tokens=True) if f_ids else ""
-                        if match_src:
-                            _, hit_stop = matcher.feed(match_src)
+                        # A3: chat matches stop strings ONLY on final answer, never hidden reasoning
+                        answer.add(int(val))
+                        if answer.final:
+                            _, hit_stop = matcher.feed(answer.final)
                             if hit_stop:
                                 break
                 elif kind == "done":
@@ -1633,7 +1695,7 @@ class _Handler(BaseHTTPRequestHandler):
             gen_iter.close()
 
         if matcher.stopped and not done_meta:
-            srv.engine.requests_served += 1
+            srv.engine.count_served()
 
         t_end = time.perf_counter()
         wall_decode_ms = (t_end - t_first_tok) * 1000.0 if t_first_tok > 0 else 0.0
@@ -1743,6 +1805,7 @@ class _Handler(BaseHTTPRequestHandler):
         reused_tokens = 0
         matcher = StopMatcher(stops)
         think_matcher = StopMatcher(())  # U+FFFD holdback only; never stops on hidden reasoning
+        answer = AnswerText(srv.tok, split=not is_completions)
         full_final = ""
         full_think = ""
         gen_iter = srv.engine.generate(
@@ -1756,8 +1819,9 @@ class _Handler(BaseHTTPRequestHandler):
                     reused_tokens = int(val)
                 elif kind == "tok":
                     generated.append(int(val))
+                    answer.add(int(val))
                     if is_completions:
-                        full_final = srv.tok.decode(generated, skip_special_tokens=True)
+                        full_final = answer.final
                         delta, hit_stop = matcher.feed(full_final)
                         if delta:
                             _sse(
@@ -1772,9 +1836,8 @@ class _Handler(BaseHTTPRequestHandler):
                         if hit_stop:
                             break
                     else:
-                        t_ids, f_ids = srv.tok.split_thinking_and_final(generated)
-                        if t_ids:
-                            full_think = srv.tok.decode(t_ids, skip_special_tokens=True)
+                        if answer.think is not None:
+                            full_think = answer.think
                             t_delta, _ = think_matcher.feed(full_think)
                             if t_delta:
                                 _sse(
@@ -1786,8 +1849,8 @@ class _Handler(BaseHTTPRequestHandler):
                                         "choices": [{"index": 0, "delta": {"reasoning_content": t_delta}, "finish_reason": None}],
                                     }
                                 )
-                        if f_ids:
-                            full_final = srv.tok.decode(f_ids, skip_special_tokens=True)
+                        if answer.final is not None:
+                            full_final = answer.final
                             delta, hit_stop = matcher.feed(full_final)
                             if delta:
                                 _sse(
@@ -1841,7 +1904,7 @@ class _Handler(BaseHTTPRequestHandler):
                         )
 
             if matcher.stopped and not done_meta:
-                srv.engine.requests_served += 1
+                srv.engine.count_served()
             reused = int(done_meta.get("reused", reused_tokens))
             finish_reason = "stop" if matcher.stopped else done_meta.get("finish_reason", "length")
             _sse(
@@ -1963,6 +2026,7 @@ class _Handler(BaseHTTPRequestHandler):
             generated: List[int] = []
             done_meta: Dict[str, Any] = {}
             reused_tokens = 0
+            answer = AnswerText(srv.tok)
             full_final = ""
             gen_iter = srv.engine.generate(
                 prompt_ids, max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
@@ -1975,9 +2039,9 @@ class _Handler(BaseHTTPRequestHandler):
                     elif kind == "tok":
                         generated.append(int(val))
                         # A3: messages matches stop_sequences ONLY on final answer, never hidden reasoning
-                        _, f_ids = srv.tok.split_thinking_and_final(generated)
-                        if f_ids:
-                            full_final = srv.tok.decode(f_ids, skip_special_tokens=True)
+                        answer.add(int(val))
+                        if answer.final is not None:
+                            full_final = answer.final
                             delta, hit_stop = matcher.feed(full_final)
                             if delta:
                                 _ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": delta}})
@@ -1991,7 +2055,7 @@ class _Handler(BaseHTTPRequestHandler):
                         _ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": tail_delta}})
                 _ev("content_block_stop", {"type": "content_block_stop", "index": 0})
                 if matcher.stopped and not done_meta:
-                    srv.engine.requests_served += 1
+                    srv.engine.count_served()
                 if matcher.stopped:
                     stop_reason = "stop_sequence"
                     stop_seq = matcher.matched_stop
@@ -2029,6 +2093,7 @@ class _Handler(BaseHTTPRequestHandler):
         generated = []
         done_meta = {}
         reused_tokens = 0
+        answer = AnswerText(srv.tok)
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
             seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
@@ -2040,9 +2105,9 @@ class _Handler(BaseHTTPRequestHandler):
                 elif kind == "tok":
                     generated.append(int(val))
                     if stops:
-                        _, f_ids = srv.tok.split_thinking_and_final(generated)
-                        if f_ids:
-                            _, hit_stop = matcher.feed(srv.tok.decode(f_ids, skip_special_tokens=True))
+                        answer.add(int(val))
+                        if answer.final:
+                            _, hit_stop = matcher.feed(answer.final)
                             if hit_stop:
                                 break
                 elif kind == "done":
@@ -2053,7 +2118,7 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             gen_iter.close()
         if matcher.stopped and not done_meta:
-            srv.engine.requests_served += 1
+            srv.engine.count_served()
         think_ids, final_ids = srv.tok.split_thinking_and_final(generated)
         content_blocks: List[Dict[str, Any]] = []
         if think_ids:
@@ -2135,6 +2200,7 @@ class _Handler(BaseHTTPRequestHandler):
         generated: List[int] = []
         done_meta: Dict[str, Any] = {}
         reused_tokens = 0
+        answer = AnswerText(srv.tok)
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
             seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
@@ -2146,9 +2212,9 @@ class _Handler(BaseHTTPRequestHandler):
                 elif kind == "tok":
                     generated.append(int(val))
                     if stops:
-                        _, f_ids = srv.tok.split_thinking_and_final(generated)
-                        if f_ids:
-                            _, hit_stop = matcher.feed(srv.tok.decode(f_ids, skip_special_tokens=True))
+                        answer.add(int(val))
+                        if answer.final:
+                            _, hit_stop = matcher.feed(answer.final)
                             if hit_stop:
                                 break
                 elif kind == "done":
@@ -2159,7 +2225,7 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             gen_iter.close()
         if matcher.stopped and not done_meta:
-            srv.engine.requests_served += 1
+            srv.engine.count_served()
         think_ids, final_ids = srv.tok.split_thinking_and_final(generated)
         out_text = srv.tok.decode(final_ids if final_ids else generated, skip_special_tokens=True)
         if matcher.stopped:

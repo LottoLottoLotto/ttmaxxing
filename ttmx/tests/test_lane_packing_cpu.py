@@ -68,7 +68,7 @@ class Runner:
         self.checked = (B, tier)
 
     def step_batched(self, B, slots, tokens, positions, *, block_tables, return_logits=False, skip_trace=False,
-                     allow_capture=True):
+                     allow_capture=True, on_launched=None):
         if not allow_capture:  # a step between two layers of someone's prefill
             tier = self.kv_tier_for_pos(max(p for s, p in zip(slots, positions) if s >= 0))
             assert skip_trace or self.checked == (B, tier), "a trace was replayed without the arena check for it"

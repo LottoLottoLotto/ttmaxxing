@@ -1046,7 +1046,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 poss[b] = int(cmd.logical_pos[i])
                 if bt_rows is not None:
                     bt_rows[b] = tuple(int(x) for x in cmd.block_tables[i])
-            want = self._logits_request(rows)
+            want = dict(self._logits_request(rows), on_launched=cmd.on_launched)
             if cmd.mode == "plain_yield_traced":
                 max_pos = max((int(p) for s, p in zip(sids, poss) if int(s) >= 0), default=0)
                 kv_lim = self._batched.kv_tier_for_pos(max_pos)
@@ -1155,7 +1155,7 @@ class NemoChonkAdapter(TTModelAdapter):
             return None
         if yielding:
             self._batched.assert_traces_safe(traces, self._yield_live_tensors, shape_key=self._yield_shape_key)
-        got = self._batched.step_drafts(B, rows)
+        got = self._batched.step_drafts(B, rows, on_launched=cmd.on_launched)
         self.last_step_traced = True
         return StepResult(
             slot_ids=tuple(cmd.slot_ids),
