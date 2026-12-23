@@ -86,8 +86,6 @@ launch:
     - -e
     - TTMX_GROUP_PREFILL
     - -e
-    - TTMX_GUESS_THINKING
-    - -e
     - TTMX_BATCHED_MINP
     - -e
     - TTMX_PACK_LANES

@@ -1817,7 +1817,9 @@
 - **Users who decode wait longer at once, but only once:** when four short prompts arrive next to four users, the longest gap between two tokens is 203 ms instead of 131, and the four prompts all have their first token after 210 ms instead of 441.
 - The trace region has 165 of 256 MiB per chip in use. The KV pool keeps its 5,827 blocks, and 825 MiB of DRAM stay free after the start, of which prefill needs 752.
 
-## 2026-12-23 — `think-marker`: the marker that begins the thinking is prefilled with the prompt (not run on cards yet)
-- **`TTMX_GUESS_THINKING=1`, off by default while it is tested.** Nearly every chat answer begins with the same hidden token. It is now added to the prompt, so the prefill gives the first visible token as well, one decode step earlier. If the model wants another first token, the prompt is prefilled again without the marker; `/health` counts these as `wrong_guesses`.
-- **Answers change once:** the marker is computed in the prefill instead of in a decode step, and the two round differently. A request still gets the same answer alone, in a batch, in a group or from a saved prefix.
+## 2026-12-23 — `first-token-final`: the first visible token comes one decode step earlier
+- **Answers to chats change once, against `ac575b6`.** Nearly every chat answer begins with the same hidden token, the one that starts the thinking. It is now prefilled with the prompt, so the prefill gives the token after it as well. The prefill and a decode step round differently; in the stage, 13 of 40 greedy and sampled answers of 64 tokens became other ones. From now on a request again gets the same answer alone, in a batch, in a group or from a saved prefix.
+- **If the model wants another first token,** the prompt is prefilled again without the guess. `/health` counts these as `wrong_guesses`. On cards the token was right for 252 of 252 chats at each of `low`, `medium`, `high` and `max`, with a probability of at least 0.9999.
 - It applies to chat completions, messages and responses whose last message is the user's, with any effort but `none`. Texts in `/v1/completions` and prompts given as token ids are never touched.
+- **While the host chooses the experts of a prompt of up to 128 tokens, the cards already run the shared expert.** This does not change a bit. One user with 43 tokens: prefill 81.5 -> 75.9 ms.
+- **Time to the first token on cards,** sparkDash with 1 / 2 / 4 / 8 streams: 110 / 159 / 207 / 292 -> 91 / 120 / 164 / 259 ms, before the shared expert change. Decode 83.3 / 145.3 / 241.4 / 351.3 tok/s.

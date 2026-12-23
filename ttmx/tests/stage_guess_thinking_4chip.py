@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""Stage check of the guessed first token (`TTMX_GUESS_THINKING`) in the server's adapter and engine on 4 chips.
+"""Stage check of the guessed first token in the server's adapter and engine on 4 chips.
 
     stage_guess_thinking_4chip.py --out raw/guess_thinking.json
 
@@ -24,8 +24,6 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-
-os.environ["TTMX_GUESS_THINKING"] = "1"
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))

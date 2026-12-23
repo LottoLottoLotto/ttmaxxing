@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests of the guessed first token (`TTMX_GUESS_THINKING`): it is prefilled with the prompt and may be wrong.
+"""CPU tests of the guessed first token of an answer: it is prefilled with the prompt and may be wrong.
 
   chunks           the guess is in one chunk with the last token of the prompt, and moves no saved prefix
   adapter          both tokens are drawn from the right logits at the right position, on every prefill path

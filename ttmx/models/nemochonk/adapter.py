@@ -128,6 +128,7 @@ def _first_token(logits: torch.Tensor, sampling: SamplingConfig, end: int) -> Tu
 class NemoChonkAdapter(TTModelAdapter):
     """Wraps our verified NemoChonk runtime behind TTModelAdapter (single source of truth)."""
 
+    takes_guesses = True
     _lanes: Optional[LaneAssigner] = None  # None: a slot's row in a batched step is its slot number
     _solo_h: Optional[torch.Tensor] = None  # hidden state of a lone user who was moved into the batch
 
@@ -559,7 +560,6 @@ class NemoChonkAdapter(TTModelAdapter):
                 "expert_batch": expert_batch(),
                 "expert_rows": expert_rows(),
                 "group_prefill": bool(self._group_prefill is not None and self._group_prefill.live),
-                "guess_thinking": env_flag("TTMX_GUESS_THINKING"),
                 "traced_prefill": bool(self._traced_prefill is not None and self._traced_prefill.live),
                 "fused_ffn_act": env_flag("TTMX_FUSED_FFN_ACT"),
                 "coupled_drafts": bool(self.runner is not None and self.runner.coupled_drafts),
@@ -1117,10 +1117,6 @@ class NemoChonkAdapter(TTModelAdapter):
             drafts.start(slot, n, self._traced_prefill.read_last_h(), token)
         ms = (time.perf_counter() - t0) * 1000.0
         return token, {"prefill_path": "traced", "prefill_ms": ms, "chunked_prefill_ms": ms, "trace_recapture_ms": 0.0, **before}
-
-    @property
-    def takes_guesses(self) -> bool:
-        return env_flag("TTMX_GUESS_THINKING")
 
     @property
     def prefill_group(self) -> int:
