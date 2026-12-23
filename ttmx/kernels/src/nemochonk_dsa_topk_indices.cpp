@@ -4,7 +4,8 @@
 //   STAGE 2: Fused speculative-threshold fast path (if 17-bit prev_tau17 from Stage 1 collected
 //            a clean superset >= K with zero overflow, skips coarse_hist read completely and
 //            emits exact top-K right in Stage 2!). On miss, reduces coarse_hist -> target_hi.
-//   STAGE 4: Fallback exact fine-radix + ascending emit (returns in ~3us when Stage 2 hit!).
+//   STAGE 4: Fallback exact fine-radix + ascending emit (returns in ~3us when Stage 2 hit!). It reads the candidates
+//            once per step instead of keeping them, so any number of them is handled exactly.
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -268,7 +269,6 @@ void kernel_main() {
         const auto cnt_acc  = TensorAccessor(tensor_accessor::make_interleaved_dspec<in3_is_dram>(), in3_addr, 64u);
 
         const uint32_t out_base   = get_write_ptr(tt::CBIndex::c_1);
-        const uint32_t pairs_base = get_write_ptr(tt::CBIndex::c_2);
         const uint32_t stg_base   = get_write_ptr(tt::CBIndex::c_3);
         const uint32_t hist_base  = get_write_ptr(tt::CBIndex::c_4);
         uint32_t* out_idx = reinterpret_cast<uint32_t*>(out_base);
@@ -285,42 +285,31 @@ void kernel_main() {
         uint32_t* fine3 = fine2 + 256u;
         for (uint32_t i = 0; i < 256u; ++i) { fine2[i] = 0u; fine3[i] = 0u; }
 
-        uint32_t* pairs = reinterpret_cast<uint32_t*>(pairs_base);
-        uint32_t total_pairs = 0u;
-        for (uint32_t w0 = 0; w0 < kNumWorkers && total_pairs < kMaxTotalCand; w0 += 4u) {
-            const uint32_t batch = (w0 + 4u <= kNumWorkers) ? 4u : (kNumWorkers - w0);
-            uint32_t nws[4];
-            uint32_t any_rd = 0u;
-            for (uint32_t b = 0; b < batch; ++b) {
-                uint32_t nw = reinterpret_cast<volatile uint32_t*>(meta_base + 192u + (w0 + b) * 64u)[0];
-                if (nw > kMaxWorkerCand) nw = kMaxWorkerCand;
-                nws[b] = nw;
-                if (nw > 0u) {
-                    const uint32_t rd_bytes = ((nw * 8u) + 63u) & ~63u;
-                    noc_async_read(get_noc_addr(lane_b * kNumWorkers + w0 + b, cand_acc),
-                                   stg_base + b * kMaxWorkerCand * 8u, rd_bytes);
-                    any_rd = 1u;
-                }
-            }
-            if (any_rd) noc_async_read_barrier();
-            for (uint32_t b = 0; b < batch && total_pairs < kMaxTotalCand; ++b) {
-                const uint32_t nw = nws[b];
-                if (nw == 0u) continue;
-                const uint32_t* stg = reinterpret_cast<const uint32_t*>(stg_base + b * kMaxWorkerCand * 8u);
-                const uint32_t copy_n = (total_pairs + nw <= kMaxTotalCand) ? nw : (kMaxTotalCand - total_pairs);
-                for (uint32_t i = 0; i < copy_n; ++i) {
-                    const uint32_t ord = stg[i * 2u + 1u];
-                    const uint32_t hi  = ord >> 22;
-                    if (hi >= target_hi) {
-                        pairs[total_pairs * 2u]      = stg[i * 2u];
-                        pairs[total_pairs * 2u + 1u] = ord;
-                        total_pairs++;
-                        if (hi == target_hi) fine2[(ord >> 14) & 0xFFu]++;
-                        if (total_pairs >= kMaxTotalCand) break;
+        // Calls fn(position, ord32) for every candidate in or above target_hi, in position order.
+        const auto visit = [&](auto&& fn) {
+            for (uint32_t w0 = 0; w0 < kNumWorkers; w0 += 4u) {
+                const uint32_t batch = (w0 + 4u <= kNumWorkers) ? 4u : (kNumWorkers - w0);
+                uint32_t nws[4];
+                for (uint32_t b = 0; b < batch; ++b) {
+                    uint32_t nw = reinterpret_cast<volatile uint32_t*>(meta_base + 192u + (w0 + b) * 64u)[0];
+                    if (nw > kMaxWorkerCand) nw = kMaxWorkerCand;  // workers never report more
+                    nws[b] = nw;
+                    if (nw > 0u) {
+                        const uint32_t rd_bytes = ((nw * 8u) + 63u) & ~63u;
+                        noc_async_read(get_noc_addr(lane_b * kNumWorkers + w0 + b, cand_acc),
+                                       stg_base + b * kMaxWorkerCand * 8u, rd_bytes);
                     }
                 }
+                noc_async_read_barrier();
+                for (uint32_t b = 0; b < batch; ++b) {
+                    const uint32_t* stg = reinterpret_cast<const uint32_t*>(stg_base + b * kMaxWorkerCand * 8u);
+                    for (uint32_t i = 0; i < nws[b]; ++i) fn(stg[i * 2u], stg[i * 2u + 1u]);
+                }
             }
-        }
+        };
+        visit([&](uint32_t, uint32_t ord) {
+            if ((ord >> 22) == target_hi) fine2[(ord >> 14) & 0xFFu]++;
+        });
 
         uint32_t target_lo = 0u, rem_k2 = rem_k, acc = 0u;
         for (int lo = 255; lo >= 0; --lo) {
@@ -329,10 +318,9 @@ void kernel_main() {
             acc += cnt;
         }
         const uint32_t tau18 = (target_hi << 8) | target_lo;
-        for (uint32_t i = 0; i < total_pairs; ++i) {
-            const uint32_t ord = pairs[i * 2u + 1u];
+        visit([&](uint32_t, uint32_t ord) {
             if ((ord >> 14) == tau18) fine3[(ord >> 6) & 0xFFu]++;
-        }
+        });
         uint32_t target_b3 = 0u, tie_budget = rem_k2;
         acc = 0u;
         for (int b3 = 255; b3 >= 0; --b3) {
@@ -343,15 +331,12 @@ void kernel_main() {
         const uint32_t tau26 = (tau18 << 8) | target_b3;
 
         uint32_t emitted = 0u, ties_left = tie_budget;
-        for (uint32_t i = 0; i < total_pairs && emitted < K; ++i) {
-            const uint32_t o26 = pairs[i * 2u + 1u] >> 6;
-            if (o26 > tau26) {
-                out_idx[emitted++] = pairs[i * 2u];
-            } else if (o26 == tau26 && ties_left > 0u) {
-                out_idx[emitted++] = pairs[i * 2u];
-                ties_left--;
-            }
-        }
+        visit([&](uint32_t pos, uint32_t ord) {
+            const uint32_t o26 = ord >> 6;
+            if (emitted >= K || o26 < tau26 || (o26 == tau26 && ties_left == 0u)) return;
+            if (o26 == tau26) ties_left--;
+            out_idx[emitted++] = pos;
+        });
         if (emitted > 0u) noc_async_write(out_base, get_noc_addr(lane_b, idx_acc), emitted * 4u);
         volatile uint32_t* len_buf = reinterpret_cast<volatile uint32_t*>(meta_base + 64u);
         len_buf[0] = emitted;

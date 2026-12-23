@@ -215,7 +215,6 @@ def run_dsa_topk_pipeline(
     cbs4 = [
         ttnn.CBDescriptor(total_size=meta_bytes, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, meta_bytes)]),
         ttnn.CBDescriptor(total_size=int(K) * 4, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint32, int(K) * 4)]),
-        ttnn.CBDescriptor(total_size=_MAX_TOTAL_CAND * 8, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(2, ttnn.uint32, _MAX_TOTAL_CAND * 8)]),
         ttnn.CBDescriptor(total_size=4 * MAX_WORKER_CAND * 8, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(3, ttnn.uint32, 4 * MAX_WORKER_CAND * 8)]),
         ttnn.CBDescriptor(total_size=512 * 4, core_ranges=c_cs, format_descriptors=[ttnn.CBFormatDescriptor(4, ttnn.uint32, 2048)]),
     ]

@@ -165,6 +165,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("lane_packing", [sys.executable, str(root / "ttmx/tests/test_lane_packing_cpu.py")]),
             ("kv_row_append", [sys.executable, str(root / "ttmx/tests/test_kv_row_append_cpu.py")]),
             ("coupled_drafts", [sys.executable, str(root / "ttmx/tests/test_coupled_drafts_cpu.py")]),
+            ("dsa_topk", [sys.executable, str(root / "ttmx/tests/test_dsa_topk_cpu.py")]),
             ("trace_prog_cache_guard", [sys.executable, str(root / "ttmx/tests/test_trace_prog_cache_guard.py")]),
             ("dangling_solo_trace_fix", [sys.executable, str(root / "ttmx/tests/test_dangling_solo_trace_fix.py")]),
             ("master_followup_cpu", [sys.executable, str(root / "ttmx/tests/test_master_followup_cpu.py")]),

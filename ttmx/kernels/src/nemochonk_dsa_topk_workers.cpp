@@ -6,6 +6,11 @@
 //             emits all (pos, ord32) with (ord32 >> 22) >= prev_hi into cand_buf + counts_buf!
 // STAGE == 3: Checks hit flag meta_buf[lane_b][2]. If hit == 1 (99%+ of consecutive tokens),
 //             IMMEDIATELY RETURNS in ~2 us (ZERO DRAM score reads!). On miss, rescans with exact target_hi.
+//
+// Exactness on a miss: a worker can have more than kMaxWorkerCand = K scores in or above the coarse bin target_hi. It
+// then emits its own best K (larger ord32 >> 6 first, then lower position, the order the coordinator uses). A score that
+// is not among them has K better ones in this worker alone, so it cannot be in the global top K. Nothing is dropped
+// that could matter, and the result does not depend on the threshold left by the previous step.
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -116,18 +121,8 @@ void kernel_main() {
     const uint32_t f1_off = fp32_row_f1_byte_off(r);
     const uint32_t row_id = lane_b * kNumWorkers + worker_w;
 
-    if constexpr (kStage == 1) {
-        const auto hist_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<out1_is_dram>(), out1_addr, kCoarseBins * 4u);
-        const uint32_t raw_prev_tau = reinterpret_cast<volatile uint32_t*>(meta_base + 128u)[3];
-        const bool do_spec = (raw_prev_tau > 0u && raw_prev_tau < (1u << 17));
-        const uint32_t prev_tau = do_spec ? raw_prev_tau : (1u << 17);
-
-        uint32_t* coarse = reinterpret_cast<uint32_t*>(work_base);
-        for (uint32_t i = 0; i < kCoarseBins; ++i) coarse[i] = 0u;
-        uint32_t* pairs = reinterpret_cast<uint32_t*>(pair_base);
-        uint32_t n_pairs = 0u;
-        uint32_t ovf = 0u;
-
+    // Calls fn(position, ord32) for every score of this worker, in position order.
+    const auto scan = [&](auto&& fn) {
         for (uint32_t wt0 = wt_beg; wt0 < wt_end; wt0 += 16u) {
             const uint32_t batch = (wt0 + 16u <= wt_end) ? 16u : (wt_end - wt0);
             for (uint32_t i = 0; i < batch; ++i) {
@@ -147,21 +142,35 @@ void kernel_main() {
                 const uint32_t col0 = (wt0 + i) * 32u;
                 const uint32_t lim  = (col0 + 32u <= cur_len) ? 32u : (cur_len - col0);
                 const uint32_t* row = reinterpret_cast<const uint32_t*>(in_base + i * 128u);
-                for (uint32_t c = 0; c < lim; ++c) {
-                    const uint32_t ord = f32_bits_to_ord32(row[c]);
-                    coarse[ord >> 22]++;
-                    if ((ord >> 15) >= prev_tau) {
-                        if (n_pairs < kMaxWorkerCand) {
-                            pairs[n_pairs * 2u]      = col0 + c;
-                            pairs[n_pairs * 2u + 1u] = ord;
-                            n_pairs++;
-                        } else {
-                            ovf = 1u;
-                        }
-                    }
-                }
+                for (uint32_t c = 0; c < lim; ++c) fn(col0 + c, f32_bits_to_ord32(row[c]));
             }
         }
+    };
+
+    if constexpr (kStage == 1) {
+        const auto hist_acc = TensorAccessor(tensor_accessor::make_interleaved_dspec<out1_is_dram>(), out1_addr, kCoarseBins * 4u);
+        const uint32_t raw_prev_tau = reinterpret_cast<volatile uint32_t*>(meta_base + 128u)[3];
+        const bool do_spec = (raw_prev_tau > 0u && raw_prev_tau < (1u << 17));
+        const uint32_t prev_tau = do_spec ? raw_prev_tau : (1u << 17);
+
+        uint32_t* coarse = reinterpret_cast<uint32_t*>(work_base);
+        for (uint32_t i = 0; i < kCoarseBins; ++i) coarse[i] = 0u;
+        uint32_t* pairs = reinterpret_cast<uint32_t*>(pair_base);
+        uint32_t n_pairs = 0u;
+        uint32_t ovf = 0u;
+
+        scan([&](uint32_t pos, uint32_t ord) {
+            coarse[ord >> 22]++;
+            if ((ord >> 15) >= prev_tau) {
+                if (n_pairs < kMaxWorkerCand) {
+                    pairs[n_pairs * 2u]      = pos;
+                    pairs[n_pairs * 2u + 1u] = ord;
+                    n_pairs++;
+                } else {
+                    ovf = 1u;
+                }
+            }
+        });
         noc_async_write(work_base, get_noc_addr(row_id, hist_acc), kCoarseBins * 4u);
         if (do_spec && n_pairs > 0u && ovf == 0u) {
             const uint32_t wr_bytes = ((n_pairs * 8u) + 63u) & ~63u;
@@ -177,35 +186,41 @@ void kernel_main() {
         const uint32_t target_hi = reinterpret_cast<volatile uint32_t*>(meta_base + 128u)[0];
         uint32_t* pairs = reinterpret_cast<uint32_t*>(work_base);
         uint32_t n_pairs = 0u;
-
-        for (uint32_t wt0 = wt_beg; wt0 < wt_end && n_pairs < kMaxWorkerCand; wt0 += 16u) {
-            const uint32_t batch = (wt0 + 16u <= wt_end) ? 16u : (wt_end - wt0);
-            for (uint32_t i = 0; i < batch; ++i) {
-                const uint32_t wt = wt0 + i;
-                uint32_t log_blk = wt >> 1;
-                if (log_blk >= kPtStride) log_blk = kPtStride - 1u;
-                uint32_t phys_blk = pt_arr[log_blk];
-                if (phys_blk >= kMaxBlocks) phys_blk = 0u;
-                uint32_t src_tile = phys_blk * 2u + (wt & 1u);
-                if (src_tile >= pool_wt) src_tile = 0u;
-                const uint64_t tnoc = get_noc_addr(src_tile, sc_acc);
-                noc_async_read(tnoc + f0_off, in_base + i * 128u,       64u);
-                noc_async_read(tnoc + f1_off, in_base + i * 128u + 64u, 64u);
+        const auto keep = [&](uint32_t pos, uint32_t ord) {
+            pairs[n_pairs * 2u]      = pos;
+            pairs[n_pairs * 2u + 1u] = ord;
+            n_pairs++;
+        };
+        uint32_t found = 0u;
+        scan([&](uint32_t pos, uint32_t ord) {
+            if ((ord >> 22) < target_hi) return;
+            if (found++ < kMaxWorkerCand) keep(pos, ord);
+        });
+        if (found > kMaxWorkerCand) {
+            // Too many: find the key of the kMaxWorkerCand-th best score, 10 + 8 + 8 bits at a time, and start again.
+            uint32_t* hist = pairs;
+            uint32_t tau = 0u, left = kMaxWorkerCand;
+            for (uint32_t shift = 22u, bits = 10u;; shift -= 8u, bits = 8u) {
+                const uint32_t bins = 1u << bits;
+                for (uint32_t i = 0; i < bins; ++i) hist[i] = 0u;
+                scan([&](uint32_t, uint32_t ord) {
+                    if (shift == 22u || (ord >> (shift + bits)) == tau) hist[(ord >> shift) & (bins - 1u)]++;
+                });
+                uint32_t bin = bins - 1u;
+                while (bin > 0u && hist[bin] < left) left -= hist[bin--];
+                tau = (tau << bits) | bin;
+                if (shift == 6u) break;
             }
-            noc_async_read_barrier();
-            for (uint32_t i = 0; i < batch && n_pairs < kMaxWorkerCand; ++i) {
-                const uint32_t col0 = (wt0 + i) * 32u;
-                const uint32_t lim  = (col0 + 32u <= cur_len) ? 32u : (cur_len - col0);
-                const uint32_t* row = reinterpret_cast<const uint32_t*>(in_base + i * 128u);
-                for (uint32_t c = 0; c < lim && n_pairs < kMaxWorkerCand; ++c) {
-                    const uint32_t ord = f32_bits_to_ord32(row[c]);
-                    if ((ord >> 22) >= target_hi) {
-                        pairs[n_pairs * 2u]      = col0 + c;
-                        pairs[n_pairs * 2u + 1u] = ord;
-                        n_pairs++;
-                    }
+            n_pairs = 0u;  // `left` scores with exactly the key tau still fit: the first ones by position
+            scan([&](uint32_t pos, uint32_t ord) {
+                const uint32_t key = ord >> 6;
+                if (key > tau) {
+                    keep(pos, ord);
+                } else if (key == tau && left > 0u) {
+                    keep(pos, ord);
+                    left--;
                 }
-            }
+            });
         }
 
         if (n_pairs > 0u) {
