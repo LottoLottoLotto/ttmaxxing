@@ -103,8 +103,9 @@ class NemoChonkBatchedRunner:
             dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
             mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        self._idx_head_dim = int(model.mixers[self.dsa_ids[0]].idx_head_dim)
         self._zero_ik_chunk = ttnn.from_torch(
-            torch.zeros((1, 1, self._zero_chunk_rows, 64), dtype=torch.bfloat16),
+            torch.zeros((1, 1, self._zero_chunk_rows, self._idx_head_dim), dtype=torch.bfloat16),
             dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
             mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
@@ -385,7 +386,7 @@ class NemoChonkBatchedRunner:
             for wc in warm_cs:
                 copy_tiles_to_paged_kv(self._zero_kv_chunk, self.dsa_k_pool[first_dsa], pos0=0, C=wc, head_dim=256)
                 if first_dsa in self.dsa_idx_k_pool:
-                    copy_tiles_to_paged_kv(self._zero_ik_chunk, self.dsa_idx_k_pool[first_dsa], pos0=0, C=wc, head_dim=64)
+                    copy_tiles_to_paged_kv(self._zero_ik_chunk, self.dsa_idx_k_pool[first_dsa], pos0=0, C=wc, head_dim=self._idx_head_dim)
         else:
             ttnn.mul(self.dsa_states[0][first_dsa].k_cache_paged, 0.0, output_tensor=self.dsa_states[0][first_dsa].k_cache_paged)
             if getattr(self.dsa_states[0][first_dsa], "idx_k_cache_paged", None) is not None:
@@ -640,7 +641,7 @@ class NemoChonkBatchedRunner:
                     copy_tiles_to_paged_kv(self._zero_kv_chunk, k_pool, pos0=pos0, C=c_rows, head_dim=256)
                     copy_tiles_to_paged_kv(self._zero_kv_chunk, v_pool, pos0=pos0, C=c_rows, head_dim=256)
                     if ik_pool is not None:
-                        copy_tiles_to_paged_kv(self._zero_ik_chunk, ik_pool, pos0=pos0, C=c_rows, head_dim=64)
+                        copy_tiles_to_paged_kv(self._zero_ik_chunk, ik_pool, pos0=pos0, C=c_rows, head_dim=self._idx_head_dim)
                     cur_b += step_b
                     rem_b -= step_b
         ttnn.synchronize_device(self.md)
