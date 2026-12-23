@@ -1773,3 +1773,8 @@
 - **A batched step above 2,048 tokens scores the first 32K or 128K rows of the pool** when all blocks in use lie there, and the whole pool otherwise. Before, it always scored the whole pool, which took about 14 ms per step.
 - **The answers must not change;** `stage_batched_tiers_4chip.py` compares every tier with the whole pool bit for bit and gives the time of each, and `run_neighbour_gate.py --only scan_tiers` crosses the limits on a server.
 - `/health` counts the steps of each tier under `batched_steps_by_tier`. Requests with a large `max_tokens` reserve many blocks, which pushes later users into a higher tier.
+
+## 2026-12-23 — `fast-norms`: the wide norms of a decode step without soft floats (CPU-tested, card gates pending)
+- **`TTMX_FAST_NORMS=1`** moves the sums of the norms from soft floats on the RISC cores to the SFPU. Off by default; `/health` shows `fast_norms`. It applies to every decode path at once: alone, verify, batched and the draft head. Prefill has its own norm.
+- **The result is meant to be the same bit for bit:** same order of additions, every step rounded to nearest even, and an exact integer 1 / sqrt. `stage_fast_norms.py` checks that on cards, with the time of both.
+- Estimated saving per step: 3 to 4 ms with 8 users, about 2 ms with 4, 0.6 to 0.8 ms alone.
