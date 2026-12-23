@@ -91,7 +91,7 @@ def stream_chat(
 ) -> dict:
     payload = json.dumps({
         "model": "nemochonk",
-        "messages": [{"role": "user", "content": prompt}],
+        "reasoning_effort": "medium", "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": True,
@@ -152,7 +152,7 @@ def _build_250k_needle_text(tok: FastTekkenV15, target_tokens: int = 249760) -> 
     budget = target_tokens - len(n_ids) - len(q_ids) - 16
     half_reps = max(1, (budget // 2) // len(f_ids))
     text = (filler_unit * half_reps) + needle_sentence + (filler_unit * half_reps) + question
-    n_tok = len(tok.format_chat([{"role": "user", "content": text}]))
+    n_tok = len(tok.format_chat([{"role": "user", "content": text}], reasoning_effort="medium"))
     return text, secret, n_tok
 
 

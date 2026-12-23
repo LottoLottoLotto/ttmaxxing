@@ -31,7 +31,7 @@ def _get_json(url: str) -> dict:
 def _chat(base_url: str, prompt: str, max_tokens: int = 128, spec_k: int | None = None) -> Dict:
     payload: Dict = {
         "model": "nemochonk",
-        "messages": [{"role": "user", "content": prompt}],
+        "reasoning_effort": "medium", "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": False,

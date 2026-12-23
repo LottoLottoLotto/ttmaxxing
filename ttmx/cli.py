@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
 from ttmx import __version__
-from ttmx.api.server import serve_in_process, serve_subprocess
+from ttmx.api.server import DEFAULT_REASONING_EFFORT, REASONING_EFFORTS, serve_in_process, serve_subprocess
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.core.fast_prefill import (
     disable_fast_decode,
@@ -152,6 +152,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=float(os.environ.get("TTMX_PREFIX_CACHE_GB", DEFAULT_BUDGET_GB)),
         help="Host memory for prompt prefixes that later prompts can start from (default: 64; 0 turns it off)",
     )
+    sp.add_argument(
+        "--reasoning-effort",
+        choices=REASONING_EFFORTS,
+        default=os.environ.get("TTMX_REASONING_EFFORT", DEFAULT_REASONING_EFFORT),
+        help="reasoning_effort of requests that leave it out (default: high, as in the model card)",
+    )
 
     cp = sub.add_parser("check-model", help="Run reusable conformance harness for a registered model")
     cp.add_argument("name", help="Registered model name (e.g. nemochonk)")
@@ -165,6 +171,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     pm.add_argument("--no-require-commit", action="store_true", help="Allow artifacts without git_commit field (default: require commit)")
 
     args = p.parse_args(argv)
+    if args.cmd == "serve" and args.reasoning_effort not in REASONING_EFFORTS:  # argparse does not check a default
+        p.error(f"TTMX_REASONING_EFFORT={args.reasoning_effort!r}: expected one of {', '.join(REASONING_EFFORTS)}")
     reg = default_registry()
 
     def _run_cpu_suites(root: Path) -> Tuple[int, int]:
@@ -186,6 +194,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("stream_text", [sys.executable, str(root / "ttmx/tests/test_stream_text_cpu.py")]),
             ("token_delivery", [sys.executable, str(root / "ttmx/tests/test_token_delivery_cpu.py")]),
             ("failed_prefill", [sys.executable, str(root / "ttmx/tests/test_failed_prefill_cpu.py")]),
+            ("reasoning_effort", [sys.executable, str(root / "ttmx/tests/test_reasoning_effort_cpu.py")]),
             ("step_b1_page_tables", [sys.executable, str(root / "ttmx/tests/test_step_b1_page_tables_cpu.py")]),
             ("step_b2_shared_262k", [sys.executable, str(root / "ttmx/tests/test_step_b2_shared_262k_cpu.py")]),
             ("padded_prefill", [sys.executable, str(root / "ttmx/tests/test_padded_prefill_cpu.py")]),
@@ -360,6 +369,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 queue_timeout_s=args.queue_timeout_s,
                 concurrent_decode_share=args.concurrent_decode_share,
                 prefix_cache_gb=args.prefix_cache_gb,
+                default_reasoning_effort=args.reasoning_effort,
             )
 
         # Resolve registered model plugin (or infer 'nemochonk' when a model dir is passed by emx)
@@ -405,6 +415,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 queue_timeout_s=args.queue_timeout_s,
                 concurrent_decode_share=args.concurrent_decode_share,
                 prefix_cache_gb=args.prefix_cache_gb,
+                default_reasoning_effort=args.reasoning_effort,
             )
 
         if args.max_num_seqs > 1:
@@ -434,6 +445,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             expected_slots=args.max_num_seqs,
             expected_max_ctx=exp_max_ctx,
             expected_pin=args.tt_metal_pin,
+            default_reasoning_effort=args.reasoning_effort,
         )
     return 0
 

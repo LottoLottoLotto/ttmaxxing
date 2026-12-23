@@ -66,7 +66,7 @@ def main() -> int:
         "Derive the closed-form solution for the linear recurrence a_n = 3 a_{n-1} - 2 a_{n-2} with a_0=1, a_1=4.",
         "Summarize the differences between TCP congestion control algorithms Reno, Cubic, and BBR.",
     ]
-    pids = [tok.format_chat([{"role": "user", "content": p}]) for p in prompts_txt]
+    pids = [tok.format_chat([{"role": "user", "content": p}], reasoning_effort="medium") for p in prompts_txt]
 
     bfp8_classes = set(DEFAULT_BFP8_CLASSES) if precision == "bfp8" else None
     q4_path = None

@@ -1788,3 +1788,9 @@
 - **`TTMX_FAST_NORMS=1`** moves the sums of the norms from soft floats on the RISC cores to the SFPU. Off by default; `/health` shows `fast_norms`. It applies to every decode path at once: alone, verify, batched and the draft head. Prefill has its own norm.
 - **The result is meant to be the same bit for bit:** same order of additions, every step rounded to nearest even, and an exact integer 1 / sqrt. `stage_fast_norms.py` checks that on cards, with the time of both.
 - Estimated saving per step: 3 to 4 ms with 8 users, about 2 ms with 4, 0.6 to 0.8 ms alone.
+
+## 2026-12-23 — Requests without `reasoning_effort` now get `high`
+- **The default is the model card's `high`** in chat completions, messages and responses, also for an explicit `null`. It was `medium`, which is not a value the model knows (`low`, `high`, `max`).
+- **Answers to such requests change, and usually get longer.** To set another default: `ttmx serve --reasoning-effort low`, or `TTMX_REASONING_EFFORT`. `/props` shows it.
+- **Explicit values work as before:** `none` and `medium` still go into the prompt as they are. Anything else is now rejected with 400; until now it reached the model as text.
+- The gates that compare texts, and `run_task_accuracy_eval.py`, now ask for `medium`, so their results stay comparable with the older ones.

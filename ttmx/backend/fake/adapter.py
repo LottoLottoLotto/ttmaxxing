@@ -61,7 +61,7 @@ class FakeTokenizer:
     def __init__(self, *_args: Any, **_kwargs: Any) -> None:
         pass
 
-    def format_chat(self, messages: List[Dict[str, Any]], reasoning_effort: str = "medium") -> List[int]:
+    def format_chat(self, messages: List[Dict[str, Any]], reasoning_effort: str) -> List[int]:
         text = "|".join(f"{m.get('role','')}:{m.get('content','')}" for m in messages)
         return [1] + [100 + (b % 200) for b in text.encode("utf-8")[:512]] + [4]
 

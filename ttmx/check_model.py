@@ -35,7 +35,7 @@ def check_model(name: str, mode: str = "fake") -> Dict[str, object]:
         checks["describe_and_plan_memory"] = (plan.free_margin_bytes_per_chip >= 0 and info.kv_block_size == manifest.kv_block_size)
 
         # Determinism & verify == plain check on fake backend
-        ids = tok.format_chat([{"role": "user", "content": "Hello ttmx check-model"}])
+        ids = tok.format_chat([{"role": "user", "content": "Hello ttmx check-model"}], reasoning_effort="medium")
         t0, _ = adapter.prefill_chunk(0, ids, 0, (1,), SamplingConfig(spec_k=0))
         res_plain = adapter.decode_step(StepCmd(mode="plain", slot_ids=(0,), token_ids=(t0,), logical_pos=(len(ids),)))
         t1, _ = adapter.prefill_chunk(0, ids, 0, (1,), SamplingConfig(spec_k=-1))

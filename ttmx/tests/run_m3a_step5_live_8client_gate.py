@@ -56,7 +56,7 @@ def _get_json(path: str, timeout: int = 10) -> dict:
 def _stream_chat(prompt: str, max_tokens: int = 64, tenant: str = "t0") -> dict:
     payload = json.dumps({
         "model": "nemochonk",
-        "messages": [{"role": "user", "content": prompt}],
+        "reasoning_effort": "medium", "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": True,

@@ -80,7 +80,7 @@ def main() -> int:
             "/v1/chat/completions",
             {
                 "model": "nemochonk",
-                "messages": [{"role": "user", "content": prompt}],
+                "reasoning_effort": "medium", "messages": [{"role": "user", "content": prompt}],
                 "max_tokens": 64,
                 "temperature": 0.0,
             },

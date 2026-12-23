@@ -235,7 +235,7 @@ def main() -> int:
         # 2a. OpenAI /v1/chat/completions (non-stream)
         st, r_chat = http_json(
             f"{gw_url}/v1/chat/completions", "POST",
-            {"model": "nemochonk", "messages": [{"role": "user", "content": "What is 7 * 6? Answer concisely."}], "max_tokens": 32, "temperature": 0.0},
+            {"model": "nemochonk", "reasoning_effort": "medium", "messages": [{"role": "user", "content": "What is 7 * 6? Answer concisely."}], "max_tokens": 32, "temperature": 0.0},
         )
         dialects["chat_non_stream"] = {
             "status": st,
@@ -247,7 +247,7 @@ def main() -> int:
         # 2b. OpenAI /v1/chat/completions (stream)
         st, sse_chat = http_stream(
             f"{gw_url}/v1/chat/completions",
-            {"model": "nemochonk", "messages": [{"role": "user", "content": "Count 1 to 3."}], "max_tokens": 24, "temperature": 0.0, "stream": True},
+            {"model": "nemochonk", "reasoning_effort": "medium", "messages": [{"role": "user", "content": "Count 1 to 3."}], "max_tokens": 24, "temperature": 0.0, "stream": True},
         )
         dialects["chat_stream"] = {
             "status": st,
@@ -270,7 +270,7 @@ def main() -> int:
         # 2d. Anthropic /v1/messages (non-stream)
         st, r_msg = http_json(
             f"{gw_url}/v1/messages", "POST",
-            {"model": "nemochonk", "system": "Be brief.", "messages": [{"role": "user", "content": "Say hello."}], "max_tokens": 24, "temperature": 0.0},
+            {"model": "nemochonk", "system": "Be brief.", "reasoning_effort": "medium", "messages": [{"role": "user", "content": "Say hello."}], "max_tokens": 24, "temperature": 0.0},
         )
         dialects["anthropic_messages_non_stream"] = {
             "status": st,
@@ -282,7 +282,7 @@ def main() -> int:
         # 2e. Anthropic /v1/messages (stream)
         st, sse_msg = http_stream(
             f"{gw_url}/v1/messages",
-            {"model": "nemochonk", "messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 24, "temperature": 0.0, "stream": True},
+            {"model": "nemochonk", "reasoning_effort": "medium", "messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 24, "temperature": 0.0, "stream": True},
         )
         dialects["anthropic_messages_stream"] = {
             "status": st,
@@ -294,7 +294,7 @@ def main() -> int:
         # 2f. OpenAI /v1/responses
         st, r_resp = http_json(
             f"{gw_url}/v1/responses", "POST",
-            {"model": "nemochonk", "instructions": "Be brief.", "input": "Name one planet.", "max_output_tokens": 24, "temperature": 0.0},
+            {"model": "nemochonk", "instructions": "Be brief.", "reasoning_effort": "medium", "input": "Name one planet.", "max_output_tokens": 24, "temperature": 0.0},
         )
         dialects["openai_responses"] = {
             "status": st,
@@ -447,7 +447,7 @@ def main() -> int:
         t_n0 = time.perf_counter()
         st_n, r_n = http_json(
             f"{gw_url}/v1/chat/completions", "POST",
-            {"model": "nemochonk", "messages": [{"role": "user", "content": needle_prompt}], "max_tokens": 256, "temperature": 0.0},
+            {"model": "nemochonk", "reasoning_effort": "medium", "messages": [{"role": "user", "content": needle_prompt}], "max_tokens": 256, "temperature": 0.0},
             timeout=180.0,
         )
         n_txt = r_n.get("choices", [{}])[0].get("message", {}).get("content", "") or ""

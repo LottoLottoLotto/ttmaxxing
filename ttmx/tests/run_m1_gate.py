@@ -76,7 +76,7 @@ def collect_app_py_baseline() -> Tuple[Dict[str, List[int]], Dict[str, Any]]:
         for _, pid, text in PROMPTS:
             r, _ = post_json(
                 "http://127.0.0.1:8000/v1/chat/completions",
-                {"messages": [{"role": "user", "content": text}], "max_tokens": 64, "temperature": 0.0, "spec_k": 0, "prefix_reuse": False},
+                {"reasoning_effort": "medium", "messages": [{"role": "user", "content": text}], "max_tokens": 64, "temperature": 0.0, "spec_k": 0, "prefix_reuse": False},
             )
             oracle[pid] = r["token_ids"]
             print(f"  [app.py oracle] {pid}: {len(oracle[pid])} toks, first={oracle[pid][0]}", flush=True)
@@ -90,7 +90,7 @@ def collect_app_py_baseline() -> Tuple[Dict[str, List[int]], Dict[str, Any]]:
             toks = 0
             dec_s = 0.0
             for _, pid, text in PROMPTS:
-                r, _ = post_json("http://127.0.0.1:8000/v1/chat/completions", {"messages": [{"role": "user", "content": text}], **cfg})
+                r, _ = post_json("http://127.0.0.1:8000/v1/chat/completions", {"reasoning_effort": "medium", "messages": [{"role": "user", "content": text}], **cfg})
                 toks += max(len(r["token_ids"]) - 1, 0)
                 dec_s += r["timings"]["decode_ms"] / 1000.0
             baseline["decode"][mname] = round(toks / max(dec_s, 1e-6), 2)
@@ -170,11 +170,11 @@ def main() -> int:
         for _, pid, text in PROMPTS:
             r_p, _ = post_json(
                 f"{base_url}/v1/chat/completions",
-                {"messages": [{"role": "user", "content": text}], "max_tokens": 64, "temperature": 0.0, "spec_k": 0, "prefix_reuse": False},
+                {"reasoning_effort": "medium", "messages": [{"role": "user", "content": text}], "max_tokens": 64, "temperature": 0.0, "spec_k": 0, "prefix_reuse": False},
             )
             r_m, _ = post_json(
                 f"{base_url}/v1/chat/completions",
-                {"messages": [{"role": "user", "content": text}], "max_tokens": 64, "temperature": 0.0, "spec_k": -1, "prefix_reuse": False},
+                {"reasoning_effort": "medium", "messages": [{"role": "user", "content": text}], "max_tokens": 64, "temperature": 0.0, "spec_k": -1, "prefix_reuse": False},
             )
             ok_p = (r_p["token_ids"] == oracle[pid])
             ok_m = (r_m["token_ids"] == oracle[pid])
@@ -248,7 +248,7 @@ def main() -> int:
             tot_cycles = 0
             host_overheads = []
             for _, pid, text in PROMPTS:
-                r, _ = post_json(f"{base_url}/v1/chat/completions", {"messages": [{"role": "user", "content": text}], **cfg})
+                r, _ = post_json(f"{base_url}/v1/chat/completions", {"reasoning_effort": "medium", "messages": [{"role": "user", "content": text}], **cfg})
                 t = r["timings"]
                 n_dec = max(len(r["token_ids"]) - 1, 0)
                 dec_toks += n_dec
@@ -272,7 +272,7 @@ def main() -> int:
         # Streaming SSE smoke
         req_sse = urllib.request.Request(
             f"{base_url}/v1/chat/completions",
-            data=json.dumps({"messages": [{"role": "user", "content": "Say OK."}], "max_tokens": 16, "temperature": 0.0, "stream": True}).encode(),
+            data=json.dumps({"reasoning_effort": "medium", "messages": [{"role": "user", "content": "Say OK."}], "max_tokens": 16, "temperature": 0.0, "stream": True}).encode(),
             headers={"Content-Type": "application/json"},
         )
         with urllib.request.urlopen(req_sse, timeout=60.0) as r:
