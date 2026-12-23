@@ -22,6 +22,14 @@
 //   y        TRISC  L*B         BRISC  L*B          2*B
 //   batch_n  BRISC  1           NCRISC 1            1     (plus one end marker per program)
 //   batch_t  BRISC  1           TRISC  1            1     (plus one end marker per program)
+//
+// With `rows_out` (TTMX_EXPERT_ROWS) the output is row-major, so that `combine` can read token rows without a separate
+// untilize: one page per group and block of 4 columns, 32 rows of 4 * 32 FP32 values. Compute packs a block of all
+// groups to `block` and untilizes it to y:
+//   block    TRISC  L*B         TRISC  L*B          same memory as x
+//   y        TRISC  L*B         BRISC  L*B          4*B
+// x and block never hold data at the same time: compute pops x before w2 starts, and BRISC fetches the next x only
+// after it has drained y, which compute fills after it has popped the block.
 #include "vendor/llk_helpers/kernel_op_api.hpp"
 #if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
 #include "api/dataflow/dataflow_api.h"
@@ -34,6 +42,7 @@
 #include "api/compute/pack.h"
 #define TTMX_NEED_MATMUL 1
 #include "tt_compute_compat.h"
+#include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #endif
 #if defined(COMPILE_FOR_TRISC) && defined(TRISC_PACK)
 #include "ckernel_sfpu_silu.h"
@@ -60,18 +69,27 @@ inline void calculate_grouped_clamped_relu2(const uint dst_x, const uint dst_w, 
 }  // namespace ckernel::sfpu
 #endif
 
-constexpr uint32_t cb_x = 0, cb_w = 1, cb_batch_n = 2, cb_batch_t = 3, cb_y = 4, cb_route = 5, cb_h = 6, cb_meta = 7;
+constexpr uint32_t cb_x = 0, cb_w = 1, cb_batch_n = 2, cb_batch_t = 3, cb_y = 4, cb_route = 5, cb_h = 6, cb_meta = 7,
+                   cb_block = 8;
 
 constexpr uint32_t latent = get_named_compile_time_arg_val("latent_tiles");
 constexpr uint32_t hidden = get_named_compile_time_arg_val("hidden_tiles");
 constexpr uint32_t banks = get_named_compile_time_arg_val("banks");
 constexpr uint32_t cap = get_named_compile_time_arg_val("max_batch_groups");
 constexpr uint32_t max_groups_ct = get_named_compile_time_arg_val("max_groups_ct");
+constexpr bool rows_out = get_named_compile_time_arg_val("rows_out") != 0;
+constexpr uint32_t block_columns = 4;  // as many FP32 tiles as DEST holds, and `chunk` of grouped_combine
+static_assert(!rows_out || latent % block_columns == 0);
 
 // The i-th output column a core computes. Neighbouring cores and consecutive columns use different DRAM banks.
-constexpr uint32_t bank_of(uint32_t i, uint32_t worker) { return (i + worker) % banks; }
 constexpr uint32_t column_of(uint32_t i, uint32_t worker, uint32_t columns) {
-    return bank_of(i, worker) * (columns / banks) + i / banks;
+    return (i + worker) % banks * (columns / banks) + i / banks;
+}
+constexpr uint32_t w1_column(uint32_t i, uint32_t worker) { return column_of(i, worker, hidden); }
+// Row-major output needs the columns of a block one after the other; cores then start at different blocks.
+constexpr uint32_t w2_column(uint32_t i, uint32_t worker) {
+    return rows_out ? (i / block_columns + worker) % (latent / block_columns) * block_columns + i % block_columns
+                    : column_of(i, worker, latent);
 }
 
 void kernel_main() {
@@ -90,7 +108,7 @@ void kernel_main() {
     const uint32_t meta_bytes = rt_meta_bytes <= meta_bytes_ct ? rt_meta_bytes : meta_bytes_ct;
     const auto x = TensorAccessor(x_args, get_arg_val<uint32_t>(0), 2048);
     const auto meta = TensorAccessor(meta_args, get_arg_val<uint32_t>(1), rt_meta_bytes);
-    const auto y = TensorAccessor(y_args, get_arg_val<uint32_t>(2), 4096);
+    const auto y = TensorAccessor(y_args, get_arg_val<uint32_t>(2), rows_out ? block_columns * 4096 : 4096);
     const auto route = TensorAccessor(route_args, get_arg_val<uint32_t>(3), 2048);
 
     // Metadata: [G, expert of group 0, expert of group 1, ...]; the groups of one expert are consecutive.
@@ -155,8 +173,24 @@ void kernel_main() {
         cb_push_back(cb_x, cap * latent);
         cb_push_back(cb_route, cap);
 
+        if constexpr (rows_out) {
+            constexpr uint32_t blocks = latent / block_columns;
+            for (uint32_t i = 0; i < blocks; ++i) {
+                const uint32_t block = w2_column(i * block_columns, worker) / block_columns;
+                for (uint32_t r = 0; r < cap; ++r) {
+                    cb_wait_front(cb_y, block_columns);
+                    if (r < n) {
+                        noc_async_write(get_read_ptr(cb_y), get_noc_addr((first + r) * blocks + block, y),
+                                        block_columns * 4096);
+                        noc_async_writes_flushed();
+                    }
+                    cb_pop_front(cb_y, block_columns);
+                }
+            }
+            continue;
+        }
         for (uint32_t i = 0; i < latent; ++i) {
-            const uint32_t column = column_of(i, worker, latent);
+            const uint32_t column = w2_column(i, worker);
             cb_wait_front(cb_y, cap);
             const uint32_t y_l1 = get_read_ptr(cb_y);
             for (uint32_t r = 0; r < n; ++r) {
@@ -177,13 +211,14 @@ void kernel_main() {
     const uint32_t worker = get_arg_val<uint32_t>(2);
 
     // Each bank holds, per expert, its share of the output columns; a column is `rows` consecutive tiles.
-    const auto stream = [&](uint32_t base, uint32_t expert, uint32_t rows, uint32_t columns) {
+    const auto stream = [&](uint32_t base, uint32_t expert, uint32_t rows, uint32_t columns, auto column_at) {
         const uint32_t column_bytes = rows * tile_bytes;
         const uint32_t per_bank = columns / banks;
         for (uint32_t i = 0; i < columns; ++i) {
             cb_reserve_back(cb_w, rows);
-            const uint32_t offset = (expert * per_bank + i / banks) * column_bytes;
-            noc_async_read(get_noc_addr_from_bank_id<true>(bank_of(i, worker), base + offset), get_write_ptr(cb_w),
+            const uint32_t column = column_at(i, worker);
+            const uint32_t offset = (expert * per_bank + column % per_bank) * column_bytes;
+            noc_async_read(get_noc_addr_from_bank_id<true>(column / per_bank, base + offset), get_write_ptr(cb_w),
                            column_bytes);
             noc_async_read_barrier();
             cb_push_back(cb_w, rows);
@@ -195,8 +230,8 @@ void kernel_main() {
         const uint32_t n = page[0], expert = page[1];
         cb_pop_front(cb_batch_n, 1);
         if (n == 0) break;
-        stream(w1_addr, expert, latent, hidden);
-        stream(w2_addr, expert, hidden, latent);
+        stream(w1_addr, expert, latent, hidden, w1_column);
+        stream(w2_addr, expert, hidden, latent, w2_column);
     }
 
 #elif defined(COMPILE_FOR_TRISC)
@@ -208,7 +243,10 @@ void kernel_main() {
     deepseek_compute_kernel_init();
 #endif
     pack_reconfig_data_format<true>(cb_h);
-    PACK(llk_math_eltwise_unary_sfpu_init<SfpuType::silu>(sfpu::silu_init<false>));
+    // Again before every batch with rows_out: untilize reprograms the pack thread.
+    if constexpr (!rows_out) {
+        PACK(llk_math_eltwise_unary_sfpu_init<SfpuType::silu>(sfpu::silu_init<false>));
+    }
 
     for (uint32_t b = 0; b <= max_groups_ct; ++b) {
         cb_wait_front(cb_batch_t, 1);
@@ -220,8 +258,11 @@ void kernel_main() {
         cb_wait_front(cb_x, cap * latent);
         cb_wait_front(cb_route, cap);
         cb_reserve_back(cb_h, cap * hidden);
+        if constexpr (rows_out) {
+            PACK(llk_math_eltwise_unary_sfpu_init<SfpuType::silu>(sfpu::silu_init<false>));
+        }
         for (uint32_t i = 0; i < hidden; ++i) {
-            const uint32_t column = column_of(i, worker, hidden);
+            const uint32_t column = w1_column(i, worker);
             cb_wait_front(cb_w, latent);
             for (uint32_t g = 0; g < n; ++g) {
                 ttmx_matmul_init(cb_x, cb_w, cb_h);
@@ -252,10 +293,15 @@ void kernel_main() {
 
         // w2: one output column at a time, for all groups.
         cb_wait_front(cb_h, cap * hidden);
-        ttmx_matmul_init(cb_h, cb_w, cb_y);
+        constexpr uint32_t cb_w2 = rows_out ? cb_block : cb_y;
+        constexpr uint32_t step = rows_out ? block_columns : 1;  // columns between pushes
+        if constexpr (!rows_out) ttmx_matmul_init(cb_h, cb_w, cb_w2);
         for (uint32_t i = 0; i < latent; ++i) {
             cb_wait_front(cb_w, hidden);
-            cb_reserve_back(cb_y, cap);
+            if (i % step == 0) {
+                if constexpr (rows_out) ttmx_matmul_init(cb_h, cb_w, cb_w2);  // untilize ran since the last block
+                cb_reserve_back(cb_w2, cap * step);
+            }
             for (uint32_t g = 0; g < n; ++g) {
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < hidden; ++k) {
@@ -263,11 +309,14 @@ void kernel_main() {
                 }
                 tile_regs_commit();
                 tile_regs_wait();
-                pack_tile<true>(0, cb_y, g);
+                pack_tile<true>(0, cb_w2, g * step + i % step);
                 tile_regs_release();
             }
-            cb_push_back(cb_y, cap);
             cb_pop_front(cb_w, hidden);
+            if (i % step == step - 1) {
+                cb_push_back(cb_w2, cap * step);
+                if constexpr (rows_out) compute_kernel_lib::untilize<block_columns, cb_block, cb_y>(cap);
+            }
         }
         cb_pop_front(cb_h, cap * hidden);
     }

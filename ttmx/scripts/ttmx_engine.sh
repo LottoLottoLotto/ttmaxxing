@@ -69,6 +69,8 @@ exec docker run -i --rm --init --name "$CNAME" \
   -e TTMX_FUSED_WIDE_PREFILL="${TTMX_FUSED_WIDE_PREFILL:-0}" \
   -e TTMX_FUSED_GDP_PREFILL="${TTMX_FUSED_GDP_PREFILL:-0}" \
   -e TTMX_EXPERT_BATCH="${TTMX_EXPERT_BATCH:-0}" \
+  -e TTMX_EXPERT_ROWS="${TTMX_EXPERT_ROWS:-0}" \
+  -e TTMX_FUSED_FFN_ACT="${TTMX_FUSED_FFN_ACT:-0}" \
   --entrypoint "$PY" \
   "$IMAGE" \
   -m ttmx.engine --adapter nemochonk --max-seq-len "${NEMOCHONK_MAX_SEQ_LEN:-32768}" "$@"

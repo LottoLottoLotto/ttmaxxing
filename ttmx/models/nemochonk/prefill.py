@@ -1157,6 +1157,7 @@ def _moe_chunk_prefill(
         from ttmx.kernels.grouped_experts import (
             build_group_metadata_cpu,
             expert_batch,
+            expert_rows,
             grouped_combine,
             grouped_pack,
         )
@@ -1209,11 +1210,12 @@ def _moe_chunk_prefill(
         if router_topk is None:  # otherwise the metadata lives in the model's fixed buffers
             gmap_tt.deallocate(False)
         t_m3 = time.perf_counter()
-        y_buf = ttnn.empty([1, 1, G * 32, 768], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=moe_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        max_batch = expert_batch()
+        max_batch, rows = expert_batch(), expert_rows()
         if max_batch:
-            moe_layer.get_expert_batches(max_batch).run(xp, rp, meta_tt, y_buf)
+            experts = moe_layer.get_expert_batches(max_batch, rows)
+            y_buf = experts.run(xp, rp, meta_tt, experts.empty_output(G))
         else:
+            y_buf = ttnn.empty([1, 1, G * 32, 768], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=moe_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             h_buf = ttnn.empty([1, 1, G * 32, 1024], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=moe_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             moe_layer.get_grouped_experts().run(xp, rp, meta_tt, h_buf, y_buf)
             h_buf.deallocate(False)

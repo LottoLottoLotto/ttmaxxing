@@ -8,6 +8,7 @@ wrap mid-buffer, reads of unwritten tiles and wrong output tiles.
 """
 from __future__ import annotations
 
+import itertools
 import os
 import random
 import re
@@ -26,7 +27,7 @@ except ImportError:
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from ttmx.kernels.grouped_experts import EXPERT_BATCH_SIZES, NemoChonkExpertBatches, expert_batch  # noqa: E402
+from ttmx.kernels.grouped_experts import EXPERT_BATCH_SIZES, NemoChonkExpertBatches, expert_batch, expert_rows  # noqa: E402
 
 KERNEL = ROOT / "ttmx" / "kernels" / "src" / "nemochonk_expert_batches.cpp"
 SIM = ROOT / "ttmx" / "tests" / "kernel_sim" / "expert_batches_sim.cpp"
@@ -37,14 +38,15 @@ def weight_pages(dims, cap: int) -> int:
     return NemoChonkExpertBatches.plan_buffers(*dims, cap, 1088)[1][0]
 
 
-def build(tmp: Path, dims, cap: int, source: str) -> Path:
+def build(tmp: Path, dims, cap: int, source: str, rows: bool = False) -> Path:
     """Compile the kernel, minus its device headers, into the simulator."""
     kernel = tmp / "kernel.inc"
     kernel.write_text(re.sub(r'^#include .*$', "", source, flags=re.M))
-    exe = tmp / f"sim_{dims[0]}_{cap}"
+    exe = tmp / f"sim_{dims[0]}_{cap}_{rows}"
     subprocess.run(
         [shutil.which("c++") or "c++", "-std=c++17", "-O1", "-w", "-pthread", f'-DSIM_KERNEL="{kernel}"',
-         f"-DSIM_LATENT={dims[0]}", f"-DSIM_HIDDEN={dims[1]}", f"-DSIM_CAP={cap}", str(SIM), "-o", str(exe)],
+         f"-DSIM_LATENT={dims[0]}", f"-DSIM_HIDDEN={dims[1]}", f"-DSIM_CAP={cap}",
+         f"-DSIM_ROWS={int(rows)}", str(SIM), "-o", str(exe)],
         check=True,
     )
     return exe
@@ -70,13 +72,12 @@ def cases(cap: int):
 def test_kernel_protocol():
     source = KERNEL.read_text()
     with tempfile.TemporaryDirectory() as tmp:
-        for dims in (TINY, REAL):
-            for cap in EXPERT_BATCH_SIZES:
-                exe = build(Path(tmp), dims, cap, source)
-                for name, counts in cases(cap):
-                    for workers in (1, 3, 110):
-                        got = simulate(exe, dims, cap, workers, counts)
-                        assert got == "OK", f"{dims}, batch {cap}, {name}, {workers} cores: {got}"
+        for dims, cap, rows in itertools.product((TINY, REAL), EXPERT_BATCH_SIZES, (False, True)):
+            exe = build(Path(tmp), dims, cap, source, rows)
+            for name, counts in cases(cap):
+                for workers in (1, 3, 110):
+                    got = simulate(exe, dims, cap, workers, counts)
+                    assert got == "OK", f"{dims}, batch {cap}, rows={rows}, {name}, {workers} cores: {got}"
     print("PASS test_kernel_protocol")
 
 
@@ -95,14 +96,21 @@ def test_simulator_catches_broken_protocols():
             assert source.count(old) == 1, name
             exe = build(Path(tmp), TINY, cap, source.replace(old, new))
             assert simulate(exe, TINY, cap, 1, [3, 1]).startswith("FAIL"), f"{name} went unnoticed"
+        old = "cb_block, cb_y>(cap);"
+        assert source.count(old) == 1
+        exe = build(Path(tmp), TINY, cap, source.replace(old, "cb_block, cb_y>(n);"), rows=True)
+        assert simulate(exe, TINY, cap, 1, [3, 1]).startswith("FAIL"), "untilize of a short batch went unnoticed"
     print("PASS test_simulator_catches_broken_protocols")
 
 
 def test_buffers_fit_and_never_wrap_mid_column():
     for cap in EXPERT_BATCH_SIZES:
-        pages = NemoChonkExpertBatches.plan_buffers(*REAL, cap, 1088)
-        assert pages[1][0] == 96
-        assert sum(n * size for n, size in pages.values()) <= NemoChonkExpertBatches.L1_BUDGET
+        for rows in (False, True):
+            pages = NemoChonkExpertBatches.plan_buffers(*REAL, cap, 1088, rows)
+            assert pages[1][0] == 96
+            shared = pages.pop(8, (0, 0))
+            assert shared[0] * shared[1] == rows * pages[0][0] * pages[0][1]
+            assert sum(n * size for n, size in pages.values()) <= NemoChonkExpertBatches.L1_BUDGET
     try:
         NemoChonkExpertBatches.plan_buffers(*REAL, 16, 1088)
     except ValueError as e:
@@ -126,6 +134,15 @@ def test_flag():
             except ValueError:
                 continue
         raise AssertionError(f"{raw!r} was accepted")
+    with patch.dict(os.environ, {"TTMX_EXPERT_BATCH": "4", "TTMX_EXPERT_ROWS": "1"}):
+        assert expert_rows()
+        os.environ["TTMX_EXPERT_BATCH"] = "0"
+        try:
+            expert_rows()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("TTMX_EXPERT_ROWS without a batch size must not be ignored silently")
     print("PASS test_flag")
 
 

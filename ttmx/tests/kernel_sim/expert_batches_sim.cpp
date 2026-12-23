@@ -8,7 +8,7 @@
 //   - pages are poisoned when reserved and when popped, so reading an unwritten or released tile is an error;
 //   - a CB call that blocks for 5 s is reported as a deadlock, with the buffer and thread;
 //   - every output tile is written exactly once with the expected value, and all buffers end empty.
-// usage: sim <weight pages> <workers> <expert of group 0> ...; sizes come from -DSIM_LATENT, -DSIM_HIDDEN, -DSIM_CAP
+// usage: sim <weight pages> <workers> <expert of group 0> ...; sizes come from -DSIM_LATENT, -DSIM_HIDDEN, -DSIM_CAP, -DSIM_ROWS
 #include <sys/mman.h>
 
 #include <chrono>
@@ -25,7 +25,8 @@
 
 namespace sim {
 constexpr uint32_t kPoison = 0xDEADBEEF, kBanks = 8, kMaxGroups = 2047, kMetaBytes = 8192, kNumExperts = 512;
-constexpr uint32_t kTile[8] = {2048, 1088, 64, 64, 4096, 2048, 2048, kMetaBytes};
+constexpr uint32_t kCbs = SIM_ROWS ? 9 : 8;
+constexpr uint32_t kTile[9] = {2048, 1088, 64, 64, 4096, 2048, 2048, kMetaBytes, 4096};
 enum Tag : uint32_t { X = 1, META, Y, ROUTE, W1, W2 };
 
 thread_local const char* self = "?";
@@ -51,7 +52,7 @@ struct Cb {
     void block(std::unique_lock<std::mutex>& l, F ready, const char* what) {
         if (!cv.wait_for(l, std::chrono::seconds(5), ready)) fail(what, uint32_t(this - cbs()), used);
     }
-    static Cb* cbs() { static Cb all[8]; return all; }
+    static Cb* cbs() { static Cb all[9]; return all; }
 };
 Cb& cb(uint32_t i) { return Cb::cbs()[i]; }
 
@@ -70,7 +71,7 @@ constexpr uint32_t get_named_compile_time_arg_val(std::string_view n) {
     return n == "latent_tiles" ? SIM_LATENT : n == "hidden_tiles" ? SIM_HIDDEN : n == "banks" ? sim::kBanks
          : n == "max_batch_groups" ? SIM_CAP : n == "max_groups_ct" ? sim::kMaxGroups
          : n == "num_experts" ? sim::kNumExperts : n == "max_metadata_bytes_ct" ? sim::kMetaBytes
-         : n == "weight_tile_bytes" ? 1088 : throw "unknown compile-time argument";
+         : n == "rows_out" ? SIM_ROWS : n == "weight_tile_bytes" ? 1088 : throw "unknown compile-time argument";
 }
 template <class T> T get_arg_val(int i) { return sim::args.at(i); }
 
@@ -159,11 +160,15 @@ void noc_async_read(uint64_t from, uint32_t l1, uint32_t bytes) {
     }
 }
 void noc_async_write(uint32_t l1, uint64_t to, uint32_t bytes) {
-    const uint32_t v = *reinterpret_cast<uint32_t*>(uintptr_t(l1));
-    if (to >> 48 != sim::Y || bytes != 4096) sim::fail("unexpected write", uint32_t(to >> 48), bytes);
-    if (v == sim::kPoison) sim::fail("output tile was never packed", uint32_t(to));
-    auto& cell = sim::y[uint32_t(to)];
-    cell = {v, cell.second + 1};
+    // A row-major page holds the 4 columns of a block; page * 4 + column is the page of a tiled output.
+    constexpr uint32_t tiles = SIM_ROWS ? 4 : 1;
+    if (to >> 48 != sim::Y || bytes != tiles * 4096) sim::fail("unexpected write", uint32_t(to >> 48), bytes);
+    for (uint32_t i = 0; i < tiles; ++i) {
+        const uint32_t v = *reinterpret_cast<uint32_t*>(uintptr_t(l1 + i * 4096));
+        if (v == sim::kPoison) sim::fail("output tile was never packed", uint32_t(to), i);
+        auto& cell = sim::y[uint32_t(to) * tiles + i];
+        cell = {v, cell.second + 1};
+    }
 }
 void noc_async_read_barrier() {}
 void noc_async_write_barrier() {}
@@ -197,6 +202,19 @@ template <bool> void pack_tile(uint32_t dst, uint32_t i, uint32_t tile) {
     c.word(c.wr + tile)[0] = dest[dst];
 }
 
+namespace compute_kernel_lib {
+// Same buffer calls as the device helper; unwritten tiles of a short batch stay poisoned and must not be written out.
+template <uint32_t width, uint32_t in, uint32_t out> void untilize(uint32_t blocks) {
+    for (uint32_t b = 0; b < blocks; ++b) {
+        cb_wait_front(in, width);
+        cb_reserve_back(out, width);
+        for (uint32_t i = 0; i < width; ++i) sim::cb(out).word(sim::cb(out).wr + i)[0] = sim::cb(in).word(sim::cb(in).rd + i)[0];
+        cb_pop_front(in, width);
+        cb_push_back(out, width);
+    }
+}
+}  // namespace compute_kernel_lib
+
 namespace brisc {
 #define COMPILE_FOR_BRISC
 #include SIM_KERNEL
@@ -217,15 +235,17 @@ int main(int argc, char** argv) {
     const uint32_t weight_pages = std::atoi(argv[1]), workers = std::atoi(argv[2]);
     for (int i = 3; i < argc; ++i) sim::groups.push_back(std::atoi(argv[i]));
     const uint32_t G = sim::groups.size();
-    const uint32_t pages[8] = {SIM_CAP * SIM_LATENT, weight_pages, 1, 1, 2 * SIM_CAP, SIM_CAP, SIM_CAP * SIM_HIDDEN, 1};
+    const uint32_t pages[9] = {SIM_CAP * SIM_LATENT, weight_pages, 1, 1, (SIM_ROWS ? 4 : 2) * SIM_CAP, SIM_CAP,
+                               SIM_CAP * SIM_HIDDEN, 1, SIM_CAP * SIM_LATENT / 2};
     void* l1 = mmap(nullptr, 2 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
     if (l1 == MAP_FAILED) sim::fail("mmap");
     for (uint32_t w = 0; w < workers; ++w) {
         uint32_t at = uint32_t(uintptr_t(l1));
-        for (uint32_t i = 0; i < 8; ++i) {
+        for (uint32_t i = 0; i < sim::kCbs; ++i) {
             auto& c = sim::cb(i);
             c.base = at, c.page = sim::kTile[i], c.pages = pages[i], c.rd = c.wr = c.used = c.reserved = 0;
             at += c.page * c.pages;
+            if (i == 8) c.base = sim::cb(0).base;  // shares x's memory, so poisoning one buffer also hits the other
         }
         const auto run = [](const char* name, std::vector<uint32_t> a, void (*kernel)()) {
             sim::self = name, sim::args = std::move(a);
@@ -236,7 +256,7 @@ int main(int argc, char** argv) {
         std::thread n(run, "NCRISC", std::vector<uint32_t>{sim::W1 << 28, sim::W2 << 28, w}, ncrisc::kernel_main);
         std::thread t(run, "TRISC", std::vector<uint32_t>{w}, trisc::kernel_main);
         b.join(), n.join(), t.join();
-        for (uint32_t i = 0; i < 8; ++i)
+        for (uint32_t i = 0; i < sim::kCbs; ++i)
             if (sim::cb(i).used || sim::cb(i).reserved) sim::fail("buffer not empty at the end", i, sim::cb(i).used);
     }
     if (sim::y.size() != size_t(G) * SIM_LATENT) sim::fail("wrong number of output tiles", sim::y.size(), G * SIM_LATENT);

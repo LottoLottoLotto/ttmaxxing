@@ -10,7 +10,8 @@ Run in this order, each as its own process; stop at the first failure:
     stage_expert_batches.py --stage real              # 512 real-size experts, captured routing, C = 4096
     stage_expert_batches.py --stage real --chips 4
 
-tiny and real require bit-equal outputs (max_abs 0) for every group, untouched rows after the last group, and no new
+Add `--rows` to tiny and real for the row-major output of TTMX_EXPERT_ROWS; the real stage then also runs
+`grouped_combine` on it. tiny and real require bit-equal outputs (max_abs 0) for every group, untouched rows after the last group, and no new
 programs when only the routing changes. `cycles` compares batches of different size on one core: the extra time per
 group is compute plus that group's input and output, so the cycles it prints are an upper bound for one tile matmul.
 
@@ -43,6 +44,7 @@ from ttmx.kernels.grouped_experts import (  # noqa: E402
     NemoChonkGroupedExperts,
     _group_rows,
     build_group_metadata_cpu,
+    grouped_combine,
 )
 from ttmx.kernels.k1_moe import to_bank_sharded_bfp8  # noqa: E402
 
@@ -78,7 +80,10 @@ class Bench:
         return (self.upload(x_full, ttnn.bfloat16), self.upload(r_full, ttnn.bfloat16),
                 self.upload(meta, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT))
 
-    def output(self, rows: int):
+    def output(self, rows: int, row_major: bool = False):
+        if row_major:
+            shape = (1, rows // 32, self.latent // 128, 32 * 128)
+            return self.upload(torch.full(shape, UNTOUCHED), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
         return self.upload(torch.full((1, 1, rows, self.latent), UNTOUCHED), ttnn.float32)
 
     def launch(self, fn: Callable[[], Any]) -> float:
@@ -106,7 +111,15 @@ class Bench:
         return NemoChonkExpertBatches(self.dev, self.w1, self.w2, max_batch=max_batch, **self.dims, **kwargs).run
 
     def results(self, y) -> List[torch.Tensor]:
-        return [ttnn.to_torch(t)[0, 0] for t in ttnn.get_device_tensors(y)]
+        """Per chip, the outputs as [rows, latent]."""
+        out = []
+        for t in ttnn.get_device_tensors(y):
+            h = ttnn.to_torch(t)
+            if t.layout == ttnn.ROW_MAJOR_LAYOUT:  # [1, groups, blocks, 32 * 128]
+                _, groups, blocks, _ = h.shape
+                h = h.reshape(groups, blocks, 32, 128).transpose(1, 2).reshape(1, 1, groups * 32, blocks * 128)
+            out.append(h[0, 0].contiguous())
+        return out
 
 
 def compare(ref: List[torch.Tensor], got: List[torch.Tensor], G: int) -> Dict[str, Any]:
@@ -122,7 +135,7 @@ def groups_of(counts: Sequence[int]) -> List[int]:
     return [e for e, n in enumerate(counts) for _ in range(n)]
 
 
-def stage_tiny(bench: Bench, g: torch.Generator) -> Dict[str, Any]:
+def stage_tiny(bench: Bench, g: torch.Generator, rows_out: bool) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     today = bench.today()
     for cap in (1, 4, 8):
@@ -133,7 +146,7 @@ def stage_tiny(bench: Bench, g: torch.Generator) -> Dict[str, Any]:
             "more groups than a batch": [2 * cap + 1],
             "mixed": [1, cap, 3, 2 * cap + 1, 0, max(1, cap - 1)],
         }
-        kernels = {"all cores": bench.batched(cap), "3 cores": bench.batched(cap, max_workers=3)}
+        kernels = {"all cores": bench.batched(cap, rows=rows_out), "3 cores": bench.batched(cap, rows=rows_out, max_workers=3)}
         for name, counts in cases.items():
             groups = groups_of(counts)
             G = len(groups)
@@ -145,7 +158,7 @@ def stage_tiny(bench: Bench, g: torch.Generator) -> Dict[str, Any]:
             bench.launch(lambda: today(*inputs, y_ref))
             ref = bench.results(y_ref)
             for where, kernel in kernels.items():
-                y = bench.output(rows)
+                y = bench.output(rows, rows_out)
                 ms = bench.launch(lambda: kernel(*inputs, y))
                 row = {**compare(ref, bench.results(y), G), "ms": round(ms, 3)}
                 row["pass"] = row["bit_equal"] and row["rest_untouched"] and float(ref[0][: G * 32].abs().max()) > 0
@@ -187,14 +200,17 @@ def stage_cycles(bench: Bench, g: torch.Generator, aiclk_mhz: float) -> Dict[str
     return out
 
 
-def stage_real(bench: Bench, g: torch.Generator, routings: List[Tuple[torch.Tensor, torch.Tensor]], reps: int):
+def stage_real(bench: Bench, g: torch.Generator, routings: List[Tuple[torch.Tensor, torch.Tensor]], reps: int,
+               rows_out: bool):
     out: Dict[str, Any] = {}
     kernels = {"today": bench.today(), "batch 4": bench.batched(4), "batch 8": bench.batched(8)}
+    if rows_out:
+        kernels.update({"batch 4 rows": bench.batched(4, rows=True), "batch 8 rows": bench.batched(8, rows=True)})
     programs = 0
     for i, (ids, z) in enumerate(routings):
         C, K = ids.shape
         weights = torch.rand((C, K), generator=g)
-        meta, group_map, _, _ = build_group_metadata_cpu(ids, weights / weights.sum(-1, keepdim=True), bench.experts)
+        meta, group_map, inverse, _ = build_group_metadata_cpu(ids, weights / weights.sum(-1, keepdim=True), bench.experts)
         G = int(meta[0, 0, 0, 0])
         tokens = group_map[0, 0, :G, :32].reshape(-1).to(torch.int64)
         x = torch.where((tokens >= 0)[:, None], z[tokens.clamp(min=0)], torch.zeros((), dtype=torch.bfloat16))
@@ -202,29 +218,42 @@ def stage_real(bench: Bench, g: torch.Generator, routings: List[Tuple[torch.Tens
         inputs = bench.inputs(meta[0, 0, 0, 1 : G + 1].tolist(), x, route)
         rows = _group_rows(G) * 32
         row: Dict[str, Any] = {"groups": G, "experts": int(ids.unique().numel())}
+        inverse_tt = bench.upload(inverse, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         ref: List[torch.Tensor] = []
+        ref_sum: List[torch.Tensor] = []
         for name, kernel in kernels.items():
-            y = bench.output(rows)
+            y = bench.output(rows, name.endswith("rows"))
             bench.launch(lambda: kernel(*inputs, y))
             got = bench.results(y)
+            made: List[Any] = []
+            bench.launch(lambda: made.append(grouped_combine(y, inverse_tt, selected=K)))
+            total = bench.results(made[0])
             if name == "today":
-                ref = got
+                ref, ref_sum = got, total
             else:
                 row[name] = compare(ref, got, G)
+                row[name]["bit_equal"] &= all(
+                    torch.equal(a.view(torch.int16), b.view(torch.int16)) for a, b in zip(ref_sum, total))
+            made[0].deallocate(True)
             y.deallocate(True)
-        y = bench.output(rows)
+        ys = {row_major: bench.output(rows, row_major) for row_major in {False, rows_out}}
         ms: Dict[str, List[float]] = {name: [] for name in kernels}
+        ms_combine: Dict[str, List[float]] = {name: [] for name in kernels}
         for _ in range(reps):
             for name, kernel in kernels.items():
+                y = ys[name.endswith("rows")]
                 ms[name].append(bench.launch(lambda: kernel(*inputs, y)))
+                ms_combine[name].append(
+                    bench.launch(lambda: grouped_combine(y, inverse_tt, selected=K).deallocate(False)))
         row["ms_median"] = {name: round(statistics.median(v), 3) for name, v in ms.items()}
-        for t in (*inputs, y):
+        row["ms_combine_median"] = {name: round(statistics.median(v), 3) for name, v in ms_combine.items()}
+        for t in (*inputs, inverse_tt, *ys.values()):
             t.deallocate(True)
         entries = int(bench.dev.num_program_cache_entries())
         row["new_programs"] = entries - programs if i else 0  # the first routing compiles everything
         programs = entries
         row["pass"] = row["new_programs"] == 0 and all(
-            row[k]["bit_equal"] and row[k]["rest_untouched"] for k in ("batch 4", "batch 8"))
+            row[k]["bit_equal"] and row[k]["rest_untouched"] for k in kernels if k != "today")
         out[f"routing {i}"] = row
         print(f"[expert-batches] real, routing {i}: {json.dumps(row)}", flush=True)
         if not row["pass"]:
@@ -250,6 +279,7 @@ def main() -> int:
     ap.add_argument("--stage", choices=("tiny", "cycles", "real"), required=True)
     ap.add_argument("--chips", type=int, choices=(1, 4), default=1)
     ap.add_argument("--deadline", type=int, default=30, help="seconds per launch, first compile included")
+    ap.add_argument("--rows", action="store_true", help="also check the row-major output (TTMX_EXPERT_ROWS)")
     ap.add_argument("--reps", type=int, default=10)
     ap.add_argument("--layer", type=int, default=5)
     ap.add_argument("--aiclk-mhz", type=float, default=1350.0)
@@ -277,13 +307,13 @@ def main() -> int:
     with session as sess:
         bench = Bench(sess.device if args.chips == 1 else sess.mesh_device, w1, w2, args.deadline)
         if args.stage == "tiny":
-            rows = stage_tiny(bench, g)
+            rows = stage_tiny(bench, g, args.rows)
         elif args.stage == "cycles":
             rows = stage_cycles(bench, g, args.aiclk_mhz)
         else:
-            rows = stage_real(bench, g, routings, args.reps)
+            rows = stage_real(bench, g, routings, args.reps, args.rows)
     ok = all(r["pass"] for r in rows.values() if isinstance(r, dict))
-    out = Path(args.out or ROOT / "raw" / f"expert_batches_{args.stage}_{args.chips}chip.json")
+    out = Path(args.out or ROOT / "raw" / f"expert_batches_{args.stage}{'_rows' if args.rows else ''}_{args.chips}chip.json")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"stage": args.stage, "chips": args.chips, "all_pass": ok, "rows": rows}, indent=2))
     print(f"[expert-batches] {args.stage} on {args.chips} chip(s): all_pass={ok} -> {out}", flush=True)
