@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
@@ -223,6 +224,7 @@ class InProcessEngine:
         )
         self._snaps = SnapshotStore(align=2048, max_snapshots=1)
         self._req_n = 0
+        self.lone_requests_off_first_blocks = 0  # lone users whose KV blocks are not 1..n (see run_neighbour_gate.py)
         self._closed = False
         self._sched: Optional[HybridScheduler] = None
         self._sched_cond = threading.Condition()
@@ -441,6 +443,8 @@ class InProcessEngine:
                     )
                 if is_truly_solo:
                     req = batch[0]
+                    if req.block_ids != list(range(1, len(req.block_ids) + 1)):
+                        self.lone_requests_off_first_blocks += 1
                     meta = self._req_meta.get(req.req_id)
                     if meta is not None and meta["t_pre0"] == 0.0:
                         meta["t_pre0"] = time.perf_counter()
@@ -1235,6 +1239,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "prog_cache_guard": rt.get("prog_cache_guard"),
                     "startup_s": srv.engine.startup_s,
                     "requests_served": srv.engine.requests_served,
+                    "lone_requests_off_first_blocks": getattr(srv.engine, "lone_requests_off_first_blocks", 0),
                 },
             )
             return
@@ -1699,6 +1704,14 @@ class _Handler(BaseHTTPRequestHandler):
                 pass
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except Exception as exc:  # status 200 is already sent, so only an event can tell the client
+            traceback.print_exc()
+            try:
+                _sse({"error": {"message": f"{type(exc).__name__}: {exc}", "type": "server_error", "code": 500}})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         finally:
             gen_iter.close()
 
@@ -1835,6 +1848,12 @@ class _Handler(BaseHTTPRequestHandler):
                     pass
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except Exception as exc:
+                traceback.print_exc()
+                try:
+                    _ev("error", {"type": "error", "error": {"type": "api_error", "message": f"{type(exc).__name__}: {exc}"}})
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             finally:
                 gen_iter.close()
             return
