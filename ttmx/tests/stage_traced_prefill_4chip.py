@@ -51,6 +51,7 @@ from ttmx.kernels.grouped_experts import max_group_rows  # noqa: E402
 from ttmx.models.nemochonk.adapter import DEFAULT_BFP8_CLASSES, DEFAULT_Q4_WEIGHTS_CANDIDATES  # noqa: E402
 from ttmx.models.nemochonk.model import NemoChonkModelTT  # noqa: E402
 from ttmx.models.nemochonk.prefill import prefill_chunked  # noqa: E402
+from ttmx.tests.stage_programs import no_new_programs  # noqa: E402
 from ttmx.tests.stage_wide_rows_4chip import bits_equal, shards  # noqa: E402
 
 SERVER_L1_KIB = 300  # per bank, in the 8-slot server (299 with TTMX_BATCHED_MTP, 281 without; mock device)
@@ -339,35 +340,43 @@ def check(model, mtp, sess, runs: int) -> Dict[str, Any]:
     low = bare.reference(probe)
     ballast, res["l1_kib_per_bank"] = l1_ballast(md, SERVER_L1_KIB)
     res["l1_level_changes_bits"] = differences(low, bare.reference(probe))[:4]
+    sizes = {C: Traced(model, mtp, sess, C) for C in LENGTHS}
+    prompts = {C: {n: prompt(n) for n in dict.fromkeys((captured, *lengths))} for C, (captured, lengths) in LENGTHS.items()}
+    want: Dict[int, Dict[int, Dict[str, torch.Tensor]]] = {}
+
+    def without_traces() -> None:
+        """Every check that needs no trace, and the references of the replays: nothing may compile once traces are live."""
+        for C, (captured, lengths) in LENGTHS.items():
+            t, first = sizes[C], prompts[C][captured]
+            row = res["sizes"][str(C)] = {"uploads": []}
+            want[C] = {n: t.reference(tokens) for n, tokens in prompts[C].items()}
+            # Below 32 tokens and without padding the production code takes other paths, with the same result.
+            for n in [n for n in lengths if n > 32 and n % 32 and n != captured] + [captured]:
+                for role, a in zip(t.roles, t.record(prompts[C][n])):
+                    h = host_array(role, C, prompts[C][n])
+                    if h is not None and not (h.dtype == a.dtype and torch.equal(h, a)):
+                        row["uploads"].append(f"{n} tokens: {role}")
+            row["repeat"] = differences(want[C][captured], t.reference(first))
+            row["fixed"] = differences(want[C][captured], t.run(first, trace=False))
+            t.untraced_ms(first)
+
+    sess.compile_for_capture(without_traces)
     ok = True
     with corruptible_allocation_scope(md, ttnn):
         for C, (captured, lengths) in LENGTHS.items():
-            t, row = Traced(model, mtp, sess, C), {}
-            first = prompt(captured)
-            t.reference(first)
-            row["uploads"] = []
-            # Below 32 tokens and without padding the production code takes other paths, with the same result.
-            for n in [n for n in lengths if n > 32 and n % 32] + [captured]:
-                tokens = first if n == captured else prompt(n)
-                for role, a in zip(t.roles, t.record(tokens)):
-                    h = host_array(role, C, tokens)
-                    if h is not None and not (h.dtype == a.dtype and torch.equal(h, a)):
-                        row["uploads"].append(f"{n} tokens: {role}")
-            want = t.reference(first)
-            row["repeat"] = differences(want, t.reference(first))
-            row["fixed"] = differences(want, t.run(first, trace=False))
+            t, row, first = sizes[C], res["sizes"][str(C)], prompts[C][captured]
             before = trace_mib(md)
-            row["capture"] = differences(want, t.run(first, trace=True))
+            with no_new_programs(md, f"the capture of size {C}"):
+                row["capture"] = differences(want[C][captured], t.run(first, trace=True))
             row["trace_mib_per_chip"] = round(trace_mib(md) - before, 1)
             row["traces"] = len(t.names)
             row["replay"], row["control_differs"] = {}, True
             for n in lengths:
-                tokens = prompt(n)
-                ref = t.reference(tokens)
-                got = t.replay(tokens)
-                diff = differences(ref, got)
+                with no_new_programs(md, f"the replay of {n} tokens"):
+                    got = t.replay(prompts[C][n])
+                diff = differences(want[C][n], got)
                 row["replay"][str(n)] = {"bit_equal": not diff, "differing": diff[:6]}
-                row["control_differs"] &= "logits" in differences(want, got)
+                row["control_differs"] &= "logits" in differences(want[C][captured], got) or n == captured
             bits = not any(row[k] for k in ("uploads", "repeat", "fixed", "capture")) and row["control_differs"] and all(
                 r["bit_equal"] for r in row["replay"].values())
             t.phases.clear()
