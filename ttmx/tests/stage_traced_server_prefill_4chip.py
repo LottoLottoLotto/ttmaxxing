@@ -7,10 +7,17 @@
 
 1. bits    every prompt of 17 to 128 tokens, untraced and from the traces: the logits, the last hidden state, the recurrent
            states of the slot and the KV rows must be equal bit for bit, and so must three greedy tokens after them. In a
-           server with 8 slots as a lone user and as one of a batch, there with scattered KV blocks.
-2. others  8 slots: while another prompt is between two of its chunks and a third slot has decoded, a traced prefill must
+           server with 8 slots as a lone user and as one of a batch, there with scattered KV blocks. A third prefill, untraced
+           into blocks that nothing has used, tells which side is wrong. A difference is given with its row numbers.
+           A server with one slot does not wipe its blocks, and the two paths clear different numbers of rows behind a prompt.
+           What earlier requests left there is listed under `behind_the_prompt`. It counts as harmless only if 2 and 3 pass.
+2. wiped   the same with the blocks wiped before each prefill: all rows must be equal, and zero behind the prompt, also in
+           the block after it. A stray write shows here.
+3. garbage rows behind the prompt, of the draft head too, are filled with large numbers before the first step. After 80 more
+           tokens, tokens, recurrent states and KV rows must be those of a run with zeros there: no step may read them.
+4. others  8 slots: while another prompt is between two of its chunks and a third slot has decoded, a traced prefill must
            leave their states, KV rows and next tokens alone.
-3. ms      both paths, and where the time of the traced one goes. The traces are also timed one by one, which shows what a
+5. ms      both paths, and where the time of the traced one goes. The traces are also timed one by one, which shows what a
            recurrent, an attention and a MoE layer cost.
 
 It also prints the DRAM scratch and the trace region in use.
@@ -18,6 +25,7 @@ It also prints the DRAM scratch and the trace region in use.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import random
@@ -25,7 +33,7 @@ import statistics
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 from unittest.mock import patch
 
 os.environ.setdefault("TT_METAL_OPERATION_TIMEOUT_SECONDS", "10")  # a hung kernel raises instead of blocking
@@ -46,6 +54,8 @@ from ttmx.models.nemochonk.adapter import NemoChonkAdapter  # noqa: E402
 
 NOISE = SamplingConfig(temperature=1.0, seed=7)  # a sampled first token shows its logits to `draw_token`
 GREEDY = SamplingConfig(temperature=0.0)
+PLAIN = SamplingConfig(temperature=0.0, spec_k=0)
+EDGES = (17, 31, 32, 33, 43, 61, 62, 63, 64, 65, 66, 95, 96, 97, 125, 126, 127, 128)  # around tiles and blocks
 
 
 def same(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -65,6 +75,45 @@ class Server:
     def prompt(self, n: int) -> List[int]:
         g = random.Random(n)
         return [g.randrange(1000, 100_000) for _ in range(n)]
+
+    def blocks(self, table: Tuple[int, ...]) -> Tuple[int, ...]:
+        """The KV blocks a prompt really gets. With one slot the adapter ignores the table: they are 0, 1, 2, ..."""
+        return table if self.b is not None else self.r._last_block_table or tuple(range(self.r._num_kv_blocks))
+
+    @contextlib.contextmanager
+    def elsewhere(self, table: Tuple[int, ...]) -> Iterator[None]:
+        """Let a server with one slot use other blocks for a while."""
+        if self.b is None:
+            self.r.set_block_table(table)
+        try:
+            yield
+        finally:
+            if self.b is None:
+                self.r.set_block_table(range(self.r._num_kv_blocks))
+                self.r._last_block_table, self.r._highest_block = None, []
+                for mi in self.r.dsa_ids:
+                    self.r.states[mi].block_table = None
+
+    def caches(self) -> Iterator[Tuple[str, Any]]:
+        for mi in self.r.dsa_ids:
+            st = self.r.states[mi]
+            yield from ((f"K {mi}", st.k_cache_paged), (f"V {mi}", st.v_cache_paged), (f"index K {mi}", st.idx_k_cache_paged))
+
+    def fill(self, blocks: Sequence[int], tokens: int, garbage: bool, drafts: bool = False) -> None:
+        """Overwrite the rows from position `tokens` on in four blocks of the KV caches, or of the lone draft head's."""
+        g = torch.Generator().manual_seed(tokens)
+        for _, cache in (("", self.r.mtp.k_cache_paged), ("", self.r.mtp.v_cache_paged)) if drafts else self.caches():
+            for i, block in enumerate(blocks):
+                first = tokens - 64 * i
+                if first >= 64:
+                    continue
+                view = ttnn.narrow(cache, 0, int(block), 1)  # no program and no allocation
+                rows = ttnn.to_torch(ttnn.get_device_tensors(view)[0]).clone()
+                noise = torch.randn(rows[:, :, max(first, 0):].shape, generator=g) * 100 if garbage else torch.zeros(())
+                rows[:, :, max(first, 0):] = noise.to(rows.dtype)
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(rows, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.r.rep), view)
+                if not same(ttnn.to_torch(ttnn.get_device_tensors(view)[-1]), rows):
+                    raise RuntimeError("the stage could not write a KV block")
 
     def prefill(self, slot: int, text: Sequence[int], table: Tuple[int, ...], lone: bool, traced: bool) -> Tuple[Dict[str, torch.Tensor], int]:
         """Prefill into an empty slot. Returns everything that later steps read, and the first token."""
@@ -99,44 +148,112 @@ class Server:
             for name, t in zip(("S", "conv"), tensors):
                 for c, x in enumerate(chips(t)):
                     out[f"{name} {mi} chip{c}"] = x[:, first : first + self.ad.model.mixers[mi].H].clone()
-        for mi in self.r.dsa_ids:
-            st = self.r.states[mi]
-            for name, t in (("K", st.k_cache_paged), ("V", st.v_cache_paged), ("index K", st.idx_k_cache_paged)):
-                for i, block in enumerate(table[: -(-tokens // 64)]):
-                    view = ttnn.narrow(t, 0, int(block), 1)  # no program and no allocation
-                    out[f"{name} {mi} block {i}"] = ttnn.to_torch(ttnn.get_device_tensors(view)[0]).clone()
+        for name, t in self.caches():  # one block more than the prompt has
+            for i, block in enumerate(self.blocks(table)[: -(-tokens // 64) + 1]):
+                view = ttnn.narrow(t, 0, int(block), 1)
+                out[f"{name} block {i}"] = ttnn.to_torch(ttnn.get_device_tensors(view)[0]).clone()
         return out
 
-    def steps(self, slots: Sequence[int], tokens: List[int], positions: List[int], tables: Sequence[Tuple[int, ...]], n: int = 3) -> List[List[int]]:
+    def steps(self, slots: Sequence[int], tokens: List[int], positions: List[int], tables: Sequence[Tuple[int, ...]], n: int = 3,
+              mode: str = "plain", config: SamplingConfig = GREEDY) -> List[List[int]]:
         out = []
         for _ in range(n):
             res = self.ad.decode_step(StepCmd(
-                mode="plain", slot_ids=tuple(slots), token_ids=tuple(tokens), logical_pos=tuple(positions), block_tables=tuple(tables),
-                sampling=(GREEDY,) * len(slots)))
+                mode=mode, slot_ids=tuple(slots), token_ids=tuple(tokens), logical_pos=tuple(positions), block_tables=tuple(tables),
+                sampling=(config,) * len(slots)))
             tokens = [t[-1] for t in res.emitted_tokens]
             positions = [p + len(t) for p, t in zip(positions, res.emitted_tokens)]
-            out.append(tokens)
+            out.append(tokens if mode == "plain" else [t for new in res.emitted_tokens for t in new])
         return out
 
 
-def check_bits(s: Server, lone: bool, lengths: Sequence[int], save: Callable[[Any], None]) -> Dict[str, Any]:
-    out: Dict[str, Any] = {"lengths": len(lengths), "different": {}}
+def wrong_rows(a: torch.Tensor, b: torch.Tensor) -> List[int]:
+    bits = lambda t: t.contiguous().view(torch.int16)
+    return (bits(a) != bits(b)).any(dim=-1).reshape(-1).nonzero().flatten().tolist()
+
+
+def compare(want: Dict[str, torch.Tensor], got: Dict[str, torch.Tensor], fresh: Dict[str, torch.Tensor], tokens: int) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """(differences that count, differences in rows behind the prompt), by tensor. Rows are positions in the prompt."""
+    counts: Dict[str, Any] = {}
+    behind: Dict[str, Any] = {}
+    assert want.keys() == got.keys() == fresh.keys()
+    for name in want:
+        a, b, ref = want[name], got[name], fresh[name]
+        if " block " not in name:
+            if not (same(a, b) and same(a, ref)):
+                counts[name] = {"untraced_is_right": same(a, ref), "traced_is_right": same(b, ref)}
+            continue
+        first = 64 * int(name.split(" block ")[1])
+        inside = lambda rows: [first + r for r in rows if first + r < tokens]
+        beyond = lambda rows: [first + r for r in rows if first + r >= tokens]
+        sides = {"untraced_and_traced": wrong_rows(a, b), "untraced_and_unused_blocks": wrong_rows(a, ref), "traced_and_unused_blocks": wrong_rows(b, ref)}
+        if any(inside(rows) for rows in sides.values()):
+            counts[name] = {k: inside(rows) for k, rows in sides.items()}
+        if beyond(sides["untraced_and_traced"]):
+            behind[name] = {k: beyond(rows) for k, rows in sides.items()}
+    return counts, behind
+
+
+def check_bits(s: Server, lone: bool, lengths: Sequence[int], save: Callable[[Any], None], wipe: bool = False) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"lengths": len(lengths), "different": {}, "behind_the_prompt": {}}
     slot = 0 if lone or s.b is None else 3
-    for n in lengths:
+    for i, n in enumerate(lengths):
         text = s.prompt(n)
         got = []
         for traced in (False, True):
             table = tuple(range(1, 5)) if lone or s.b is None else ((11, 400, 7, 90) if traced else (200, 5, 33, 34))
+            if wipe:
+                s.fill(s.blocks(table)[:4], 0, garbage=False)
             state, token = s.prefill(slot, text, table, lone, traced)
             got.append((state, token, s.steps([slot], [token], [n], [table])))
+        unused = tuple(range(1000 + 4 * i, 1004 + 4 * i)) if not wipe else tuple(range(2000 + 4 * i, 2004 + 4 * i))
+        with s.elsewhere(unused):
+            fresh, token = s.prefill(slot, text, unused, lone, False)
+            s.ad.reset_slot(slot)
         (want, t0, next0), (mine, t1, next1) = got
-        assert want.keys() == mine.keys()
-        bad = [k for k in want if not same(want[k], mine[k])]
-        if bad or t0 != t1 or next0 != next1:
-            out["different"][str(n)] = {"tensors": bad[:6], "count": len(bad), "tokens": [[t0, *next0], [t1, *next1]]}
+        counts, behind = compare(want, mine, fresh, n)
+        if wipe:
+            counts.update({f"behind the prompt: {k}": v for k, v in behind.items()})
+            left = [k for k, t in mine.items() if " block " in k and t[:, :, max(0, n - 64 * int(k.split(" block ")[1])):].any()]
+            counts.update({f"not zero behind the prompt: {k}": True for k in left})
+        elif behind:
+            rows = sorted({r for v in behind.values() for r in v["untraced_and_traced"]})
+            out["behind_the_prompt"][str(n)] = {"tensors": len(behind), "rows": rows[:8], "last_row": rows[-1], "first": dict([next(iter(behind.items()))])}
+        if counts or not t0 == t1 == token or next0 != next1:
+            out["different"][str(n)] = {"count": len(counts), "tensors": dict(list(counts.items())[:6]), "tokens": [[t0, *next0], [t1, *next1], [token]]}
             save(out)
     a, b = (s.prefill(slot, s.prompt(n), tuple(range(1, 5)), lone, True)[0] for n in (43, 44))
     out["control_differs"] = not same(a["logits"], b["logits"])
+    out["pass"] = not out["different"] and out["control_differs"]
+    return out
+
+
+def check_garbage(s: Server, lone: bool, lengths: Sequence[int], new: int = 80) -> Dict[str, Any]:
+    """Does any step read a row behind the text? With plain steps, and for a lone user also with drafts."""
+    out: Dict[str, Any] = {"different": {}, "control_differs": True}
+    slot, table = (0, (1, 2, 3, 4)) if lone or s.b is None else (3, (11, 400, 7, 90))
+    solo = lone or s.b is None
+    for n in lengths:
+        for mode in ("plain", "spec") if solo else ("plain",):
+            for traced in (False, True):
+                ends = []
+                for kind in ("zeros", "garbage", "garbage in the prompt") if (n, mode, traced) == (lengths[0], "plain", True) else ("zeros", "garbage"):
+                    _, token = s.prefill(slot, s.prompt(n), table, lone, traced)
+                    s.fill(s.blocks(table)[:4], n if kind != "garbage in the prompt" else n - 1, garbage=kind != "zeros")
+                    if solo:  # its caches start at block 0, and it has no row for the last token yet
+                        s.fill(range(4), n - 1, garbage=kind != "zeros", drafts=True)
+                    got, at = [token], n
+                    while len(got) < new:
+                        got += [t for step in s.steps([slot], got[-1:], [at], [table], 1, mode, PLAIN if mode == "plain" else GREEDY) for t in step]
+                        at = n + len(got) - 1
+                    end = s.state(slot, at, table, lone)
+                    ends.append((got, {k: v[:, :, : max(0, at - 64 * int(k.split(" block ")[1]))] if " block " in k else v for k, v in end.items()}))
+                (tokens, want), (tokens2, mine), *control = ends
+                bad = [k for k in want if not same(want[k], mine[k])]
+                if bad or tokens != tokens2:
+                    out["different"][f"{n} tokens, {mode}, {'traced' if traced else 'untraced'}"] = {"tensors": bad[:6], "count": len(bad), "tokens_equal": tokens == tokens2}
+                for _, other in control:  # garbage in one row of the text itself must show
+                    out["control_differs"] = any(not same(want[k], other[k]) for k in want if k.startswith("S "))
     out["pass"] = not out["different"] and out["control_differs"]
     return out
 
@@ -284,6 +401,11 @@ def main() -> int:
         for name, lone in modes.items():
             save(f"bits, {name}", check_bits(s, lone, args.lengths, lambda r, name=name: save(f"bits, {name}", r)))
             print(f"[traced-server-prefill] bits, {name}: {json.dumps(res[f'bits, {name}'])}", flush=True)
+            edges = [n for n in EDGES if n in args.lengths]
+            save(f"wiped, {name}", check_bits(s, lone, edges, lambda r, name=name: save(f"wiped, {name}", r), wipe=True))
+            print(f"[traced-server-prefill] wiped, {name}: {json.dumps(res[f'wiped, {name}'])}", flush=True)
+            save(f"garbage, {name}", check_garbage(s, lone, [n for n in (17, 43, 64, 65, 96, 128) if n in args.lengths]))
+            print(f"[traced-server-prefill] garbage, {name}: {json.dumps(res[f'garbage, {name}'])}", flush=True)
         if args.slots > 1:
             save("others", check_others(s))
             print(f"[traced-server-prefill] others: {json.dumps(res['others'])}", flush=True)
@@ -292,7 +414,7 @@ def main() -> int:
             print(f"[traced-server-prefill] ms, {name}: {json.dumps(res[f'ms, {name}'])}", flush=True)
         save("ms of each trace", {str(C): layer_times(s, C, args.runs) for C in (64, 128)})
         print(f"[traced-server-prefill] traces: {json.dumps(res['ms of each trace'])}", flush=True)
-        save("all_pass", all(r["pass"] for k, r in res.items() if k.startswith("bits") or k == "others"))
+        save("all_pass", all(r["pass"] for k, r in res.items() if k.startswith(("bits", "wiped", "garbage", "others"))))
     finally:
         if adapter is not None:
             adapter.close()
