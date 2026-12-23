@@ -618,14 +618,24 @@ class TraceScratchArena:
         *,
         extra_live_tensors: Sequence[Tuple[str, Any]] = (),
         prog_cache_grew: bool = False,
+        shape_key: Optional[Any] = None,
     ) -> None:
         """Mechanically verify 0 unlisted DRAM bytes (or bounded outside-arena prog-cache DRAM
-        when `prog_cache_grew=True`) and 0 L1 bytes remain allocated vs capture baseline."""
+        when `prog_cache_grew=True`) and 0 L1 bytes remain allocated vs capture baseline.
+
+        When `shape_key` is provided, gates `GetMemoryView` identically to yield accounting:
+        runs on first prefill per shape, on any `prog_cache_grew`, after any recapture, and
+        always under `strict_accounting`. Cheap address disjointness always runs.
+        """
         if not self.entries:
             return
         first_name = next(iter(self.entries.keys()))
         self.assert_yield_accounting(
-            first_name, extra_live_tensors, force_mem_view=True, prog_cache_grew=prog_cache_grew
+            first_name,
+            extra_live_tensors,
+            shape_key=shape_key,
+            force_mem_view=(shape_key is None),
+            prog_cache_grew=prog_cache_grew,
         )
 
     def assert_l1_zero_delta(self, baseline_l1_per_bank: int) -> None:

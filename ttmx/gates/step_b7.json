@@ -13,9 +13,39 @@
     "ttmx/models/nemochonk/spec_runner.py"
   ],
   "artifacts": [
-    "raw/b7_s4_exactness_gate.json",
     "raw/m3a_emx_8client_gate.json",
-    "raw/transition_gate.json",
     "raw/n4_zero_compile_latency_gate.json"
+  ],
+  "carried_over": [
+    {
+      "path": "raw/b7_s4_exactness_gate.json",
+      "commit": "7b26dc2",
+      "covers": [
+        "ttmx/api/server.py",
+        "ttmx/backend/ttnn/lifecycle.py",
+        "ttmx/blocks/gdp.py",
+        "ttmx/cli.py",
+        "ttmx/core/scheduler.py",
+        "ttmx/models/nemochonk/batched_runner.py",
+        "ttmx/models/nemochonk/prefill.py",
+        "ttmx/models/nemochonk/spec_runner.py"
+      ],
+      "reason": "only solo post-prefill GetMemoryView gating changed (S4 runs strict_accounting=True which always checks)"
+    },
+    {
+      "path": "raw/transition_gate.json",
+      "commit": "7b26dc2",
+      "covers": [
+        "ttmx/api/server.py",
+        "ttmx/backend/ttnn/lifecycle.py",
+        "ttmx/blocks/gdp.py",
+        "ttmx/cli.py",
+        "ttmx/core/scheduler.py",
+        "ttmx/models/nemochonk/batched_runner.py",
+        "ttmx/models/nemochonk/prefill.py",
+        "ttmx/models/nemochonk/spec_runner.py"
+      ],
+      "reason": "only solo post-prefill GetMemoryView gating changed; transition paths unchanged"
+    }
   ]
 }

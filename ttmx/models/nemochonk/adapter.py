@@ -869,10 +869,11 @@ class NemoChonkAdapter(TTModelAdapter):
             prefill_path = "chunked"
             mtp_next = prompt_ids[reused + 1 : len(prompt_ids)] if need_mtp else None
             t_cp0 = time.perf_counter()
+            pf_csz = self._choose_chunk_size(full_suffix_len)
             last_lg, last_h_pt, recap_s = self.runner.prefill_chunked_suffix(
                 prompt_ids[reused:],
                 mtp_next_tokens=mtp_next,
-                chunk_size=self._choose_chunk_size(full_suffix_len),
+                chunk_size=pf_csz,
                 return_last_h_norm=True,
                 compute_logits=True,
                 aligned_wy_split=True,
@@ -881,7 +882,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 capture_spec=(need_mtp or bool(req_verify_widths)),
                 verify_widths_override=req_verify_widths,
                 post_prefill_verify_cb=(
-                    (lambda: self._verify_post_prefill_arena())
+                    (lambda _csz=pf_csz: self._verify_post_prefill_arena(shape_key=("solo_post_prefill", int(_csz))))
                     if (self._batched is not None and getattr(self._batched, "_trace_arena", None) is not None and self._batched._trace_names)
                     else None
                 ),
@@ -1055,11 +1056,13 @@ class NemoChonkAdapter(TTModelAdapter):
             device_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
-    def _verify_post_prefill_arena(self) -> None:
+    def _verify_post_prefill_arena(self, *, shape_key: Optional[Any] = None) -> None:
         if self._batched is None or getattr(self._batched, "_trace_arena", None) is None or not self._batched._trace_names:
             return
         grew = self.sess.prog_cache_grew() > 0
-        self._batched._trace_arena.assert_post_prefill_zero_leak(prog_cache_grew=grew)
+        self._batched._trace_arena.assert_post_prefill_zero_leak(
+            prog_cache_grew=grew, shape_key=shape_key
+        )
         if grew:
             self.sess.acknowledge_verified_prefill_programs(
                 arena_protected_traces=self._batched._trace_arena.arena_protected_trace_names()
