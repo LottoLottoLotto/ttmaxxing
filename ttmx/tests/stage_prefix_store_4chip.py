@@ -39,6 +39,7 @@ from ttmx.api.server import InProcessEngine  # noqa: E402
 from ttmx.core.fast_prefill import enable_fast_prefill  # noqa: E402
 from ttmx.core.prefix_store import Part  # noqa: E402
 from ttmx.tests.run_neighbour_gate import prompt  # noqa: E402
+from ttmx.tests.stage_programs import no_new_programs, run_before_capture  # noqa: E402
 
 CHIPS = 4
 
@@ -271,12 +272,14 @@ def main() -> int:
     adapter: Optional[Any] = None
     engine: Optional[InProcessEngine] = None
     try:
-        adapter = adapter_module.NemoChonkAdapter(
-            model_dir=os.environ.get("NEMOCHONK_MODEL_DIR", "/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview"),
-            stock_cache=args.stock_cache, k1_cache=args.k1_cache, max_seq_len=args.max_seq_len, max_slots=8)
+        with run_before_capture(check_copy):
+            adapter = adapter_module.NemoChonkAdapter(
+                model_dir=os.environ.get("NEMOCHONK_MODEL_DIR", "/home/ttuser/work/models/NemoChonk-Nano-95B-A7B-Preview"),
+                stock_cache=args.stock_cache, k1_cache=args.k1_cache, max_seq_len=args.max_seq_len, max_slots=8)
         adapter.model.mixer_ids_of_attention = adapter.runner.dsa_ids
         save("flags", adapter.loaded_runtime_info()["flags"])
-        save("copy", check_copy(adapter))
+        with no_new_programs(adapter.sess.mesh_device, "check_copy"):
+            save("copy", check_copy(adapter))
         print(f"[prefix-store] copy: {json.dumps(res['copy'])}", flush=True)
         with patch.object(prefill_module, "prefill_chunked", recorder), patch.object(adapter_module, "prefill_chunked", recorder):
             engine = InProcessEngine(adapter, total_slots=8, prefix_cache_gb=16)
