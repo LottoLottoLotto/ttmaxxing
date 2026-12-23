@@ -1297,7 +1297,8 @@ class NemoChonkSpecRunner:
         self.sess.execute_trace(f"rollback_{row_idx}", cq_id=0, blocking=False)
 
     def _set_mtp_h_from_m1(self):
-        self.sess.execute_trace("set_mtp_h_m1", cq_id=0, blocking=False)
+        # One launch into a fixed buffer. Not a trace: the 1-row traces are also captured without the MTP ones.
+        self._run_set_mtp_h_m1()
 
     def _set_mtp_h_from_verify(self, M: int, row_idx: int):
         self.sess.execute_trace(f"set_mtp_h_v{M}_{row_idx}", cq_id=0, blocking=False)
@@ -1311,6 +1312,9 @@ class NemoChonkSpecRunner:
         th = ttnn.from_torch(torch.tensor([[token_id]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         ttnn.copy_host_to_device_tensor(th, self.mtp_tok)
         ttnn.copy_host_to_device_tensor(self._get_pos_h(mtp_pos), self.mtp_pos)
+        if "mtp_kv_only" not in self.sess._captured_traces:
+            with self.sess.capture_trace("mtp_kv_only", cq_id=0):  # writes the row that the replay writes again
+                self._run_mtp_kv_only_graph()
         self.sess.execute_trace("mtp_kv_only", cq_id=0, blocking=False)
 
     def step_mtp(self, token_id: int, mtp_pos: int) -> int:

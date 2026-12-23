@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transition gate on ONE live 8-slot server: 1 -> 8 -> 1 -> 4 -> cancel -> 8 users.
+"""Transition gate on ONE live 8-slot server: 1 -> 8 -> 1 -> 4 -> cancel -> 8 users -> lone prompts of 1..20 tokens.
 
 Proves:
   - No dangling solo-trace crashes on any transition (1->8, 8->1->4, cancel->8).
@@ -14,10 +14,15 @@ import argparse
 import concurrent.futures
 import http.client
 import json
+import sys
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from ttmx.tests.run_short_prompt_http import check_lone_lengths  # noqa: E402
 
 
 def _get_json(base_url: str, path: str) -> Dict[str, Any]:
@@ -178,6 +183,8 @@ def main() -> int:
     p_4a = _run_batch([0, 1, 2, 3])
     p_cancel = _run_batch([0, 1, 2, 3], cancel_idx=1)
     p_8b = _run_batch(list(range(8)))
+    # Every other phase uses prompts of 24+ tokens; 2..16 tokens take the 1-row trace path
+    lone_lengths = check_lone_lengths(args.base_url)
     h_end = _wait_kv_free(args.base_url)
 
     # Lowest-slot check: 4-user phase after 8-user phase must run in B=4 (> 36 tok/s/stream, not B=8 ~31 tok/s)
@@ -190,7 +197,8 @@ def main() -> int:
         "phase_5_4users_with_cancel": p_cancel,
         "phase_6_8users_after_cancel": p_8b,
     }
-    all_pass = all(p["all_exact"] and p["leak_free"] for p in phases.values()) and b4_fast
+    all_pass = all(p["all_exact"] and p["leak_free"] for p in phases.values()) and b4_fast and lone_lengths["passed"]
+    all_pass = all_pass and h_end.get("kv_blocks_free") == h_end.get("kv_blocks_total")
     import subprocess
     git_commit = subprocess.check_output(
         ["git", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--short", "HEAD"], text=True
@@ -201,6 +209,7 @@ def main() -> int:
         "health_start": h_start,
         "health_end": h_end,
         "phases": phases,
+        "phase_7_lone_1_to_20_tokens": lone_lengths,
         "b4_after_8_uses_b4_bucket": b4_fast,
         "all_pass": all_pass,
     }
