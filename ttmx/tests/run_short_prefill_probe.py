@@ -35,12 +35,12 @@ from ttmx.tests.stage_wide_rows_4chip import bits_equal  # noqa: E402
 OFF = {"TTMX_FUSED_GDP_PREFILL": "0", "TTMX_FUSED_WIDE_PREFILL": "0", "TTMX_FUSED_FFN_ACT": "0",
        "TTMX_EXPERT_BATCH": "0", "TTMX_EXPERT_ROWS": "0"}
 FUSED = {"TTMX_FUSED_GDP_PREFILL": "1", "TTMX_FUSED_WIDE_PREFILL": "1", "TTMX_FUSED_FFN_ACT": "1"}
-EXPERTS = {"TTMX_EXPERT_BATCH": "8", "TTMX_EXPERT_ROWS": "1"}
+EXPERTS = {"TTMX_EXPERT_BATCH": "4", "TTMX_EXPERT_ROWS": "1"}  # 8 does not fit next to the server's L1 buffers
 MODES: Dict[str, Dict[str, str]] = {  # `DEVICE_TOPK` stands for TTMX_MOE_DEVICE_TOPK, which the model reads at load time
     "off": {},
     **{k.lower(): {k: "1"} for k in FUSED},
-    "ttmx_expert_batch=8": {"TTMX_EXPERT_BATCH": "8"},
-    "ttmx_expert_batch=8,rows": EXPERTS,
+    "ttmx_expert_batch=4": {"TTMX_EXPERT_BATCH": "4"},
+    "ttmx_expert_batch=4,rows": EXPERTS,
     "ttmx_moe_device_topk": {"DEVICE_TOPK": "1"},
     "all_but_device_topk": {**FUSED, **EXPERTS},
     "all": {**FUSED, **EXPERTS, "DEVICE_TOPK": "1"},
