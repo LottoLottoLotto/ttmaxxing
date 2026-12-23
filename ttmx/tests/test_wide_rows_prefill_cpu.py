@@ -166,6 +166,7 @@ def run(mode: str, n_tokens: int, chunk_size: int):
     emb = torch.randn((VOCAB, 768 * CHIPS), generator=g)
     head = torch.randn((DIM, 32 * CHIPS), generator=g)
     model = SimpleNamespace(
+        sparse_prefill_workspace=lambda: None,
         md=md, blocks=blocks, norm_eps=1e-5, cfgs={"hifi4_fp32": None}, pc_lm_head=None,
         emb_w=tt.new(emb.chunk(CHIPS, dim=1), "bfloat16"), lm_head_w=tt.new(head.chunk(CHIPS, dim=1), "bfloat16"),
         attn_norm_w={0: norm_weight(), 2: norm_weight()}, ffn_norm_w={1: norm_weight(), 2: norm_weight()},

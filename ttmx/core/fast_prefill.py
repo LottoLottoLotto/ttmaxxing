@@ -8,7 +8,6 @@ from typing import Dict
 
 # The set that passed the accuracy and needle gates together. TTMX_MOE_DEVICE_TOPK was not part of those runs.
 FAST_PREFILL: Dict[str, str] = {
-    "TTMX_SPARSE_PREFILL": "1",
     "TTMX_FUSED_WIDE_PREFILL": "rows",
     "TTMX_FUSED_GDP_PREFILL": "1",
     "TTMX_EXPERT_BATCH": "4",

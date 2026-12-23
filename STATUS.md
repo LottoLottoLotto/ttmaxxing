@@ -1746,3 +1746,7 @@
 - **Fast prefill can change answers above 2,048 prompt tokens.** The sparse ops compute in HiFi4 with FP32 accumulation, plain prefill in HiFi2. The answer still does not depend on other users or on where the KV blocks lie.
 - **Fast prefill takes 324 MiB per chip** for a workspace, so the KV pool of a multi-slot server has about 520 blocks (33,000 tokens) less.
 - **Lane packing (`TTMX_PACK_LANES`) is off by default** until it has passed on cards.
+
+## 2026-12-23 — `sparse-only-reserve`: sparse attention is the only prefill above 2,048 tokens (CPU-tested, card gates pending)
+- **`TTMX_SPARSE_PREFILL` is gone.** Prompts above 2,048 tokens always use the sparse ops; the dense path above that depth, which needed up to 1 GiB of scratch, is removed. The other flags of `--fast-prefill` can still be left off.
+- **The KV pool grows**, because prefill needs less free memory: 1.2 GiB per chip stay reserved with `--fast-prefill` and 1.6 GiB without, instead of 1.85 GiB. With `--fast-prefill` that is 1,026 blocks (65,000 tokens) more.

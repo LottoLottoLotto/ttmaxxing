@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""Stage check of sparse prefill (`TTMX_SPARSE_PREFILL`) on 4 chips, without a server.
+"""Stage check of sparse prefill on 4 chips, without a server.
 
 1. The block copy kernel against the same copy on the host, for random lists of blocks.
 2. Whole prompts with all fast prefill flags: scattered KV blocks must give the bits of contiguous ones, and after a
    first round no prompt may compile a program. Traces are live in a server when that happens.
-3. For information: time, and logits against plain prefill. These may differ; the accuracy gates judge them.
+3. For information: time, and logits against prefill without the fast flags. These may differ; the accuracy gates judge them.
 """
 from __future__ import annotations
 

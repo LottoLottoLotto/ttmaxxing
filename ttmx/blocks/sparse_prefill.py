@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""Prefill attention above 2,048 tokens through tt-metal's sparse ops (`TTMX_SPARSE_PREFILL`).
+"""Prefill attention above 2,048 tokens through tt-metal's sparse ops.
 
 `indexer_score_dsa` scores the prompt so far, `topk_large_indices` takes the best 2,048 keys of every query, and
 `sparse_sdpa` attends to them in HiFi4 with FP32 accumulation. The queries of a chunk are split over the four chips.
@@ -15,17 +15,13 @@ from typing import List, Sequence
 
 import ttnn
 
-from ttmx.blocks.ops import all_gather_tp, env_flag, exact_layernorm, safe_reshape_tile
+from ttmx.blocks.ops import all_gather_tp, exact_layernorm, safe_reshape_tile
 from ttmx.kernels.kv_block_copy import BLOCK_ROWS, copy_blocks
 
 MAX_TOKENS = 262144
 QUERY_STEP = 1024  # queries scored at once: the score rows of 1,024 queries take 128 MiB per chip
 QUERY_UNIT = 128  # one tile row of queries per chip
 _SLAB = 4096  # rows of [V | K] untilized at once
-
-
-def sparse_prefill_enabled() -> bool:
-    return env_flag("TTMX_SPARSE_PREFILL")
 
 
 def write_chunk(chunk: ttnn.Tensor, cache: ttnn.Tensor, blocks: Sequence[int]) -> None:
