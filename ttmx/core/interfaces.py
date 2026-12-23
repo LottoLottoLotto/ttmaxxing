@@ -174,6 +174,10 @@ class SamplingConfig:
     repetition_penalty: float = 1.0
 
 
+def _nothing() -> None:
+    pass
+
+
 @dataclass
 class StepCmd:
     """5. Fixed-size per-step command wire struct (host -> device)."""
@@ -186,6 +190,9 @@ class StepCmd:
     sampling: Tuple[SamplingConfig, ...] = ()
     max_new_remaining: Tuple[int, ...] = ()
     return_logits: bool = False
+    # In a step of several users the adapter calls it as soon as the device works and the host only waits, and before any
+    # other long work of the host, such as a trace capture. The engine then does what would have delayed the launch.
+    on_launched: Callable[[], None] = _nothing
 
 
 @dataclass

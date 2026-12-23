@@ -12,6 +12,8 @@ from typing import Dict, List, Optional
 
 import tiktoken
 
+from ttmx.core.stream_text import Utf8Text
+
 
 class FastTekkenV15:
     """Exact Tekken v15 BPE encoder/decoder using tiktoken + tekken.json."""
@@ -81,6 +83,15 @@ class FastTekkenV15:
         if buf:
             parts.append(buf.decode("utf-8", errors="replace"))
         return "".join(parts)
+
+    def _token_bytes(self, tid: int) -> Optional[bytes]:
+        if tid < self.num_special:
+            return None
+        idx = tid - self.num_special
+        return self.bpe_bytes[idx] if idx < len(self.bpe_bytes) else b""
+
+    def stream_text(self) -> Utf8Text:
+        return Utf8Text(self._token_bytes)
 
     def format_chat(
         self,

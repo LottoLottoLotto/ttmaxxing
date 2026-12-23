@@ -41,6 +41,7 @@ from ttmx.api.server import (
 from ttmx.backend.fake.adapter import FakeModelAdapter
 from ttmx.core.interfaces import SamplingConfig, StepCmd, StepResult
 from ttmx.core.stop import StopMatcher
+from ttmx.core.stream_text import RedecodedText
 
 
 class _ScriptedTokenizer:
@@ -69,6 +70,7 @@ class _ScriptedTokenizer:
         40: "<utf8_hi>",
         41: "<utf8_lo>",
     }
+    THINK_START, THINK_END = 30, 32
 
     def format_chat(self, messages: List[Dict[str, Any]], reasoning_effort: str = "medium") -> List[int]:
         # Encode message length into prompt tokens so distinct prompts get distinct token IDs
@@ -97,6 +99,9 @@ class _ScriptedTokenizer:
             out.append(self._VOCAB.get(t, f"[{t}]"))
             i += 1
         return "".join(out)
+
+    def stream_text(self) -> RedecodedText:
+        return RedecodedText(self)
 
     def split_thinking_and_final(self, gen_ids: List[int]) -> Tuple[List[int], List[int]]:
         if 32 in gen_ids:

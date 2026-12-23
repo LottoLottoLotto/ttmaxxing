@@ -899,12 +899,14 @@ class NemoChonkBatchedRunner:
         row_sampling: Optional[Sequence[Optional[SamplingConfig]]] = None,
         skip_trace: bool = False,
         allow_capture: bool = True,
+        on_launched: Callable[[], None] = lambda: None,
     ) -> Tuple[List[int], object]:
         """Execute one B-row decode step (traced by default; untraced when skip_trace=True
         or when allow_capture=False and no trace exists for (B, kv_lim) mid-prefill).
 
         Returns the argmax of every row and None, all logits [B, V] with `return_logits`, or, with TTMX_BATCHED_MINP
-        and `row_sampling` (None for rows that need only the argmax), what `_read_picks` returns for each row."""
+        and `row_sampling` (None for rows that need only the argmax), what `_read_picks` returns for each row.
+        `on_launched`: see `StepCmd`."""
         assert len(slot_ids) == B and len(token_ids) == B and len(positions) == B
         max_pos = max((int(p) for s, p in zip(slot_ids, positions) if int(s) >= 0), default=0)
         kv_lim = self.kv_tier_for_pos(max_pos)
@@ -914,6 +916,7 @@ class NemoChonkBatchedRunner:
         elif has_trace:
             use_traced = True
         elif allow_capture:
+            on_launched()
             self.ensure_trace(B, kv_lim)
             use_traced = True
         else:
@@ -966,7 +969,9 @@ class NemoChonkBatchedRunner:
 
         if use_traced:
             self.session.execute_trace(self._trace_names[(B, kv_lim)], blocking=False)
+            on_launched()
         else:
+            on_launched()
             self._run_batched_graph(B, kv_lim)
 
         if return_logits:
