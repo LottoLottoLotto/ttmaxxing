@@ -15,6 +15,11 @@ import torch
 import ttnn
 
 
+def env_flag(name: str) -> bool:
+    """Whether an opt-in environment flag is set (default off)."""
+    return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 def col_mapper(mesh_device):
     return ttnn.ShardTensor2dMesh(mesh_device, mesh_device.shape, dims=(None, -1))
 

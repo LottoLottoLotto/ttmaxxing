@@ -281,6 +281,15 @@ def filter_sparse_to_probs(
     return ids_t, probs
 
 
+def candidates_suffice(temperature: float, top_p: float, min_p: float, margin: float) -> bool:
+    """Whether the tokens within `margin` of the largest logit are enough to sample exactly like the full logits.
+
+    min_p must cut inside the margin. top_p compares against probabilities over the whole vocabulary, so it always
+    needs the full logits.
+    """
+    return temperature > 0.0 and min_p > 0.0 and -math.log(min_p) * temperature <= margin and not 0.0 < top_p < 1.0
+
+
 def verify_draft_sampled_sparse(
     draft_tokens: List[int],
     sparse_rows: List[Tuple[List[int], List[float]]],

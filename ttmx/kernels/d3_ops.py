@@ -1,11 +1,14 @@
 """D3-MoE & D4 Fused Ops:
   - NemoChonkClampedRelu2: 1-launch hardware-SFPU FP32 relu(clamp*tanh(x/clamp))^2 -> RNE BF16
   - NemoChonkShardArgmax: 16-core BRISC-only exact FP32 shard argmax (65,536 logits -> 64 B [idx, val])
+  - NemoChonkShardMinPFilter: argmax plus every token close enough to it to survive min_p
+  - NemoChonkLogitRow: one row of a tiled logit shard, row-major, for the host
 """
 from __future__ import annotations
 
 import struct
 from pathlib import Path
+from typing import List, NamedTuple, Sequence
 
 import ttnn
 from ttmx.blocks.ops import ttmx_v86_defines
@@ -18,6 +21,7 @@ _CR2_COMPUTE = _KERNELS_DIR / "nemochonk_clamped_relu2_compute.cpp"
 _CR2_WRITER = _KERNELS_DIR / "nemochonk_clamped_relu2_writer.cpp"
 _ARGMAX_KERNEL = _KERNELS_DIR / "nemochonk_shard_argmax.cpp"
 _MINP_KERNEL = _KERNELS_DIR / "nemochonk_shard_minp.cpp"
+_LOGIT_ROW_KERNEL = _KERNELS_DIR / "nemochonk_logit_row.cpp"
 
 _FP32_TILE_BYTES = 4096
 _BF16_TILE_BYTES = 2048
@@ -172,8 +176,24 @@ class NemoChonkShardArgmax:
         return out_u32
 
 
+VOCAB_SHARD = 65536  # logits per chip
+
+
+class MinPRow(NamedTuple):
+    """One row's argmax and every token within the filter's margin of it. With `overflow` the tokens are incomplete."""
+
+    top1: int
+    ids: List[int]
+    values: List[float]
+    overflow: bool
+
+
+def _bits_f32(bits: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", int(bits) & 0xFFFFFFFF))[0]
+
+
 class NemoChonkShardMinPFilter:
-    """D4b: 16-core exact FP32 shard argmax + min_p candidate filter for [1, 1, M<=4, vocab_shard].
+    """D4b: multi-core exact FP32 shard argmax + min_p candidate filter for [1, 1, M<=16, vocab_shard].
     Writes [1, 1, M, 256] uint32 ROW_MAJOR L1 (1024 B/row):
       row[0]=max_idx, row[1]=max_bits, row[2]=count (<=126), row[3]=overflow,
       row[4+2*j]=cand_idx, row[4+2*j+1]=cand_bits.
@@ -189,7 +209,7 @@ class NemoChonkShardMinPFilter:
         grid_x: int = 8,
         grid_y: int = 2,
     ):
-        assert vocab_shard % 32 == 0 and 1 <= rows <= 4
+        assert vocab_shard % 32 == 0 and 1 <= rows <= 16
         total_tiles = vocab_shard // 32
         num_cores = grid_x * grid_y
         assert total_tiles % num_cores == 0
@@ -215,14 +235,17 @@ class NemoChonkShardMinPFilter:
         cs = self.core_range_set
         tile32 = ttnn.TileDescriptor(ttnn.Tile((32, 32)))
         row_bytes = 1024
+        # CB 1 on core 0: one slot of (index, bits) pairs per core, then the thresholds and the shard maxima.
+        slot_bytes = 64 if self.rows <= 8 else 128
+        thresh_offset = max(2048, self.num_cores * slot_bytes)
         cbs = [
             ttnn.CBDescriptor(
                 total_size=2 * _FP32_TILE_BYTES, core_ranges=cs,
                 format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.float32, _FP32_TILE_BYTES, tile32)],
             ),
             ttnn.CBDescriptor(
-                total_size=_FP32_TILE_BYTES, core_ranges=cs,
-                format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.float32, _FP32_TILE_BYTES, tile32)],
+                total_size=thresh_offset + 2048, core_ranges=cs,
+                format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint32, thresh_offset + 2048)],
             ),
             ttnn.CBDescriptor(
                 total_size=self.rows * row_bytes, core_ranges=cs,
@@ -243,6 +266,7 @@ class NemoChonkShardMinPFilter:
             compile_time_args=[
                 self.tiles_per_core, self.rows, self.num_cores,
                 _is_dram(lg_sh), _is_dram(out_u32), self.margin_bits,
+                slot_bytes, thresh_offset,
             ],
             runtime_args=[
                 (
@@ -260,3 +284,59 @@ class NemoChonkShardMinPFilter:
         tensors = [lg_sh, out_u32]
         self._cache.run(tensors, lambda: self._build(*tensors))
         return out_u32
+
+
+def decode_minp_rows(raw: Sequence[Sequence[Sequence[int]]], rows: int, margin: float) -> List[MinPRow]:
+    """Merge the per-chip outputs of `NemoChonkShardMinPFilter` ([chip][row][256] integers) into one result per row."""
+    out = []
+    for r in range(rows):
+        chips = [chip[r] for chip in raw]
+        maxima = [_bits_f32(row[1]) for row in chips]
+        best = max(range(len(chips)), key=lambda c: maxima[c])  # the lowest chip wins a tie
+        ids: List[int] = []
+        values: List[float] = []
+        overflow = False
+        for c, row in enumerate(chips):
+            if maxima[c] < maxima[best] - margin:
+                continue  # nothing on this chip can survive
+            overflow |= int(row[3]) != 0
+            for j in range(int(row[2])):
+                ids.append(c * VOCAB_SHARD + int(row[4 + 2 * j]))
+                values.append(_bits_f32(row[5 + 2 * j]))
+        out.append(MinPRow(best * VOCAB_SHARD + int(chips[best][0]), ids, values, overflow))
+    return out
+
+
+class NemoChonkLogitRow:
+    """Copy one row of a TILE logit shard into a small row-major buffer for the host (see nemochonk_logit_row.cpp)."""
+
+    CORES = 8
+
+    def __init__(self, vocab_shard: int = VOCAB_SHARD) -> None:
+        self.tiles_per_core, rest = divmod(vocab_shard // 32, self.CORES)
+        assert vocab_shard % 32 == 0 and rest == 0
+        self.shape = (1, 1, self.CORES, vocab_shard // self.CORES)  # one page per core
+        self.core_range_set = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.CORES - 1, 0))]
+        )
+
+    def run(self, logits: ttnn.Tensor, row: int, out: ttnn.Tensor) -> ttnn.Tensor:
+        if not 0 <= row < min(32, int(logits.shape[-2])):
+            raise ValueError(f"row {row} is outside logits of shape {tuple(logits.shape)}")
+        page = self.tiles_per_core * 128
+        kernel = ttnn.KernelDescriptor(
+            kernel_source=str(_LOGIT_ROW_KERNEL),
+            core_ranges=self.core_range_set,
+            compile_time_args=[self.tiles_per_core, _is_dram(logits), _is_dram(out)],
+            runtime_args=[
+                (ttnn.CoreCoord(c, 0), [c, row, logits.buffer_address(), out.buffer_address()])
+                for c in range(self.CORES)
+            ],
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        cb = ttnn.CBDescriptor(
+            total_size=page, core_ranges=self.core_range_set,
+            format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, page)],
+        )
+        ttnn.generic_op([logits, out], ttnn.ProgramDescriptor(kernels=[kernel], cbs=[cb], semaphores=[]))
+        return out

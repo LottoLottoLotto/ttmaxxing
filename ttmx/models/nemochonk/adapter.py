@@ -431,6 +431,7 @@ class NemoChonkAdapter(TTModelAdapter):
             "max_ctx": int(self.max_seq_len),
             "ttnn_version": self._loaded_ttnn_version,
             "tt_metal_pin": self._loaded_tt_metal_pin,
+            "batched_minp": bool(self._batched is not None and self._batched.use_minp),
             "prog_cache_guard": self.sess.prog_cache_guard_stats(),
             "moe_meta_fast_loaded": (_MOE_META_LIB is not None),
         }
@@ -666,7 +667,6 @@ class NemoChonkAdapter(TTModelAdapter):
                 if start_pos == 0:
                     self._batched.zero_slot(slot)
                 cur_tok = -1
-                last_lg = None
                 bt_rows: List[Tuple[int, ...]] = [() for _ in range(B_pre)]
                 bt_rows[slot] = tuple(int(x) for x in block_table)
                 for i, tid in enumerate(toks_chunk):
@@ -675,15 +675,15 @@ class NemoChonkAdapter(TTModelAdapter):
                     sids = [-1] * B_pre; sids[slot] = slot
                     t_in = [0] * B_pre; t_in[slot] = tid
                     p_in = [0] * B_pre; p_in[slot] = pos_i
+                    rows: List[Optional[SamplingConfig]] = [None] * B_pre
+                    if is_last:
+                        rows[slot] = sampling
                     out_t, lg_b = self._batched.step_batched(
-                        B_pre, sids, t_in, p_in, block_tables=bt_rows, return_logits=(is_last and sampled),
+                        B_pre, sids, t_in, p_in, block_tables=bt_rows, **self._logits_request(rows),
                     )
                     cur_tok = out_t[slot]
-                    if is_last and sampled:
-                        last_lg = lg_b[slot]
-                if is_final and sampled and last_lg is not None:
-                    p0 = _sampling.filter_logits_to_probs(last_lg, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p)
-                    cur_tok = _sampling.sample_position_keyed(p0, seed=sampling.seed, abs_pos=full_len - 1)
+                    if is_last:
+                        cur_tok = self._pick_token(slot, cur_tok, lg_b, sampling, abs_pos=full_len - 1)
                 return cur_tok, {
                     "prefill_path": "batched_traced",
                     "prefill_ms": (time.perf_counter() - t_pre0) * 1000.0,
@@ -955,6 +955,30 @@ class NemoChonkAdapter(TTModelAdapter):
             "trace_recapture_ms": recap_ms,
         }
 
+    def _logits_request(self, rows: Sequence[Optional[SamplingConfig]]) -> Dict[str, Any]:
+        """`step_batched` arguments that make it return what each row (None: unused) needs to pick its token."""
+        if not self._batched.use_minp:
+            return {"return_logits": any(sc is not None and sc.temperature > 0.0 for sc in rows)}
+        margin = self._batched.MINP_MARGIN
+        return {"row_logits": [
+            None if sc is None or sc.temperature <= 0.0
+            else "sparse" if _sampling.candidates_suffice(sc.temperature, sc.top_p, sc.min_p, margin)
+            else "dense"
+            for sc in rows
+        ]}
+
+    def _pick_token(self, row: int, top1: int, logits: Any, sc: SamplingConfig, abs_pos: int) -> int:
+        """The token of `row` from what `step_batched` returned. The draw depends on seed and position, not the row."""
+        if sc.temperature <= 0.0 or logits is None:
+            return int(top1)
+        kind, data = logits[row] if self._batched.use_minp else ("dense", logits[row])
+        if kind == "sparse":
+            ids, probs = _sampling.filter_sparse_to_probs(
+                *data, temperature=sc.temperature, top_p=sc.top_p, min_p=sc.min_p)
+            return _sampling.sample_position_keyed_sparse(ids, probs, seed=sc.seed, abs_pos=abs_pos)
+        probs = _sampling.filter_logits_to_probs(data, temperature=sc.temperature, top_p=sc.top_p, min_p=sc.min_p)
+        return _sampling.sample_position_keyed(probs, seed=sc.seed, abs_pos=abs_pos)
+
     def decode_step(self, cmd: StepCmd) -> StepResult:
         if self._batched is not None and not (self._solo_active and len(cmd.slot_ids) == 1 and cmd.slot_ids[0] == 0 and self.runner is not None):
             if self._solo_active:
@@ -969,13 +993,15 @@ class NemoChonkAdapter(TTModelAdapter):
             poss = [0] * B
             has_bts = bool(cmd.block_tables) and all(bool(bt) for bt in cmd.block_tables)
             bt_rows: Optional[List[Tuple[int, ...]]] = [() for _ in range(B)] if has_bts else None
-            any_sampled = any(s.temperature > 0.0 for s in cmd.sampling)
+            rows: List[Optional[SamplingConfig]] = [None] * B
             for i, s in enumerate(cmd.slot_ids):
                 sids[s] = s
+                rows[s] = cmd.sampling[i] if i < len(cmd.sampling) else SamplingConfig()
                 tids[s] = int(cmd.token_ids[i])
                 poss[s] = int(cmd.logical_pos[i])
                 if bt_rows is not None:
                     bt_rows[s] = tuple(int(x) for x in cmd.block_tables[i])
+            want = self._logits_request(rows)
             if cmd.mode == "plain_yield_traced":
                 max_pos = max((int(p) for s, p in zip(sids, poss) if int(s) >= 0), default=0)
                 kv_lim = self._batched.kv_tier_for_pos(max_pos)
@@ -987,31 +1013,25 @@ class NemoChonkAdapter(TTModelAdapter):
                         B, kv_lim, self._yield_live_tensors, shape_key=self._yield_shape_key
                     )
                     out_toks, lgs = self._batched.step_batched(
-                        B, sids, tids, poss, block_tables=bt_rows, return_logits=any_sampled,
+                        B, sids, tids, poss, block_tables=bt_rows, **want,
                         skip_trace=False, allow_capture=False,
                     )
                 else:
                     # Mid-prefill membership/kv-tier change: safe untraced fallback (never capture under prefill!)
                     out_toks, lgs = self._batched.step_batched(
-                        B, sids, tids, poss, block_tables=bt_rows, return_logits=any_sampled,
+                        B, sids, tids, poss, block_tables=bt_rows, **want,
                         skip_trace=True, allow_capture=False,
                     )
                 self.last_step_traced = bool(self._batched.last_step_traced)
             else:
                 out_toks, lgs = self._batched.step_batched(
-                    B, sids, tids, poss, block_tables=bt_rows, return_logits=any_sampled,
+                    B, sids, tids, poss, block_tables=bt_rows, **want,
                     skip_trace=(cmd.mode == "plain_untraced"),
                 )
                 self.last_step_traced = bool(self._batched.last_step_traced)
-            emitted: List[Tuple[int, ...]] = []
-            for i, s in enumerate(cmd.slot_ids):
-                sc = cmd.sampling[i] if i < len(cmd.sampling) else SamplingConfig()
-                if sc.temperature > 0.0 and lgs is not None:
-                    p0 = _sampling.filter_logits_to_probs(lgs[s], temperature=sc.temperature, top_p=sc.top_p, min_p=sc.min_p)
-                    tok = _sampling.sample_position_keyed(p0, seed=sc.seed, abs_pos=int(cmd.logical_pos[i]))
-                else:
-                    tok = int(out_toks[s])
-                emitted.append((tok,))
+            emitted = [
+                (self._pick_token(s, out_toks[s], lgs, rows[s], abs_pos=poss[s]),) for s in cmd.slot_ids
+            ]
             return StepResult(
                 slot_ids=tuple(cmd.slot_ids),
                 emitted_tokens=tuple(emitted),
