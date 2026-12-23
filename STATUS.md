@@ -1757,3 +1757,4 @@
 - `/health` shows `prefix_cache` (size, hits, saves, errors); `cached_tokens` in the usage of all APIs now also counts on servers with several slots. `prefix_reuse: false` in a request neither uses nor saves prefixes.
 - Requests are compared by tokens, per tenant. `POST /admin/tenants/<id>/evict` also stops saves in progress.
 - Model plugins need `interface_version = 2`: `capture_state` and `restore_state` are replaced by `read_kv`, `write_kv` and three arguments of `prefill_chunk`.
+- **Card checks:** `stage_prefix_store_4chip.py` (copies bit for bit, logits of resumed prompts, gaps between tokens while a prefix is saved) and `run_neighbour_gate.py --reuse`, which runs every scenario twice with prefixes on. Start the server with `--prefix-cache-gb 0` for timing runs that repeat their prompts.

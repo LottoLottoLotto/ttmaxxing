@@ -80,6 +80,14 @@ class HighBlocksMatter(Model):
         return tok + (1 if kw.get("use_solo_spec") and max(used) >= 256 else 0), info
 
 
+class ResumingMatters(Model):
+    """A prompt that starts from a saved prefix answers differently."""
+
+    def prefill_chunk(self, slot, token_ids, start_pos, *args, prefix_state=None, **kw):
+        tok, info = super().prefill_chunk(slot, token_ids, start_pos, *args, prefix_state=prefix_state, **kw)
+        return tok + (1 if prefix_state is not None and kw.get("is_final", True) else 0), info
+
+
 @contextmanager
 def server(model: Model) -> Iterator[str]:
     engine = InProcessEngine(model, total_slots=8)
@@ -93,9 +101,9 @@ def server(model: Model) -> Iterator[str]:
         engine.close()
 
 
-def failing(model: Model, *names: str) -> List[str]:
+def failing(model: Model, *names: str, reuse: bool = False) -> List[str]:
     with server(model) as url:
-        return [n for n, r in gate.run(url, names).items() if not r["passed"]]
+        return [n for n, r in gate.run(url, names, reuse).items() if not r["passed"]]
 
 
 def test_the_gate_passes_and_notices() -> None:
@@ -103,6 +111,9 @@ def test_the_gate_passes_and_notices() -> None:
     assert failing(NeighbourMatters(), "long_neighbour") == ["long_neighbour"]
     assert failing(ChunksMatter(), "short_arrival", "join") == ["join"]
     assert failing(HighBlocksMatter(), "two_users", "fragmented_pool") == ["fragmented_pool"]
+    assert failing(Model(), "two_users", "fragmented_pool", reuse=True) == []
+    assert failing(ResumingMatters(), "two_users") == []
+    assert failing(ResumingMatters(), "two_users", reuse=True) == ["two_users"]
 
 
 def stream(url: str, path: str, body: Dict[str, Any]) -> Tuple[int, List[str]]:

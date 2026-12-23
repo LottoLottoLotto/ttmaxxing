@@ -15,6 +15,10 @@ A reference is one greedy request without drafts on an otherwise empty server, s
   join             other users join while a lone answer with drafts is running
   sampled          several sampled users with different settings, against each one alone
   fragmented_pool  a lone user of 3,000 and of 9,000 tokens whose blocks are scattered, and mostly high in the pool
+  resume           prompts that start from saved prefixes: saved and resumed alone, next to others, and one after the other
+
+References never use saved prefixes, and by default only `resume` does. With `--reuse` all compared requests save and use
+them, and every scenario runs twice, so that the second round starts from what the first has saved.
 
 Engine errors in a stream cannot be provoked from outside; test_neighbour_gate_cpu.py covers them.
 """
@@ -47,7 +51,7 @@ class Request(threading.Thread):
         super().__init__(daemon=True)
         self.address, self.body = gate.address, {
             "model": "nemochonk", "prompt_token_ids": prompt, "max_tokens": max_tokens, "temperature": 0.0,
-            "prefix_reuse": False, "stream": True, **options,
+            "prefix_reuse": gate.reuse, "stream": True, **options,
         }
         self.text: List[str] = []
         self.error: Optional[str] = None
@@ -101,7 +105,8 @@ class Request(threading.Thread):
 
 
 class Gate:
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, reuse: bool = False) -> None:
+        self.reuse = reuse
         host, port = base_url.split("//")[-1].rstrip("/").split(":")
         self.address, self.base_url = (host, int(port)), base_url
         self.references: Dict[str, Answer] = {}
@@ -122,7 +127,7 @@ class Gate:
         raise RuntimeError(f"KV blocks free: {h['kv_blocks_free']}, expected {blocks if blocks is not None else 'all'}")
 
     def reference(self, prompt: List[int], max_tokens: int = TOKENS, **options: Any) -> Answer:
-        options.setdefault("spec_k", 0)
+        options = {"spec_k": 0, **options, "prefix_reuse": False}
         key = json.dumps([prompt, max_tokens, options])
         if key not in self.references:
             self.wait_free()
@@ -262,21 +267,60 @@ def fragmented_pool(gate: Gate) -> None:
             gate.failures.append({"what": f"{n} tokens: the user was not alone when its prompt started; run it again"})
 
 
+def resume(gate: Gate) -> None:
+    if not gate.health()["prefix_cache"]["budget_gb"]:
+        raise RuntimeError("the server runs with --prefix-cache-gb 0")
+    seed = 60 + 10 * (int(time.time()) % 1000)  # prefixes that no earlier run has saved
+    base = prompt(8300, seed)
+    longer, branch, half = base[:8200] + prompt(300, seed + 1), base[:5000] + prompt(3500, seed + 2), prompt(2300, seed + 3)
+    late = prompt(8300, seed + 4)
+
+    def ask(what: str, prompts: Sequence[List[int]], hits: int, **options: Any) -> None:
+        expected = [gate.reference(p) for p in prompts]
+        before = gate.health()["prefix_cache"]["hits"]
+        requests = [Request(gate, p, prefix_reuse=True, **options) for p in prompts]
+        for p, r, e in zip(prompts, requests, expected):
+            gate.compare(f"{what}, {len(p)} tokens", r.answer(), e)
+        while gate.health()["prefix_cache"]["saving"]:
+            time.sleep(0.005)
+        got = gate.health()["prefix_cache"]["hits"] - before
+        if got != hits:
+            gate.failures.append({"what": f"{what}: {got} of {len(prompts)} prompts started from a prefix, expected {hits}"})
+
+    for p in (base, half):
+        ask("saved alone", [p], hits=0)
+    for spec_k in (0, -1, 1):
+        gate.wait_free()
+        ask(f"resumed alone, spec_k={spec_k}", [base], hits=1, spec_k=spec_k)
+        ask(f"resumed alone, spec_k={spec_k}", [half + half[:100]], hits=1, spec_k=spec_k)
+    ask("the first branch", [branch], hits=0)  # nothing was saved at 4,096
+    for p in (longer, late):  # a reference needs an empty server
+        gate.reference(p)
+    gate.wait_free()
+    other = neighbour(gate)
+    ask("resumed next to a neighbour", [base, longer, branch], hits=3)
+    ask("saved next to a neighbour", [late], hits=0)
+    other.cancel()
+    gate.wait_free()
+    ask("saved next to a neighbour, resumed alone", [late], hits=1)
+
+
 SCENARIOS: Dict[str, Callable[[Gate], None]] = {
     f.__name__: f for f in (
-        arrival, short_arrival, crossing, long_neighbour, two_users, join, sampled, fragmented_pool,
+        arrival, short_arrival, crossing, long_neighbour, two_users, join, sampled, fragmented_pool, resume,
     )
 }
 
 
-def run(base_url: str, names: Sequence[str]) -> Dict[str, Any]:
-    gate = Gate(base_url)
+def run(base_url: str, names: Sequence[str], reuse: bool = False) -> Dict[str, Any]:
+    gate = Gate(base_url, reuse)
     results: Dict[str, Any] = {}
     for name in names:
         gate.failures, t0 = [], time.monotonic()
         try:
-            SCENARIOS[name](gate)
-            gate.wait_free()
+            for _ in range(2 if reuse else 1):
+                SCENARIOS[name](gate)
+                gate.wait_free()
         except Exception as exc:
             gate.failures.append({"what": "the scenario did not finish", "error": f"{type(exc).__name__}: {exc}"})
         results[name] = {"passed": not gate.failures, "seconds": round(time.monotonic() - t0, 1), "failures": gate.failures}
@@ -288,13 +332,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base-url", default="http://127.0.0.1:8019")
     ap.add_argument("--only", nargs="+", choices=list(SCENARIOS), default=list(SCENARIOS))
+    ap.add_argument("--reuse", action="store_true", help="save and use prompt prefixes in all scenarios, each run twice")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     health = Gate(args.base_url).health()
     if health["total_slots"] < 6:
         raise SystemExit(f"this gate needs 6 slots, the server has {health['total_slots']}")
     assert_arena_guard_active(health)
-    out = {"health": health, "scenarios": run(args.base_url, args.only)}
+    out = {"health": health, "scenarios": run(args.base_url, args.only, args.reuse)}
     assert_arena_guard_active(Gate(args.base_url).health())
     out["all_pass"] = all(r["passed"] for r in out["scenarios"].values())
     path = Path(args.out)
