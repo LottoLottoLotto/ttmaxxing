@@ -77,7 +77,7 @@ class Runner:
         with patch.object(spec_runner, "ttnn", MagicMock(to_torch=lambda t, mesh_composer=None: t)):
             return spec_runner.NemoChonkSpecRunner.step_mtp(self, token, mtp_pos, sc)
 
-    def step_verify_M(self, tokens, pos, M, return_logits=False, return_minp=False):
+    def step_verify_M(self, tokens, pos, M, row_logits=None):
         assert pos == len(self.history)
         rows = []
         self.snaps = []
@@ -86,7 +86,7 @@ class Runner:
             self.snaps.append(list(self.history))
             rows.append(logits_after(self.history, drafter=False))
         lg = torch.stack(rows)
-        return lg.argmax(-1).tolist(), ("dense", lg) if return_minp else (lg if return_logits else None)
+        return lg.argmax(-1).tolist(), lambda row: ("dense", lg[row])
 
     def rollback_gdp(self, row: int) -> None:
         self.history = self.snaps[row]

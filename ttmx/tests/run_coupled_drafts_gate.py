@@ -5,7 +5,7 @@
 
 The same chat prompts are generated plainly and with MTP K=1, with and without the flag, through the decode cycle the
 server uses. For every prompt and seed the three outputs must be identical. Reports tokens per cycle, ms per cycle and
-tok/s, sampled and greedy.
+tok/s for greedy, sampled and top_p requests.
 """
 from __future__ import annotations
 
@@ -67,7 +67,8 @@ def main() -> int:
     tok = FastTekkenV15(model_dir / "tekken.json")
     prompts = [tok.format_chat([{"role": "user", "content": p}], reasoning_effort="medium") for p in PROMPTS]
     requests = {"greedy": [SamplingConfig(temperature=0.0, spec_k=1)],
-                "sampled": [SamplingConfig(temperature=1.0, min_p=0.005, seed=s, spec_k=1) for s in args.seeds]}
+                "sampled": [SamplingConfig(temperature=1.0, min_p=0.005, seed=s, spec_k=1) for s in args.seeds],
+                "top_p": [SamplingConfig(temperature=1.0, min_p=0.005, top_p=0.9, seed=args.seeds[0], spec_k=1)]}
     outputs: Dict[str, List[Any]] = {}
     res: Dict[str, Any] = {"runs": {}}
     with DeviceSession(trace_region_size=128 * 1024 * 1024, deadline_s=args.deadline) as sess:

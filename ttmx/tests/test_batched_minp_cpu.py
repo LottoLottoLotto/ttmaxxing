@@ -30,8 +30,11 @@ if not hasattr(torch.jit, "script"):
 
 import ttmx.kernels.d3_ops as d3_ops  # noqa: E402
 import ttmx.models.nemochonk.batched_runner as batched_runner  # noqa: E402
+import ttmx.models.nemochonk.spec_runner as spec_runner  # noqa: E402
 from ttmx.blocks import spec_sample as sampling  # noqa: E402
+from ttmx.blocks.spec_dispatch import execute_spec_decode_step  # noqa: E402
 from ttmx.core.interfaces import SamplingConfig, StepCmd  # noqa: E402
+from ttmx.core.lookup_drafter import DraftDepthPolicy, DraftStats, SuffixLookupDrafter  # noqa: E402
 from ttmx.models.nemochonk.adapter import NemoChonkAdapter  # noqa: E402
 
 SRC = ROOT / "ttmx" / "kernels" / "src"
@@ -236,6 +239,52 @@ def test_mixed_requests_get_the_tokens_of_the_full_logits():
     print("PASS test_mixed_requests_get_the_tokens_of_the_full_logits")
 
 
+class OneUser:
+    """The parts of NemoChonkSpecRunner that a plain step uses, on the real 1-row kernel's output."""
+
+    _minp_margin = MARGIN
+    _row_reader = spec_runner.NemoChonkSpecRunner._row_reader
+
+    def __init__(self, logits: torch.Tensor, kernel) -> None:
+        self.logits, self.kernel, self.dense_reads = logits, kernel, 0
+
+    def _read_logit_row(self, logits, row):
+        self.dense_reads += 1
+        return logits[row]
+
+    def step_m1(self, tok, pos, row_logits=None):
+        rows = d3_ops.decode_minp_rows(self.kernel(self.logits), 1, MARGIN)
+        return rows[0].top1, self._row_reader(rows, self.logits, row_logits)
+
+
+def test_one_user_gets_the_tokens_it_gets_in_a_batch():
+    """top_p used to be cut from renormalized candidates for a single user, and from all tokens in a batch."""
+    flat = make_logits(1, seed=200)
+    ids = torch.arange(1000, 1060)
+    flat[0, ids] = 20.0 - torch.arange(60) * 0.08  # many plausible tokens, so that top_p cuts among them
+    flat[0, 5000:9000] = 14.0  # and a tail outside the candidates that still holds probability
+    old_differs = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        kernel = MinPKernel(Path(tmp), 1, grid=(8, 2))
+        for logits in (flat, make_logits(1, seed=201)):
+            for top_p in (1.0, 0.95, 0.9, 0.5):
+                for seed in range(12):
+                    sc = SamplingConfig(temperature=1.0, min_p=0.005, top_p=top_p, seed=seed, spec_k=0)
+                    user = OneUser(logits, kernel)
+                    (tok,), *_ = execute_spec_decode_step(
+                        user, SuffixLookupDrafter(), DraftDepthPolicy(), DraftStats(), cur_tok=1, cur_pos=77,
+                        max_seq_len=4096, sampling=sc)
+                    batched = object.__new__(NemoChonkAdapter)
+                    batched._batched = FakeRunner(logits, use_minp=False)
+                    assert tok == batched._pick_token(0, -1, logits, sc, 77) == draw_dense(logits[0], sc, 77)
+                    assert user.dense_reads == (top_p < 1.0), "only top_p needs the full row"
+                    row = d3_ops.decode_minp_rows(kernel(logits), 1, MARGIN)[0]
+                    kept, probs = sampling.filter_sparse_to_probs(row.ids, row.values, 1.0, top_p, 0.005)
+                    old_differs += sampling.sample_position_keyed_sparse(kept, probs, seed, 77) != tok
+    assert old_differs > 0, "no case where the old single-user cut gave another token"
+    print("PASS test_one_user_gets_the_tokens_it_gets_in_a_batch")
+
+
 def test_simulator_catches_the_old_row_limit():
     source = (SRC / "nemochonk_shard_minp.cpp").read_text()
     for old, new in (("kThreshBytes);", "16);"), ("(kM * 8u + 31u) & ~31u);", "32);")):  # sizes for 4 rows
@@ -259,5 +308,6 @@ if __name__ == "__main__":
     test_logit_row_kernel()
     test_candidates_suffice()
     test_mixed_requests_get_the_tokens_of_the_full_logits()
+    test_one_user_gets_the_tokens_it_gets_in_a_batch()
     test_simulator_catches_the_old_row_limit()
     print("ALL PASSED")

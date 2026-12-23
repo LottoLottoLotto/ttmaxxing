@@ -1718,3 +1718,9 @@
     - `S1-4` (`k1_experts` kernel `204 -> ~310 GB/s`, true `28×` = `1.15 ms`): **`-0.35 to -0.40 ms`**
     - Combined: `-2.00 to -2.30 ms` -> **`~12.9–13.2 ms` (`~76–77.5 tok/s` plain)**!
 - **Step 1 Task Accuracy Running (`task-15504`):** `200 GSM8K (1024) / 164 HumanEval (1536, --network none Docker) / 200 IFEval (2048)`, release then BFP8, paired stats + truncation accounting, `cpu_ref` paused by PID.
+
+---
+
+## 2026-12-23 — Sampling changes on `p1-batched-mtp` (CPU-tested, card gates pending)
+- **`top_p` output of a single user changes once.** Single-user decode cut `top_p` from the renormalized `min_p` candidates, batched decode from the full distribution, so the same request could get other tokens alone than in a batch. Both now use the full distribution. Requests without `top_p` keep their output.
+- **Cost:** a `top_p` step reads one row of logits (256 KB per chip) for each token it draws, not the whole 8 MB tile row.

@@ -19,6 +19,8 @@ from typing import List, Tuple
 import torch
 import torch.nn.functional as F
 
+from ttmx.core.interfaces import SamplingConfig
+
 
 _MASK64 = 0xFFFFFFFFFFFFFFFF
 _INV_2P53 = 1.0 / float(1 << 53)
@@ -288,6 +290,16 @@ def candidates_suffice(temperature: float, top_p: float, min_p: float, margin: f
     needs the full logits.
     """
     return temperature > 0.0 and min_p > 0.0 and -math.log(min_p) * temperature <= margin and not 0.0 < top_p < 1.0
+
+
+def draw_token(payload: Tuple[str, object], sampling: SamplingConfig, abs_pos: int) -> int:
+    """The token of one sampled row, from its candidates ("sparse", (ids, logits)) or its logits ("dense", [V])."""
+    kind, data = payload
+    filters = dict(temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p)
+    if kind == "sparse":
+        ids, probs = filter_sparse_to_probs(*data, **filters)
+        return sample_position_keyed_sparse(ids, probs, seed=sampling.seed, abs_pos=abs_pos)
+    return sample_position_keyed(filter_logits_to_probs(data, **filters), seed=sampling.seed, abs_pos=abs_pos)
 
 
 def coupled_draft(

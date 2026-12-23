@@ -986,13 +986,8 @@ class NemoChonkAdapter(TTModelAdapter):
         """The token of `row` from what `step_batched` returned. The draw depends on seed and position, not the row."""
         if sc.temperature <= 0.0 or logits is None:
             return int(top1)
-        kind, data = logits[row] if self._batched.use_minp else ("dense", logits[row])
-        if kind == "sparse":
-            ids, probs = _sampling.filter_sparse_to_probs(
-                *data, temperature=sc.temperature, top_p=sc.top_p, min_p=sc.min_p)
-            return _sampling.sample_position_keyed_sparse(ids, probs, seed=sc.seed, abs_pos=abs_pos)
-        probs = _sampling.filter_logits_to_probs(data, temperature=sc.temperature, top_p=sc.top_p, min_p=sc.min_p)
-        return _sampling.sample_position_keyed(probs, seed=sc.seed, abs_pos=abs_pos)
+        payload = logits[row] if self._batched.use_minp else ("dense", logits[row])
+        return _sampling.draw_token(payload, sc, abs_pos)
 
     def decode_step(self, cmd: StepCmd) -> StepResult:
         if self._batched is not None and not (self._solo_active and len(cmd.slot_ids) == 1 and cmd.slot_ids[0] == 0 and self.runner is not None):
