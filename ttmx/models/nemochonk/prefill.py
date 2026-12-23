@@ -1045,6 +1045,7 @@ def prefill_chunked(
     pad_to_prepared_ladder: bool = False,
     moe_shape_log: Optional[List[Tuple[int, int, int, int]]] = None,
     pad_token_id: int = 1,
+    logit_rows: int = 1,
 ):
     """Prefill `token_ids` in chunks of `chunk_size`, updating `states`, and return last-position FP32 logits [262144].
     When use_k3=True (default): GDP conv1d + 3x Householder recurrence runs 100% on-device via K3 (zero host CPU!).
@@ -1052,6 +1053,7 @@ def prefill_chunked(
     up to the smallest prepared ladder
     size C_pad in (64, 128, 256, 512, 1024, 2048, 4096) with exact valid_len masking across GDP, DSA, MoE,
     LM head, and MTP (zero serve-time JIT compiles, single-launch short/tail prefill).
+    `logit_rows=2` returns logits [2, 262144]: of the last position and of the one before, which must be in the same chunk.
     """
     md = model.md
     rep = rep_mapper(md)
@@ -1259,12 +1261,14 @@ def prefill_chunked(
                 )
                 if timers is not None:
                     timers["mtp_prefill"] = timers.get("mtp_prefill", 0.0) + (time.perf_counter() - tmtp0)
+            h_tile = None
             if need_last_h:
                 # One-hot select matmul: shape depends ONLY on ladder C (NEVER on vlen or t0_last!),
                 # so 0 new program-cache entries ever compile for any prompt length under live traces!
                 if C >= 32 and (C % 32 == 0):
                     sel_pt = torch.zeros((1, 1, 32, C), dtype=torch.bfloat16)
-                    sel_pt[0, 0, 0, vlen - 1] = 1.0
+                    for row in range(logit_rows):
+                        sel_pt[0, 0, row, vlen - 1 - row] = 1.0
                     sel_tt = ttnn.from_torch(sel_pt, device=md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
                     h_tile = ttnn.matmul(sel_tt, h_norm, dtype=ttnn.bfloat16, compute_kernel_config=model.cfgs["hifi4_fp32"])
                     sel_tt.deallocate(True)
@@ -1274,8 +1278,8 @@ def prefill_chunked(
                         .reshape(1, 1, 1, 3072)
                         .contiguous()
                     )
-                    h_tile.deallocate(True)
                 else:
+                    assert logit_rows == 1
                     h_last_s = ttnn.slice(h_norm, [0, 0, vlen - 1, 0], [1, 1, vlen, 3072]) if C > 1 else h_norm
                     last_h_norm_pt = (
                         ttnn.to_torch(ttnn.get_device_tensors(h_last_s)[0])[0, 0, :1, :]
@@ -1296,16 +1300,21 @@ def prefill_chunked(
                 last_logits = chunk_logits[-1]
             elif is_last_chunk and compute_logits:
                 h_norm.deallocate(True)
-                h_last_dev = ttnn.from_torch(
+                h_last_dev = h_tile if h_tile is not None else ttnn.from_torch(
                     last_h_norm_pt, device=md, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep
                 )
+                h_tile = None
                 lg_sh = ttnn.linear(h_last_dev, model.lm_head_w, dtype=ttnn.float32, program_config=model.pc_lm_head, compute_kernel_config=model.cfgs["hifi4_fp32"])
                 h_last_dev.deallocate(True)
-                shards = [ttnn.to_torch(d)[0, 0, 0, :].float() for d in ttnn.get_device_tensors(lg_sh)]
+                shards = [ttnn.to_torch(d)[0, 0, :logit_rows, :].float() for d in ttnn.get_device_tensors(lg_sh)]
                 lg_sh.deallocate(True)
                 last_logits = torch.cat(shards, dim=-1)
+                if logit_rows == 1:
+                    last_logits = last_logits[0]
             else:
                 h_norm.deallocate(True)
+            if h_tile is not None:
+                h_tile.deallocate(True)
             if timers is not None:
                 timers["lm_head"] += time.perf_counter() - tl0
         else:

@@ -29,7 +29,7 @@ from ttmx.core.interfaces import GroupPrompt, SamplingConfig, StepCmd, TTModelAd
 from ttmx.core.failures import free_frames
 from ttmx.core.kv_pool import KVBlockPool
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB, PrefixCache, PrefixStore
-from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT
+from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT, takes_guess
 from ttmx.core.scheduler import HybridScheduler, ScheduledRequest, compute_yield_policy
 from ttmx.core.stop import StopMatcher, normalize_stop_strings
 from ttmx.core.stream_text import AnswerText, StreamText
@@ -139,6 +139,7 @@ class TokenizerLike(Protocol):
     THINK_END: Optional[int]
 
     def format_chat(self, messages: List[Dict[str, Any]], reasoning_effort: str) -> List[int]: ...
+    def likely_first(self, prompt_ids: List[int], reasoning_effort: str) -> Optional[int]: ...
     def encode_text(self, text: str) -> List[int]: ...
     def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str: ...
     def split_thinking_and_final(self, gen_ids: List[int]) -> Tuple[List[int], List[int]]: ...
@@ -302,6 +303,7 @@ class InProcessEngine(_ServedRequests):
         self._req_n = 0
         self.lone_requests_off_first_blocks = 0  # lone users whose KV blocks are not 1..n (see run_neighbour_gate.py)
         self.prompts_prefilled_together = 0
+        self.wrong_guesses = 0
         self._closed = False
         self._sched: Optional[HybridScheduler] = None
         self._sched_cond = threading.Condition()
@@ -411,7 +413,7 @@ class InProcessEngine(_ServedRequests):
                 "done",
                 {
                     "generated": len(req.generated_ids),
-                    "prompt_len": len(req.prompt_ids),
+                    "prompt_len": len(req.prompt_ids) - (req.guess is not None),
                     "prompt_ms": meta["prompt_ms"],
                     "decode_ms": decode_s * 1000.0,
                     "finish_reason": reason,
@@ -500,8 +502,22 @@ class InProcessEngine(_ServedRequests):
             events.hand_out()
         self._holding.clear()
 
-    def _end_of_prompt(self, req: ScheduledRequest, tokens: int, first_tok: int) -> None:
-        """The last `tokens` of a prompt are prefilled and gave its first token."""
+    def _start_over(self, req: ScheduledRequest) -> None:
+        """The answer does not begin with the guess: prefill the prompt without it, into the same blocks."""
+        self.wrong_guesses += 1
+        self._prefixes.finish_state()
+        self.adapter.reset_slot(req.slot)
+        req.prompt_ids, req.guess = req.prompt_ids[:-1], None
+        req.prefill_pos = req.reused_tokens = 0
+        req.save_points = ()
+
+    def _end_of_prompt(self, req: ScheduledRequest, tokens: int, first_tok: int, info: Dict[str, Any]) -> None:
+        """The last `tokens` of a prompt are prefilled and gave the first token, or the first two if one was guessed."""
+        if req.guess is not None and info["before"] != req.guess:
+            self.prefill_tokens_total += tokens
+            self._start_over(req)
+            return
+        new = [first_tok] if req.guess is None else [req.guess, first_tok]
         req.prefill_pos = req.decode_pos = len(req.prompt_ids)
         self.prefill_tokens_total += tokens
         meta, t_now = self._req_meta.get(req.req_id), time.perf_counter()
@@ -511,8 +527,9 @@ class InProcessEngine(_ServedRequests):
             self.prefill_s_total += p_s
             meta["t_dec0"] = t_now
             meta["out_q"].put(("reused", req.reused_tokens))
-            meta["out_q"].put(("tok", first_tok))
-        req.generated_ids.append(first_tok)
+            for token in new:
+                meta["out_q"].put(("tok", token))
+        req.generated_ids += new
         done_reason = "stop" if first_tok in self._eos else ("length" if len(req.generated_ids) >= req.max_new_tokens else "")
         if done_reason:
             with self._sched_cond:
@@ -554,14 +571,15 @@ class InProcessEngine(_ServedRequests):
             return
         try:
             first_tokens = self.adapter.prefill_together([
-                GroupPrompt(slot=r.slot, tokens=tuple(r.prompt_ids), block_table=tuple(r.block_ids), sampling=r.sampling) for r in ready])
+                GroupPrompt(slot=r.slot, tokens=tuple(r.prompt_ids), block_table=tuple(r.block_ids), sampling=r.sampling,
+                            last_is_guess=r.guess is not None) for r in ready])
         except Exception as exc:
             for r in ready:
                 self._fail(r, exc)
             return
         self.prompts_prefilled_together += len(ready)
-        for r, (token, _) in zip(ready, first_tokens, strict=True):
-            self._end_of_prompt(r, len(r.prompt_ids), token)
+        for r, (token, info) in zip(ready, first_tokens, strict=True):
+            self._end_of_prompt(r, len(r.prompt_ids), token, info)
 
     def _fail(self, req: ScheduledRequest, exc: Exception) -> None:
         self._report_error(exc)
@@ -615,7 +633,7 @@ class InProcessEngine(_ServedRequests):
                 for r in list(self._sched.active.values()):
                     if not r.block_ids and not r.cancelled:
                         extra_k = 0 if r.sampling.spec_k == 0 else max(0, int(self.info.max_draft_k))
-                        total_pos = min(self.max_ctx, len(r.prompt_ids) + r.max_new_tokens + extra_k)
+                        total_pos = min(self.max_ctx, len(r.prompt_ids) - (r.guess is not None) + r.max_new_tokens + extra_k)
                         need = max(1, (total_pos + bs - 1) // bs)
                         try:
                             self._assign_blocks(r, need, has_wipe)
@@ -669,7 +687,7 @@ class InProcessEngine(_ServedRequests):
                     rest = req.prompt_ids[req.reused_tokens :]
                     try:
                         self._assert_batched_prefill_blocks(req, req.reused_tokens, len(rest))
-                        first_tok, _ = self.adapter.prefill_chunk(
+                        first_tok, info = self.adapter.prefill_chunk(
                             0,
                             rest,
                             req.reused_tokens,
@@ -678,12 +696,13 @@ class InProcessEngine(_ServedRequests):
                             is_final=True,
                             use_solo_spec=True,
                             full_prompt_ids=req.prompt_ids,
+                            last_is_guess=req.guess is not None,
                             **self._prefix_args(req, len(req.prompt_ids), whole_prompt=True),
                         )
                     except Exception as exc:
                         self._fail(req, exc)
                         continue
-                    self._end_of_prompt(req, len(rest), first_tok)
+                    self._end_of_prompt(req, len(rest), first_tok, info)
                     continue
 
             # Short prompts join the decode steps row by row, as they do alone. The tail of a longer prompt must not:
@@ -802,7 +821,7 @@ class InProcessEngine(_ServedRequests):
                 try:
                     self._assert_batched_prefill_blocks(req, req.prefill_pos, len(chunk))
                     t_chunk_wall0 = time.perf_counter()
-                    first_tok, _ = self.adapter.prefill_chunk(
+                    first_tok, info = self.adapter.prefill_chunk(
                         req.slot,
                         chunk,
                         req.prefill_pos,
@@ -812,6 +831,7 @@ class InProcessEngine(_ServedRequests):
                         block_yield_cb=(_yield_to_decoders if allow_mid_chunk_yield else None),
                         block_yield_budget_s=cur_yield_budget_s,
                         full_prompt_ids=req.prompt_ids,
+                        last_is_guess=is_final and req.guess is not None,
                         **self._prefix_args(req, req.prefill_pos + len(chunk), whole_prompt=False),
                     )
                     if allow_mid_chunk_yield:
@@ -822,7 +842,7 @@ class InProcessEngine(_ServedRequests):
                     self._fail(req, exc)
                     continue
                 if is_final:
-                    self._end_of_prompt(req, len(chunk), first_tok)
+                    self._end_of_prompt(req, len(chunk), first_tok, info)
                 else:
                     req.prefill_pos += len(chunk)
                     self.prefill_tokens_total += len(chunk)
@@ -1037,6 +1057,7 @@ class InProcessEngine(_ServedRequests):
         spec_k: int,
         prefix_reuse: bool,
         tenant_id: str,
+        guess: Optional[int],
     ) -> Iterator[Tuple[str, Any]]:
         assert self._sched is not None
         need_blocks = self.validate_admission(prompt_ids, max_new, spec_k=spec_k)
@@ -1055,7 +1076,8 @@ class InProcessEngine(_ServedRequests):
             req = ScheduledRequest(
                 req_id=req_id,
                 tenant_id=tenant_id,
-                prompt_ids=list(prompt_ids),
+                prompt_ids=list(prompt_ids) if guess is None else [*prompt_ids, guess],
+                guess=guess,
                 max_new_tokens=max_new,
                 sampling=SamplingConfig(
                     temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p, seed=seed, spec_k=spec_k),
@@ -1103,12 +1125,17 @@ class InProcessEngine(_ServedRequests):
         spec_k: int = -1,
         prefix_reuse: bool = True,
         tenant_id: str = "default",
+        guess: Optional[int] = None,
     ) -> Iterator[Tuple[str, Any]]:
+        """`guess`: the token that the answer very likely begins with. It is prefilled with the prompt, which gives the
+        second token at once, and is only an answer's token if the model really gives it."""
+        if guess is not None and not (self.adapter.takes_guesses and max_new >= 2 and takes_guess(len(prompt_ids))):
+            guess = None
         if self.total_slots > 1:
             yield from self._generate_batched(
                 prompt_ids, max_new,
                 temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-                seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
+                seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id, guess=guess,
             )
             return
         t_q0 = time.perf_counter()
@@ -1127,6 +1154,8 @@ class InProcessEngine(_ServedRequests):
             need_blocks = max(1, (total_pos + bs - 1) // bs)
             while self._prefixes.save_slice(urgent=True):  # this request overwrites the rows of the last one
                 pass
+            if guess is not None:
+                prompt_ids = [*prompt_ids, guess]
             all_blocks: List[int] = []
             try:
                 all_blocks = self._kv_pool.alloc_blocks(need_blocks, tenant_id, req_id)
@@ -1148,8 +1177,7 @@ class InProcessEngine(_ServedRequests):
                     if cut != cuts[-1]:
                         self._prefixes.finish_state()  # the next one needs the buffer
 
-                yield ("reused", reused)
-                first_tok, _ = self.adapter.prefill_chunk(
+                first_tok, info = self.adapter.prefill_chunk(
                     0,
                     prompt_ids[reused:],
                     reused,
@@ -1160,15 +1188,26 @@ class InProcessEngine(_ServedRequests):
                     prefix_state=restore.prefix.state if restore is not None else None,
                     save_at=cuts,
                     on_saved=on_saved,
+                    last_is_guess=guess is not None,
                 )
+                if guess is not None and info["before"] != guess:  # start over without it
+                    self.wrong_guesses += 1
+                    self._prefixes.finish_state()
+                    self.adapter.reset_slot(0)
+                    prompt_ids, guess, reused = prompt_ids[:-1], None, 0
+                    first_tok, _ = self.adapter.prefill_chunk(
+                        0, prompt_ids, 0, block_table, sampling, is_final=True, full_prompt_ids=prompt_ids)
+                yield ("reused", reused)
 
                 prompt_s = time.perf_counter() - t_pre0
                 prompt_ms = prompt_s * 1000.0
                 self.prefill_s_total += prompt_s
                 self.prefill_tokens_total += max(0, len(prompt_ids) - reused)
+                if guess is not None:
+                    yield ("tok", guess)
                 yield ("tok", first_tok)
 
-                generated = 1
+                generated = 1 if guess is None else 2
                 cur_tok = first_tok
                 cur_pos = len(prompt_ids)
                 accepted = 0
@@ -1228,7 +1267,7 @@ class InProcessEngine(_ServedRequests):
                     "done",
                     {
                         "generated": generated,
-                        "prompt_len": len(prompt_ids),
+                        "prompt_len": len(prompt_ids) - (guess is not None),
                         "prompt_ms": prompt_ms,
                         "decode_ms": decode_ms,
                         "finish_reason": finish,
@@ -1355,6 +1394,7 @@ class EngineClient(_ServedRequests):
         spec_k: int = -1,
         prefix_reuse: bool = True,
         tenant_id: str = "default",
+        guess: Optional[int] = None,
     ) -> Iterator[Tuple[str, Any]]:
         assert self.proc.stdin is not None and self.proc.stdout is not None
         with self.lock:
@@ -1362,9 +1402,10 @@ class EngineClient(_ServedRequests):
                 raise RuntimeError("ttmx.engine is not running")
             ids_str = ",".join(str(int(t)) for t in prompt_ids)
             pr_flag = "1" if prefix_reuse else "0"
+            guess_arg = f"guess={int(guess)} " if guess is not None else ""
             self.proc.stdin.write(
                 f"GEN {int(max_new)} temp={temperature} top_k={int(top_k)} top_p={top_p} min_p={min_p} "
-                f"seed={int(seed)} spec_k={int(spec_k)} prefix_reuse={pr_flag} tenant={tenant_id} {ids_str}\n"
+                f"seed={int(seed)} spec_k={int(spec_k)} prefix_reuse={pr_flag} {guess_arg}tenant={tenant_id} {ids_str}\n"
             )
             self.proc.stdin.flush()
             while True:
@@ -1460,6 +1501,12 @@ class TTMXHTTPServer(ThreadingHTTPServer):
             return REASONING_EFFORT_ALIASES[effort]
         return effort
 
+    def format_prompt(self, messages: List[Dict[str, Any]], req: Dict[str, Any]) -> Tuple[List[int], Optional[int]]:
+        """The prompt of a chat, and the token its answer very likely begins with (see `InProcessEngine.generate`)."""
+        effort = self.reasoning_effort_of(req)
+        ids = self.tok.format_chat(messages, reasoning_effort=effort)
+        return ids, self.tok.likely_first(ids, effort)
+
 
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -1538,6 +1585,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "requests_served": srv.engine.requests_served,
                     "lone_requests_off_first_blocks": getattr(srv.engine, "lone_requests_off_first_blocks", 0),
                     "prompts_prefilled_together": getattr(srv.engine, "prompts_prefilled_together", 0),
+                    "wrong_guesses": getattr(srv.engine, "wrong_guesses", 0),
                     "prefix_cache": srv.engine._prefixes.stats() if isinstance(srv.engine, InProcessEngine) else None,
                 },
             )
@@ -1683,6 +1731,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         t_req0 = time.perf_counter()
+        guess: Optional[int] = None  # texts without the chat format may continue with anything
         if req.get("prompt_token_ids") is not None:
             prompt_ids = [int(x) for x in req["prompt_token_ids"]]
         elif path == "/v1/completions":
@@ -1693,7 +1742,7 @@ class _Handler(BaseHTTPRequestHandler):
             if not msgs:
                 self._send_json(400, {"error": {"message": "Provide messages or prompt_token_ids"}})
                 return
-            prompt_ids = srv.tok.format_chat(msgs, reasoning_effort=srv.reasoning_effort_of(req))
+            prompt_ids, guess = srv.format_prompt(msgs, req)
         t_tok_ms = (time.perf_counter() - t_req0) * 1000.0
 
         max_tokens = int(req.get("max_completion_tokens", req.get("max_tokens", 512)))
@@ -1722,7 +1771,7 @@ class _Handler(BaseHTTPRequestHandler):
         if stream:
             self._handle_stream(
                 srv, req_id, prompt_ids, max_tokens, temperature, top_k, top_p, min_p, seed, spec_k, prefix_reuse, tenant_id,
-                stops=stops, is_completions=(path == "/v1/completions"),
+                stops=stops, is_completions=(path == "/v1/completions"), guess=guess,
             )
             return
 
@@ -1737,7 +1786,7 @@ class _Handler(BaseHTTPRequestHandler):
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens,
             temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
+            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id, guess=guess,
         )
         try:
             for kind, val in gen_iter:
@@ -1855,6 +1904,7 @@ class _Handler(BaseHTTPRequestHandler):
         *,
         stops: Tuple[str, ...] = (),
         is_completions: bool = False,
+        guess: Optional[int] = None,
     ) -> None:
         if hasattr(srv.engine, "validate_admission"):
             try:
@@ -1883,7 +1933,7 @@ class _Handler(BaseHTTPRequestHandler):
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens,
             temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
+            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id, guess=guess,
         )
         try:
             for kind, val in gen_iter:
@@ -2048,7 +2098,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not msgs:
             self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "messages required"}})
             return
-        prompt_ids = srv.tok.format_chat(msgs, reasoning_effort=srv.reasoning_effort_of(req))
+        prompt_ids, guess = srv.format_prompt(msgs, req)
         max_tokens = int(req.get("max_tokens", 512))
         if len(prompt_ids) < 2 or len(prompt_ids) + max_tokens > srv.engine.max_ctx:
             self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "context limit exceeded"}})
@@ -2102,7 +2152,7 @@ class _Handler(BaseHTTPRequestHandler):
             full_final = ""
             gen_iter = srv.engine.generate(
                 prompt_ids, max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-                seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
+                seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id, guess=guess,
             )
             try:
                 for kind, val in gen_iter:
@@ -2168,7 +2218,7 @@ class _Handler(BaseHTTPRequestHandler):
         answer = AnswerText(srv.tok)
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
+            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id, guess=guess,
         )
         try:
             for kind, val in gen_iter:
@@ -2249,7 +2299,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not msgs:
             self._send_json(400, {"error": {"message": "input is required"}})
             return
-        prompt_ids = srv.tok.format_chat(msgs, reasoning_effort=srv.reasoning_effort_of(req))
+        prompt_ids, guess = srv.format_prompt(msgs, req)
         max_tokens = int(req.get("max_output_tokens", req.get("max_tokens", 512)))
         if len(prompt_ids) < 2 or len(prompt_ids) + max_tokens > srv.engine.max_ctx:
             self._send_json(400, {"error": {"message": "context limit exceeded"}})
@@ -2275,7 +2325,7 @@ class _Handler(BaseHTTPRequestHandler):
         answer = AnswerText(srv.tok)
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
+            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id, guess=guess,
         )
         try:
             for kind, val in gen_iter:

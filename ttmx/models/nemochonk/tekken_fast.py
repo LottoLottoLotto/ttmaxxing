@@ -28,6 +28,7 @@ class FastTekkenV15:
     MODEL_SETTINGS_END = 33
     THINK_START = 34
     THINK_END = 35
+    THINKING_EFFORTS = frozenset({"low", "medium", "high", "max"})
 
     def __init__(self, tekken_path: Path | str):
         data = json.loads(Path(tekken_path).read_text())
@@ -120,6 +121,10 @@ class FastTekkenV15:
                 ids.extend(self.encode_text(content))
                 ids.append(self.EOS_ID)
         return ids
+
+    def likely_first(self, prompt_ids: List[int], reasoning_effort: str) -> Optional[int]:
+        """The token that the answer to a prompt from `format_chat` almost certainly begins with, or None."""
+        return self.THINK_START if reasoning_effort in self.THINKING_EFFORTS and prompt_ids[-1] == self.INST_END else None
 
     def split_thinking_and_final(self, gen_ids: List[int]) -> tuple[List[int], List[int]]:
         """Split generated token IDs into (thinking_ids, final_answer_ids) around [/THINK] (id=35)."""

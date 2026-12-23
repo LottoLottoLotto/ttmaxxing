@@ -1814,3 +1814,8 @@
 - **`TTMX_GROUP_PREFILL=1`, off by default,** needs several slots and the traced prefill. When a prompt of 17 to 64 tokens starts, up to three others that are already waiting start with it. Nobody waits for more to come. `/health` shows `group_prefill` in the flags and counts `prompts_prefilled_together`.
 - **The answers should not change:** on cards every op gave each prompt of a group of two or four the bits it has alone. `stage_group_server_prefill_4chip.py` compares the server's own buffers, and the new scenario `burst` of `run_neighbour_gate.py` the texts.
 - Device time measured for one / two / four prompts: 64 / 97 / 139 ms. Users who decode wait once for the group instead of once for each prompt with a step between.
+
+## 2026-12-23 — `think-marker`: the marker that begins the thinking is prefilled with the prompt (not run on cards yet)
+- **`TTMX_GUESS_THINKING=1`, off by default while it is tested.** Nearly every chat answer begins with the same hidden token. It is now added to the prompt, so the prefill gives the first visible token as well, one decode step earlier. If the model wants another first token, the prompt is prefilled again without the marker; `/health` counts these as `wrong_guesses`.
+- **Answers change once:** the marker is computed in the prefill instead of in a decode step, and the two round differently. A request still gets the same answer alone, in a batch, in a group or from a saved prefix.
+- It applies to chat completions, messages and responses whose last message is the user's, with any effort but `none`. Texts in `/v1/completions` and prompts given as token ids are never touched.

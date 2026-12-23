@@ -45,6 +45,13 @@ def prefill_chunks(pos: int, end: int) -> List[Tuple[int, int, int]]:
     return chunks
 
 
+def takes_guess(tokens: int) -> bool:
+    """Whether a prompt of that many tokens can be prefilled with the expected first token of its answer behind it.
+
+    Both must be in one chunk, which gives the logits of both, and the longer prompt must save its state where it would."""
+    return tokens + 1 >= ONE_ROW_PROMPT_LIMIT and tokens % HALF_BLOCK != 0 and (tokens + 1) % HALF_BLOCK != 0
+
+
 def is_chunk_cut(pos: int, end: int) -> bool:
     """Whether a prefill of `end` tokens from 0 has a cut at `pos`, so that resuming there changes nothing."""
     if not 0 < pos < end:

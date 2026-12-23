@@ -48,7 +48,7 @@ def host_inputs(tokens: Sequence[int], C: int, idx_head_dim: int) -> Dict[str, t
     last_rows = torch.zeros((1, 1, 32, C), dtype=torch.bfloat16)  # the conv history: the last three rows, in rows 29-31
     last_rows[0, 0, [29, 30, 31], [n - 3, n - 2, n - 1]] = 1.0
     last_row = torch.zeros((1, 1, 32, C), dtype=torch.bfloat16)
-    last_row[0, 0, 0, n - 1] = 1.0
+    last_row[0, 0, [0, 1], [n - 1, n - 2]] = 1.0  # the second for a prompt whose last token is a guess
     pad = lambda ids: torch.tensor([[*ids, *[1] * (C - len(ids))]], dtype=torch.int32)
     return {
         "tokens": pad(tokens), "next_tokens": pad(tokens[1:]), "mask_g": valid, "mask_b": valid.expand(1, 1, C, 3).contiguous(),
@@ -77,7 +77,7 @@ class TracedPrefill:
         self.inputs = {C: {name: self._zeros_like(t) for name, t in host_inputs([1] * C, C, self.idx_head_dim).items()} for C in SIZES}
         row = NemoChonkLogitRow()
         self._logit_row = row
-        self.logits = self._zeros_like(torch.zeros(row.shape), ttnn.ROW_MAJOR_LAYOUT)
+        self.logits = [self._zeros_like(torch.zeros(row.shape), ttnn.ROW_MAJOR_LAYOUT) for _ in range(2)]  # last row, row before
         self.last_h = self._zeros_like(torch.zeros((1, 1, 32, 3072), dtype=torch.bfloat16))
         candidates = self.route.candidates
         self.out = {C: {
@@ -163,12 +163,13 @@ class TracedPrefill:
         h_read.deallocate(True)
         ttnn.copy(h_norm, out["h_norm"])
         cfg = m.cfgs["hifi4_fp32"]
-        last = ttnn.matmul(x["last_row"], h_norm, dtype=ttnn.bfloat16, compute_kernel_config=cfg)  # zeros below row 0
+        last = ttnn.matmul(x["last_row"], h_norm, dtype=ttnn.bfloat16, compute_kernel_config=cfg)  # zeros below row 1
         h_norm.deallocate(True)
         ttnn.copy(last, self.last_h)
         logits = ttnn.linear(last, m.lm_head_w, dtype=ttnn.float32, program_config=m.pc_lm_head, compute_kernel_config=cfg)
         last.deallocate(True)
-        self._logit_row.run(logits, 0, self.logits)
+        for row, to in enumerate(self.logits):
+            self._logit_row.run(logits, row, to)
         logits.deallocate(True)
 
     def _draft_graph(self, C: int) -> None:
@@ -236,8 +237,8 @@ class TracedPrefill:
             copies += [(self.out[C][name], pool, pairs(draft_blocks)) for name, pool in zip(("draft_k", "draft_v"), pools)]
         copy_blocks_of(copies)
 
-    def prefill(self, tokens: Sequence[int], blocks: Sequence[int], drafts: Optional[DraftRows] = None) -> torch.Tensor:
-        """Prefill a whole prompt; returns the logits [V] of its last token.
+    def prefill(self, tokens: Sequence[int], blocks: Sequence[int], drafts: Optional[DraftRows] = None, logit_rows: int = 1) -> torch.Tensor:
+        """Prefill a whole prompt; returns the logits [V] of its last token, or [2, V] with those of the token before.
 
         Its KV rows go to `blocks` of the KV pool, and with `drafts` those of the draft head to the blocks given there.
         The recurrent states are left in the lone runner. `read_last_h` gives the last hidden state.
@@ -255,7 +256,8 @@ class TracedPrefill:
         if drafts is not None:
             self.sess.execute_trace(f"prefill_c{C}_drafts", blocking=False)
         self._copy_kv(C, n, blocks, drafts)
-        return torch.cat([ttnn.to_torch(t).reshape(-1) for t in ttnn.get_device_tensors(self.logits)]).float()
+        rows = [torch.cat([ttnn.to_torch(t).reshape(-1) for t in ttnn.get_device_tensors(row)]).float() for row in self.logits[:logit_rows]]
+        return rows[0] if logit_rows == 1 else torch.stack(rows)
 
     def read_last_h(self) -> torch.Tensor:
         """The last token's hidden state [1, 1, 1, 3072] BF16."""
@@ -270,5 +272,5 @@ class TracedPrefill:
         for group in (*self.inputs.values(), *self.out.values()):
             for t in group.values():
                 t.deallocate(True)
-        self.logits.deallocate(True)
-        self.last_h.deallocate(True)
+        for t in (*self.logits, self.last_h):
+            t.deallocate(True)

@@ -71,6 +71,7 @@ class GroupPrompt:
     tokens: Tuple[int, ...]
     block_table: Tuple[int, ...]
     sampling: "SamplingConfig"
+    last_is_guess: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -253,6 +254,7 @@ class TTModelAdapter(ABC):
         prefix_state: Optional[Sequence[Any]] = None,
         save_at: Sequence[int] = (),
         on_saved: Optional[Callable[[int, List[Callable[[], Any]]], None]] = None,
+        last_is_guess: bool = False,
     ) -> Tuple[int, Dict[str, Any]]:
         """Prefill the prompt's tokens from `start_pos` on, `token_ids`, into slot.
 
@@ -260,9 +262,14 @@ class TTModelAdapter(ABC):
         each of the `save_at` cuts the model sets its state aside and calls `on_saved(cut, reads)`; the reads return
         the `prefix_store.Part`s of the state and are valid until the next state is set aside or resumed from.
 
+        `last_is_guess`: the last token is not the client's but the expected first one of the answer. `before` in the result
+        is then the token that the model gives in its place. If it is another one, the caller starts over without the guess.
+
         Returns (first_generated_token_id_or_-1_if_not_final, timing_metadata_dict).
         """
         ...
+
+    takes_guesses = False  # whether `prefill_chunk` and `prefill_together` know `last_is_guess`
 
     # Short prompts that can be prefilled together, with the result each has alone.
     prefill_group = 1  # how many

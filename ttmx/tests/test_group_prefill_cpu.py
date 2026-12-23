@@ -55,7 +55,8 @@ def test_host_inputs() -> None:
                 for head in range(6):
                     assert torch.equal(got[name][0, 6 * u + head], own[name].expand(1, 6, ROWS, -1)[0, head]), (mix, u, name)
             assert torch.equal(got[f"history_sel{u}"], own["history_sel"])
-            assert torch.equal(got["last"][0, 0, u].float() @ rows, rows[u * ROWS + len(p) - 1])
+            for row, token in ((u, len(p) - 1), (places + u, len(p) - 2)):
+                assert torch.equal(got["last"][0, 0, row].float() @ rows, rows[u * ROWS + token])
         shapes = {name: t.shape for name, t in group_inputs([], places, 128).items()}
         assert shapes == {name: t.shape for name, t in got.items()}, "an empty place changes a shape"
 
@@ -191,7 +192,7 @@ def test_adapter() -> None:
         a._group_prefill = SimpleNamespace(
             live=False, places=(2, 4), serves=GroupPrefill.serves, read_last_h=lambda: torch.arange(4.0)[:, None].expand(4, 3072),
             states=lambda prompts, place: (prompts, place),
-            prefill=lambda prompts, tables, drafts: log.append(("run", [len(p) for p in prompts], tables, drafts)) or list(rows))
+            prefill=lambda prompts, tables, drafts, logit_rows: log.append(("run", [len(p) for p in prompts], tables, drafts)) or list(rows))
         assert a.prefill_group == 1
         a._group_prefill.live = True
         assert a.prefill_group == 4 and [n for n in range(1, 200) if a.groups_prefill(n)] == list(range(17, 65))
@@ -225,7 +226,7 @@ class Groups(FakeModelAdapter):
         self._hold_event.wait(timeout=10.0)
         self.taken.append([len(p.tokens) for p in prompts])
         self.during(prompts)
-        return [FakeModelAdapter.prefill_chunk(self, p.slot, p.tokens, 0, p.block_table, p.sampling) for p in prompts]
+        return [FakeModelAdapter.prefill_chunk(self, p.slot, p.tokens, 0, p.block_table, p.sampling, last_is_guess=p.last_is_guess) for p in prompts]
 
     def prefill_chunk(self, slot, token_ids, start_pos, block_table, sampling, **kw):
         self._hold_event.wait(timeout=10.0)

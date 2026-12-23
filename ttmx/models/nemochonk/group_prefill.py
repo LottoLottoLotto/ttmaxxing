@@ -71,7 +71,7 @@ def group_inputs(prompts: Sequence[Sequence[int]], places: int, idx_head_dim: in
     each = [host_inputs(p, ROWS, idx_head_dim) for p in prompts] + [empty] * (places - len(prompts))
     last = torch.zeros((1, 1, 32, places * ROWS), dtype=torch.bfloat16)
     for u, p in enumerate(prompts):
-        last[0, 0, u, u * ROWS + len(p) - 1] = 1.0
+        last[0, 0, [u, places + u], [u * ROWS + len(p) - 1, u * ROWS + len(p) - 2]] = 1.0  # the second for a guess
     heads = lambda name: torch.cat([e[name].expand(1, 6, ROWS, -1) for e in each], dim=1).contiguous()
     rows = lambda name, dim: torch.cat([e[name] for e in each], dim=dim)
     return {"tokens": rows("tokens", 1), "next_tokens": rows("next_tokens", 1), "mask_g": heads("mask_g"), "mask_b": heads("mask_b"),
@@ -247,13 +247,13 @@ class _Chunk:
         h_read.deallocate(True)
         ttnn.copy(h_norm, out["h_norm"])
         cfg = m.cfgs["hifi4_fp32"]
-        last = ttnn.matmul(x["last"], h_norm, dtype=ttnn.bfloat16, compute_kernel_config=cfg)  # row u: the last token of place u
+        last = ttnn.matmul(x["last"], h_norm, dtype=ttnn.bfloat16, compute_kernel_config=cfg)  # rows u and places + u: see `group_inputs`
         h_norm.deallocate(True)
         ttnn.copy(last, self.g.last_h)
         logits = ttnn.linear(last, m.lm_head_w, dtype=ttnn.float32, program_config=m.pc_lm_head, compute_kernel_config=cfg)
         last.deallocate(True)
-        for u in range(self.places):
-            self.g.logit_row.run(logits, u, self.g.logits[u])
+        for row in range(2 * self.places):
+            self.g.logit_row.run(logits, row, self.g.logits[row])
         logits.deallocate(True)
 
     def draft_graph(self) -> None:
@@ -284,7 +284,7 @@ class GroupPrefill:
         self.route = PrefillRouteBuffers(self.md, first.num_experts, first.topk, chunk_sizes=[p * ROWS for p in self.places])
         self.topk = {m.idx: PrefillRouterTopk(self.md, m.router_biases, m.topk, m.routed_scale, self.route) for m in self.moe_layers}
         self.logit_row = NemoChonkLogitRow()
-        self.logits = [self.put(torch.zeros(self.logit_row.shape), ttnn.ROW_MAJOR_LAYOUT) for _ in range(max(self.places))]
+        self.logits = [self.put(torch.zeros(self.logit_row.shape), ttnn.ROW_MAJOR_LAYOUT) for _ in range(2 * max(self.places))]
         self.last_h = self.zeros((1, 1, 32, 3072), ttnn.bfloat16)
         self.zero_conv = self.zeros((1, 6, 96, 32), ttnn.float32)
         self.chunks = {p: _Chunk(self, p) for p in self.places}
@@ -366,8 +366,9 @@ class GroupPrefill:
                 copies += [(chunk.out["draft_k"], k_pool, [(u, int(table[0]))]), (chunk.out["draft_v"], v_pool, [(u, int(table[0]))])]
         copy_blocks_of(copies)
 
-    def prefill(self, prompts: Sequence[Sequence[int]], tables: Sequence[Sequence[int]], drafts: Sequence[Optional[DraftRows]]) -> List[torch.Tensor]:
-        """Prefill whole prompts together; returns the logits [V] of the last token of each.
+    def prefill(self, prompts: Sequence[Sequence[int]], tables: Sequence[Sequence[int]], drafts: Sequence[Optional[DraftRows]],
+                logit_rows: Sequence[int]) -> List[torch.Tensor]:
+        """Prefill whole prompts together; returns for each what `TracedPrefill.prefill` returns.
 
         The KV rows go to the blocks of `tables`, and for prompts with `drafts` those of the draft head to the pools given
         there. `states` has the recurrent states and `read_last_h` the last hidden states, until the next group.
@@ -384,7 +385,8 @@ class GroupPrefill:
         if any(rows is not None for rows in drafts):
             self.sess.execute_trace(f"group{chunk.places}_drafts", blocking=False)
         self._copy_kv(chunk, tables, drafts)
-        return [torch.cat([ttnn.to_torch(t).reshape(-1) for t in ttnn.get_device_tensors(self.logits[u])]).float() for u in range(len(prompts))]
+        read = lambda row: torch.cat([ttnn.to_torch(t).reshape(-1) for t in ttnn.get_device_tensors(self.logits[row])]).float()
+        return [read(u) if n == 1 else torch.stack([read(u), read(chunk.places + u)]) for u, n in enumerate(logit_rows)]
 
     def states(self, prompts: int, place: int) -> Dict[int, Tuple[Any, Any]]:
         """By layer (S of all places, conv history of `place`) of the last group, which had that many prompts."""

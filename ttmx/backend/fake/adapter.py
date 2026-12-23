@@ -75,6 +75,9 @@ class FakeTokenizer:
     def stream_text(self) -> RedecodedText:
         return RedecodedText(self)
 
+    def likely_first(self, prompt_ids: Sequence[int], reasoning_effort: str) -> Optional[int]:
+        return None
+
     def split_thinking_and_final(self, gen_ids: Sequence[int]) -> Tuple[List[int], List[int]]:
         return [], list(gen_ids)
 
@@ -83,6 +86,7 @@ class FakeModelAdapter(TTModelAdapter):
     """Deterministic hash-of-history oracle + per-KV-slot chained-hash canary + hold/release gate."""
 
     supports_prefix_cache = True
+    takes_guesses = True
 
     def __init__(
         self,
@@ -186,6 +190,7 @@ class FakeModelAdapter(TTModelAdapter):
         prefix_state: Optional[Sequence[Any]] = None,
         save_at: Sequence[int] = (),
         on_saved: Optional[Callable[[int, List[Callable[[], Any]]], None]] = None,
+        last_is_guess: bool = False,
     ) -> Tuple[int, Dict[str, Any]]:
         self._hold_event.wait(timeout=10.0)
         if use_solo_spec and self.supports_solo_spec:
@@ -225,7 +230,8 @@ class FakeModelAdapter(TTModelAdapter):
 
             on_saved(cut, [read, read])
         first = _oracle_token(h, end_pos - 1, sampling) if is_final else -1
-        return first, {"prefill_path": "fake", "prefill_ms": 0.2, "chunked_prefill_ms": 0.2, "trace_recapture_ms": 0.0}
+        before = {"before": _oracle_token(_history_hash(hist[:-1]), end_pos - 2, sampling)} if last_is_guess else {}
+        return first, {**before, "prefill_path": "fake", "prefill_ms": 0.2, "chunked_prefill_ms": 0.2, "trace_recapture_ms": 0.0}
 
     def decode_step(self, cmd: StepCmd) -> StepResult:
         self._hold_event.wait(timeout=10.0)

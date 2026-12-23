@@ -13,6 +13,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ttmx import __version__
+from ttmx.core.chunk_plan import takes_guess
 from ttmx.core.interfaces import SamplingConfig, StepCmd, TTModelAdapter
 from ttmx.core.kv_pool import KVBlockPool
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB, PrefixCache, PrefixStore
@@ -143,9 +144,12 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out, *, prefix_ca
                 spec_k=int(kv.get("spec_k", "-1")),
             )
 
+            guess = int(kv["guess"]) if "guess" in kv and adapter.takes_guesses and max_new >= 2 and takes_guess(len(prompt_ids)) else None
             while prefixes.save_slice(urgent=True):  # this request overwrites the rows of the last one
                 pass
             need_blocks = (len(prompt_ids) + max_new + info.kv_block_size - 1) // info.kv_block_size
+            if guess is not None:  # see InProcessEngine.generate
+                prompt_ids = [*prompt_ids, guess]
             alloc_blocks = kv_pool.alloc_blocks(need_blocks, tenant_id, req_id)
             block_table = kv_pool.pad_block_table(alloc_blocks, need_blocks)
             kv_pool.assert_valid_step({req_id: (tenant_id, block_table, need_blocks)})
@@ -163,8 +167,7 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out, *, prefix_ca
                 if cut != cuts[-1]:
                     prefixes.finish_state()  # the next one needs the buffer
 
-            _emit(f"REUSED {reused}")
-            first_tok, _ = adapter.prefill_chunk(
+            first_tok, chunk_info = adapter.prefill_chunk(
                 0,
                 prompt_ids[reused:],
                 reused,
@@ -175,14 +178,25 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out, *, prefix_ca
                 prefix_state=restore.prefix.state if restore is not None else None,
                 save_at=cuts,
                 on_saved=on_saved,
+                last_is_guess=guess is not None,
             )
+            if guess is not None and chunk_info["before"] != guess:  # start over without it
+                prefixes.finish_state()
+                adapter.reset_slot(0)
+                prompt_ids, guess, reused = prompt_ids[:-1], None, 0
+                first_tok, _ = adapter.prefill_chunk(
+                    0, prompt_ids, 0, block_table, sampling, is_final=True, full_prompt_ids=prompt_ids)
+            _emit(f"REUSED {reused}")
 
             prompt_ms = (time.perf_counter() - t_pre0) * 1000.0
             pf_toks = max(1, len(prompt_ids) - reused)
-            _emit(f"PP {len(prompt_ids)} {len(prompt_ids)} {prompt_ms:.2f} {pf_toks / max(prompt_ms / 1000.0, 1e-6):.2f}")
+            n_prompt = len(prompt_ids) - (guess is not None)
+            _emit(f"PP {n_prompt} {n_prompt} {prompt_ms:.2f} {pf_toks / max(prompt_ms / 1000.0, 1e-6):.2f}")
+            if guess is not None:
+                _emit(f"T {guess}")
             _emit(f"T {first_tok}")
 
-            generated = 1
+            generated = 1 if guess is None else 2
             cur_tok = first_tok
             cur_pos = len(prompt_ids)
             accepted_total = 0
@@ -232,7 +246,7 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out, *, prefix_ca
 
             decode_ms = (time.perf_counter() - t_dec0) * 1000.0
             _emit(
-                f"DONE {generated} {len(prompt_ids)} {prompt_ms:.2f} {decode_ms:.2f} "
+                f"DONE {generated} {n_prompt} {prompt_ms:.2f} {decode_ms:.2f} "
                 f"{finish} {accepted_total} {drafted_total} {reused} {device_decode_ms:.2f} {cycles}"
             )
         except Exception as exc:

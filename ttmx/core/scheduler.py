@@ -140,6 +140,7 @@ class ScheduledRequest:
     prompt_ids: List[int]
     max_new_tokens: int
     sampling: SamplingConfig
+    guess: Optional[int] = None  # the last of `prompt_ids`, if that is the expected first token of the answer
     slot: int = -1
     block_ids: List[int] = field(default_factory=list)
     pending_wipe_blocks: List[int] = field(default_factory=list)

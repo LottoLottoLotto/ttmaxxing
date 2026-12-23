@@ -60,7 +60,7 @@ def test_other_inputs() -> None:
         x = host_inputs(text, C, 128)
         assert x["tokens"].tolist() == [text + [1] * (C - n)] and x["next_tokens"].tolist() == [text[1:] + [1] * (C - n + 1)]
         rows = torch.arange(C * 8, dtype=torch.float32).reshape(C, 8)
-        assert torch.equal(x["last_row"][0, 0].float() @ rows, torch.cat([rows[n - 1 : n], torch.zeros(31, 8)]))
+        assert torch.equal(x["last_row"][0, 0].float() @ rows, torch.cat([rows[n - 1 : n], rows[n - 2 : n - 1], torch.zeros(30, 8)]))
         for name, width in (("mask_kv", 1), ("mask_ik", 128)):
             assert x[name].shape == (1, 1, C, width) and x[name][0, 0, :n].eq(1).all() and x[name][0, 0, n:].eq(0).all()
 
@@ -117,7 +117,7 @@ def test_which_prompts() -> None:
         a.runner._num_kv_blocks, a.runner.mtp.k_cache_paged, a.runner.mtp.v_cache_paged = 8, "k", "v"
         a._traced_prefill = SimpleNamespace(
             live=True, serves=TracedPrefill.serves, read_last_h=lambda: torch.zeros(1, 1, 1, 3072),
-            prefill=lambda tokens, table, drafts: served.append((len(tokens), drafts is not None)) or torch.zeros(8))
+            prefill=lambda tokens, table, drafts, logit_rows: served.append((len(tokens), drafts is not None)) or torch.zeros(8))
         names = {"prefill_c64_00": 1, "prefill_c128_00": 1}
         a.sess._captured_traces.update(names)
         a.runner.persistent = frozenset(names)

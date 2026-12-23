@@ -77,6 +77,9 @@ class _ScriptedTokenizer:
         txt = "".join(str(m.get("content", "")) for m in messages)
         return [1, 10, 11] + [12] * (len(txt) % 3)
 
+    def likely_first(self, prompt_ids: List[int], reasoning_effort: str) -> Optional[int]:
+        return None
+
     def encode_text(self, text: str) -> List[int]:
         return [10, 11]
 

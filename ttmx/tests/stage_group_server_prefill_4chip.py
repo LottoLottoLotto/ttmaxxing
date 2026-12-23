@@ -237,17 +237,27 @@ class User(threading.Thread):
         self.tokens: List[int] = []
         self.at: List[float] = []
         self.error: Optional[BaseException] = None
+        self.leaving = False
         self.asked = time.perf_counter()
         self.start()
 
     def run(self) -> None:
+        answer = self.engine.generate(self.text, self.count, **self.options)
         try:
-            for kind, value in self.engine.generate(self.text, self.count, **self.options):
+            for kind, value in answer:
+                if self.leaving:
+                    break
                 if kind == "tok":
                     self.tokens.append(value)
                     self.at.append(time.perf_counter())
         except BaseException as exc:
             self.error = exc
+        finally:
+            answer.close()
+
+    def leave(self) -> None:
+        self.leaving = True
+        self.join(60)
 
     def wait_for(self, tokens: int) -> "User":
         while len(self.at) < tokens and self.is_alive():

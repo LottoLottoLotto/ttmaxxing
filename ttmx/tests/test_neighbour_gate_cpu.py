@@ -128,7 +128,8 @@ class Groups(Model):
 
     def prefill_together(self, prompts):
         time.sleep(0.1)
-        return [Model.prefill_chunk(self, p.slot, p.tokens, 0, p.block_table, p.sampling, full_prompt_ids=p.tokens) for p in prompts]
+        return [Model.prefill_chunk(self, p.slot, p.tokens, 0, p.block_table, p.sampling, full_prompt_ids=p.tokens, last_is_guess=p.last_is_guess)
+                for p in prompts]
 
 
 class MatesMatter(Groups):

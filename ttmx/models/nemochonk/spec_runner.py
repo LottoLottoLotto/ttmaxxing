@@ -1109,15 +1109,15 @@ class NemoChonkSpecRunner:
         need_short = self._short_kv_len is not None and cur_end < self._short_kv_len - 128
         return dict(need_short=need_short, cur_end=cur_end, **plan)
 
-    def prefill_from_traces(self, traced, token_ids: List[int], *, draft_rows: bool, **plan) -> Tuple[torch.Tensor, torch.Tensor]:
-        """A whole short prompt through `traced` (`TracedPrefill`); returns (logits [V], last hidden state). As with
+    def prefill_from_traces(self, traced, token_ids: List[int], *, draft_rows: bool, logit_rows: int = 1, **plan) -> Tuple[torch.Tensor, torch.Tensor]:
+        """A whole short prompt through `traced` (`TracedPrefill`); returns (logits, last hidden state). As with
         `prefill_chunked_suffix(defer_recapture=True)`, call `capture_deferred_traces` before the next step."""
         self._release_own_traces()
         self.drop_deferred_traces()
         n = len(token_ids)
         blocks = self._last_block_table or range(self._num_kv_blocks)
         drafts = (self.mtp.k_cache_paged, self.mtp.v_cache_paged, range(self._num_kv_blocks)) if draft_rows else None
-        logits = traced.prefill(token_ids, blocks, drafts)
+        logits = traced.prefill(token_ids, blocks, drafts, logit_rows)
         for mi in self.gdp_ids:
             self._drop_tail(self.states[mi])
             self.states[mi].pos = n
@@ -1144,6 +1144,7 @@ class NemoChonkSpecRunner:
         verify_widths_override: Optional[Tuple[int, ...]] = None,
         capture_mtp_kv_only: bool = False,
         post_prefill_verify_cb=None,
+        logit_rows: int = 1,
     ):
         """Run untraced `prefill_chunked` into this runner's live states, then recapture traces.
 
@@ -1175,6 +1176,7 @@ class NemoChonkSpecRunner:
                     timers=timers,
                     pad_to_prepared_ladder=pad_to_prepared_ladder,
                     moe_shape_log=moe_shape_log,
+                    logit_rows=logit_rows,
                 )
             if return_last_h_norm:
                 last_logits, last_h_norm_pt = res

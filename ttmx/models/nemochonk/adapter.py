@@ -113,6 +113,18 @@ def _detect_loaded_ttnn_pin() -> Tuple[str, str]:
     return ver_s, pin
 
 
+def _first_token(logits: torch.Tensor, sampling: SamplingConfig, end: int) -> Tuple[int, Dict[str, int]]:
+    """The token after a prompt of `end` tokens. With logits [2, V], whose second row belongs to the token before the last
+    one, also `before`: what the model gives in place of the last one."""
+    if sampling.temperature > 0.0:
+        draw = lambda row, tokens: _sampling.draw_token(("dense", row.float()), sampling, abs_pos=tokens - 1)
+    else:
+        draw = lambda row, tokens: int(row.argmax())
+    if logits.dim() == 1:
+        return draw(logits, end), {}
+    return draw(logits[0], end), {"before": draw(logits[1], end - 1)}
+
+
 class NemoChonkAdapter(TTModelAdapter):
     """Wraps our verified NemoChonk runtime behind TTModelAdapter (single source of truth)."""
 
@@ -547,6 +559,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 "expert_batch": expert_batch(),
                 "expert_rows": expert_rows(),
                 "group_prefill": bool(self._group_prefill is not None and self._group_prefill.live),
+                "guess_thinking": env_flag("TTMX_GUESS_THINKING"),
                 "traced_prefill": bool(self._traced_prefill is not None and self._traced_prefill.live),
                 "fused_ffn_act": env_flag("TTMX_FUSED_FFN_ACT"),
                 "coupled_drafts": bool(self.runner is not None and self.runner.coupled_drafts),
@@ -782,7 +795,9 @@ class NemoChonkAdapter(TTModelAdapter):
         prefix_state: Optional[Sequence[Any]] = None,
         save_at: Sequence[int] = (),
         on_saved: Optional[Callable[[int, List[Callable[[], Any]]], None]] = None,
+        last_is_guess: bool = False,
     ) -> Tuple[int, Dict[str, Any]]:
+        logit_rows = 2 if last_is_guess else 1
         if self._batched is not None and use_solo_spec and slot == 0 and self.runner is not None:
             if not self._solo_active:
                 self._release_solo_traces_only()
@@ -797,7 +812,6 @@ class NemoChonkAdapter(TTModelAdapter):
                 self._release_dangling_solo_traces()
             t_pre0 = time.perf_counter()
             toks_chunk = list(token_ids)
-            sampled = sampling.temperature > 0.0
             recap_ms = 0.0
             chunked_prefill_ms = 0.0
             full_len = len(full_prompt_ids) if full_prompt_ids is not None else (start_pos + len(toks_chunk))
@@ -834,7 +848,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 }
 
             if is_final and prefix_state is None and self._prefills_from_traces(start_pos, len(toks_chunk), full_len, save_at):
-                return self._prefill_batched_from_traces(slot, toks_chunk, block_table, sampling, t_pre0)
+                return self._prefill_batched_from_traces(slot, toks_chunk, block_table, sampling, t_pre0, logit_rows)
 
             keep_live_traces = (
                 self.supports_traced_yield
@@ -920,6 +934,7 @@ class NemoChonkAdapter(TTModelAdapter):
                         pad_to_prepared_ladder=True,
                         block_yield_cb=eff_yield_cb,
                         block_yield_budget_s=block_yield_budget_s,
+                        logit_rows=logit_rows,
                         **draft_kw,
                     )
                     if draft_kw.get("return_last_h_norm"):
@@ -931,7 +946,7 @@ class NemoChonkAdapter(TTModelAdapter):
             for cut in save_at:  # the server passes one chunk at a time, so this is its end
                 self.runner.snapshot_gdp_on_device(st_pf)
                 on_saved(cut, self._prefix_io.state_reads(cut, last_h, block_table))
-            cur_tok = -1
+            cur_tok, before = -1, {}
             if is_final:
                 self._batched.load_slot_from_states(slot, st_pf, copy_dsa=False)
                 self._free_gdp_only_states(st_pf)
@@ -940,10 +955,7 @@ class NemoChonkAdapter(TTModelAdapter):
             if keep_live_traces:
                 self._check_after_prefill()
             if is_final:
-                if sampled:
-                    cur_tok = _sampling.draw_token(("dense", lg.float()), sampling, abs_pos=start_pos + len(toks_chunk) - 1)
-                else:
-                    cur_tok = int(lg.argmax().item())
+                cur_tok, before = _first_token(lg, sampling, full_len)
                 if last_h is not None:
                     self._batched.drafts.start(slot, full_len, last_h, cur_tok)
             return cur_tok, {
@@ -951,6 +963,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 "prefill_ms": (time.perf_counter() - t_pre0) * 1000.0,
                 "chunked_prefill_ms": chunked_prefill_ms,
                 "trace_recapture_ms": recap_ms,
+                **before,
             }
 
         if slot != 0:
@@ -977,8 +990,7 @@ class NemoChonkAdapter(TTModelAdapter):
         self._slot_state[slot] = st
 
         t_pre0 = time.perf_counter()
-        cur_tok = -1
-        last_lg = None
+        cur_tok, before = -1, {}
         pos = reused
         prefill_path = "decode_m4"
         self.runner.drop_deferred_traces()  # of a request that ended with its first token
@@ -1047,7 +1059,7 @@ class NemoChonkAdapter(TTModelAdapter):
             if prefix_state is None and self._prefills_from_traces(pos, len(prompt_ids), len(prompt_ids), save_at):
                 prefill_path = "traced"
                 last_lg, last_h_pt = self.runner.prefill_from_traces(
-                    self._traced_prefill, prompt_ids, draft_rows=need_mtp, capture_spec=(need_mtp or bool(req_verify_widths)),
+                    self._traced_prefill, prompt_ids, draft_rows=need_mtp, logit_rows=logit_rows, capture_spec=(need_mtp or bool(req_verify_widths)),
                     verify_widths_override=req_verify_widths)
                 pos = len(prompt_ids)
             for cut in save_at:
@@ -1056,8 +1068,8 @@ class NemoChonkAdapter(TTModelAdapter):
                 on_saved(cut, self._prefix_io.state_reads(cut, last_h_pt if need_mtp else None))
                 pos = cut
             if pos < len(prompt_ids):
-                last_lg, last_h_pt, _ = prefill(pos, len(prompt_ids))
-            cur_tok = int(last_lg.argmax().item())
+                last_lg, last_h_pt, _ = prefill(pos, len(prompt_ids), logit_rows=logit_rows)
+            cur_tok, before = _first_token(last_lg, sampling, len(prompt_ids))
             chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0
             self.runner.set_last_h(last_h_pt)
             pos = len(prompt_ids)
@@ -1068,10 +1080,9 @@ class NemoChonkAdapter(TTModelAdapter):
             if not is_last and K > 0:
                 self.runner._set_mtp_h_from_m1()
                 self.runner.step_mtp_kv_only(prompt_ids[pos + 1], pos)
+            if is_last and sampled:
+                cur_tok, _ = _first_token(last_lg, sampling, len(prompt_ids))
             pos += 1
-
-        if sampled:
-            cur_tok = _sampling.draw_token(("dense", last_lg), sampling, abs_pos=len(prompt_ids) - 1)
 
         # Prime host-side suffix lookup drafter with FULL prompt (incl. chunked & cached-prefix) + first emitted token
         feed_prompt_to_drafter(
@@ -1088,23 +1099,28 @@ class NemoChonkAdapter(TTModelAdapter):
             "prefill_ms": (time.perf_counter() - t_pre0) * 1000.0,
             "chunked_prefill_ms": chunked_prefill_ms,
             "trace_recapture_ms": 0.0,  # see last_recapture_ms after the first decode_step
+            **before,
         }
 
     def _prefill_batched_from_traces(
-        self, slot: int, tokens: List[int], block_table: Sequence[int], sampling: SamplingConfig, t0: float
+        self, slot: int, tokens: List[int], block_table: Sequence[int], sampling: SamplingConfig, t0: float, logit_rows: int
     ) -> Tuple[int, Dict[str, Any]]:
         """A whole short prompt for a slot of a batch. Allocates nothing, so what other prompts hold stays as it is."""
         n, drafts = len(tokens), self._batched.drafts
         draft_rows = drafts is not None and sampling.spec_k != 0 and n < self._draft_policy.mtp_disable_pos
         pools = (self._batched.mtp_k_pool, self._batched.mtp_v_pool, block_table) if draft_rows else None
-        logits = self._traced_prefill.prefill(tokens, block_table, pools)
+        logits = self._traced_prefill.prefill(tokens, block_table, pools, logit_rows)
         self._batched.load_slot_from_states(slot, self.runner.states, copy_dsa=False)
-        token = _sampling.draw_token(("dense", logits), sampling, abs_pos=n - 1) if sampling.temperature > 0.0 else int(logits.argmax())
+        token, before = _first_token(logits, sampling, n)
         if draft_rows:
             drafts.follow(slot)
             drafts.start(slot, n, self._traced_prefill.read_last_h(), token)
         ms = (time.perf_counter() - t0) * 1000.0
-        return token, {"prefill_path": "traced", "prefill_ms": ms, "chunked_prefill_ms": ms, "trace_recapture_ms": 0.0}
+        return token, {"prefill_path": "traced", "prefill_ms": ms, "chunked_prefill_ms": ms, "trace_recapture_ms": 0.0, **before}
+
+    @property
+    def takes_guesses(self) -> bool:
+        return env_flag("TTMX_GUESS_THINKING")
 
     @property
     def prefill_group(self) -> int:
@@ -1124,23 +1140,23 @@ class NemoChonkAdapter(TTModelAdapter):
             (self._batched.mtp_k_pool, self._batched.mtp_v_pool, p.block_table) if drafts is not None and p.sampling.spec_k != 0 else None
             for p in prompts]
         try:
-            logits = group.prefill([p.tokens for p in prompts], [p.block_table for p in prompts], pools)
+            logits = group.prefill([p.tokens for p in prompts], [p.block_table for p in prompts], pools,
+                                   [2 if p.last_is_guess else 1 for p in prompts])
             last_h = group.read_last_h() if any(pools) else None
-            tokens = []
+            first = []
             for place, (p, row) in enumerate(zip(prompts, logits)):
                 self._batched.load_slot_from_group(p.slot, group.states(len(prompts), place), place)
-                n = len(p.tokens)
-                tokens.append(_sampling.draw_token(("dense", row), p.sampling, abs_pos=n - 1) if p.sampling.temperature > 0.0 else int(row.argmax()))
+                first.append(_first_token(row, p.sampling, len(p.tokens)))
                 if pools[place] is not None:
                     drafts.follow(p.slot)
-                    drafts.start(p.slot, n, last_h[place], tokens[-1])
+                    drafts.start(p.slot, len(p.tokens), last_h[place], first[-1][0])
         except Exception as exc:
             free_frames(exc)
             self._check_after_prefill()
             raise
         ms = (time.perf_counter() - t0) * 1000.0
         info = {"prefill_path": "group", "prefill_ms": ms, "chunked_prefill_ms": ms, "trace_recapture_ms": 0.0}
-        return [(token, dict(info)) for token in tokens]
+        return [(token, {**info, **before}) for token, before in first]
 
     def _assign_lanes(self, slots: Sequence[int]) -> Tuple[int, List[int]]:
         """(bucket, row of each slot) for a batched step. Without TTMX_PACK_LANES the row is the slot number."""
