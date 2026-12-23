@@ -3,7 +3,7 @@
 //
 // 1 / sqrt(x) in FP32 with integer instructions: the bits of `1.0f / sqrtf(x)`, where both steps round to nearest even.
 // About 60 instructions; the soft-float routines take about 500 on a baby RISC-V. x must be positive and normal.
-// Nothing from tt-metal is used here, so that the host can check every mantissa (tests/test_fast_norms_cpu.py).
+// Nothing from tt-metal is used here, so that the host can check every mantissa (tests/test_wide_norm_cpu.py).
 #pragma once
 
 #include <cstdint>

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""CPU test for the fast wide norm (`TTMX_FAST_NORMS`): the same bits as the norm of today, for every shape it is used with.
+"""CPU test for the wide norm: the bits of `wide_norm_reference.py`, for every shape it is used with.
 
-Both sets of kernels run on the host as `NemoChonkWideRMSNorm` launches them (kernel_sim/wide_norm_sim.hpp), with numbers
+The kernels run on the host as `NemoChonkWideRMSNorm` launches them (kernel_sim/wide_norm_sim.hpp), with numbers
 whose sums depend on the order of the additions. The integer 1 / sqrt is checked for every mantissa.
 """
 from __future__ import annotations
@@ -32,8 +32,10 @@ if "ttnn" not in sys.modules:
     sys.modules["ttnn"] = MagicMock()
 
 import ttmx.kernels.d2_wide as wide  # noqa: E402
+from ttmx.tests.wide_norm_reference import wide_norm  # noqa: E402
 
 SRC, SIM = wide._KERNELS_DIR, ROOT / "ttmx" / "tests" / "kernel_sim" / "wide_norm_sim.hpp"
+FACS = dict(r0=(0.41, 0.35, 0.27), r1=(0.11, 0.6, 0.31), ws=(0.23, 0.47, 0.9), rets=(0.83, 0.61, 0.97))
 NAMES = ("s0", "s1", "s2", "delta", "w0", "w1", "out0", "out1")
 Case = Tuple[int, int, int, int, bool, int]  # dim, grid x, grid y, rows, write, outputs
 
@@ -61,7 +63,7 @@ def compile_program(program: Dict[str, Any], cores: int, exe: Path, sources: Dic
 class Norm:
     """One shape of the op, compiled for the host."""
 
-    def __init__(self, tmp: Path, case: Case, fast: bool, sources: Dict[str, str] = {}) -> None:
+    def __init__(self, tmp: Path, case: Case, sources: Dict[str, str] = {}) -> None:
         dim, gx, gy, rows, write, outs = self.case = case
         fake = MagicMock()
         fake.CoreCoord.side_effect = lambda x, y: SimpleNamespace(x=x, y=y)
@@ -71,16 +73,15 @@ class Norm:
         programs: List[Dict[str, Any]] = []
         fake.generic_op.side_effect = lambda tensors, program: programs.append(program)
         tensors = {n: MagicMock(**{"buffer_address.return_value": i, "padded_shape": (1,)}) for i, n in enumerate(NAMES)}
-        self.facs = dict(r0=(0.41, 0.35, 0.27), r1=(0.11, 0.6, 0.31), ws=(0.23, 0.47, 0.9), rets=(0.83, 0.61, 0.97))
         with patch.object(wide, "ttnn", fake):
             op = wide.NemoChonkWideRMSNorm(
                 MagicMock(worker_core_from_logical_core=lambda c: c), dim=dim, rows=rows, do_write=write, num_outs=outs, eps=1e-5,
-                grid_x=gx, grid_y=gy, out_fp32=True, fast=fast)
-            options: Dict[str, Any] = dict(delta=tensors["delta"], write_facs=(self.facs["ws"], self.facs["rets"])) if write else {}
+                grid_x=gx, grid_y=gy, out_fp32=True)
+            options: Dict[str, Any] = dict(delta=tensors["delta"], write_facs=(FACS["ws"], FACS["rets"])) if write else {}
             if outs == 2:
-                options.update(w1=tensors["w1"], out1=tensors["out1"], r1_facs=self.facs["r1"])
-            op.run([tensors[n] for n in NAMES[:3]], tensors["w0"], tensors["out0"], self.facs["r0"], **options)
-        self.exe = tmp / f"norm{abs(hash((case, fast, tuple(sources.values()))))}"
+                options.update(w1=tensors["w1"], out1=tensors["out1"], r1_facs=FACS["r1"])
+            op.run([tensors[n] for n in NAMES[:3]], tensors["w0"], tensors["out0"], FACS["r0"], **options)
+        self.exe = tmp / f"norm{abs(hash((case, tuple(sources.values()))))}"
         compile_program(programs[0], gx * gy, self.exe, sources)
 
     def __call__(self, data: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
@@ -93,6 +94,13 @@ class Norm:
             raise RuntimeError(done.stdout[-200:].decode(errors="replace"))
         words = np.frombuffer(done.stdout, dtype=np.uint32).reshape(len(NAMES), -1)
         return {n: untile(words[i], dim)[:rows] for i, n in enumerate(NAMES)}
+
+
+def reference(case: Case, data: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+    _, gx, gy, rows, write, outs = case
+    got = wide_norm({n: torch.from_numpy(data[n][:rows]) for n in NAMES[:6]}, gx * gy, FACS["r0"],
+                    FACS["r1"] if outs == 2 else None, (FACS["ws"], FACS["rets"]) if write else None)
+    return {n: x.numpy().view(np.uint32) for n, x in got.items()}
 
 
 def tiles(rows: np.ndarray) -> np.ndarray:
@@ -132,15 +140,15 @@ CASES: Tuple[Case, ...] = (
 )
 
 
-def test_same_bits_as_today() -> None:
+def test_same_bits_as_the_reference() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         for case in CASES:
-            old, new = (Norm(Path(tmp), case, fast) for fast in (False, True))
+            norm = Norm(Path(tmp), case)
             for seed in range(3):
                 data = random_data(case[0], seed)
-                want = old(data)
+                want = reference(case, data)
                 assert not np.isnan(want["out0"].view(np.float32)).any() and want["out0"].any()
-                assert (problem := different(new(data), want, case[-1])) is None, (case, seed, problem)
+                assert (problem := different(norm(data), want, case[-1])) is None, (case, seed, problem)
 
 
 def test_inv_sqrt_for_every_mantissa() -> None:
@@ -190,17 +198,16 @@ def test_broken_variants_are_caught() -> None:
     case = (1024, 8, 4, 20, True, 2)  # one tile per core, 32 cores, users in both halves
     data = random_data(case[0], 7)
     with tempfile.TemporaryDirectory() as tmp:
-        want = Norm(Path(tmp), case, False)(data)
-        assert different(Norm(Path(tmp), case, True)(data), want, 2) is None
+        assert different(Norm(Path(tmp), case)(data), reference(case, data), 2) is None
         for name, file, old, new in variants:
             text = (SRC / file).read_text()
             assert text.count(old) >= 1, name
-            broken = (8, case) if name != "rows above 4 left out" else (8, (1024, 8, 4, 8, True, 2))
-            reference = want if broken[1] == case else Norm(Path(tmp), broken[1], False)(data)
-            norm = Norm(Path(tmp), broken[1], True, {file: text.replace(old, new)})
+            broken = (1024, 8, 4, 8, True, 2) if name == "rows above 4 left out" else case
+            want = reference(broken, data)
+            norm = Norm(Path(tmp), broken, {file: text.replace(old, new)})
             for _ in range(20):  # a race needs more than one run
                 try:
-                    if different(norm(data), reference, 2):
+                    if different(norm(data), want, 2):
                         break
                 except RuntimeError as exc:
                     assert "FAIL" in str(exc), exc

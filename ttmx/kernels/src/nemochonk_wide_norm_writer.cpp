@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Lottolabs
 // SPDX-License-Identifier: Apache-2.0
 //
-// Fused wide-residual write + read-mix + RMSNorm (TTMX_FAST_NORMS), writer. Bit for bit what nemochonk_wide_rmsnorm_*
-// computes, but the RISC cores no longer add in soft floats, which took about 4,400 instructions per row and norm.
+// Fused wide-residual write + read-mix + RMSNorm, writer. The RISC cores do not add: in soft floats that takes about 4,400
+// instructions per row and norm.
 //
 // For each output, with M rows (users) and N cores that hold 96 / N tiles of columns each:
 //   1. compute   x = r0 * s0 + r1 * s1 + r2 * s2;  the sum of x^2 over the core's columns -> cb_sq, column 14 of each row

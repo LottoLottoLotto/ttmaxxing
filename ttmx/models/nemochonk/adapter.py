@@ -508,7 +508,6 @@ class NemoChonkAdapter(TTModelAdapter):
                 "coupled_drafts": bool(self.runner is not None and self.runner.coupled_drafts),
                 "pack_lanes": self._lanes is not None,
                 "batched_minp": bool(self._batched is not None and self._batched.use_minp),
-                "fast_norms": env_flag("TTMX_FAST_NORMS"),
                 "scan_tiers": bool(self._batched is not None and len(self._batched.kv_tiers) > 2),
                 "batched_mtp": bool(self._batched is not None and self._batched.drafts is not None),
                 "fused_kv_append": bool(self._batched is not None and self._batched.use_fused_append),

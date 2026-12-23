@@ -16,17 +16,14 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 import ttnn
-from ttmx.blocks.ops import env_flag, ttmx_v86_defines
+from ttmx.blocks.ops import ttmx_v86_defines
 
 from ttmx.kernels.k1_moe import _CachedProgram
 
 _KERNELS_DIR = Path(__file__).resolve().parent / "src"
-_READER = _KERNELS_DIR / "nemochonk_wide_rmsnorm_reader.cpp"
-_COMPUTE = _KERNELS_DIR / "nemochonk_wide_rmsnorm_compute.cpp"
-_WRITER = _KERNELS_DIR / "nemochonk_wide_rmsnorm_writer.cpp"
-
-# TTMX_FAST_NORMS: the same bits, with the sums on the SFPU instead of in soft floats on the RISC cores
-_FAST = tuple(_KERNELS_DIR / f"nemochonk_wide_norm_{part}.cpp" for part in ("reader", "compute", "writer"))
+_READER = _KERNELS_DIR / "nemochonk_wide_norm_reader.cpp"
+_COMPUTE = _KERNELS_DIR / "nemochonk_wide_norm_compute.cpp"
+_WRITER = _KERNELS_DIR / "nemochonk_wide_norm_writer.cpp"
 
 _FP32_TILE_BYTES = 4096
 _BF16_TILE_BYTES = 2048
@@ -55,12 +52,12 @@ class NemoChonkWideRMSNorm:
         grid_x: int = 8,
         grid_y: int = 4,
         out_fp32: bool = False,
-        fast: Optional[bool] = None,
     ):
         assert dim % 32 == 0
         total_tiles = dim // 32
         num_cores = grid_x * grid_y
         assert total_tiles % num_cores == 0, f"dim/32={total_tiles} must divide by {num_cores}"
+        assert num_cores % 4 == 0 and num_cores <= 32, f"the cores are added in groups of 4, up to 32, got {num_cores}"
         assert 1 <= rows <= 32
         assert num_outs in (1, 2)
 
@@ -77,9 +74,6 @@ class NemoChonkWideRMSNorm:
         self.grid_x = grid_x
         self.grid_y = grid_y
         self.out_fp32 = bool(out_fp32)
-        self.fast = env_flag("TTMX_FAST_NORMS") if fast is None else bool(fast)
-        if self.fast and (num_cores % 4 or num_cores > 32):
-            raise ValueError(f"TTMX_FAST_NORMS adds the cores in groups of 4 and has room for 32, got {num_cores}")
 
         self.cores = [ttnn.CoreCoord(x, y) for y in range(grid_y) for x in range(grid_x)]
         self.core_range_set = ttnn.CoreRangeSet(
@@ -134,12 +128,11 @@ class NemoChonkWideRMSNorm:
             _cb_f32(7, 1),        # cb_inv (multicast target)
             _cb_f32(19, nt),      # cb_x
             _cb_f32(20, 1),       # cb_sq
-            _cb_f32(21, 1),       # cb_gather (BRISC scratch); fast: cb_partial (all cores' sums on the first core)
+            _cb_f32(21, 1),       # cb_partial (all cores' sums on the first core)
             _cb_f32(22, 1),       # cb_inv_src (BRISC scratch)
+            _cb_f32(23, 1),       # cb_mean (first core)
             _cb_f32(24, nt) if self.out_fp32 else _cb_bf16(24, nt),  # cb_out0
         ]
-        if self.fast:
-            cbs.append(_cb_f32(23, 1))  # cb_mean (first core)
         if do_w:
             cbs.extend([
                 _cb_f32(3, nt),   # cb_delta
@@ -169,7 +162,7 @@ class NemoChonkWideRMSNorm:
             *scalar_bits,
         ]
         reader = ttnn.KernelDescriptor(
-            kernel_source=str(_FAST[0] if self.fast else _READER),
+            kernel_source=str(_READER),
             core_ranges=cs,
             compile_time_args=r_ct,
             runtime_args=[(core, [cid] + r_common) for cid, core in enumerate(self.cores)],
@@ -190,11 +183,10 @@ class NemoChonkWideRMSNorm:
         )
         comp_cfg.unpack_to_dest_mode = unpack_modes
         compute = ttnn.KernelDescriptor(
-            kernel_source=str(_FAST[1] if self.fast else _COMPUTE),
+            kernel_source=str(_COMPUTE),
             core_ranges=cs,
-            compile_time_args=[nt, do_w, no, 1 if self.out_fp32 else 0, *((M, self.num_cores) if self.fast else ())],
-            runtime_args=(
-                [(core, [cid, self.inv_dim_bits, self.eps_bits]) for cid, core in enumerate(self.cores)] if self.fast else []),
+            compile_time_args=[nt, do_w, no, 1 if self.out_fp32 else 0, M, self.num_cores],
+            runtime_args=[(core, [cid, self.inv_dim_bits, self.eps_bits]) for cid, core in enumerate(self.cores)],
             defines=ttmx_v86_defines(),
             config=comp_cfg,
         )
@@ -209,10 +201,10 @@ class NemoChonkWideRMSNorm:
             self.mc_x0, self.mc_y0, self.mc_x1, self.mc_y1,
             s0.buffer_address(), s1.buffer_address(), s2.buffer_address(),
             out0.buffer_address(), out1.buffer_address(),
-            *(() if self.fast else (self.inv_dim_bits, self.eps_bits)), int(out0_tile_offset),
+            int(out0_tile_offset),
         ]
         writer = ttnn.KernelDescriptor(
-            kernel_source=str(_FAST[2] if self.fast else _WRITER),
+            kernel_source=str(_WRITER),
             core_ranges=cs,
             compile_time_args=w_ct,
             runtime_args=[(core, [cid] + w_common) for cid, core in enumerate(self.cores)],

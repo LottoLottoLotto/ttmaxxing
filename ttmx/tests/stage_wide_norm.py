@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""Stage check of the fast wide norm (`TTMX_FAST_NORMS`) against the norm of today: the same bits, and the time of both.
+"""Stage check of the wide norm on cards: the bits of `wide_norm_reference.py`, and its time.
 
-    stage_fast_norms.py --chips 1 --out raw/fast_norms_1chip.json      then --chips 4
+    stage_wide_norm.py --chips 1 --out raw/wide_norm_1chip.json      then --chips 4
 
 1. tiny   dim 512 on 8 cores, 1 to 32 rows
 2. real   dim 3072 on 32 cores and dim 768 on 24 cores, every combination of stream update, outputs and output format that the
           model uses. The updated streams and all outputs must be equal bit for bit, on every chip, three times in a row.
-3. ms     traced time per launch, and what a step saves: 1 launch with one output, 44 with an update and one output and 28
+3. ms     traced time per launch, and of all norms in a step: 1 launch with one output, 44 with an update and one output and 28
           with an update and two outputs, and 28 norms of dim 768 in the MoE layers.
 
 The SFPU must add and multiply as IEEE FP32 does (round to nearest even) for the bits to be equal. If they are not, `first`
@@ -24,7 +24,7 @@ import statistics
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 os.environ.setdefault("TT_METAL_OPERATION_TIMEOUT_SECONDS", "10")  # a hung kernel raises instead of blocking
 
@@ -36,6 +36,7 @@ sys.path.insert(0, str(ROOT))
 
 from ttmx.backend.ttnn.lifecycle import DeviceSession, SingleDeviceSession  # noqa: E402
 from ttmx.kernels.d2_wide import NemoChonkWideRMSNorm  # noqa: E402
+from ttmx.tests.wide_norm_reference import wide_norm  # noqa: E402
 
 FACS = dict(r0=(0.41, 0.35, 0.27), r1=(0.11, 0.6, 0.31), ws=(0.23, 0.47, 0.9), rets=(0.83, 0.61, 0.97))
 SHAPES = {512: (4, 2), 3072: (8, 4), 768: (8, 3)}  # dim: cores
@@ -66,10 +67,10 @@ class Bench:
             out[name] = x.reshape(1, 1, rows, dim)
         return out
 
-    def op(self, dim: int, rows: int, kind: str, fp32: bool, fast: bool) -> NemoChonkWideRMSNorm:
+    def op(self, dim: int, rows: int, kind: str, fp32: bool) -> NemoChonkWideRMSNorm:
         write, outs = KINDS[kind]
         return NemoChonkWideRMSNorm(self.dev, dim=dim, rows=rows, do_write=write, num_outs=outs, grid_x=SHAPES[dim][0],
-                                    grid_y=SHAPES[dim][1], out_fp32=fp32, fast=fast)
+                                    grid_y=SHAPES[dim][1], out_fp32=fp32)
 
     def launch(self, op: NemoChonkWideRMSNorm, t: Dict[str, Any], kind: str) -> None:
         write, outs = KINDS[kind]
@@ -79,36 +80,36 @@ class Bench:
         op.run([t["s0"], t["s1"], t["s2"]], t["w0"], t["out0"], FACS["r0"], **options)
 
     def compare(self, dim: int, rows: int, kind: str, fp32: bool) -> Dict[str, Any]:
-        """Both norms on the same data, three launches in a row: an update changes what the next launch reads."""
-        ops = {fast: self.op(dim, rows, kind, fp32, fast) for fast in (False, True)}
+        """Three launches in a row against the reference: an update changes what the next launch reads."""
+        op, (write, outs), cores = self.op(dim, rows, kind, fp32), KINDS[kind], SHAPES[dim][0] * SHAPES[dim][1]
         first, wrong = [], 0
         for seed in range(2):
-            got: Dict[bool, List[Dict[str, List[torch.Tensor]]]] = {}
-            for fast, op in ops.items():
-                t = {n: self.put(x) for n, x in self.data(dim, seed).items()}
-                t.update({n: self.put(torch.zeros(1, 1, 32, dim), bf16=not fp32) for n in ("out0", "out1")})
-                got[fast] = []
-                for _ in range(3):
-                    self.launch(op, t, kind)
-                    got[fast].append({n: [ttnn.to_torch(x)[0, 0, :rows].clone() for x in ttnn.get_device_tensors(t[n])]
-                                      for n in ("s0", "s1", "s2", "out0", "out1")})
-                for x in t.values():
-                    x.deallocate(True)
-            for i, (a, b) in enumerate(zip(got[True], got[False])):
-                for name in a:
-                    for chip, (x, y) in enumerate(zip(a[name], b[name])):
-                        bad = torch.nonzero(x.view(torch.int32 if fp32 or name[0] == "s" else torch.int16)
-                                            != y.view(torch.int32 if fp32 or name[0] == "s" else torch.int16))
+            data = self.data(dim, seed)
+            t = {n: self.put(x) for n, x in data.items()}
+            t.update({n: self.put(torch.zeros(1, 1, 32, dim), bf16=not fp32) for n in ("out0", "out1")})
+            host = {n: x[0, 0, :rows] for n, x in data.items()}
+            for i in range(3):
+                self.launch(op, t, kind)
+                want = wide_norm(host, cores, FACS["r0"], FACS["r1"] if outs == 2 else None,
+                                 (FACS["ws"], FACS["rets"]) if write else None)
+                host.update({n: want[n] for n in ("s0", "s1", "s2")})
+                for name, y in want.items():
+                    if name[0] == "o" and not fp32:
+                        y = y.bfloat16()
+                    for chip, x in enumerate(ttnn.get_device_tensors(t[name])):
+                        x = ttnn.to_torch(x)[0, 0, :rows]
+                        bad = torch.nonzero(x != y)  # 0 and -0 count as equal
                         wrong += len(bad)
                         if len(bad) and len(first) < 4:
                             r, c = bad[0].tolist()
                             first.append({"tensor": name, "launch": i, "chip": chip, "row": r, "column": c, "count": len(bad),
-                                          "fast": float(x[r, c]), "today": float(y[r, c])})
-            assert float(got[False][0]["out0"][0].abs().sum()) > 0, "the reference is empty"
+                                          "card": float(x[r, c]), "reference": float(y[r, c])})
+            for x in t.values():
+                x.deallocate(True)
         return {"bit_equal": not wrong, "different": wrong, "first": first}
 
-    def us(self, dim: int, rows: int, kind: str, fast: bool) -> float:
-        op, t = self.op(dim, rows, kind, True, fast), {n: self.put(x) for n, x in self.data(dim, 0).items()}
+    def us(self, dim: int, rows: int, kind: str) -> float:
+        op, t = self.op(dim, rows, kind, True), {n: self.put(x) for n, x in self.data(dim, 0).items()}
         t.update({n: self.put(torch.zeros(1, 1, 32, dim)) for n in ("out0", "out1")})
 
         def graph() -> None:
@@ -136,7 +137,7 @@ def main() -> int:
     ap.add_argument("--deadline", type=int, default=60, help="seconds for each case")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
-    path = Path(args.out or ROOT / "raw" / f"fast_norms_{args.chips}chip.json")
+    path = Path(args.out or ROOT / "raw" / f"wide_norm_{args.chips}chip.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     res: Dict[str, Any] = {"bits": {}, "us_per_launch": {}}
     with (SingleDeviceSession(device_id=0, deadline_s=None) if args.chips == 1 else DeviceSession(deadline_s=None)) as sess:
@@ -153,26 +154,24 @@ def main() -> int:
             res["bits"][name] = row
             ok &= row["bit_equal"]
             path.write_text(json.dumps(res, indent=2))
-            print(f"[fast-norms] {name}: {json.dumps(row)}", flush=True)
+            print(f"[wide-norm] {name}: {json.dumps(row)}", flush=True)
             if not ok and dim == 512:
                 break  # the real sizes would only repeat it
         if ok or dim != 512:
             step: Dict[str, Any] = {}
             for rows in (1, 2, 4, 8):
-                total = {False: 0.0, True: 0.0}
+                total = 0.0
                 for (dim, kind), launches in STEP.items():
                     signal.alarm(args.deadline)
-                    us = {fast: bench.us(dim, rows, kind, fast) for fast in (False, True)}
-                    res["us_per_launch"][f"dim {dim}, {rows} rows, {kind}"] = {"today": us[False], "fast": us[True]}
-                    for fast in us:
-                        total[fast] += us[fast] * launches / 1e3
-                step[f"{rows} users"] = {"today": round(total[False], 2), "fast": round(total[True], 2), "saved": round(total[False] - total[True], 2)}
+                    us = res["us_per_launch"][f"dim {dim}, {rows} rows, {kind}"] = bench.us(dim, rows, kind)
+                    total += us * launches / 1e3
+                step[f"{rows} users"] = round(total, 2)
             res["ms_per_step"] = step
-            print(f"[fast-norms] ms per step: {json.dumps(step)}", flush=True)
+            print(f"[wide-norm] ms per step: {json.dumps(step)}", flush=True)
         signal.alarm(0)
     res["all_bits_equal"] = ok
     path.write_text(json.dumps(res, indent=2))
-    print(f"[fast-norms] all_bits_equal={ok} -> {path}", flush=True)
+    print(f"[wide-norm] all_bits_equal={ok} -> {path}", flush=True)
     return 0 if ok else 1
 
 

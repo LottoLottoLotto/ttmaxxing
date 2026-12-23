@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Lottolabs
 // SPDX-License-Identifier: Apache-2.0
-// Fused wide-residual write + read-mix + RMSNorm (TTMX_FAST_NORMS), reader. The protocol is described in the writer.
+// Fused wide-residual write + read-mix + RMSNorm, reader. The protocol is described in the writer.
 // Supports:
 //   DO_WRITE = 0 or 1: if 1, reads delta and scalar (ret0..2, ws0..2) so TRISC updates S0..S2 in-place.
 //   NUM_OUTS = 1 or 2: computes out0 (and optional shortcut out1) in a single pass over S0..S2.

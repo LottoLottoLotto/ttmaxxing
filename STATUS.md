@@ -1784,10 +1784,11 @@
 - On by default; `TTMX_SCAN_TIERS=0` goes back to scoring the whole pool. With `TTMX_BATCHED_MTP=1` the steps with drafts use the same tiers.
 - `/health` shows `scan_tiers` and counts the steps of each tier under `batched_steps_by_tier`. Requests with a large `max_tokens` reserve many blocks, which pushes later users into a higher tier.
 
-## 2026-12-23 — `fast-norms`: the wide norms of a decode step without soft floats (CPU-tested, card gates pending)
-- **`TTMX_FAST_NORMS=1`** moves the sums of the norms from soft floats on the RISC cores to the SFPU. Off by default; `/health` shows `fast_norms`. It applies to every decode path at once: alone, verify, batched and the draft head. Prefill has its own norm.
-- **The result is meant to be the same bit for bit:** same order of additions, every step rounded to nearest even, and an exact integer 1 / sqrt. `stage_fast_norms.py` checks that on cards, with the time of both.
-- Estimated saving per step: 3 to 4 ms with 8 users, about 2 ms with 4, 0.6 to 0.8 ms alone.
+## 2026-12-23 — The wide norms of a decode step no longer use soft floats
+- **The sums of the norms run on the SFPU instead of on the RISC cores,** on every decode path: alone, verify, batched and the draft head. This is the only norm kernel now, so `TTMX_FAST_NORMS` and `fast_norms` in `/health` are gone. Prefill has its own norm.
+- **The answers do not change:** same order of additions, every step rounded to nearest even, and an exact integer 1 / sqrt. On one chip all bits were equal to the old kernel.
+- Measured on one chip, saved per step: 1.07 / 1.66 / 2.73 / 4.48 ms with 1 / 2 / 4 / 8 users.
+- `stage_wide_norm.py` compares the cards with a reference computed on the host.
 
 ## 2026-12-23 — Requests without `reasoning_effort` now get `high`
 - **The default is the model card's `high`** in chat completions, messages and responses, also for an explicit `null`. It was `medium`, which is not a value the model knows (`low`, `high`, `max`).

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Lottolabs
 // SPDX-License-Identifier: Apache-2.0
 //
-// Fused wide-residual write + read-mix + RMSNorm (TTMX_FAST_NORMS), compute. The protocol is described in the writer.
-// All sums are done by the SFPU in FP32, in the order in which nemochonk_wide_rmsnorm_* does them in soft floats. SFPU
-// adds and multiplies round to nearest even, so the result is the same bit for bit.
+// Fused wide-residual write + read-mix + RMSNorm, compute. The protocol is described in the writer.
+// All sums are done by the SFPU in FP32, whose adds and multiplies round to nearest even. Their order decides the bits of
+// the result and must not change; tests/wide_norm_reference.py is the definition.
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/common.h"
