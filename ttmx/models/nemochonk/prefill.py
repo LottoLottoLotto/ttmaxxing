@@ -459,6 +459,7 @@ def _dsa_chunk_prefill(
         use_causal_fast = (pos0 == 0) and (pos1 <= dsa_layer.topk)
         mask_tt = None
         o4 = None
+        o_tt_sparse = None
         if use_causal_fast:
             mask_h = None
         elif pos1 <= dsa_layer.topk:
@@ -527,11 +528,113 @@ def _dsa_chunk_prefill(
                 ik_bf = ttnn.typecast(ik_all, ttnn.bfloat16)
                 if own_ik:
                     ik_all.deallocate(True)
-            ikT = ttnn.permute(ik_bf, (0, 1, 3, 2))
-            ik_bf.deallocate(True)
-
             hd_idx = dsa_layer.idx_head_dim
-            if use_dev_topk and (C * pos1 > 4096 * 8192):
+            use_sparse_prefill = (
+                (_os.environ.get("TTMX_SPARSE_PREFILL", "0") == "1")
+                and (C >= 128)
+                and (C % 128 == 0)
+            )
+            if use_sparse_prefill:
+                # P1 Split-Q sparse DSA prefill: indexer_score_dsa + topk_large_indices + sparse_sdpa (HiFi4+FP32)
+                # Splits queries 4 ways across the 1x4 mesh (seq_shard_axes=[1]), giving 16 heads/chip (2x pad vs 8x)
+                # and 4x faster scorer + topk + sparse_sdpa across all 4 chips.
+                op_idx = ttnn.experimental.indexer_score_dsa
+                op_topk = ttnn.experimental.topk_large_indices
+                op_sdpa = ttnn.transformer.sparse_sdpa
+                kv_fmt = getattr(ttnn.transformer.SparseKVFormat, "BFLOAT16", None) or getattr(
+                    ttnn.transformer.SparseKVFormat, "BF16", None
+                )
+                cfg_sparse_sdpa = ttnn.WormholeComputeKernelConfig(
+                    math_fidelity=ttnn.MathFidelity.HiFi4,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=True,
+                    packer_l1_acc=True,
+                )
+                # Gather all 16 Q heads [1, 1, C, 4096] BF16 TILE across the 4 chips
+                q_p_sp = ttnn.permute(q4, (0, 2, 1, 3))
+                q_loc_sp = safe_reshape_tile(q_p_sp, (1, 1, C, 1024))
+                q_p_sp.deallocate(False)
+                q_all_sp = all_gather_tp(q_loc_sp, dim=3)
+                q_loc_sp.deallocate(True)
+
+                # Contiguous [V | K] ROW_MAJOR [1, 1, pos1, 512] BF16 (once per chunk per layer)
+                vk_tile = ttnn.concat([v_all, k_all], dim=3)
+                kv_rm = ttnn.to_layout(vk_tile, ttnn.ROW_MAJOR_LAYOUT)
+                vk_tile.deallocate(True)
+
+                c_step = 1024 if C >= 1024 else C
+                o_local_parts = []
+                for c0 in range(0, C, c_step):
+                    c1 = min(C, c0 + c_step)
+                    cq = c1 - c0
+                    sq = cq // 4
+                    iq_c = iq_tt if (c0 == 0 and c1 == C) else ttnn.slice(iq_tt, [0, 0, c0, 0], [1, 1, c1, 4 * hd_idx])
+                    qn_c = qn_tt if (c0 == 0 and c1 == C) else ttnn.slice(qn_tt, [0, 0, c0, 0], [1, 1, c1, 32])
+                    q_c = q_all_sp if (c0 == 0 and c1 == C) else ttnn.slice(q_all_sp, [0, 0, c0, 0], [1, 1, c1, 4096])
+
+                    iq_sh_lin = ttnn.mesh_partition(iq_c, dim=2, cluster_axis=1)
+                    qn_sh = ttnn.mesh_partition(qn_c, dim=2, cluster_axis=1)
+                    q_sh = ttnn.mesh_partition(q_c, dim=2, cluster_axis=1)
+                    if not (c0 == 0 and c1 == C):
+                        iq_c.deallocate(True); qn_c.deallocate(True); q_c.deallocate(True)
+
+                    iq_sh_r = safe_reshape_tile(iq_sh_lin, (1, sq, 4, hd_idx))
+                    iq_sh_lin.deallocate(False)
+                    iq_sh = ttnn.permute(iq_sh_r, (0, 2, 1, 3))
+                    iq_sh_r.deallocate(True)
+                    iw_sh = ttnn.slice(qn_sh, [0, 0, 0, 0], [1, 1, sq, 4])
+                    qn_sh.deallocate(True)
+
+                    q_sh_rm = ttnn.to_layout(q_sh, ttnn.ROW_MAJOR_LAYOUT)
+                    q_sh.deallocate(True)
+                    q_16 = ttnn.permute(ttnn.reshape(q_sh_rm, (1, sq, 16, 256)), (0, 2, 1, 3))
+                    q_sh_rm.deallocate(True)
+                    q_pad = ttnn.pad(q_16, [(0, 0), (0, 16), (0, 0), (256, 0)], value=0.0)
+                    q_16.deallocate(True)
+
+                    ti_s0 = time.perf_counter()
+                    sc_sp = op_idx(iq_sh, ik_bf, iw_sh, chunk_start_idx=pos0 + c0, kv_len=pos1, seq_shard_axes=[1])
+                    iq_sh.deallocate(True); iw_sh.deallocate(True)
+                    ti_s1 = time.perf_counter()
+                    ix_sp = op_topk(sc_sp, k=dsa_layer.topk, valid_length=pos1)
+                    sc_sp.deallocate(True)
+                    ti_s2 = time.perf_counter()
+                    oo_sp = op_sdpa(
+                        q_pad, kv_rm, ix_sp, 256, kv_format=kv_fmt, scale=dsa_layer.scale,
+                        compute_kernel_config=cfg_sparse_sdpa,
+                    )
+                    q_pad.deallocate(True); ix_sp.deallocate(True)
+                    ti_s3 = time.perf_counter()
+                    if timers is not None:
+                        timers["dsa_idx_dev"] = timers.get("dsa_idx_dev", 0.0) + (ti_s1 - ti_s0)
+                        timers["dsa_topk_dev"] = timers.get("dsa_topk_dev", 0.0) + (ti_s2 - ti_s1)
+                        timers["dsa_sdpa"] = timers.get("dsa_sdpa", 0.0) + (ti_s3 - ti_s2)
+
+                    o_16 = ttnn.slice(oo_sp, [0, 0, 0, 0], [1, 16, sq, 256])
+                    oo_sp.deallocate(True)
+                    o_sh_rm = ttnn.reshape(ttnn.permute(o_16, (0, 2, 1, 3)), (1, 1, sq, 4096))
+                    o_16.deallocate(True)
+                    o_sh_tl = ttnn.to_layout(o_sh_rm, ttnn.TILE_LAYOUT)
+                    o_sh_rm.deallocate(True)
+                    o_c_all = all_gather_tp(o_sh_tl, dim=2)
+                    o_sh_tl.deallocate(True)
+                    o_c_loc = ttnn.mesh_partition(o_c_all, dim=3, cluster_axis=1)
+                    o_c_all.deallocate(True)
+                    o_local_parts.append(o_c_loc)
+
+                iq_tt.deallocate(True); qn_tt.deallocate(True); q_all_sp.deallocate(True)
+                ik_bf.deallocate(True); kv_rm.deallocate(True)
+                if len(o_local_parts) == 1:
+                    o_tt_sparse = o_local_parts[0]
+                else:
+                    o_tt_sparse = ttnn.concat(o_local_parts, dim=2)
+                    for t_p in o_local_parts:
+                        t_p.deallocate(True)
+                mask_h = None
+
+            elif use_dev_topk and (C * pos1 > 4096 * 8192):
+                ikT = ttnn.permute(ik_bf, (0, 1, 3, 2))
+                ik_bf.deallocate(True)
                 # Sub-chunk queries & indexer heads whenever 4*C*pos1*2B > 256 MiB so peak DRAM
                 # stays < 600 MiB across all lengths (12K..262K) even at C=4096!
                 from ttmx.kernels.dsa_topk_mask import run_dsa_topk_mask
@@ -591,6 +694,8 @@ def _dsa_chunk_prefill(
                 mask_h = None
 
             elif use_dev_topk:
+                ikT = ttnn.permute(ik_bf, (0, 1, 3, 2))
+                ik_bf.deallocate(True)
                 from ttmx.kernels.dsa_topk_mask import run_dsa_topk_mask
                 iq_r = safe_reshape_tile(iq_tt, (1, C, 4, hd_idx))
                 iq_tt.deallocate(False)
@@ -622,6 +727,8 @@ def _dsa_chunk_prefill(
                     timers["dsa_idx_dev"] = timers.get("dsa_idx_dev", 0.0) + (ti1 - ti0)
                     timers["dsa_topk_dev"] = timers.get("dsa_topk_dev", 0.0) + (ti2 - ti1)
             else:
+                ikT = ttnn.permute(ik_bf, (0, 1, 3, 2))
+                ik_bf.deallocate(True)
                 tot_sc_tt = None
                 for h_i in range(4):
                     iq_h = ttnn.slice(iq_tt, [0, 0, 0, h_i * hd_idx], [1, 1, C, (h_i + 1) * hd_idx])
@@ -678,39 +785,45 @@ def _dsa_chunk_prefill(
             k_chunk_size=128,
             exp_approx_mode=False,
         )
-        if o4 is not None:
-            pass
-        elif use_causal_fast:
-            o4 = ttnn.transformer.scaled_dot_product_attention(
-                q4, k_all, v_all, is_causal=True, scale=dsa_layer.scale,
-                program_config=sdpa_pc, compute_kernel_config=sdpa_cfg,
-            )
-            ts1 = time.perf_counter()
-            if timers is not None:
-                timers["dsa_sdpa"] = timers.get("dsa_sdpa", 0.0) + (ts1 - ts0)
+        if o_tt_sparse is not None:
+            q4.deallocate(True)
+            if own_kv:
+                k_all.deallocate(True); v_all.deallocate(True)
+            o_tt = o_tt_sparse
         else:
-            if mask_tt is None:
-                mask_rm = ttnn.from_torch(mask_h, device=dsa_layer.md, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
-                mask_tt = ttnn.tilize(mask_rm)
-                mask_rm.deallocate(True)
-            ts1 = time.perf_counter()
-            o4 = ttnn.transformer.scaled_dot_product_attention(
-                q4, k_all, v_all, attn_mask=mask_tt, is_causal=False, scale=dsa_layer.scale,
-                program_config=sdpa_pc, compute_kernel_config=sdpa_cfg,
-            )
-            mask_tt.deallocate(True)
-            ts2 = time.perf_counter()
-            if timers is not None:
-                timers["dsa_mask_h2d"] = timers.get("dsa_mask_h2d", 0.0) + (ts1 - ts0)
-                timers["dsa_sdpa"] = timers.get("dsa_sdpa", 0.0) + (ts2 - ts1)
-        q4.deallocate(True)
-        if own_kv:
-            k_all.deallocate(True); v_all.deallocate(True)
+            if o4 is not None:
+                pass
+            elif use_causal_fast:
+                o4 = ttnn.transformer.scaled_dot_product_attention(
+                    q4, k_all, v_all, is_causal=True, scale=dsa_layer.scale,
+                    program_config=sdpa_pc, compute_kernel_config=sdpa_cfg,
+                )
+                ts1 = time.perf_counter()
+                if timers is not None:
+                    timers["dsa_sdpa"] = timers.get("dsa_sdpa", 0.0) + (ts1 - ts0)
+            else:
+                if mask_tt is None:
+                    mask_rm = ttnn.from_torch(mask_h, device=dsa_layer.md, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
+                    mask_tt = ttnn.tilize(mask_rm)
+                    mask_rm.deallocate(True)
+                ts1 = time.perf_counter()
+                o4 = ttnn.transformer.scaled_dot_product_attention(
+                    q4, k_all, v_all, attn_mask=mask_tt, is_causal=False, scale=dsa_layer.scale,
+                    program_config=sdpa_pc, compute_kernel_config=sdpa_cfg,
+                )
+                mask_tt.deallocate(True)
+                ts2 = time.perf_counter()
+                if timers is not None:
+                    timers["dsa_mask_h2d"] = timers.get("dsa_mask_h2d", 0.0) + (ts1 - ts0)
+                    timers["dsa_sdpa"] = timers.get("dsa_sdpa", 0.0) + (ts2 - ts1)
+            q4.deallocate(True)
+            if own_kv:
+                k_all.deallocate(True); v_all.deallocate(True)
 
-        o_p = ttnn.permute(o4, (0, 2, 1, 3))
-        o4.deallocate(True)
-        o_tt = safe_reshape_tile(o_p, (1, 1, C, 1024))
-        o_p.deallocate(False)
+            o_p = ttnn.permute(o4, (0, 2, 1, 3))
+            o4.deallocate(True)
+            o_tt = safe_reshape_tile(o_p, (1, 1, C, 1024))
+            o_p.deallocate(False)
     else:
         # Tiny unaligned tail (< 32 tokens): update paged KV and idx_K directly on device via paged_update_cache!
         # Finding 2 + Condition 2 fix: ALWAYS use state_tt.block_table into pre-allocated pt_tail_buf (0 device allocs!)
