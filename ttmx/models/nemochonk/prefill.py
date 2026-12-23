@@ -226,6 +226,119 @@ def sync_paged_kv_to_host_for_tail(
     state_tt._host_synced_len = pos0
 
 
+_SPARSE_PREFILL_WORKSPACES: Dict[int, Tuple[int, object, object]] = {}
+
+
+def _get_sparse_prefill_workspace(md, T_buf: int = 262144):
+    """Return fixed-shape (T_buf, ik_buf [1,1,T_buf,128] TILE, kv_rm_buf [1,1,T_buf,512] RM)
+    shared sequentially across all 8 DSA layers (320 MiB/chip total, 0 per-kv_len compiles)."""
+    key = id(md)
+    cur = _SPARSE_PREFILL_WORKSPACES.get(key)
+    if cur is not None and cur[0] >= T_buf:
+        return cur
+    if cur is not None:
+        cur[1].deallocate(True)
+        cur[2].deallocate(True)
+    ik_buf = ttnn.empty(
+        [1, 1, T_buf, 128],
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=md,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    kv_rm_buf = ttnn.empty(
+        [1, 1, T_buf, 512],
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=md,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    _SPARSE_PREFILL_WORKSPACES[key] = (T_buf, ik_buf, kv_rm_buf)
+    return _SPARSE_PREFILL_WORKSPACES[key]
+
+
+def _fill_fixed_sparse_workspace(
+    dsa_layer,
+    state_tt,
+    k_tt,
+    v_tt,
+    ik_bf16,
+    *,
+    pos0: int,
+    pos1: int,
+    C: int,
+    is_padded: bool,
+    bt,
+    bs: int,
+    cap: int,
+):
+    """Gather logical [0..pos1) K, V, idx_K into fixed-shape (ik_buf, kv_rm_buf) using ONLY
+    prepared-ladder slab sizes {4096,2048,1024,512,256,128,64} -> 0 per-kv_len compiles."""
+    from ttmx.core.kv_pool import coalesce_block_runs
+    from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
+    T_buf = max(262144, ((pos1 + 4095) // 4096) * 4096)
+    _, ik_buf, kv_rm_buf = _get_sparse_prefill_workspace(dsa_layer.md, T_buf=T_buf)
+
+    k_flat = ttnn.reshape(state_tt.k_cache_paged, (1, 1, cap, 256))
+    v_flat = ttnn.reshape(state_tt.v_cache_paged, (1, 1, cap, 256))
+    ik_flat = ttnn.reshape(state_tt.idx_k_cache_paged, (1, 1, cap, dsa_layer.idx_head_dim))
+
+    # Build list of (is_paged, src_row0, n_rows) covering logical [0..pos1)
+    segments: List[Tuple[bool, int, int]] = []
+    if pos0 == 0:
+        segments.append((False, 0, pos1))
+    else:
+        n_paged = pos0 if is_padded else pos1
+        if bt is not None:
+            n_blk = (n_paged + bs - 1) // bs
+            rem_r = n_paged
+            for p_start, nb in coalesce_block_runs([int(bt[i]) for i in range(n_blk)]):
+                rr = min(rem_r, nb * bs)
+                segments.append((True, p_start * bs, rr))
+                rem_r -= rr
+        else:
+            segments.append((True, 0, n_paged))
+        if is_padded:
+            segments.append((False, 0, C))
+
+    _SLABS = (4096, 2048, 1024, 512, 256, 128, 64)
+    l_cur = 0
+    for is_paged, s_row0, n_rows in segments:
+        off = 0
+        while off < n_rows:
+            rem = n_rows - off
+            slab = next((s for s in _SLABS if s <= rem), rem)
+            if is_paged:
+                r0 = s_row0 + off
+                k_s = ttnn.slice(k_flat, [0, 0, r0, 0], [1, 1, r0 + slab, 256])
+                v_s = ttnn.slice(v_flat, [0, 0, r0, 0], [1, 1, r0 + slab, 256])
+                ik_s = ttnn.slice(ik_flat, [0, 0, r0, 0], [1, 1, r0 + slab, dsa_layer.idx_head_dim])
+            else:
+                if off == 0 and slab == n_rows:
+                    k_s, v_s, ik_s = k_tt, v_tt, ik_bf16
+                else:
+                    r0 = s_row0 + off
+                    k_s = ttnn.slice(k_tt, [0, 0, r0, 0], [1, 1, r0 + slab, 256])
+                    v_s = ttnn.slice(v_tt, [0, 0, r0, 0], [1, 1, r0 + slab, 256])
+                    ik_s = ttnn.slice(ik_bf16, [0, 0, r0, 0], [1, 1, r0 + slab, dsa_layer.idx_head_dim])
+
+            copy_tiles_to_paged_kv(ik_s, ik_buf, pos0=l_cur, C=slab, head_dim=dsa_layer.idx_head_dim)
+            vk_s = ttnn.concat([v_s, k_s], dim=3)
+            vk_rm = ttnn.to_layout(vk_s, ttnn.ROW_MAJOR_LAYOUT)
+            vk_s.deallocate(True)
+            ttnn.experimental.slice_write(
+                vk_rm, kv_rm_buf, [0, 0, l_cur, 0], [1, 1, l_cur + slab, 512], [1, 1, 1, 1]
+            )
+            vk_rm.deallocate(True)
+            if is_paged or not (off == 0 and slab == n_rows):
+                k_s.deallocate(True); v_s.deallocate(True); ik_s.deallocate(True)
+            l_cur += slab
+            off += slab
+
+    k_flat.deallocate(False); v_flat.deallocate(False); ik_flat.deallocate(False)
+    return ik_buf, kv_rm_buf
+
+
 def _dsa_chunk_prefill(
     dsa_layer,
     x_bf16,
@@ -355,13 +468,35 @@ def _dsa_chunk_prefill(
             copy_tiles_to_paged_kv(v_tt, state_tt.v_cache_paged, pos0=pos0, C=v_tiles_rows, head_dim=256)
             if ik_bf16 is not None:
                 copy_tiles_to_paged_kv(ik_bf16, state_tt.idx_k_cache_paged, pos0=pos0, C=v_tiles_rows, head_dim=dsa_layer.idx_head_dim)
-        # Keep ik_bf16 alive if is_padded and pos0 > 0 (needed to concat with ik_prev for sparse indexer!)
-        need_ik_bf16_concat = (is_padded and pos0 > 0 and pos1 > dsa_layer.topk and ik_bf16 is not None)
+        # Keep ik_bf16 alive if needed for padded concat OR fixed-workspace sparse prefill!
+        import os as _os
+        use_sparse_prefill_early = (
+            (_os.environ.get("TTMX_SPARSE_PREFILL", "0") == "1")
+            and (pos1 > dsa_layer.topk)
+            and (C >= 128)
+            and (C % 128 == 0)
+            and (getattr(state_tt, "idx_k_cache_paged", None) is not None)
+        )
+        need_ik_bf16_concat = (
+            (is_padded and pos0 > 0 and pos1 > dsa_layer.topk and ik_bf16 is not None)
+            or (use_sparse_prefill_early and (pos0 == 0 or is_padded) and ik_bf16 is not None)
+        )
         if ik_bf16 is not None and not need_ik_bf16_concat:
             ik_bf16.deallocate(True)
             ik_bf16 = None
 
-        if pos0 == 0:
+        sparse_ik_buf = None
+        sparse_kv_rm_buf = None
+        if use_sparse_prefill_early:
+            sparse_ik_buf, sparse_kv_rm_buf = _fill_fixed_sparse_workspace(
+                dsa_layer, state_tt, k_tt, v_tt, ik_bf16,
+                pos0=pos0, pos1=pos1, C=C, is_padded=is_padded, bt=bt, bs=bs, cap=cap,
+            )
+            k_tt.deallocate(True); v_tt.deallocate(True)
+            if ik_bf16 is not None:
+                ik_bf16.deallocate(True); ik_bf16 = None
+            k_all = None; v_all = None; own_kv = False
+        elif pos0 == 0:
             k_all = k_tt
             v_all = v_tt
             own_kv = True
@@ -475,7 +610,9 @@ def _dsa_chunk_prefill(
             iq_tt = ttnn.linear(q_in_n, dsa_layer.idx_wq_b, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
             q_in_n.deallocate(True)
 
-            if has_paged_ik:
+            if sparse_ik_buf is not None:
+                ik_bf = sparse_ik_buf
+            elif has_paged_ik:
                 ik_flat = ttnn.reshape(state_tt.idx_k_cache_paged, (1, 1, cap, dsa_layer.idx_head_dim))
                 if is_padded and pos0 > 0 and ik_bf16 is not None:
                     if bt is not None:
@@ -556,10 +693,15 @@ def _dsa_chunk_prefill(
                 q_all_sp = all_gather_tp(q_loc_sp, dim=3)
                 q_loc_sp.deallocate(True)
 
-                # Contiguous [V | K] ROW_MAJOR [1, 1, pos1, 512] BF16 (once per chunk per layer)
-                vk_tile = ttnn.concat([v_all, k_all], dim=3)
-                kv_rm = ttnn.to_layout(vk_tile, ttnn.ROW_MAJOR_LAYOUT)
-                vk_tile.deallocate(True)
+                # Contiguous [V | K] ROW_MAJOR [1, 1, T_buf, 512] BF16 (fixed buffer -> 0 compiles!)
+                if sparse_kv_rm_buf is not None:
+                    kv_rm = sparse_kv_rm_buf
+                    own_kv_rm = False
+                else:
+                    vk_tile = ttnn.concat([v_all, k_all], dim=3)
+                    kv_rm = ttnn.to_layout(vk_tile, ttnn.ROW_MAJOR_LAYOUT)
+                    vk_tile.deallocate(True)
+                    own_kv_rm = True
 
                 c_step = 1024 if C >= 1024 else C
                 o_local_parts = []
@@ -622,7 +764,10 @@ def _dsa_chunk_prefill(
                     o_local_parts.append(o_c_loc)
 
                 iq_tt.deallocate(True); qn_tt.deallocate(True); q_all_sp.deallocate(True)
-                ik_bf.deallocate(True); kv_rm.deallocate(True)
+                if sparse_ik_buf is None:
+                    ik_bf.deallocate(True)
+                if own_kv_rm:
+                    kv_rm.deallocate(True)
                 if len(o_local_parts) == 1:
                     o_tt_sparse = o_local_parts[0]
                 else:
