@@ -674,9 +674,14 @@ def wide_write_tt(streams: List, update, write_factors: List[float], ret_factors
     return new_streams
 
 
-def _scaled_by(factor: float) -> List:
+def activation(op, *params: float) -> List:
+    """A one-op activation list for a binary op's operand or result."""
+    return [ttnn.UnaryWithParam(op, *params)]
+
+
+def scaled_by(factor: float) -> List:
     """Operand activation that multiplies by `factor` in FP32, rounded before the binary op reads it."""
-    return [ttnn.UnaryWithParam(ttnn.UnaryOpType.MUL_UNARY_SFPU, factor)]
+    return activation(ttnn.UnaryOpType.MUL_UNARY_SFPU, factor)
 
 
 def wide_read_fused_tt(streams: List, read_factors: List[float]):
@@ -684,10 +689,10 @@ def wide_read_fused_tt(streams: List, read_factors: List[float]):
     streams stay in L1 instead of going through DRAM (302 MB of DRAM traffic instead of 604 MB at M=4096)."""
     m01 = ttnn.add(
         streams[0], streams[1],
-        input_tensor_a_activations=_scaled_by(read_factors[0]),
-        input_tensor_b_activations=_scaled_by(read_factors[1]),
+        input_tensor_a_activations=scaled_by(read_factors[0]),
+        input_tensor_b_activations=scaled_by(read_factors[1]),
     )
-    out = ttnn.add(m01, streams[2], input_tensor_b_activations=_scaled_by(read_factors[2]))
+    out = ttnn.add(m01, streams[2], input_tensor_b_activations=scaled_by(read_factors[2]))
     m01.deallocate(True)
     return out
 
@@ -699,7 +704,7 @@ def wide_write_fused_tt(streams: List, update, write_factors: List[float], ret_f
     new_streams = []
     for s, w, ret in zip(streams, write_factors, ret_factors):
         new_streams.append(ttnn.add(
-            s, u_f, input_tensor_a_activations=_scaled_by(ret), input_tensor_b_activations=_scaled_by(w)
+            s, u_f, input_tensor_a_activations=scaled_by(ret), input_tensor_b_activations=scaled_by(w)
         ))
         s.deallocate(True)
     if own_u:

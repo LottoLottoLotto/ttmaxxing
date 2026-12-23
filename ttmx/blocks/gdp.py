@@ -26,8 +26,10 @@ from ttmx.kernels.k2_gdp import (
     pack_conv_weights_for_k2,
 )
 from ttmx.blocks.ops import (
+    activation,
     all_reduce_tp,
     col_mapper,
+    env_flag,
     exact_rmsnorm,
     make_1d_mcast_cfg,
     rep_mapper,
@@ -127,6 +129,17 @@ def _l2_normalize_fp32(x, eps: float = 1e-6, scale: float = 1.0, cfg=None):
     out = ttnn.mul(x, inv_n)
     inv_n.deallocate(True)
     return out
+
+
+def _l2_normalize_unscaled(x, eps: float, scale: float, cfg) -> Tuple[object, float]:
+    """`_l2_normalize_fp32` for M >= 64 without its last multiply: returns (tensor, factor still to apply)."""
+    D = int(x.shape[-1])
+    return ttnn.rms_norm(x, epsilon=(eps * eps) / float(D), compute_kernel_config=cfg), scale * (float(D) ** -0.5)
+
+
+def _split_heads(x, heads: int):
+    """[1, 1, M, heads * D] -> [1, heads, M, D] by moving whole tiles (D is a multiple of 32)."""
+    return ttnn.experimental.nlp_create_qkv_heads(x, num_heads=heads, num_kv_heads=0, transpose_k_heads=False)[0]
 
 
 @dataclass
@@ -896,10 +909,19 @@ class GDPLayerTT:
         # Slice gate [1, 1, M, 384] -> silu, then free qkvg (force=False so in-flight generic_op finishes!)
         gate_M_raw = ttnn.slice(qkvg, [0, 0, 0, 4224], [1, 1, M, 4608])
         qkvg.deallocate(False)
+        # Same arithmetic in fewer launches; only the WY path below has a fused op list.
+        fused = use_parallel_conv and env_flag("TTMX_FUSED_GDP_PREFILL")
+        if fused:
+            gate_heads = _split_heads(gate_M_raw, self.H)  # [1, H, M, Dv]
+            gate_M_raw.deallocate(True)
+            gate_M_raw = gate_heads
         gate_M = ttnn.typecast(gate_M_raw, ttnn.float32) if use_parallel_conv else gate_M_raw
         if use_parallel_conv:
             gate_M_raw.deallocate(True)
-        g_s_M = ttnn.silu(gate_M); gate_M.deallocate(False)
+        if fused:
+            g_s_M = gate_M  # the SiLU runs inside the gate product below
+        else:
+            g_s_M = ttnn.silu(gate_M); gate_M.deallocate(False)
 
         # 2. Batched L2-norm on q_c [1, 6, M, 128] and k_c [1, 6, M*3, 128]
         if debug_hook is not None:
@@ -907,8 +929,15 @@ class GDPLayerTT:
             debug_hook("g0_kc", k_c_t)
             debug_hook("g0_vc", v_c_t)
             debug_hook("g0_gs", g_s_M)
-        q_n = _l2_normalize_fp32(q_c_t, eps=1e-6, scale=self.q_scale, cfg=self.cfgs["hifi4_fp32"])
-        k_n = _l2_normalize_fp32(k_c_t, eps=1e-6, scale=1.0, cfg=self.cfgs["hifi4_fp32"])
+        unscaled_qk = None
+        if fused:
+            # q_n and k_n stay unscaled here; their consumers apply the factors.
+            q_n, q_factor = _l2_normalize_unscaled(q_c_t, 1e-6, self.q_scale, self.cfgs["hifi4_fp32"])
+            k_n, k_factor = _l2_normalize_unscaled(k_c_t, 1e-6, 1.0, self.cfgs["hifi4_fp32"])
+            unscaled_qk = (q_factor, k_factor)
+        else:
+            q_n = _l2_normalize_fp32(q_c_t, eps=1e-6, scale=self.q_scale, cfg=self.cfgs["hifi4_fp32"])
+            k_n = _l2_normalize_fp32(k_c_t, eps=1e-6, scale=1.0, cfg=self.cfgs["hifi4_fp32"])
         if debug_hook is not None:
             debug_hook("g0_qn", q_n)
             debug_hook("g0_kn", k_n)
@@ -919,8 +948,12 @@ class GDPLayerTT:
         decay_M = ttnn.slice(db, [0, 0, 0, 0], [1, 1, M, self.H])
         d_m = safe_reshape_tile(decay_M, (1, M, self.H, 1)); decay_M.deallocate(False)
         d_hm = ttnn.transpose(d_m, 1, 2); d_m.deallocate(False)
-        dpb = ttnn.add(d_hm, self.dt_bias); d_hm.deallocate(False)
-        sp = ttnn.softplus(dpb); dpb.deallocate(False)
+        if fused:
+            sp = ttnn.add(d_hm, self.dt_bias, activations=activation(ttnn.UnaryOpType.SOFTPLUS, 1.0, 20.0))
+        else:
+            dpb = ttnn.add(d_hm, self.dt_bias)
+            sp = ttnn.softplus(dpb); dpb.deallocate(False)
+        d_hm.deallocate(False)
         g_m = ttnn.mul(self.neg_exp_A, sp); sp.deallocate(False)
 
         beta_M = ttnn.slice(db, [0, 0, 0, 32], [1, 1, M, 32 + self.H * self.Nh])
@@ -959,6 +992,7 @@ class GDPLayerTT:
                 q_n, k_n, v_c_t, g_m, b_hm3, state.S, wy_cfg,
                 H_local=self.H, Dk=self.Dk, Dv=self.Dv, B=wy_B, Nh=self.Nh,
                 rep_mapper=ttnn.ReplicateTensorToMesh(self.md),
+                unscaled_qk=unscaled_qk,
             )
             if debug_hook is not None:
                 debug_hook("g0_gm", g_m)
@@ -982,21 +1016,33 @@ class GDPLayerTT:
             free_o_rec = False
 
         # 5. RMSNormGated + wo + all_reduce (gate directly in [1, H, M, Dv] -> skips 1 copy + 1 transpose + 1 RM round-trip!)
-        g_s_h = safe_reshape_tile(g_s_M, (1, M, self.H, self.Dv)); g_s_M.deallocate(False)
-        g_s_hm = ttnn.transpose(g_s_h, 1, 2); g_s_h.deallocate(False)
-        gated_hm = ttnn.mul(o_rec, g_s_hm); g_s_hm.deallocate(False)
+        if fused:
+            gated_hm = ttnn.mul(o_rec, g_s_M, input_tensor_b_activations=activation(ttnn.UnaryOpType.SILU))
+            g_s_M.deallocate(False)
+        else:
+            g_s_h = safe_reshape_tile(g_s_M, (1, M, self.H, self.Dv)); g_s_M.deallocate(False)
+            g_s_hm = ttnn.transpose(g_s_h, 1, 2); g_s_h.deallocate(False)
+            gated_hm = ttnn.mul(o_rec, g_s_hm); g_s_hm.deallocate(False)
         if free_o_rec:
             o_rec.deallocate(True)
         if M >= 64 and (M % 32 == 0):
             # o_norm_w is per-head [1, 6, 1, 64]: normalize unit RMS with 1-op ttnn.rms_norm, then apply per-head weight!
             n_unit = ttnn.rms_norm(gated_hm, epsilon=self.norm_eps, compute_kernel_config=self.cfgs["hifi4_fp32"])
             gated_hm.deallocate(False)
-            n_hm_f = ttnn.mul(n_unit, self.o_norm_w); n_unit.deallocate(True)
-            n_hm = ttnn.typecast(n_hm_f, ttnn.bfloat16); n_hm_f.deallocate(True)
+            if fused:
+                n_hm = ttnn.mul(n_unit, self.o_norm_w, dtype=ttnn.bfloat16)
+            else:
+                n_hm_f = ttnn.mul(n_unit, self.o_norm_w)
+                n_hm = ttnn.typecast(n_hm_f, ttnn.bfloat16); n_hm_f.deallocate(True)
+            n_unit.deallocate(True)
         else:
             n_hm = exact_rmsnorm(gated_hm, self.o_norm_w, self.norm_eps, out_dtype=ttnn.bfloat16); gated_hm.deallocate(False)
-        n_h = ttnn.transpose(n_hm, 1, 2); n_hm.deallocate(False)
-        normed_all = safe_reshape_tile(n_h, (1, 1, M, self.H * self.Dv)); n_h.deallocate(False)
+        if fused:
+            normed_all = ttnn.experimental.nlp_concat_heads(n_hm)
+        else:
+            n_h = ttnn.transpose(n_hm, 1, 2)
+            normed_all = safe_reshape_tile(n_h, (1, 1, M, self.H * self.Dv)); n_h.deallocate(False)
+        n_hm.deallocate(False)
         if gdp_wo_hook is not None:
             shards = [ttnn.to_torch(d)[0, 0, :vlen, :].float() for d in ttnn.get_device_tensors(normed_all)]
             gdp_wo_hook("gdp_wo", self.idx, torch.cat(shards, dim=-1))

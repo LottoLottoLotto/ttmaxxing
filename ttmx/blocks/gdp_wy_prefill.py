@@ -6,10 +6,12 @@ Mathematically equivalent to sequential 3-Householder GDP recurrence to ~1e-5:
 """
 from __future__ import annotations
 
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 import ttnn
+
+from ttmx.blocks.ops import activation, scaled_by
 
 
 _CONST_CACHE: Dict[tuple, Tuple[ttnn.Tensor, ...]] = {}
@@ -56,6 +58,14 @@ def _get_wy_constants(device, B: int = 32, Nh: int = 3, mesh_mapper=None):
     return _CONST_CACHE[key]
 
 
+def _exp_of_negative_part(a, b):
+    """exp(min(a - b, 0)) in one launch: the clamp and the fast exp run on the difference before it is packed."""
+    return ttnn.subtract(
+        a, b,
+        activations=activation(ttnn.UnaryOpType.CLAMP_TSS, float("-inf"), 0.0) + activation(ttnn.UnaryOpType.EXP, 1.0),
+    )
+
+
 def gdp_wy_recurrence_pure_device(
     q_c: ttnn.Tensor,          # [1, H, C, Dk] FP32 TILE
     k_c: ttnn.Tensor,          # [1, H, C*3, Dk] FP32 TILE
@@ -71,8 +81,14 @@ def gdp_wy_recurrence_pure_device(
     B: int = 32,
     Nh: int = 3,
     rep_mapper=None,
+    unscaled_qk: Optional[Tuple[float, float]] = None,
 ) -> ttnn.Tensor:
-    """100% on-device Chunked WY Parallel GDP recurrence (ZERO D2H / H2D round-trips!)."""
+    """100% on-device Chunked WY Parallel GDP recurrence (ZERO D2H / H2D round-trips!).
+
+    `unscaled_qk=(q_factor, k_factor)` selects the fused op list (`TTMX_FUSED_GDP_PREFILL`): `q_c` and `k_c` still
+    need these factors, and the same arithmetic runs in fewer launches with fewer intermediates in DRAM.
+    """
+    fused = unscaled_qk is not None
     device = q_c.device()
     C = q_c.shape[2]
     assert C % B == 0, f"C={C} must be a multiple of B={B}"
@@ -107,24 +123,34 @@ def gdp_wy_recurrence_pure_device(
 
     g_exp_tt = ttnn.exp(g_cum_tt, fast_and_approximate_mode=False)
     q_exp_tt = ttnn.exp(q_g_tt, fast_and_approximate_mode=False)
-    k_dec_diff = ttnn.subtract(g_last_s, g_cum_tt)
-    k_dec_sc_tt = ttnn.exp(k_dec_diff, fast_and_approximate_mode=False)
-    k_dec_diff.deallocate(True)
+    if fused:
+        k_dec_sc_tt = ttnn.subtract(g_last_s, g_cum_tt, activations=activation(ttnn.UnaryOpType.EXP, 0.0))
+    else:
+        k_dec_diff = ttnn.subtract(g_last_s, g_cum_tt)
+        k_dec_sc_tt = ttnn.exp(k_dec_diff, fast_and_approximate_mode=False)
+        k_dec_diff.deallocate(True)
     g_last_exp_tt = ttnn.exp(g_last_s, fast_and_approximate_mode=False)
     g_last_s.deallocate(True)
 
-    k_beta = ttnn.multiply(k_sub, beta_sub)
-    v_beta = ttnn.multiply(v_sub, beta_sub)
+    if fused:
+        q_factor, k_factor = unscaled_qk
+        k_beta = ttnn.multiply(k_sub, beta_sub, input_tensor_a_activations=scaled_by(k_factor))
+        vb_bf = ttnn.multiply(v_sub, beta_sub, dtype=ttnn.bfloat16)
+        # The strict-lower mask is left out: the inverse below reads only the strictly lower part of N.
+        lmask = _exp_of_negative_part(g_cum_tt, g_cum_T)
+        k_sub_bf = ttnn.multiply(k_sub, k_factor, dtype=ttnn.bfloat16)
+    else:
+        k_beta = ttnn.multiply(k_sub, beta_sub)
+        v_beta = ttnn.multiply(v_sub, beta_sub)
+        # L_mask = exp(clamp(g_cum - g_cum^T, max=0)) * stril_L
+        diff = ttnn.subtract(g_cum_tt, g_cum_T)
+        diff_c = ttnn.clamp(diff, max=0.0); diff.deallocate(True)
+        e_diff = ttnn.exp(diff_c, fast_and_approximate_mode=True); diff_c.deallocate(True)
+        lmask = ttnn.multiply(e_diff, stril_tt); e_diff.deallocate(True)
+        k_sub_bf = ttnn.typecast(k_sub, ttnn.bfloat16)
     beta_sub.deallocate(False)
 
-    # L_mask = exp(clamp(g_cum - g_cum^T, max=0)) * stril_L
-    diff = ttnn.subtract(g_cum_tt, g_cum_T)
-    diff_c = ttnn.clamp(diff, max=0.0); diff.deallocate(True)
-    e_diff = ttnn.exp(diff_c, fast_and_approximate_mode=True); diff_c.deallocate(True)
-    lmask = ttnn.multiply(e_diff, stril_tt); e_diff.deallocate(True)
-
     # N = (k_beta @ k_sub^T) * lmask  [H_local, nb, L, L] (BF16 inputs -> FP32 HiFi2 matmul = 2x faster!)
-    k_sub_bf = ttnn.typecast(k_sub, ttnn.bfloat16)
     k_sub_T_bf = ttnn.permute(k_sub_bf, (0, 1, 3, 2))
     k_sub_bf.deallocate(True)
     k_beta_bf = ttnn.typecast(k_beta, ttnn.bfloat16)
@@ -160,10 +186,13 @@ def gdp_wy_recurrence_pure_device(
 
     # [U, W] = T @ [v_beta, k_beta * g_exp] via ONE stacked matmul (reads T_bf ONCE instead of twice!)
     T_bf = ttnn.typecast(T, ttnn.bfloat16); T.deallocate(True)
-    vb_bf = ttnn.typecast(v_beta, ttnn.bfloat16); v_beta.deallocate(True)
-    kb_g = ttnn.multiply(k_beta, g_exp_tt)
+    if fused:
+        kbg_bf = ttnn.multiply(k_beta, g_exp_tt, dtype=ttnn.bfloat16)
+    else:
+        vb_bf = ttnn.typecast(v_beta, ttnn.bfloat16); v_beta.deallocate(True)
+        kb_g = ttnn.multiply(k_beta, g_exp_tt)
+        kbg_bf = ttnn.typecast(kb_g, ttnn.bfloat16); kb_g.deallocate(True)
     k_beta.deallocate(True); g_exp_tt.deallocate(True)
-    kbg_bf = ttnn.typecast(kb_g, ttnn.bfloat16); kb_g.deallocate(True)
     vk_bf = ttnn.concat([vb_bf, kbg_bf], dim=3)
     vb_bf.deallocate(True); kbg_bf.deallocate(True)
     UW = ttnn.matmul(T_bf, vk_bf, dtype=ttnn.float32, compute_kernel_config=cfg)
@@ -173,20 +202,28 @@ def gdp_wy_recurrence_pure_device(
     UW.deallocate(True)
 
     # Intra-chunk: (q_blk @ k_sub^T) * exp(clamp(q_g - g_cum^T, max=0)) * q_mask
-    q_diff = ttnn.subtract(q_g_tt, g_cum_T)
+    if fused:
+        q_ed = _exp_of_negative_part(q_g_tt, g_cum_T)
+        q_blk_bf = ttnn.multiply(q_blk, q_factor, dtype=ttnn.bfloat16)
+    else:
+        q_diff = ttnn.subtract(q_g_tt, g_cum_T)
+        q_dc = ttnn.clamp(q_diff, max=0.0); q_diff.deallocate(True)
+        q_ed = ttnn.exp(q_dc, fast_and_approximate_mode=True); q_dc.deallocate(True)
+        q_blk_bf = ttnn.typecast(q_blk, ttnn.bfloat16)
     q_g_tt.deallocate(True); g_cum_tt.deallocate(True); g_cum_T.deallocate(True)
-    q_dc = ttnn.clamp(q_diff, max=0.0); q_diff.deallocate(True)
-    q_ed = ttnn.exp(q_dc, fast_and_approximate_mode=True); q_dc.deallocate(True)
     q_lm = ttnn.multiply(q_ed, q_mask_tt); q_ed.deallocate(True)
-    q_blk_bf = ttnn.typecast(q_blk, ttnn.bfloat16)
     qk = ttnn.matmul(q_blk_bf, k_sub_T_bf, dtype=ttnn.float32, compute_kernel_config=cfg)
     q_blk_bf.deallocate(True); k_sub_T_bf.deallocate(True)
     intra = ttnn.multiply(qk, q_lm)
     qk.deallocate(True); q_lm.deallocate(True)
 
-    q_decay = ttnn.multiply(q_blk, q_exp_tt)
+    if fused:
+        q_decay = ttnn.multiply(q_blk, q_exp_tt, input_tensor_a_activations=scaled_by(q_factor))
+        k_dec = ttnn.multiply(k_sub, k_dec_sc_tt, input_tensor_a_activations=scaled_by(k_factor))
+    else:
+        q_decay = ttnn.multiply(q_blk, q_exp_tt)
+        k_dec = ttnn.multiply(k_sub, k_dec_sc_tt)
     q_exp_tt.deallocate(True); q_blk.deallocate(False)
-    k_dec = ttnn.multiply(k_sub, k_dec_sc_tt)
     k_dec_sc_tt.deallocate(True); k_sub.deallocate(False); v_sub.deallocate(False)
     k_dec_t = ttnn.permute(k_dec, (0, 1, 3, 2))
     k_dec.deallocate(True)
