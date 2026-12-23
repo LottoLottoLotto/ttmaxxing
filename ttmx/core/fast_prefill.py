@@ -24,9 +24,9 @@ FAST_DECODE: Dict[str, str] = {
     "TTMX_BATCHED_MTP": "1",
 }
 
-# What `ttmx serve --fast-prefill` and `--fast-decode` switch. Prefill from traces runs the same ops, so it is not in
-# FAST_PREFILL, which the card checks turn on to measure prefill itself.
-SERVE_PREFILL: Dict[str, str] = {**FAST_PREFILL, "TTMX_TRACED_PREFILL": "1"}
+# What `ttmx serve --fast-prefill` and `--fast-decode` switch. Prefill from traces, for one prompt or a group, runs the same
+# ops, so it is not in FAST_PREFILL, which the card checks turn on to measure prefill itself.
+SERVE_PREFILL: Dict[str, str] = {**FAST_PREFILL, "TTMX_TRACED_PREFILL": "1", "TTMX_GROUP_PREFILL": "1"}
 SERVE_DECODE = FAST_DECODE
 
 

@@ -1810,7 +1810,9 @@
 - `TTMX_BATCHED_MINP=0` also turns off the drafts for several users, which need it.
 - `deploy/emx/ttmx.yaml` passes both variables through.
 
-## 2026-12-23 — `group-prefill`: several short prompts prefill together (not run on cards as a whole yet)
-- **`TTMX_GROUP_PREFILL=1`, off by default,** needs several slots and the traced prefill. When a prompt of 17 to 64 tokens starts, up to three others that are already waiting start with it. Nobody waits for more to come. `/health` shows `group_prefill` in the flags and counts `prompts_prefilled_together`.
-- **The answers should not change:** on cards every op gave each prompt of a group of two or four the bits it has alone. `stage_group_server_prefill_4chip.py` compares the server's own buffers, and the new scenario `burst` of `run_neighbour_gate.py` the texts.
-- Device time measured for one / two / four prompts: 64 / 97 / 139 ms. Users who decode wait once for the group instead of once for each prompt with a step between.
+## 2026-12-23 — `group-prefill`: several short prompts prefill together (stages and neighbour gate passed on cards)
+- **When a prompt of 17 to 64 tokens starts, up to three others that are already waiting start with it.** Nobody waits for more to come. On by default in servers with several slots; `TTMX_GROUP_PREFILL=0` or `--no-fast-prefill` turns it off, and so does `TTMX_TRACED_PREFILL=0`. `/health` shows `group_prefill` in the flags and counts `prompts_prefilled_together`.
+- **The answers do not change:** `stage_group_server_prefill_4chip.py` compared 48 groups each of two, three and four prompts with every prompt alone, bit for bit, and all were equal. The new scenario `burst` of `run_neighbour_gate.py` compares the texts.
+- **Time to the first token on cards,** sparkDash with 1 / 2 / 4 / 8 streams: 110 / 181 / 292 / 555 -> 110 / 159 / 207 / 292 ms. Decode 82.2 / 149.3 / 249.4 / 349.0 tok/s.
+- **Users who decode wait longer at once, but only once:** when four short prompts arrive next to four users, the longest gap between two tokens is 203 ms instead of 131, and the four prompts all have their first token after 210 ms instead of 441.
+- The trace region has 165 of 256 MiB per chip in use. The KV pool keeps its 5,827 blocks, and 825 MiB of DRAM stay free after the start, of which prefill needs 752.
