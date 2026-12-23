@@ -32,7 +32,7 @@ from ttmx.core.interfaces import SamplingConfig, StepCmd  # noqa: E402
 from ttmx.core.scheduler import LaneAssigner, select_batch_bucket  # noqa: E402
 from ttmx.models.nemochonk.adapter import NemoChonkAdapter  # noqa: E402
 
-VOCAB, BLOCK, BUCKETS, NO_LIMIT = 97, 64, (2, 4, 8), 1 << 30
+VOCAB, BLOCK, BUCKETS = 97, 64, (2, 4, 8)
 
 
 class Runner:
@@ -74,13 +74,13 @@ class Runner:
         return logits.argmax(-1).tolist(), logits if return_logits else None
 
 
-def make_adapter(pack: bool, max_move_pos: int = NO_LIMIT) -> NemoChonkAdapter:
+def make_adapter(pack: bool) -> NemoChonkAdapter:
     ad = object.__new__(NemoChonkAdapter)
     ad._batched, ad.runner, ad._solo_active = Runner(), None, False
     ad._slot_state, ad._slot_prefill_states, ad._slot_extra_live = {}, {}, {}
     ad._release_dangling_solo_traces = lambda: None
     if pack:
-        ad._lanes = LaneAssigner(BUCKETS, max_move_pos)
+        ad._lanes = LaneAssigner(BUCKETS)
     return ad
 
 
@@ -139,10 +139,10 @@ def alone(user) -> List[int]:
     return srv.out[0]
 
 
-def serve(users, seed: int, pack: bool, max_move_pos: int = NO_LIMIT):
+def serve(users, seed: int, pack: bool):
     """Random joins and cancels; returns (tokens per user, cancelled users, runner)."""
     rng = random.Random(seed)
-    ad = make_adapter(pack, max_move_pos)
+    ad = make_adapter(pack)
     srv, waiting, cancelled = Server(ad, users, rng), list(range(len(users))), set()
     while waiting or srv.live:
         for slot in range(8):
@@ -151,7 +151,7 @@ def serve(users, seed: int, pack: bool, max_move_pos: int = NO_LIMIT):
         n = len(ad._batched.steps)
         active = len(srv.live)
         srv.step()
-        if pack and max_move_pos == NO_LIMIT:
+        if pack:
             assert ad._batched.steps[n][0] == select_batch_bucket(max(2, active), BUCKETS)
         if srv.live and rng.random() < 0.03:
             slot = rng.choice(sorted(srv.live))
@@ -166,35 +166,35 @@ def test_every_user_gets_the_tokens_it_gets_alone():
         users = make_users(24, random.Random(seed))
         want = [alone(u) for u in users]
         cost = {}
-        for pack, limit in ((False, NO_LIMIT), (True, NO_LIMIT), (True, 40)):
-            out, cancelled, runner = serve(users, seed, pack, limit)
+        for pack in (False, True):
+            out, cancelled, runner = serve(users, seed, pack)
             assert sorted(out) == list(range(len(users)))
             for u, tokens in out.items():
                 assert tokens == want[u][: len(tokens)] and (u in cancelled or len(tokens) == len(want[u])), (seed, pack, u)
-            cost[pack, limit] = sum(B for B, _ in runner.steps)
-            if pack and limit == NO_LIMIT:
+            cost[pack] = sum(B for B, _ in runner.steps)
+            if pack:
                 rows = [{s: r for r, s in enumerate(slots) if s >= 0} for _, slots in runner.steps]
                 moved += sum(a[s] != b[s] for a, b in zip(rows, rows[1:]) for s in a.keys() & b.keys())
-        assert cost[True, NO_LIMIT] < cost[False, NO_LIMIT]
-        shrunk += cost[False, NO_LIMIT] - cost[True, NO_LIMIT]
+        assert cost[True] < cost[False]
+        shrunk += cost[False] - cost[True]
     assert moved > 20 and shrunk > 0, "the schedules never moved anyone"
     print(f"PASS test_every_user_gets_the_tokens_it_gets_alone ({moved} moves)")
 
 
-def test_lanes_are_stable_and_long_contexts_stay():
-    lanes = LaneAssigner(BUCKETS, max_move_pos=100)
-    assert lanes.assign([0, 1, 2, 3, 4], [10] * 5) == (8, [0, 1, 2, 3, 4])
-    assert lanes.assign([1, 3, 4], [11] * 3) == (4, [1, 3, 0]), "only the row outside the bucket may move"
-    assert lanes.assign([1, 3, 4, 6], [12, 12, 12, 5]) == (4, [1, 3, 0, 2])
-    assert lanes.assign([3, 6], [100, 13]) == (4, [3, 2]), "slot 3 is too long to move, so the bucket stays"
-    assert lanes.assign([6], [14]) == (2, [0])
+def test_lanes_are_stable():
+    lanes = LaneAssigner(BUCKETS)
+    assert lanes.assign([0, 1, 2, 3, 4]) == (8, [0, 1, 2, 3, 4])
+    assert lanes.assign([1, 3, 4]) == (4, [1, 3, 0]), "only the row outside the bucket may move"
+    assert lanes.assign([1, 3, 4, 6]) == (4, [1, 3, 0, 2])
+    assert lanes.assign([1, 6]) == (2, [1, 0])
+    assert lanes.assign([6]) == (2, [0])
     for bad in ([1, 1], list(range(9))):
         try:
-            lanes.assign(bad, [0] * len(bad))
+            lanes.assign(bad)
         except ValueError:
             continue
         raise AssertionError(f"{bad} was accepted")
-    print("PASS test_lanes_are_stable_and_long_contexts_stay")
+    print("PASS test_lanes_are_stable")
 
 
 def test_draws_do_not_depend_on_the_row():
@@ -211,6 +211,6 @@ def test_draws_do_not_depend_on_the_row():
 
 if __name__ == "__main__":
     test_every_user_gets_the_tokens_it_gets_alone()
-    test_lanes_are_stable_and_long_contexts_stay()
+    test_lanes_are_stable()
     test_draws_do_not_depend_on_the_row()
     print("ALL PASSED")

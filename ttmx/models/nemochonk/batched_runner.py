@@ -35,7 +35,6 @@ from ttmx.kernels.d3_ops import (
 )
 from ttmx.kernels.k1_moe import NemoChonkFusedRouter
 from ttmx.core.kv_pool import coalesce_block_runs, size_kv_pool_from_free_dram
-from ttmx.kernels.dsa_topk_indices import MAX_WORKER_CAND, workers_per_lane_for_B
 from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
 from ttmx.kernels.pool_slot_op import run_pool_slot_op
 from ttmx.models.nemochonk.model import NemoChonkModelTT
@@ -665,19 +664,6 @@ class NemoChonkBatchedRunner:
             self.session.acknowledge_verified_prefill_programs(
                 arena_protected_traces=self._trace_arena.arena_protected_trace_names()
             )
-
-    @property
-    def lane_move_limit(self) -> int:
-        """Positions below this can change rows without any effect on the output.
-
-        The sparse top-k starts from the threshold of the row's previous step. After a move that threshold belongs to
-        another user, and the search falls back to a slower path which keeps at most 2,048 candidates per worker. That
-        is exact while no worker has more than 2,048 positions to search (minus a few steps to settle).
-        """
-        if not self.use_lc1_sparse:
-            return 0
-        pool_len = self._total_pool_blocks * 64
-        return min(workers_per_lane_for_B(B, max_s=pool_len) for B in self.batch_buckets) * MAX_WORKER_CAND - 64
 
     def kv_tier_for_pos(self, max_pos: int) -> int:
         for k in self.kv_tiers:

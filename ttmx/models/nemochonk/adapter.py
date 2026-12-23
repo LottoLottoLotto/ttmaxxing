@@ -268,7 +268,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 defer_trace_capture=True,
             )
             if os.environ.get("TTMX_PACK_LANES", "1").strip() != "0":
-                self._lanes = LaneAssigner(buckets, max_move_pos=self._batched.lane_move_limit)
+                self._lanes = LaneAssigner(buckets)
             self.kv_pool_blocks = int(self._batched.usable_pool_blocks)
             self.kv_pool_sizing_info = dict(self._batched.kv_pool_sizing_info)
             # B7-2: Share slot 0's DSA KV pool with NemoChonkSpecRunner (0 extra KV!)
@@ -964,10 +964,10 @@ class NemoChonkAdapter(TTModelAdapter):
             "trace_recapture_ms": recap_ms,
         }
 
-    def _assign_lanes(self, slots: Sequence[int], positions: Sequence[int]) -> Tuple[int, List[int]]:
+    def _assign_lanes(self, slots: Sequence[int]) -> Tuple[int, List[int]]:
         """(bucket, row of each slot) for a batched step. With TTMX_PACK_LANES=0 the row is the slot number."""
         if self._lanes is not None:
-            return self._lanes.assign(slots, positions)
+            return self._lanes.assign(slots)
         return select_batch_bucket(max(2, max(slots) + 1), self._batched.batch_buckets), list(slots)
 
     def _logits_request(self, rows: Sequence[Optional[SamplingConfig]]) -> Dict[str, Any]:
@@ -1001,7 +1001,7 @@ class NemoChonkAdapter(TTModelAdapter):
             else:
                 self._release_dangling_solo_traces()
             t0 = time.perf_counter()
-            B, lanes = self._assign_lanes(cmd.slot_ids, cmd.logical_pos)
+            B, lanes = self._assign_lanes(cmd.slot_ids)
             sids = [-1] * B
             tids = [0] * B
             poss = [0] * B

@@ -109,21 +109,19 @@ class LaneAssigner:
     """Maps the slots of a batched decode step to rows (lanes) of the smallest trace bucket that holds them.
 
     A slot keeps its lane from step to step. It moves only if its lane does not exist in the bucket the step needs, for
-    example after other users have left. Slots at `max_move_pos` or later never move; the step then keeps a bucket that
-    contains their lanes.
+    example after other users have left.
     """
 
-    def __init__(self, buckets: Tuple[int, ...], max_move_pos: int) -> None:
-        self._buckets, self._max_move_pos = tuple(buckets), int(max_move_pos)
+    def __init__(self, buckets: Tuple[int, ...]) -> None:
+        self._buckets = tuple(buckets)
         self._lane_of: Dict[int, int] = {}
 
-    def assign(self, slots: Sequence[int], positions: Sequence[int]) -> Tuple[int, List[int]]:
+    def assign(self, slots: Sequence[int]) -> Tuple[int, List[int]]:
         """(bucket, lane of each slot). Slots that are absent give up their lane."""
         if len(slots) > self._buckets[-1] or len(set(slots)) != len(slots):
             raise ValueError(f"cannot place slots {tuple(slots)} in buckets {self._buckets}")
         old = self._lane_of
-        fixed = [old[s] for s, pos in zip(slots, positions) if s in old and pos >= self._max_move_pos]
-        B = select_batch_bucket(max(len(slots), 1 + max(fixed, default=0)), self._buckets)
+        B = select_batch_bucket(len(slots), self._buckets)
         lanes = {s: old[s] for s in slots if s in old and old[s] < B}
         free = iter(sorted(set(range(B)) - set(lanes.values())))
         for s in slots:

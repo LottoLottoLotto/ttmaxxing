@@ -110,13 +110,13 @@ class Users:
 
     def generate_leaving(self, sampling: List[SamplingConfig], lengths: List[int]):
         """User s generates `lengths[s]` tokens, then leaves; returns (tokens per user, rows that changed)."""
-        lanes = LaneAssigner(self.r.batch_buckets, self.r.lane_move_limit)
+        lanes = LaneAssigner(self.r.batch_buckets)
         tokens = [[t] for t in self.prefill(8, sampling)]
         row_of: Dict[int, int] = {}
         moves = 0
         while live := [s for s in range(8) if len(tokens[s]) <= lengths[s]]:
             at = [len(self.prompts[s]) + len(tokens[s]) - 1 for s in live]
-            B, rows = lanes.assign(live, at)
+            B, rows = lanes.assign(live)
             moves += sum(row_of.get(s, r) != r for s, r in zip(live, rows))
             row_of = dict(zip(live, rows))
             slots, toks, pos = [-1] * B, [0] * B, [0] * B
