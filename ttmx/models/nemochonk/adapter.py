@@ -249,8 +249,8 @@ class NemoChonkAdapter(TTModelAdapter):
             # then reads GetMemoryView(DRAM) and sizes the shared DSA KV pool from true layer dims
             # (655,360 B/block: K=256 + V=256 + idx_K=128 BF16 x 64 x 8 layers).
             # Measured peak scratch at 250K prefill + 7 decoders is ~1.00 GiB, plus ~78 MiB
-            # for the shared 32 MiB trace arena + startup hole plugs; reserve 1.85 GiB so 239K
-            # prefill always has >= 112 MiB contiguous DRAM above the arena.
+            # for a 32 MiB trace arena + startup hole plugs (the runner adds what its arena needs beyond that);
+            # reserve 1.85 GiB so 239K prefill always has >= 112 MiB contiguous DRAM above the arena.
             mem_plan = self.plan_memory(self.device_group, self.max_slots, slot_ctx)
             scratch_and_margin_bytes = int(1.85 * (1024 ** 3))
             buckets = tuple(b for b in (2, 4, 8) if b <= max(2, self.max_slots))
@@ -341,7 +341,7 @@ class NemoChonkAdapter(TTModelAdapter):
                     )
                     self.sess.release_all_traces()
                 self.runner.reset_states()
-            # Capture ALL 6 persistent batched traces ONCE into ONE shared 32 MiB DRAM arena
+            # Capture ALL 6 persistent batched traces ONCE into ONE shared DRAM arena
             # AFTER BatchedRunner + SpecRunner + prefill ladder warmups (zero serve-time recaptures!).
             self._batched.capture_persistent_traces()
             self._slot_state: Dict[int, _SlotDecodeState] = {s: _SlotDecodeState() for s in range(self.max_slots)}

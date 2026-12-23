@@ -10,12 +10,20 @@ import threading
 import time
 from types import ModuleType, SimpleNamespace
 from typing import Any, Dict, List, Sequence, Tuple
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
 if "ttnn" not in sys.modules:
+    def _any_attr(name: str) -> MagicMock:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return MagicMock()
+
     sys.modules["ttnn"] = ModuleType("ttnn")
+    sys.modules["ttnn"].__getattr__ = _any_attr
+if not hasattr(torch.jit, "script"):
+    torch.jit.script = lambda fn: fn  # type: ignore[attr-defined]
 
 from ttmx.api.server import InProcessEngine
 from ttmx.backend.fake import FakeModelAdapter
@@ -312,6 +320,24 @@ def test_nothing_recorded_or_checked_raises() -> None:
         {**good, "chips_checked": {"m3a_batched_B4_K2048": 0}},
     ):
         _expect("guard is inactive", lambda: assert_arena_guard_active({"trace_arena": bad}))
+
+
+def test_arena_holds_the_long_tier() -> None:
+    """The tier above 2,048 tokens scores the whole KV pool: 148.65 MiB of scratch for 6,334 blocks, not 32 MiB."""
+    from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
+
+    def arena_bytes(blocks: int, tiers: Tuple[int, ...]) -> int:
+        runner = object.__new__(NemoChonkBatchedRunner)
+        runner.use_lc1_sparse, runner.kv_tiers, runner.batch_buckets = True, tiers, (2, 4, 8)
+        runner.dsa_ids, runner._total_pool_blocks = [5], blocks
+        runner.model = SimpleNamespace(mixers={5: SimpleNamespace(idx_head_dim=128)})
+        _, _, rows, cols = runner._trace_arena_shape()
+        return rows * cols * 2
+
+    assert arena_bytes(6334, (2048,)) == 32 * 2**20
+    # measured with the real allocator and the real graphs: peak of all (B, tier) traces for this pool
+    assert 148.65 * 2**20 + 4 * 2**20 <= arena_bytes(6334, (2048, 262144)) <= 170 * 2**20
+    assert arena_bytes(513, (2048, 4096)) == 32 * 2**20
 
 
 def _expect(text: str, fn) -> None:
@@ -699,6 +725,7 @@ def main() -> int:
     test_scratch_outside_arena_fails_capture()
     test_live_layout_records_scratch_near_the_trace_region()
     test_nothing_recorded_or_checked_raises()
+    test_arena_holds_the_long_tier()
     test_4chip_overlap_only_on_chip3_raises()
     test_no_swallowed_exceptions_in_trace_arena()
     test_dynamic_yield_policy_adapts_to_measured_step_ms()

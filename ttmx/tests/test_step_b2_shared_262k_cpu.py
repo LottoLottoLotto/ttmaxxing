@@ -105,6 +105,13 @@ def test_startup_dram_sizing() -> None:
     )
     assert r["pool_blocks"] >= 6500 and r["pool_tokens"] >= 416000, f"Unexpected auto sizing: {r}"
 
+    # 1b. Trace scratch per block shrinks the pool by its share and is not reported as KV
+    r_scratch = size_kv_pool_from_free_dram(
+        int(5.80 * 1024**3), bpb, 262144, block_size=64, reserve_bytes=int(1.70 * 1024**3), scratch_bytes_per_block=24576
+    )
+    assert (r_scratch["pool_blocks"] + 2) * (bpb + 24576) > int(4.10 * 1024**3) >= (r_scratch["pool_blocks"] + 1) * (bpb + 24576)
+    assert r_scratch["kv_pool_gib_per_chip"] == round((r_scratch["pool_blocks"] + 1) * bpb / 1024**3, 3)
+
     # 2. Optional cap (--kv-pool-blocks) shrinks pool cleanly when <= max_fit_blocks
     r_cap = size_kv_pool_from_free_dram(
         int(5.80 * 1024**3), bpb, 262144, block_size=64, reserve_bytes=int(1.70 * 1024**3), max_blocks_cap=6144

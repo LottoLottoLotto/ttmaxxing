@@ -51,7 +51,7 @@ class NemoChonkBatchedRunner:
         auto_size_reserve_bytes: Optional[int] = None,
         bytes_per_block: Optional[int] = None,
         use_trace_arena: bool = True,
-        trace_arena_shape: Tuple[int, int, int, int] = (1, 1, 4096, 4096),
+        trace_arena_shape: Optional[Tuple[int, int, int, int]] = None,
         strict_yield_accounting: Optional[bool] = None,
         defer_trace_capture: bool = False,
     ) -> None:
@@ -69,10 +69,6 @@ class NemoChonkBatchedRunner:
             bool(strict_yield_accounting)
             if strict_yield_accounting is not None
             else (os.environ.get("TTMX_STRICT_YIELD_ACCOUNTING", "0") == "1")
-        )
-        self._trace_arena: Optional[TraceScratchArena] = (
-            TraceScratchArena(self.md, arena_shape=trace_arena_shape, strict_accounting=strict_acc)
-            if self.use_trace_arena else None
         )
         self.last_step_traced: bool = False
         self.dsa_ids = [b.mixer_idx for b in model.blocks if b.mixer_type != "M"]
@@ -159,17 +155,28 @@ class NemoChonkBatchedRunner:
             if bpb != layer_bpb:
                 raise ValueError(f"bytes_per_block mismatch: caller passed {bpb}, layer dims require {layer_bpb}")
             free_dram = get_free_dram_bytes(self.md)
+            scratch_per_token = self._trace_scratch_bytes_per_token()
+            # The reserve covers an arena of MIN_ARENA_BYTES; a long tier needs OTHER_SCRATCH_BYTES and scratch per token.
+            covered = self.MIN_ARENA_BYTES - self.OTHER_SCRATCH_BYTES if scratch_per_token else 0
             sizing = size_kv_pool_from_free_dram(
                 free_dram,
                 bpb,
                 self.slot_ctx_len,
                 block_size=64,
-                reserve_bytes=int(self._auto_size_reserve_bytes),
+                reserve_bytes=int(self._auto_size_reserve_bytes) - covered,
                 max_blocks_cap=self._pool_blocks_arg,
+                scratch_bytes_per_block=64 * scratch_per_token,
             )
             self.usable_pool_blocks = int(sizing["pool_blocks"])
             self._total_pool_blocks = self.usable_pool_blocks + 1
             self.kv_pool_sizing_info = dict(sizing)
+
+        self._trace_arena: Optional[TraceScratchArena] = (
+            TraceScratchArena(
+                self.md, arena_shape=trace_arena_shape or self._trace_arena_shape(), strict_accounting=strict_acc
+            )
+            if self.use_trace_arena else None
+        )
 
         # 1c. Allocate shared DSA KV + idx_K pools directly on device (ttnn.zeros: 0 transient copy!)
         free_before_kv = get_free_dram_bytes(self.md) if self._use_shared_dsa_pool else 0
@@ -414,6 +421,29 @@ class NemoChonkBatchedRunner:
         run_pool_slot_op(self.md, mode=1, src=self._warm_conv_src, dst=self.gdp_conv_pool[first_gdp], dst_tile_offset=0, num_tiles=18, max_tiles=64)
         ttnn.synchronize_device(self.md)
         self._compile_all_traces()
+
+    # DRAM scratch of the traces, per chip. All of it must fit the arena: capture fails otherwise.
+    MIN_ARENA_BYTES = 32 * 1024 * 1024
+    OTHER_SCRATCH_BYTES = 16 * 1024 * 1024  # everything that does not grow with the KV pool (10.4 MiB at B=8)
+
+    def _trace_scratch_bytes_per_token(self) -> int:
+        """Scratch per token of the KV pool: the tier above 2,048 scores every position of the pool in each DSA layer.
+
+        Alive at the same time: the transposed BF16 indexer keys, and the BF16 head scores twice (32 rows for up to 8
+        lanes with 4 indexer heads each).
+        """
+        if not self.use_lc1_sparse or self.kv_tiers[-1] <= 2048:
+            return 0
+        idx_dim = int(self.model.mixers[self.dsa_ids[0]].idx_head_dim)
+        score_rows = -(-4 * max(self.batch_buckets) // 32) * 32
+        return 2 * idx_dim + 2 * 2 * score_rows
+
+    def _trace_arena_shape(self) -> Tuple[int, int, int, int]:
+        """Shape of a BF16 tensor that holds the scratch of every (B, tier) trace."""
+        per_token = self._trace_scratch_bytes_per_token()
+        need = self.OTHER_SCRATCH_BYTES + self._total_pool_blocks * 64 * per_token if per_token else 0
+        rows = -(-max(need, self.MIN_ARENA_BYTES) // (4096 * 2))
+        return (1, 1, -(-rows // 256) * 256, 4096)
 
     def _run_batched_graph(self, B: int, kv_len_limit: Optional[int] = None) -> None:
         """Full 72-sublayer batched decode graph for B lanes at attention length `kv_len_limit`."""
