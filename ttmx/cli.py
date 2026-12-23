@@ -159,6 +159,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("dangling_solo_trace_fix", [sys.executable, str(root / "ttmx/tests/test_dangling_solo_trace_fix.py")]),
             ("short_prompt_traces_cpu", [sys.executable, str(root / "ttmx/tests/test_short_prompt_traces_cpu.py")]),
             ("chunk_plan_cpu", [sys.executable, str(root / "ttmx/tests/test_chunk_plan_cpu.py")]),
+            ("conv_history_cpu", [sys.executable, str(root / "ttmx/tests/test_conv_history_cpu.py")]),
             ("master_followup_cpu", [sys.executable, str(root / "ttmx/tests/test_master_followup_cpu.py")]),
             ("preflight_check", [sys.executable, str(root / "preflight_check.py")]),
         ]

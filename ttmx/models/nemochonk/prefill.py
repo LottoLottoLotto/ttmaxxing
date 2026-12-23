@@ -1429,13 +1429,9 @@ def prefill_chunked(
             for t in bd.values():
                 t.deallocate(True)
         for blk in model.blocks:
-            if blk.mixer_type == "M":
-                if not sync_final_device_state:
-                    st_g = states[blk.mixer_idx]
-                    if getattr(st_g, "conv_tail3_rm", None) is not None:
-                        st_g.conv_tail3_rm.deallocate(True)
-                        st_g.conv_tail3_rm = None
-            else:
+            # The GDP states keep `conv_tail3_rm`: without it the next chunk of the prompt would run another conv kernel,
+            # with other bits. It goes when the state is reset or freed.
+            if blk.mixer_type != "M":
                 st = states[blk.mixer_idx]
                 for attr in ("_k_dev_chunks", "_v_dev_chunks", "_ik_dev_chunks"):
                     lst = getattr(st, attr, None)

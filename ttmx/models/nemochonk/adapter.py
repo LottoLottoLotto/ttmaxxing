@@ -440,9 +440,13 @@ class NemoChonkAdapter(TTModelAdapter):
         for blk in self.model.blocks:
             if blk.mixer_type == "M":
                 st = st_pf.get(blk.mixer_idx)
-                if st is not None and st is not self._pf_gdp_pool.get(blk.mixer_idx):
-                    st.S.deallocate(True)
-                    st.conv_packed.deallocate(True)
+                if st is None:
+                    continue
+                if st is not self._pf_gdp_pool.get(blk.mixer_idx):
+                    st.deallocate()
+                elif st.conv_tail3_rm is not None:
+                    st.conv_tail3_rm.deallocate(True)
+                    st.conv_tail3_rm = None
 
     @property
     def supports_solo_spec(self) -> bool:
@@ -472,7 +476,9 @@ class NemoChonkAdapter(TTModelAdapter):
 
     def reset_slot(self, slot: int) -> None:
         if self._batched is not None:
-            self._slot_prefill_states.pop(slot, None)
+            st_pf = self._slot_prefill_states.pop(slot, None)
+            if st_pf is not None:  # cancelled in the middle of its prompt
+                self._free_gdp_only_states(st_pf)
             if slot == 0 and self._solo_active and self.runner is not None:
                 self.runner.reset_states()
                 self._solo_active = False
