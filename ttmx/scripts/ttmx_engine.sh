@@ -66,7 +66,7 @@ exec docker run -i --rm --init --name "$CNAME" \
   -e NEMOCHONK_REP_SHARED_BFP8="${NEMOCHONK_REP_SHARED_BFP8:-0}" \
   -e NEMOCHONK_Q4_WEIGHTS="${NEMOCHONK_Q4_WEIGHTS:-}" \
   -e TTMX_PREFIX_CACHE_GB="${TTMX_PREFIX_CACHE_GB:-64}" \
-  -e TTMX_TRACED_PREFILL="${TTMX_TRACED_PREFILL:-0}" \
+  -e TTMX_TRACED_PREFILL="${TTMX_TRACED_PREFILL:-1}" \
   -e TTMX_MOE_DEVICE_TOPK="${TTMX_MOE_DEVICE_TOPK:-0}" \
   -e TTMX_FUSED_WIDE_PREFILL="${TTMX_FUSED_WIDE_PREFILL:-rows}" \
   -e TTMX_FUSED_GDP_PREFILL="${TTMX_FUSED_GDP_PREFILL:-1}" \
@@ -77,6 +77,7 @@ exec docker run -i --rm --init --name "$CNAME" \
   -e TTMX_PACK_LANES="${TTMX_PACK_LANES:-1}" \
   -e TTMX_FUSED_KV_APPEND="${TTMX_FUSED_KV_APPEND:-1}" \
   -e TTMX_COUPLED_DRAFTS="${TTMX_COUPLED_DRAFTS:-1}" \
+  -e TTMX_BATCHED_MTP="${TTMX_BATCHED_MTP:-1}" \
   --entrypoint "$PY" \
   "$IMAGE" \
   -m ttmx.engine --adapter nemochonk --max-seq-len "${NEMOCHONK_MAX_SEQ_LEN:-32768}" "$@"

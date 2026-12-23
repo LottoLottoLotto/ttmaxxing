@@ -260,8 +260,9 @@ class NemoChonkAdapter(TTModelAdapter):
             # then reads GetMemoryView(DRAM) and sizes the shared DSA KV pool from true layer dims
             # (655,360 B/block: K=256 + V=256 + idx_K=128 BF16 x 64 x 8 layers).
             mem_plan = self.plan_memory(self.device_group, self.max_slots, slot_ctx)
-            batched_mtp = env_flag("TTMX_BATCHED_MTP")
             buckets = tuple(b for b in (2, 4, 8) if b <= max(2, self.max_slots))
+            # A step with drafts has two rows per user, so it needs the step for four, and it picks from min_p candidates.
+            batched_mtp = env_flag("TTMX_BATCHED_MTP") and 4 in buckets and env_flag("TTMX_BATCHED_MINP", default=True)
             self._batched = NemoChonkBatchedRunner(
                 self.model,
                 self.sess,

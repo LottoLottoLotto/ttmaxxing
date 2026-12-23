@@ -82,6 +82,8 @@ launch:
     - -e
     - TTMX_FUSED_FFN_ACT
     - -e
+    - TTMX_TRACED_PREFILL
+    - -e
     - TTMX_BATCHED_MINP
     - -e
     - TTMX_PACK_LANES
@@ -89,6 +91,8 @@ launch:
     - TTMX_FUSED_KV_APPEND
     - -e
     - TTMX_COUPLED_DRAFTS
+    - -e
+    - TTMX_BATCHED_MTP
     - "{pre_args}"
     - --entrypoint
     - "{python}"

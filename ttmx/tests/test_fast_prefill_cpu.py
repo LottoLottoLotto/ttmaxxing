@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
-"""CPU test for `ttmx serve --fast-prefill`: one switch, every flag of the set on, each visible in /health.
+"""CPU test for `ttmx serve --fast-prefill` and `--fast-decode`: one switch, every flag of the set on, each visible in /health.
 
 Both ways to run a server are covered: the engine in the server's process, and behind the stdin/stdout protocol.
 """
@@ -21,7 +21,7 @@ import ttmx.cli as cli
 from ttmx.api.server import EngineClient, InProcessEngine, TTMXHTTPServer
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.backend.ttnn.lifecycle import DeviceSession
-from ttmx.core.fast_prefill import FAST_DECODE, FAST_PREFILL
+from ttmx.core.fast_prefill import SERVE_DECODE, SERVE_PREFILL, enable_fast_prefill
 from ttmx.models.nemochonk.adapter import NemoChonkAdapter, env_flag
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 
@@ -36,6 +36,8 @@ class Fake(FakeModelAdapter):
         real._lanes = object() if env_flag("TTMX_PACK_LANES") else None
         real._batched.use_minp = env_flag("TTMX_BATCHED_MINP")
         real._batched.use_fused_append = env_flag("TTMX_FUSED_KV_APPEND")
+        real._batched.drafts = object() if env_flag("TTMX_BATCHED_MTP") else None
+        real._traced_prefill = MagicMock(live=True) if env_flag("TTMX_TRACED_PREFILL") else None
         return {"flags": NemoChonkAdapter.loaded_runtime_info(real)["flags"]}
 
 
@@ -60,10 +62,11 @@ def behind_the_protocol() -> EngineClient:
 SHOWN_PREFILL = {  # what /health must say for the prefill flags, on and off
     "fused_wide_prefill": ("rows", "off"), "fused_gdp_prefill": (True, False),
     "expert_batch": (4, 0), "expert_rows": (True, False), "fused_ffn_act": (True, False), "fast_prefill": (True, False),
+    "traced_prefill": (True, False),
 }
-SHOWN_DECODE = {  # what /health must say for the four decode flags, on and off
+SHOWN_DECODE = {  # what /health must say for the decode flags, on and off
     "batched_minp": (True, False), "pack_lanes": (True, False),
-    "fused_kv_append": (True, False), "coupled_drafts": (True, False),
+    "fused_kv_append": (True, False), "coupled_drafts": (True, False), "batched_mtp": (True, False),
 }
 
 
@@ -84,14 +87,14 @@ def serve(*flags: str, **env: str) -> Dict[str, Any]:
 
 
 def test_switch() -> None:
-    assert len(FAST_PREFILL) == len(SHOWN_PREFILL) - 1
-    assert len(FAST_DECODE) == len(SHOWN_DECODE)
-    # Default: both fast_prefill and the four decode flags are ON
+    assert len(SERVE_PREFILL) == len(SHOWN_PREFILL) - 1
+    assert len(SERVE_DECODE) == len(SHOWN_DECODE)
+    # Default: all prefill and decode flags are ON
     default = serve()
     assert {k: default[k] for k in SHOWN_PREFILL} == {k: v[0] for k, v in SHOWN_PREFILL.items()}, default
     assert {k: default[k] for k in SHOWN_DECODE} == {k: v[0] for k, v in SHOWN_DECODE.items()}, default
 
-    # --no-fast-prefill turns off all 5 prefill flags (decode stays on); --no-fast-decode turns off all 4 decode flags
+    # --no-fast-prefill turns off all prefill flags (decode stays on); --no-fast-decode turns off all decode flags
     no_pf = serve("--no-fast-prefill")
     assert {k: no_pf[k] for k in SHOWN_PREFILL} == {k: v[1] for k, v in SHOWN_PREFILL.items()}, no_pf
     assert {k: no_pf[k] for k in SHOWN_DECODE} == {k: v[0] for k, v in SHOWN_DECODE.items()}, no_pf
@@ -100,8 +103,8 @@ def test_switch() -> None:
     assert {k: no_dec[k] for k in SHOWN_DECODE} == {k: v[1] for k, v in SHOWN_DECODE.items()}, no_dec
 
     # Explicit --fast-prefill / --fast-decode override "0" in env; explicit "0" in env overrides the default
-    off_pf = {name: "0" for name in FAST_PREFILL}
-    off_dec = {name: "0" for name in FAST_DECODE}
+    off_pf = {name: "0" for name in SERVE_PREFILL}
+    off_dec = {name: "0" for name in SERVE_DECODE}
     forced_pf = serve("--fast-prefill", **off_pf)
     assert {k: forced_pf[k] for k in SHOWN_PREFILL} == {k: v[0] for k, v in SHOWN_PREFILL.items()}, forced_pf
     env_off = serve(**off_pf, **off_dec)
@@ -113,6 +116,19 @@ def test_switch() -> None:
     assert not one_pf["fused_gdp_prefill"] and not one_pf["fast_prefill"] and one_pf["fused_ffn_act"], one_pf
     one_dec = serve(TTMX_BATCHED_MINP="0")
     assert not one_dec["batched_minp"] and one_dec["pack_lanes"] and one_dec["coupled_drafts"], one_dec
+    no_drafts = serve(TTMX_BATCHED_MTP="0", TTMX_TRACED_PREFILL="0")
+    assert no_drafts == {**default, "batched_mtp": False, "traced_prefill": False}, no_drafts
+
+
+def test_traces_do_not_change_the_memory_reserve() -> None:
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("TTMX_")}
+    with patch.dict(os.environ, clean, clear=True):
+        plain = NemoChonkAdapter._prefill_reserve_bytes()
+        enable_fast_prefill()  # as the card checks do
+        assert "TTMX_TRACED_PREFILL" not in os.environ
+        for value in ("0", "1"):
+            os.environ["TTMX_TRACED_PREFILL"] = value
+            assert NemoChonkAdapter._prefill_reserve_bytes() < plain
 
 
 def test_workspace_is_never_allocated_under_a_trace() -> None:
@@ -133,7 +149,7 @@ def test_workspace_is_never_allocated_under_a_trace() -> None:
 
 
 def main() -> int:
-    for test in (test_switch, test_workspace_is_never_allocated_under_a_trace):
+    for test in (test_switch, test_traces_do_not_change_the_memory_reserve, test_workspace_is_never_allocated_under_a_trace):
         test()
         print(f"PASS {test.__name__}", flush=True)
     print("ALL PASSED")

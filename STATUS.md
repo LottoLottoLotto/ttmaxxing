@@ -1742,10 +1742,10 @@
 - **`TTMX_EXPERT_BATCH=8` stops the server at start** with a message that names 4, the largest value that fits next to the L1 buffers of an 8-slot server (measured on a mock device). Without the check the server starts, and its first prefill with batched experts fails.
 
 ## 2026-12-23 — `integration-1`: all of the above plus sparse prefill in one branch (CPU-tested, card gates pending)
-- **`ttmx serve --fast-prefill`** turns on the approved prefill flags together: sparse attention above 2,048 tokens, fused wide residual (split over the chips), fused GDP, batched experts (4) with row-major output, fused FFN activation. `/health` shows each flag, and `fast_prefill` when all are on. Everything is off by default.
+- **`ttmx serve --fast-prefill`** turns on the approved prefill flags together: sparse attention above 2,048 tokens, fused wide residual (split over the chips), fused GDP, batched experts (4) with row-major output, fused FFN activation. `/health` shows each flag, and `fast_prefill` when all are on. Off by default at first, on by default today.
 - **Fast prefill can change answers above 2,048 prompt tokens.** The sparse ops compute in HiFi4 with FP32 accumulation, plain prefill in HiFi2. The answer still does not depend on other users or on where the KV blocks lie.
 - **Fast prefill takes 324 MiB per chip** for a workspace, so the KV pool of a multi-slot server has about 520 blocks (33,000 tokens) less.
-- **Lane packing (`TTMX_PACK_LANES`) is off by default** until it has passed on cards.
+- **Lane packing (`TTMX_PACK_LANES`)** was off by default until it had passed on cards; today it is on.
 - **Fixed: servers with several slots did not start with some KV pool sizes**, among them the one `--fast-prefill` leaves ("Cannot load new binaries during trace capture"). tt-metal chooses the program of the scoring matmul by the free L1 memory, which had changed since the warmup. The server now runs all graphs once more when its L1 buffers are in place, which makes the start a little longer.
 
 ## 2026-12-23 — `integration-2`: sparse attention is the only prefill above 2,048 tokens (CPU-tested, card gates pending)
@@ -1763,18 +1763,19 @@
 - Model plugins need `interface_version = 2`: `capture_state` and `restore_state` are replaced by `read_kv`, `write_kv` and three arguments of `prefill_chunk`.
 - **Card checks:** `stage_prefix_store_4chip.py` (copies bit for bit, logits of resumed prompts, gaps between tokens while a prefix is saved) and `run_neighbour_gate.py --reuse`, which runs every scenario twice with prefixes on. Start the server with `--prefix-cache-gb 0` for timing runs that repeat their prompts.
 
-## 2026-12-23 — `batched-mtp-2`: two to four users get drafted tokens (CPU-tested, not yet run on cards)
-- **`TTMX_BATCHED_MTP=1`** lets the draft head propose one token per step for each user while two to four users decode. Five to eight users decode without drafts for now. Off by default; `/health` shows `batched_mtp`.
+## 2026-12-23 — `batched-mtp-2`: two to four users get drafted tokens (passed on cards)
+- **The draft head proposes one token per step for each user while two to four users decode.** Five to eight users decode without drafts for now. On by default since `defaults-on`; `TTMX_BATCHED_MTP=0` or `--no-fast-decode` turns it off, and `/health` shows `batched_mtp`. Servers with fewer than four slots do not use it.
+- **Measured on cards, all streams together:** 2 users 120.6 -> 143.7 tok/s, 4 users 199.9 -> 230.1, 8 users unchanged. The card check, the neighbour gate, S4 and the transition gate passed with it.
 - **The text is the one of plain decode**, greedy and sampled: a draft counts only if it is the token the model picks itself. `spec_k: 0` in a request turns drafts off for it.
 - Needs lane packing (`TTMX_PACK_LANES=1`) to be useful: without it, a user in slot 5 puts everybody into the step for eight.
-- **The KV pool gets about 9% smaller**, because each block also holds the draft head's keys and values. The recurrent state is kept twice per user, about 8 MiB more per slot and chip.
+- **The KV pool gets about 10% smaller, 5,827 blocks (373,000 tokens)**, because each block also holds the draft head's keys and values. The recurrent state is kept twice per user, about 8 MiB more per slot and chip.
 - Users above 32,768 tokens and users whose prompt the draft head did not follow take part in the same steps without drafts.
-- A prefix that was saved next to other users now contains the draft head's rows, if this flag is on, so a later lone user drafts at full strength.
-- **Card check:** `stage_batched_drafts_4chip.py`, then `run_neighbour_gate.py` on a server with the flag.
+- A prefix that was saved next to other users now contains the draft head's rows, unless this flag is off, so a later lone user drafts at full strength.
+- **Card check:** `stage_batched_drafts_4chip.py`, then `run_neighbour_gate.py`.
 
 ## 2026-12-23 — KV pool reserve corrected after an out-of-memory error on cards (card gates pending)
 - **The reserve of 1.2 GiB was too small:** the server ran out of device memory with several prompts in prefill at once. What the server allocates after the KV pool was not counted in full.
-- **The pool is only 1% smaller, 6,491 blocks (415,000 tokens) with the default flags:** the lone user's runner had 222 MiB of buffers that nothing used. With `--no-fast-prefill` it has about 5,990 blocks.
+- **The pool is only 1% smaller, 6,491 blocks (415,000 tokens) with fast prefill:** the lone user's runner had 222 MiB of buffers that nothing used. With `--no-fast-prefill` it has about 5,990 blocks. Drafts for several users, on by default since `defaults-on`, take another 10%.
 - **The server now checks at the start** that prompts in prefill find enough free memory, and refuses to start with a `--kv-pool-blocks` that leaves too little. `/health` shows both numbers under `kv_pool_sizing`.
 - **A request that fails for lack of device memory no longer breaks the ones after it.** Before, they failed as well.
 
@@ -1782,7 +1783,7 @@
 - **A batched step above 2,048 tokens scores the first 32K or 128K rows of the pool** when all blocks in use lie there, and the whole pool otherwise. Before, it always scored the whole pool, which took about 14 ms per step.
 - **The answers must not change;** `stage_batched_tiers_4chip.py` compares every tier with the whole pool bit for bit and gives the time of each, and `run_neighbour_gate.py --only scan_tiers` crosses the limits on a server.
 - **Scores are now summed in the same way for every tier, and for a request alone.** Before, the sum over a key was split into 1, 2 or 4 parts depending on the number of rows, and in rare cases another row was selected. Greedy answers above 2,048 tokens can therefore differ from older versions now and then.
-- On by default; `TTMX_SCAN_TIERS=0` goes back to scoring the whole pool. With `TTMX_BATCHED_MTP=1` the steps with drafts use the same tiers.
+- On by default; `TTMX_SCAN_TIERS=0` goes back to scoring the whole pool. The steps with drafts use the same tiers.
 - `/health` shows `scan_tiers` and counts the steps of each tier under `batched_steps_by_tier`. Requests with a large `max_tokens` reserve many blocks, which pushes later users into a higher tier.
 
 ## 2026-12-23 — The wide norms of a decode step no longer use soft floats
@@ -1797,7 +1798,14 @@
 - **Explicit values work as before:** `none` and `medium` still go into the prompt as they are. `minimal` now counts as `low` and `xhigh` as `max`, and the request log says so. Unknown words are rejected with 400; until now they reached the model as text.
 - The gates that compare texts, and `run_task_accuracy_eval.py`, now ask for `medium`, so their results stay comparable with the older ones.
 
-## 2026-12-23 — `traced-prefill`: short prompts prefill from traces (CPU-tested, card gates pending)
-- **`TTMX_TRACED_PREFILL=1`** prefills whole prompts of 17 to 128 tokens from traces, in a server with one slot and with eight, also while others decode. Off by default; `/health` shows `traced_prefill`. Shorter and longer prompts, and those that start from a saved prefix, take the same path as before.
-- **The answers must not change:** `stage_traced_server_prefill_4chip.py` compares every length with the untraced prefill bit for bit.
-- Measured in `stage_traced_prefill_4chip.py`: 64 ms less at 43 tokens and 53 ms less at 100, with 33 MiB of the trace region per chip.
+## 2026-12-23 — `traced-prefill`: short prompts prefill from traces (stages and first live gates passed on cards)
+- **Whole prompts of 17 to 128 tokens prefill from traces,** in a server with one slot and with eight, also while others decode. On by default since `defaults-on`; `TTMX_TRACED_PREFILL=0` or `--no-fast-prefill` turns it off, and `/health` shows `traced_prefill`. Shorter and longer prompts, and those that start from a saved prefix, take the same path as before.
+- **The answers do not change:** `stage_traced_server_prefill_4chip.py` compares every length with the untraced prefill bit for bit; all were equal.
+- **Time to the first token on cards:** one user with 43 tokens 164 -> 84 ms. sparkDash with 1 / 2 / 4 / 8 streams: 192 / 279 / 452 / 822 -> 109 / 170 / 274 / 495 ms.
+- The traces take 33 MiB of the trace region per chip.
+
+## 2026-12-23 — `defaults-on`: drafts for several users and traced prefill are on by default
+- **`ttmx serve` and `scripts/ttmx_engine.sh` set `TTMX_BATCHED_MTP=1` and `TTMX_TRACED_PREFILL=1`** unless the environment says otherwise. `--no-fast-decode` turns off the drafts for several users with the other decode flags, `--no-fast-prefill` the traced prefill with the other prefill flags.
+- **The KV pool of an 8-slot server has 5,827 blocks (373,000 tokens) by default,** 664 fewer than before. `TTMX_BATCHED_MTP=0` gives them back.
+- `TTMX_BATCHED_MINP=0` also turns off the drafts for several users, which need it.
+- `deploy/emx/ttmx.yaml` passes both variables through.
