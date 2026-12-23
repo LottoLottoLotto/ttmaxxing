@@ -805,8 +805,7 @@ class NemoChonkAdapter(TTModelAdapter):
                     )
             if is_final:
                 if sampled:
-                    p0 = _sampling.filter_logits_to_probs(lg.float(), temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p)
-                    cur_tok = _sampling.sample_position_keyed(p0, seed=sampling.seed, abs_pos=start_pos + len(toks_chunk) - 1)
+                    cur_tok = _sampling.draw_token(("dense", lg.float()), sampling, abs_pos=start_pos + len(toks_chunk) - 1)
                 else:
                     cur_tok = int(lg.argmax().item())
             return cur_tok, {
@@ -942,10 +941,7 @@ class NemoChonkAdapter(TTModelAdapter):
             pos += 1
 
         if sampled:
-            p0 = _sampling.filter_logits_to_probs(
-                last_lg, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p
-            )
-            cur_tok = _sampling.sample_position_keyed(p0, seed=sampling.seed, abs_pos=len(prompt_ids) - 1)
+            cur_tok = _sampling.draw_token(("dense", last_lg), sampling, abs_pos=len(prompt_ids) - 1)
 
         # Prime host-side suffix lookup drafter with FULL prompt (incl. chunked & cached-prefix) + first emitted token
         feed_prompt_to_drafter(
@@ -974,13 +970,7 @@ class NemoChonkAdapter(TTModelAdapter):
         """`step_batched` arguments that make it return what each row (None: unused) needs to pick its token."""
         if not self._batched.use_minp:
             return {"return_logits": any(sc is not None and sc.temperature > 0.0 for sc in rows)}
-        margin = self._batched.MINP_MARGIN
-        return {"row_logits": [
-            None if sc is None or sc.temperature <= 0.0
-            else "sparse" if _sampling.candidates_suffice(sc.temperature, sc.top_p, sc.min_p, margin)
-            else "dense"
-            for sc in rows
-        ]}
+        return {"row_sampling": [sc if sc is not None and sc.temperature > 0.0 else None for sc in rows]}
 
     def _pick_token(self, row: int, top1: int, logits: Any, sc: SamplingConfig, abs_pos: int) -> int:
         """The token of `row` from what `step_batched` returned. The draw depends on seed and position, not the row."""

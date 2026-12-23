@@ -116,7 +116,8 @@ def make_logits(rows: int, seed: int) -> torch.Tensor:
 
 
 def draw_dense(logits, sc, pos):
-    p = sampling.filter_logits_to_probs(logits, temperature=sc.temperature, top_p=sc.top_p, min_p=sc.min_p)
+    p = sampling.filter_logits_to_probs(
+        logits, temperature=sc.temperature, top_p=sc.top_p, min_p=sc.min_p, top_k=sc.top_k)
     return sampling.sample_position_keyed(p, seed=sc.seed, abs_pos=pos)
 
 
@@ -166,14 +167,56 @@ def test_logit_row_kernel():
 
 
 def test_candidates_suffice():
-    ok = sampling.candidates_suffice
-    assert ok(1.0, 1.0, 0.005, MARGIN) and ok(0.3, 0.0, 0.01, MARGIN)
-    assert not ok(1.0, 1.0, 0.0, MARGIN)  # no min_p
-    assert not ok(1.0, 1.0, 0.001, MARGIN)  # min_p reaches past the margin
-    assert not ok(1.5, 1.0, 0.005, MARGIN)  # so does a high temperature
-    assert not ok(1.0, 0.9, 0.005, MARGIN)  # top_p needs the whole distribution
-    assert not ok(0.0, 1.0, 0.005, MARGIN)
+    def ok(values=(10.0, 9.0, 8.0, 3.0), **sc) -> bool:
+        return sampling.candidates_suffice(values, SamplingConfig(**{"temperature": 1.0, "min_p": 0.005, **sc}), MARGIN)
+
+    assert ok() and ok(temperature=0.3, top_p=0.0, min_p=0.01)
+    assert not ok(min_p=0.0)
+    assert not ok(min_p=0.001)  # reaches past the margin
+    assert not ok(temperature=1.5)  # so does a high temperature
+    assert not ok(top_p=0.9)  # needs the whole distribution
+    assert ok(top_k=3, min_p=0.0) and ok(top_k=3, top_p=0.9)  # the three best are certain
+    assert not ok(top_k=4, min_p=0.0)  # 3.0 is outside the margin: another chip may hide a better token
+    assert not ok(top_k=4, top_p=0.9) and ok(top_k=4)  # min_p removes what is uncertain
     print("PASS test_candidates_suffice")
+
+
+def reference_filter(logits: torch.Tensor, sc: SamplingConfig) -> dict:
+    """temperature, top_k, top_p, min_p, one after the other, in plain Python: {token: probability}."""
+    order = sorted(range(len(logits)), key=lambda i: (-logits[i].item(), i))
+    if sc.top_k > 0:
+        order = order[: sc.top_k]
+    weight = [math.exp((logits[i].item() - logits[order[0]].item()) / sc.temperature) for i in order]
+    probs = [w / math.fsum(weight) for w in weight]
+    kept, before = [], 0.0
+    for i, p in zip(order, probs):
+        if not 0.0 < sc.top_p < 1.0 or before <= sc.top_p:
+            kept.append((i, p))
+        before += p
+    kept = [(i, p) for i, p in kept if p >= sc.min_p * probs[0]]
+    total = math.fsum(p for _, p in kept)
+    return {i: p / total for i, p in kept}
+
+
+def test_filter_order_and_top_k():
+    g = torch.Generator().manual_seed(7)
+    for trial in range(40):
+        logits = torch.randn((400,), generator=g) * 2
+        logits[torch.randint(0, 400, (30,), generator=g)] = 4.0  # ties at the top, cut by small top_k
+        for top_k in (0, 1, 2, 7, 40, 399, 400, 5000):
+            for top_p, min_p in ((1.0, 0.0), (0.8, 0.0), (1.0, 0.05), (0.8, 0.05), (0.3, 0.2)):
+                sc = SamplingConfig(temperature=0.7 + trial % 3 * 0.4, top_k=top_k, top_p=top_p, min_p=min_p)
+                kw = dict(temperature=sc.temperature, top_k=top_k, top_p=top_p, min_p=min_p)
+                dense = sampling.filter_logits_to_probs(logits, **kw)
+                want = reference_filter(logits, sc)
+                assert set(dense.nonzero().flatten().tolist()) == set(want), kw
+                assert all(abs(dense[i].item() - p) < 1e-5 for i, p in want.items())
+                perm = torch.randperm(400, generator=g)
+                ids, probs = sampling.filter_sparse_to_probs(perm, logits[perm], **kw)
+                assert ids.tolist() == sorted(want)
+                if 0 < top_k < 400:
+                    assert torch.equal(dense[ids], probs), "both paths must compute the same bits"
+    print("PASS test_filter_order_and_top_k")
 
 
 class FakeRunner:
@@ -187,7 +230,7 @@ class FakeRunner:
     def __init__(self, logits: torch.Tensor, use_minp: bool, kernel=None) -> None:
         self.logits, self.use_minp, self.kernel, self.dense_reads = logits, use_minp, kernel, []
 
-    def step_batched(self, B, sids, tids, poss, *, block_tables, return_logits=False, row_logits=None, **_):
+    def step_batched(self, B, sids, tids, poss, *, block_tables, return_logits=False, row_sampling=None, **_):
         assert B == self.logits.shape[0]
         if not self.use_minp:
             return self.logits.argmax(-1).tolist(), self.logits if return_logits else None
@@ -199,7 +242,7 @@ class FakeRunner:
         runner.bufs = {B: {"pick_out": raw}}
         runner._read_logit_row = lambda B, row: self.dense_reads.append(row) or self.logits[row]
         with patch.object(batched_runner, "ttnn", fake):
-            return runner._read_picks(B, row_logits)
+            return runner._read_picks(B, row_sampling)
 
 
 def test_mixed_requests_get_the_tokens_of_the_full_logits():
@@ -210,7 +253,7 @@ def test_mixed_requests_get_the_tokens_of_the_full_logits():
         SamplingConfig(temperature=0.7, min_p=0.01, seed=13),  # row 3 overflows
         SamplingConfig(temperature=1.0, min_p=0.0, seed=14),  # full logits
         SamplingConfig(temperature=0.8, min_p=0.005, seed=15),
-        SamplingConfig(temperature=1.0, min_p=0.005, seed=16),
+        SamplingConfig(temperature=1.0, min_p=0.0, top_k=3, top_p=0.9, seed=16),  # candidates suffice
         SamplingConfig(temperature=2.0, min_p=0.005, seed=17),  # full logits
     ]
     with tempfile.TemporaryDirectory() as tmp:
@@ -252,9 +295,9 @@ class OneUser:
         self.dense_reads += 1
         return logits[row]
 
-    def step_m1(self, tok, pos, row_logits=None):
+    def step_m1(self, tok, pos, sampling=None):
         rows = d3_ops.decode_minp_rows(self.kernel(self.logits), 1, MARGIN)
-        return rows[0].top1, self._row_reader(rows, self.logits, row_logits)
+        return rows[0].top1, self._row_reader(rows, self.logits, sampling)
 
 
 def test_one_user_gets_the_tokens_it_gets_in_a_batch():
@@ -267,9 +310,9 @@ def test_one_user_gets_the_tokens_it_gets_in_a_batch():
     with tempfile.TemporaryDirectory() as tmp:
         kernel = MinPKernel(Path(tmp), 1, grid=(8, 2))
         for logits in (flat, make_logits(1, seed=201)):
-            for top_p in (1.0, 0.95, 0.9, 0.5):
+            for top_p, top_k in ((1.0, 0), (0.95, 0), (0.9, 0), (0.5, 0), (1.0, 4), (0.9, 4), (0.9, 500)):
                 for seed in range(12):
-                    sc = SamplingConfig(temperature=1.0, min_p=0.005, top_p=top_p, seed=seed, spec_k=0)
+                    sc = SamplingConfig(temperature=1.0, min_p=0.005, top_p=top_p, top_k=top_k, seed=seed, spec_k=0)
                     user = OneUser(logits, kernel)
                     (tok,), *_ = execute_spec_decode_step(
                         user, SuffixLookupDrafter(), DraftDepthPolicy(), DraftStats(), cur_tok=1, cur_pos=77,
@@ -277,7 +320,11 @@ def test_one_user_gets_the_tokens_it_gets_in_a_batch():
                     batched = object.__new__(NemoChonkAdapter)
                     batched._batched = FakeRunner(logits, use_minp=False)
                     assert tok == batched._pick_token(0, -1, logits, sc, 77) == draw_dense(logits[0], sc, 77)
-                    assert user.dense_reads == (top_p < 1.0), "only top_p needs the full row"
+                    # the peaked row has only two tokens within the margin, so its four best are not certain
+                    four_known = top_k == 4 and logits is flat
+                    assert user.dense_reads == (top_p < 1.0 and not four_known), (top_p, top_k)
+                    if top_k:
+                        continue
                     row = d3_ops.decode_minp_rows(kernel(logits), 1, MARGIN)[0]
                     kept, probs = sampling.filter_sparse_to_probs(row.ids, row.values, 1.0, top_p, 0.005)
                     old_differs += sampling.sample_position_keyed_sparse(kept, probs, seed, 77) != tok
@@ -307,6 +354,7 @@ if __name__ == "__main__":
     test_overflow_is_reported_per_row()
     test_logit_row_kernel()
     test_candidates_suffice()
+    test_filter_order_and_top_k()
     test_mixed_requests_get_the_tokens_of_the_full_logits()
     test_one_user_gets_the_tokens_it_gets_in_a_batch()
     test_simulator_catches_the_old_row_limit()

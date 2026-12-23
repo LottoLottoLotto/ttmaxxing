@@ -34,6 +34,8 @@ from ttmx.kernels.d3_ops import (
     decode_minp_rows,
 )
 from ttmx.kernels.k1_moe import NemoChonkFusedRouter
+from ttmx.blocks.spec_sample import candidates_suffice
+from ttmx.core.interfaces import SamplingConfig
 from ttmx.core.kv_pool import coalesce_block_runs, size_kv_pool_from_free_dram
 from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
 from ttmx.kernels.pool_slot_op import run_pool_slot_op
@@ -829,16 +831,16 @@ class NemoChonkBatchedRunner:
         return torch.cat([ttnn.to_torch(t).reshape(-1) for t in ttnn.get_device_tensors(self._logit_row)]).float()
 
     def _read_picks(
-        self, B: int, row_logits: Sequence[Optional[str]]
+        self, B: int, row_sampling: Sequence[Optional[SamplingConfig]]
     ) -> Tuple[List[int], List[Optional[Tuple[str, object]]]]:
-        """Argmax of every row and, for each row that asks, ("sparse", (ids, logits)) or ("dense", logits [V])."""
+        """Argmax of every row and what each sampled row needs: ("sparse", (ids, logits)) or ("dense", logits [V])."""
         raw = [ttnn.to_torch(t).reshape(B, 256).tolist() for t in ttnn.get_device_tensors(self.bufs[B]["pick_out"])]
         rows = decode_minp_rows(raw, B, self.MINP_MARGIN)
         payloads: List[Optional[Tuple[str, object]]] = []
-        for r, (row, want) in enumerate(zip(rows, row_logits)):
-            if want is None:
+        for r, (row, sampling) in enumerate(zip(rows, row_sampling)):
+            if sampling is None:
                 payloads.append(None)
-            elif want == "sparse" and not row.overflow:
+            elif not row.overflow and candidates_suffice(row.values, sampling, self.MINP_MARGIN):
                 payloads.append(("sparse", (row.ids, row.values)))
             else:
                 payloads.append(("dense", self._read_logit_row(B, r)))
@@ -853,7 +855,7 @@ class NemoChonkBatchedRunner:
         *,
         block_tables: Optional[Sequence[Sequence[int]]] = None,
         return_logits: bool = False,
-        row_logits: Optional[Sequence[Optional[str]]] = None,
+        row_sampling: Optional[Sequence[Optional[SamplingConfig]]] = None,
         skip_trace: bool = False,
         allow_capture: bool = True,
     ) -> Tuple[List[int], object]:
@@ -861,7 +863,7 @@ class NemoChonkBatchedRunner:
         or when allow_capture=False and no trace exists for (B, kv_lim) mid-prefill).
 
         Returns the argmax of every row and None, all logits [B, V] with `return_logits`, or, with TTMX_BATCHED_MINP
-        and `row_logits` (None, "sparse" or "dense" per row), what `_read_picks` returns for each row."""
+        and `row_sampling` (None for rows that need only the argmax), what `_read_picks` returns for each row."""
         assert len(slot_ids) == B and len(token_ids) == B and len(positions) == B
         max_pos = max((int(p) for s, p in zip(slot_ids, positions) if int(s) >= 0), default=0)
         kv_lim = self.kv_tier_for_pos(max_pos)
@@ -932,8 +934,8 @@ class NemoChonkBatchedRunner:
             return toks_out, full_lg
 
         if self.use_minp:
-            toks_out, payloads = self._read_picks(B, row_logits if row_logits is not None else [None] * B)
-            return toks_out, payloads if row_logits is not None else None
+            toks_out, payloads = self._read_picks(B, row_sampling or [None] * B)
+            return toks_out, payloads if row_sampling is not None else None
 
         # Fast path: on-device NemoChonkShardArgmax (64 B x 4 chips = 256 B D2H instead of 8 MB!)
         shard_u32 = [ttnn.to_torch(t).reshape(-1).tolist() for t in ttnn.get_device_tensors(vb["pick_out"])]

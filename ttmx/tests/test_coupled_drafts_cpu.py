@@ -77,7 +77,7 @@ class Runner:
         with patch.object(spec_runner, "ttnn", MagicMock(to_torch=lambda t, mesh_composer=None: t)):
             return spec_runner.NemoChonkSpecRunner.step_mtp(self, token, mtp_pos, sc)
 
-    def step_verify_M(self, tokens, pos, M, row_logits=None):
+    def step_verify_M(self, tokens, pos, M, sampling=None):
         assert pos == len(self.history)
         rows = []
         self.snaps = []
@@ -153,8 +153,8 @@ def test_draft_uses_the_noise_of_the_token_it_predicts():
     p = sampling.filter_logits_to_probs(lg, temperature=1.0, top_p=1.0, min_p=0.005)
     shifted = 0
     for pos in range(200):
-        kw = dict(temperature=1.0, top_p=1.0, min_p=0.005, seed=3)
-        draft = sampling.coupled_draft(near.tolist(), lg[near].tolist(), abs_pos=pos, **kw)
+        sc = SamplingConfig(temperature=1.0, min_p=0.005, seed=3)
+        draft = sampling.coupled_draft(near.tolist(), lg[near].tolist(), sc, abs_pos=pos)
         assert draft == sampling.sample_position_keyed(p, seed=3, abs_pos=pos)
         shifted += draft != sampling.sample_position_keyed(p, seed=3, abs_pos=pos + 1)
     assert shifted > 100

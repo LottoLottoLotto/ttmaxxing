@@ -71,12 +71,12 @@ class _MockSpecRunner:
             lg[tgt] += 6.0
         return lg
 
-    def step_m1(self, tok: int, pos: int, row_logits=None):
+    def step_m1(self, tok: int, pos: int, sampling=None):
         self.m1_calls += 1
         self.history.append(int(tok))
         lg = self._logits_for_state(self.history)
         nxt = int(lg.argmax().item())
-        return nxt, (lambda _row: ("dense", lg)) if row_logits else None
+        return nxt, (lambda _row: ("dense", lg)) if sampling else None
 
     def step_mtp(self, tok: int, pos: int, sampling=None) -> int:
         self.mtp_calls += 1
@@ -84,7 +84,7 @@ class _MockSpecRunner:
         return (int(tok) + 1) % self.vocab_size
 
     def step_verify_M(
-        self, v_in: List[int], pos: int, M: int, row_logits=None
+        self, v_in: List[int], pos: int, M: int, sampling=None
     ):
         self.verify_calls += 1
         self._snaps = []
@@ -96,7 +96,7 @@ class _MockSpecRunner:
             lg = self._logits_for_state(self.history)
             top1s.append(int(lg.argmax().item()))
             lgs.append(lg)
-        return top1s, (lambda row: ("dense", lgs[row])) if row_logits else None
+        return top1s, (lambda row: ("dense", lgs[row])) if sampling else None
 
     def rollback_gdp(self, r: int) -> None:
         self.rollback_calls += 1

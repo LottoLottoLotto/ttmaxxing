@@ -14,7 +14,7 @@ Deterministic drafter (MTP-3 greedy draft tokens d_0..d_{K-1}):
 from __future__ import annotations
 
 import math
-from typing import List, Tuple
+from typing import List, Sequence, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -146,16 +146,38 @@ def verify_draft_position_keyed_sparse(
     return committed, K
 
 
+def _best_k(logits: torch.Tensor, k: int) -> torch.Tensor:
+    """Ascending indices of the k largest logits; of equal ones the lower indices."""
+    cut = torch.topk(logits, k).values[-1]
+    above = (logits > cut).nonzero().squeeze(-1)
+    tied = (logits == cut).nonzero().squeeze(-1)[: k - above.numel()]
+    return torch.cat([above, tied]).sort().values
+
+
 def filter_logits_to_probs(
     logits: torch.Tensor,
     temperature: float = 1.0,
     top_p: float = 1.0,
     min_p: float = 0.005,
+    top_k: int = 0,
 ) -> torch.Tensor:
-    """Convert 1D logits [V] -> exact filtered probability distribution [V] in FP64/FP32."""
+    """Convert 1D logits [V] -> exact filtered probability distribution [V] in FP64/FP32.
+
+    Order of the filters: temperature, top_k, top_p, min_p.
+      - top_k > 0 keeps the k most likely tokens (of equal ones the lower ids) and renormalizes.
+      - top_p in (0, 1) keeps the most likely tokens until their probabilities exceed top_p (same rule for equal ones).
+      - min_p > 0 keeps tokens with at least min_p times the probability of the most likely one.
+    top_p and min_p both cut the tail of the same ranking without renormalizing in between, so their order is irrelevant.
+    """
     if temperature <= 0.0:
         out = torch.zeros_like(logits, dtype=torch.float32)
         out[int(logits.argmax().item())] = 1.0
+        return out
+    if 0 < top_k < logits.numel():
+        kept = _best_k(logits, int(top_k))
+        ids, kept_probs = filter_sparse_to_probs(kept, logits[kept], temperature=temperature, top_p=top_p, min_p=min_p)
+        out = torch.zeros_like(logits, dtype=torch.float32)
+        out[ids] = kept_probs
         return out
 
     scaled = logits.float() / float(temperature)
@@ -166,7 +188,7 @@ def filter_logits_to_probs(
         probs = torch.where(probs >= thresh, probs, torch.zeros_like(probs))
 
     if 0.0 < top_p < 1.0:
-        sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+        sorted_probs, sorted_idx = torch.sort(probs, descending=True, stable=True)
         cum = torch.cumsum(sorted_probs, dim=-1)
         remove = (cum - sorted_probs) > float(top_p)
         remove[0] = False
@@ -242,77 +264,78 @@ def verify_draft_sampled(
 
 
 def filter_sparse_to_probs(
-    cand_ids: List[int],
-    cand_vals: List[float],
+    cand_ids: Union[Sequence[int], torch.Tensor],
+    cand_vals: Union[Sequence[float], torch.Tensor],
     temperature: float = 1.0,
     top_p: float = 1.0,
     min_p: float = 0.005,
+    top_k: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Exact min_p (+ top_p) filtering over a guaranteed superset of min_p survivors (D4b).
-    Returns (ids_tensor [N], probs_tensor [N]) summing to 1.0.
-    Mathematically identical to full-vocab filter_logits_to_probs because exp((l_i - l_max)/T) >= min_p
-    is independent of excluded tokens and renormalization divides out the full partition function.
+    """`filter_logits_to_probs` when only some tokens' logits are known: (ascending ids [N], probabilities [N]).
+
+    The result equals the one from all logits if `candidates_suffice`: then every token that survives is a candidate,
+    and nothing was compared with a probability that depends on the missing ones.
     """
-    ids_t = torch.tensor(cand_ids, dtype=torch.int64)
-    vals_t = torch.tensor(cand_vals, dtype=torch.float32)
+    ids_t = torch.as_tensor(cand_ids, dtype=torch.int64)
+    vals_t = torch.as_tensor(cand_vals, dtype=torch.float32)
     if temperature <= 0.0:
         b = int(vals_t.argmax().item())
         return ids_t[b : b + 1], torch.tensor([1.0], dtype=torch.float32)
+    order = torch.argsort(ids_t)
+    ids_t, vals_t = ids_t[order], vals_t[order]
+    if 0 < top_k < ids_t.numel():
+        kept = _best_k(vals_t, int(top_k))
+        ids_t, vals_t = ids_t[kept], vals_t[kept]
     scaled = vals_t / float(temperature)
     scaled = scaled - scaled.max()
     probs = torch.exp(scaled)
+    keep = torch.ones_like(ids_t, dtype=torch.bool)
     if min_p > 0.0:
-        thresh = probs.max() * float(min_p)
-        keep = probs >= thresh
-        ids_t = ids_t[keep]
-        probs = probs[keep]
-    if ids_t.numel() > 1:
-        ord_i = torch.argsort(ids_t)
-        ids_t = ids_t[ord_i]
-        probs = probs[ord_i]
-    probs = probs / probs.sum()
-    if 0.0 < top_p < 1.0 and probs.numel() > 1:
-        sp, si = torch.sort(probs, descending=True)
-        cum = torch.cumsum(sp, dim=-1)
-        remove = (cum - sp) > float(top_p)
+        keep &= probs >= probs.max() * float(min_p)
+    if 0.0 < top_p < 1.0:
+        sp, si = torch.sort(probs / probs.sum(), descending=True, stable=True)
+        remove = (torch.cumsum(sp, dim=-1) - sp) > float(top_p)
         remove[0] = False
-        keep = ~remove
-        ids_t = ids_t[si[keep]]
-        probs = sp[keep]
-        probs = probs / probs.sum()
-    return ids_t, probs
+        keep[si[remove]] = False
+    ids_t, probs = ids_t[keep], probs[keep]
+    return ids_t, probs / probs.sum()
 
 
-def candidates_suffice(temperature: float, top_p: float, min_p: float, margin: float) -> bool:
-    """Whether the tokens within `margin` of the largest logit are enough to sample exactly like the full logits.
+def candidates_suffice(logits: Sequence[float], sampling: SamplingConfig, margin: float) -> bool:
+    """Whether a sampled request draws the same token from its candidates as from all logits.
 
-    min_p must cut inside the margin. top_p compares against probabilities over the whole vocabulary, so it always
-    needs the full logits.
+    `logits` are the candidates' values; every token within `margin` of the largest logit is among them. That is enough
+    if top_k keeps only such tokens, or if min_p does. Without top_k, top_p needs the probability of every token.
     """
-    return temperature > 0.0 and min_p > 0.0 and -math.log(min_p) * temperature <= margin and not 0.0 < top_p < 1.0
+    if sampling.top_k > 0:
+        best = max(logits)
+        if sum(v > best - margin + 1e-4 for v in logits) >= sampling.top_k:  # the device rounds the threshold
+            return True
+    return (
+        sampling.min_p > 0.0
+        and -math.log(sampling.min_p) * sampling.temperature <= margin
+        and not 0.0 < sampling.top_p < 1.0
+    )
 
 
 def draw_token(payload: Tuple[str, object], sampling: SamplingConfig, abs_pos: int) -> int:
     """The token of one sampled row, from its candidates ("sparse", (ids, logits)) or its logits ("dense", [V])."""
     kind, data = payload
-    filters = dict(temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p)
+    filters = dict(temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p, top_k=sampling.top_k)
     if kind == "sparse":
         ids, probs = filter_sparse_to_probs(*data, **filters)
         return sample_position_keyed_sparse(ids, probs, seed=sampling.seed, abs_pos=abs_pos)
     return sample_position_keyed(filter_logits_to_probs(data, **filters), seed=sampling.seed, abs_pos=abs_pos)
 
 
-def coupled_draft(
-    ids: List[int], logits: List[float], *, temperature: float, top_p: float, min_p: float, seed: int, abs_pos: int
-) -> int:
+def coupled_draft(ids: List[int], logits: List[float], sampling: SamplingConfig, abs_pos: int) -> int:
     """Draft for a sampled request: the token the drafter's own distribution draws with the target's noise.
 
     The target picks argmax(log p + noise(seed, position, token)). Using the same noise on the drafter's logits agrees
     with that pick more often than the drafter's argmax does. Any draft is safe: verification still decides. So the
-    candidates may be incomplete, and top_p and min_p need not cut exactly where they would on the full logits.
+    candidates may be incomplete, and top_p need not cut exactly where it would on the full logits.
     """
-    kept, probs = filter_sparse_to_probs(ids, logits, temperature=temperature, top_p=top_p, min_p=min_p)
-    return sample_position_keyed_sparse(kept, probs, seed=seed, abs_pos=abs_pos)
+    return draw_token(("sparse", (ids, logits)), sampling, abs_pos)
 
 
 def verify_draft_sampled_sparse(

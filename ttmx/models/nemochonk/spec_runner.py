@@ -1189,20 +1189,22 @@ class NemoChonkSpecRunner:
         raw = ttnn.to_torch(minp_out, mesh_composer=self._am_comp).reshape(4, M, 256).to(torch.int64).tolist()
         return decode_minp_rows(raw, M, self._minp_margin)
 
-    def _row_reader(self, rows: List[MinPRow], logits, want: str) -> Callable[[int], Tuple[str, object]]:
+    def _row_reader(
+        self, rows: List[MinPRow], logits, sampling: SamplingConfig
+    ) -> Callable[[int], Tuple[str, object]]:
         """read(r): what row r needs to pick its token, ("sparse", (ids, logits)) or ("dense", logits [V]).
 
         Dense rows are read from the device when asked for, so a verify step pays only for the rows it gets to."""
         def read(r: int) -> Tuple[str, object]:
-            if want == "sparse" and not rows[r].overflow:
+            if not rows[r].overflow and candidates_suffice(rows[r].values, sampling, self._minp_margin):
                 return "sparse", (rows[r].ids, rows[r].values)
             return "dense", self._read_logit_row(logits, r)
         return read
 
     def step_m1(self, token_id: int, pos: int, return_logits: bool = False, return_minp: bool = False,
-                row_logits: Optional[str] = None):
+                sampling: Optional[SamplingConfig] = None):
         """One plain step. Returns (argmax, None), or as second value the logits [V] (`return_logits`), the candidates
-        (`return_minp`), or a `_row_reader` for the kind of logits named by `row_logits`."""
+        (`return_minp`), or a `_row_reader` for a request with `sampling`."""
         th = ttnn.from_torch(torch.tensor([[token_id]], dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         ttnn.copy_host_to_device_tensor(th, self.tok_m1)
         ttnn.copy_host_to_device_tensor(self._get_pos_h(pos), self.pos_m1)
@@ -1239,8 +1241,8 @@ class NemoChonkSpecRunner:
             return int(logits.argmax().item()), logits
 
         row = self._read_picks(self.minp_out_m1, 1)[0]
-        if row_logits is not None:
-            return row.top1, self._row_reader([row], self.logits_m1, row_logits)
+        if sampling is not None:
+            return row.top1, self._row_reader([row], self.logits_m1, sampling)
         if return_minp:
             if row.overflow:
                 return row.top1, ("dense", self._read_logit_row(self.logits_m1, 0))
@@ -1254,7 +1256,7 @@ class NemoChonkSpecRunner:
         M: int,
         return_logits: bool = False,
         return_minp: bool = False,
-        row_logits: Optional[str] = None,
+        sampling: Optional[SamplingConfig] = None,
     ) -> Tuple[List[int], Optional[object]]:
         assert len(token_ids) == M and M in self.vbufs
         vb = self.vbufs[M]
@@ -1304,8 +1306,8 @@ class NemoChonkSpecRunner:
 
         rows = self._read_picks(vb["minp_out"], M)
         top1s = [row.top1 for row in rows]
-        if row_logits is not None:
-            return top1s, self._row_reader(rows, vb["logits"], row_logits)
+        if sampling is not None:
+            return top1s, self._row_reader(rows, vb["logits"], sampling)
         if return_minp:
             if any(row.overflow for row in rows):
                 return top1s, ("dense", torch.stack([self._read_logit_row(vb["logits"], r) for r in range(M)]))
@@ -1364,10 +1366,7 @@ class NemoChonkSpecRunner:
             row = decode_minp_rows([[chip] for chip in raw4], 1, self._minp_margin)[0]
             if sampling is None or sampling.temperature <= 0.0:
                 return row.top1
-            return coupled_draft(
-                row.ids, row.values, temperature=sampling.temperature, top_p=sampling.top_p, min_p=sampling.min_p,
-                seed=sampling.seed, abs_pos=mtp_pos + 1,
-            )
+            return coupled_draft(row.ids, row.values, sampling, abs_pos=mtp_pos + 1)
         best_tok, best_val = 0, float("-inf")
         for c in range(4):
             idx_c = int(raw4[c][0])
@@ -1439,7 +1438,8 @@ class NemoChonkSpecRunner:
             v_in = [cur_tok] + drafts
             while len(v_in) < M:
                 v_in.append(eos_id)
-            use_fast_minp = sampled and candidates_suffice(temperature, top_p, min_p, self._minp_margin)
+            use_fast_minp = sampled and candidates_suffice(
+                (), SamplingConfig(temperature=temperature, top_p=top_p, min_p=min_p), self._minp_margin)
             if use_fast_minp:
                 top1s, v_payload = self.step_verify_M(v_in, cur_pos, M, return_minp=True)
             else:

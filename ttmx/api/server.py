@@ -38,21 +38,21 @@ from ttmx.core.stop import StopMatcher, normalize_stop_strings
 
 _SUPPORTED_CHAT_KEYS = frozenset({
     "model", "messages", "prompt_token_ids", "max_tokens", "max_completion_tokens",
-    "temperature", "top_p", "min_p", "seed", "spec_k", "prefix_reuse", "stream",
+    "temperature", "top_k", "top_p", "min_p", "seed", "spec_k", "prefix_reuse", "stream",
     "stream_options", "reasoning_effort", "stop", "n", "user",
 })
 _SUPPORTED_COMPLETIONS_KEYS = frozenset({
-    "model", "prompt", "prompt_token_ids", "max_tokens", "temperature", "top_p",
+    "model", "prompt", "prompt_token_ids", "max_tokens", "temperature", "top_k", "top_p",
     "min_p", "seed", "spec_k", "prefix_reuse", "stream", "stop", "n", "user",
 })
 _SUPPORTED_MESSAGES_KEYS = frozenset({
-    "model", "system", "messages", "max_tokens", "temperature", "top_p", "min_p",
+    "model", "system", "messages", "max_tokens", "temperature", "top_k", "top_p", "min_p",
     "seed", "spec_k", "prefix_reuse", "stream", "reasoning_effort", "stop_sequences",
     "metadata",
 })
 _SUPPORTED_RESPONSES_KEYS = frozenset({
     "model", "instructions", "input", "max_output_tokens", "max_tokens", "temperature",
-    "top_p", "min_p", "seed", "spec_k", "prefix_reuse", "reasoning_effort", "stream",
+    "top_k", "top_p", "min_p", "seed", "spec_k", "prefix_reuse", "reasoning_effort", "stream",
     "stop", "user",
 })
 
@@ -69,6 +69,9 @@ def _validate_request_params(req: Dict[str, Any], allowed: frozenset[str]) -> Op
     if "n" in req:
         if isinstance(req["n"], bool) or not isinstance(req["n"], int) or req["n"] != 1:
             return f"unsupported parameter value: n={req['n']} (only n=1 is supported)"
+    top_k = req.get("top_k")
+    if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < -1):
+        return f"invalid parameter: top_k must be an integer >= -1 (0 and -1 turn it off), got {top_k!r}"
     if "stream_options" in req and req["stream_options"] is not None:
         so = req["stream_options"]
         if not isinstance(so, dict):
@@ -872,6 +875,7 @@ class InProcessEngine:
         max_new: int,
         *,
         temperature: float,
+        top_k: int,
         top_p: float,
         min_p: float,
         seed: int,
@@ -897,7 +901,8 @@ class InProcessEngine:
                 tenant_id=tenant_id,
                 prompt_ids=list(prompt_ids),
                 max_new_tokens=max_new,
-                sampling=SamplingConfig(temperature=temperature, top_p=top_p, min_p=min_p, seed=seed, spec_k=spec_k),
+                sampling=SamplingConfig(
+                    temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p, seed=seed, spec_k=spec_k),
                 need_blocks=need_blocks,
                 enqueued_at=time.monotonic(),
             )
@@ -932,6 +937,7 @@ class InProcessEngine:
         max_new: int,
         *,
         temperature: float = 0.0,
+        top_k: int = 0,
         top_p: float = 1.0,
         min_p: float = 0.005,
         seed: int = 42,
@@ -942,7 +948,7 @@ class InProcessEngine:
         if self.total_slots > 1:
             yield from self._generate_batched(
                 prompt_ids, max_new,
-                temperature=temperature, top_p=top_p, min_p=min_p,
+                temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
                 seed=seed, spec_k=spec_k, tenant_id=tenant_id,
             )
             return
@@ -954,7 +960,7 @@ class InProcessEngine:
             self._req_n += 1
             req_id = f"req-{self._req_n}"
             sampling = SamplingConfig(
-                temperature=temperature, top_p=top_p, min_p=min_p, seed=seed, spec_k=spec_k
+                temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p, seed=seed, spec_k=spec_k
             )
             bs = self.info.kv_block_size
             extra_k = 0 if spec_k == 0 else (max(0, int(self.info.max_draft_k)) if spec_k < 0 else min(int(spec_k), int(self.info.max_draft_k)))
@@ -1195,6 +1201,7 @@ class EngineClient:
         max_new: int,
         *,
         temperature: float = 0.0,
+        top_k: int = 0,
         top_p: float = 1.0,
         min_p: float = 0.005,
         seed: int = 42,
@@ -1209,7 +1216,7 @@ class EngineClient:
             ids_str = ",".join(str(int(t)) for t in prompt_ids)
             pr_flag = "1" if prefix_reuse else "0"
             self.proc.stdin.write(
-                f"GEN {int(max_new)} temp={temperature} top_p={top_p} min_p={min_p} "
+                f"GEN {int(max_new)} temp={temperature} top_k={int(top_k)} top_p={top_p} min_p={min_p} "
                 f"seed={int(seed)} spec_k={int(spec_k)} prefix_reuse={pr_flag} tenant={tenant_id} {ids_str}\n"
             )
             self.proc.stdin.flush()
@@ -1531,6 +1538,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         temperature = float(req.get("temperature", 0.0))
+        top_k = max(0, req.get("top_k") or 0)  # checked by _validate_request_params; -1 is off
         top_p = float(req.get("top_p", 1.0))
         min_p = float(req.get("min_p", 0.005))
         try:
@@ -1546,7 +1554,7 @@ class _Handler(BaseHTTPRequestHandler):
 
         if stream:
             self._handle_stream(
-                srv, req_id, prompt_ids, max_tokens, temperature, top_p, min_p, seed, spec_k, prefix_reuse, tenant_id,
+                srv, req_id, prompt_ids, max_tokens, temperature, top_k, top_p, min_p, seed, spec_k, prefix_reuse, tenant_id,
                 stops=stops, is_completions=(path == "/v1/completions"),
             )
             return
@@ -1560,7 +1568,7 @@ class _Handler(BaseHTTPRequestHandler):
         is_completions = (path == "/v1/completions")
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens,
-            temperature=temperature, top_p=top_p, min_p=min_p,
+            temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
             seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
         )
         try:
@@ -1673,6 +1681,7 @@ class _Handler(BaseHTTPRequestHandler):
         prompt_ids: List[int],
         max_tokens: int,
         temperature: float,
+        top_k: int,
         top_p: float,
         min_p: float,
         seed: int,
@@ -1708,7 +1717,7 @@ class _Handler(BaseHTTPRequestHandler):
         full_think = ""
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens,
-            temperature=temperature, top_p=top_p, min_p=min_p,
+            temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
             seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
         )
         try:
@@ -1872,6 +1881,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "context limit exceeded"}})
             return
         temperature = float(req.get("temperature", 0.0))
+        top_k = max(0, req.get("top_k") or 0)  # checked by _validate_request_params; -1 is off
         top_p = float(req.get("top_p", 1.0))
         min_p = float(req.get("min_p", 0.005))
         try:
@@ -1917,7 +1927,7 @@ class _Handler(BaseHTTPRequestHandler):
             reused_tokens = 0
             full_final = ""
             gen_iter = srv.engine.generate(
-                prompt_ids, max_tokens, temperature=temperature, top_p=top_p, min_p=min_p,
+                prompt_ids, max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
                 seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
             )
             try:
@@ -1976,7 +1986,7 @@ class _Handler(BaseHTTPRequestHandler):
         done_meta = {}
         reused_tokens = 0
         gen_iter = srv.engine.generate(
-            prompt_ids, max_tokens, temperature=temperature, top_p=top_p, min_p=min_p,
+            prompt_ids, max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
             seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
         )
         try:
@@ -2064,6 +2074,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": {"message": "context limit exceeded"}})
             return
         temperature = float(req.get("temperature", 0.0))
+        top_k = max(0, req.get("top_k") or 0)  # checked by _validate_request_params; -1 is off
         top_p = float(req.get("top_p", 1.0))
         min_p = float(req.get("min_p", 0.005))
         try:
@@ -2081,7 +2092,7 @@ class _Handler(BaseHTTPRequestHandler):
         done_meta: Dict[str, Any] = {}
         reused_tokens = 0
         gen_iter = srv.engine.generate(
-            prompt_ids, max_tokens, temperature=temperature, top_p=top_p, min_p=min_p,
+            prompt_ids, max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
             seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
         )
         try:

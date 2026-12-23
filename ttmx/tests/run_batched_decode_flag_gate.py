@@ -6,7 +6,7 @@
     run_batched_decode_flag_gate.py --flag TTMX_BATCHED_MINP
 
 One batched runner per value, one after the other, on the same model. Each runs the same 8 chat prompts at B = 2, 4
-and 8: half of the users sample (min_p, top_p and no-min_p requests among them), the others are greedy. Tokens of every
+and 8: half of the users sample (min_p, top_k, top_p and no-min_p requests among them), the others are greedy. Tokens of every
 user and the full logits of every 16th step must be bit-equal to the first value's, and each user's tokens must be the
 same at every B. The same users then finish one by one while the others move to the rows of smaller buckets
 (lane packing); their tokens must not change. Then unsynchronized ms per step for all-greedy users, one sampling user and all-sampling users.
@@ -54,7 +54,7 @@ GREEDY = SamplingConfig(temperature=0.0)
 MIXED = [
     SamplingConfig(temperature=1.0, min_p=0.005, seed=1), GREEDY,
     SamplingConfig(temperature=1.0, min_p=0.005, top_p=0.9, seed=2), GREEDY,
-    SamplingConfig(temperature=0.7, min_p=0.05, seed=3), GREEDY,
+    SamplingConfig(temperature=0.7, min_p=0.05, top_k=20, seed=3), GREEDY,
     SamplingConfig(temperature=1.0, min_p=0.0, seed=4), GREEDY,
 ]
 SAMPLED = SamplingConfig(temperature=1.0, min_p=0.005, seed=5)

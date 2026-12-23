@@ -68,10 +68,6 @@ def execute_spec_decode_step(
     """
     sampled = sampling.temperature > 0.0
     remaining_budget = max(1, int(max_seq_len) - int(cur_pos))
-    want = None
-    if sampled:
-        enough = _sampling.candidates_suffice(sampling.temperature, sampling.top_p, sampling.min_p, runner._minp_margin)
-        want = "sparse" if enough else "dense"
 
     if mode == "plain":
         dec = DraftDecision(source="none", mtp_k=0)
@@ -87,7 +83,7 @@ def execute_spec_decode_step(
 
     t_cyc0 = time.perf_counter()
     if dec.source == "none":
-        nxt, read = runner.step_m1(cur_tok, cur_pos, row_logits=want)
+        nxt, read = runner.step_m1(cur_tok, cur_pos, sampling=sampling if sampled else None)
         if sampled:
             nxt = _sampling.draw_token(read(0), sampling, abs_pos=cur_pos)
         drafter.feed([nxt])
@@ -119,7 +115,7 @@ def execute_spec_decode_step(
     while len(v_in) < M:
         v_in.append(eos_id)
 
-    top1s, read = runner.step_verify_M(v_in, cur_pos, M, row_logits=want)
+    top1s, read = runner.step_verify_M(v_in, cur_pos, M, sampling=sampling if sampled else None)
     committed = []
     for row in range(cur_K + 1):  # up to the first draft that is not the target's own token, or one token past the last
         committed.append(
