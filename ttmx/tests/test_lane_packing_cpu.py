@@ -44,6 +44,8 @@ class Runner:
         self.state = [0] * 8
         self.kv: Dict[tuple, int] = {}
         self.steps: List[tuple] = []  # (bucket, slot of every row)
+        self.checked = None  # (bucket, tier) of the last arena check
+        self.yields = {"traced": 0, "untraced": 0}
 
     def ensure_trace(self, B):
         return 0.0
@@ -55,7 +57,23 @@ class Runner:
     def _trace_names(self):
         return {}
 
-    def step_batched(self, B, slots, tokens, positions, *, block_tables, return_logits=False, **_):
+    def kv_tier_for_pos(self, pos):
+        return 32 if pos < 32 else 128
+
+    def has_live_trace(self, B, tier):
+        return (B, tier) != (4, 128)  # one trace is missing, so that both kinds of yield step occur
+
+    def assert_yield_safe(self, B, tier, live, shape_key):
+        assert live == ["chunk"] and shape_key == 4096
+        self.checked = (B, tier)
+
+    def step_batched(self, B, slots, tokens, positions, *, block_tables, return_logits=False, skip_trace=False,
+                     allow_capture=True):
+        if not allow_capture:  # a step between two layers of someone's prefill
+            tier = self.kv_tier_for_pos(max(p for s, p in zip(slots, positions) if s >= 0))
+            assert skip_trace or self.checked == (B, tier), "a trace was replayed without the arena check for it"
+            self.yields["untraced" if skip_trace else "traced"] += 1
+            self.checked = None
         assert len(slots) == len(tokens) == len(positions) == len(block_tables) == B
         used = [s for s in slots if s >= 0]
         assert len(set(used)) == len(used), "a slot is in two rows"
@@ -119,8 +137,10 @@ class Server:
     def step(self) -> None:
         slots = sorted(self.live)
         users = [self.live[s] for s in slots]
+        in_prefill = self.rng.random() < 0.3
+        self.ad._yield_live_tensors, self.ad._yield_shape_key = (["chunk"], 4096) if in_prefill else (None, None)
         res = self.ad.decode_step(StepCmd(
-            mode="plain", slot_ids=tuple(slots), token_ids=tuple(self.out[x.u][-1] for x in users),
+            mode="plain_yield_traced" if in_prefill else "plain", slot_ids=tuple(slots), token_ids=tuple(self.out[x.u][-1] for x in users),
             logical_pos=tuple(x.pos for x in users), block_tables=tuple(x.blocks for x in users),
             sampling=tuple(self.users[x.u].sampling for x in users)))
         assert res.slot_ids == tuple(slots)
@@ -161,7 +181,9 @@ def serve(users, seed: int, pack: bool):
 
 
 def test_every_user_gets_the_tokens_it_gets_alone():
+    """Also in steps taken during another user's prefill, traced or not, whatever rows the users have."""
     moved = shrunk = 0
+    yields = {"traced": 0, "untraced": 0}
     for seed in range(12):
         users = make_users(24, random.Random(seed))
         want = [alone(u) for u in users]
@@ -173,10 +195,12 @@ def test_every_user_gets_the_tokens_it_gets_alone():
                 assert tokens == want[u][: len(tokens)] and (u in cancelled or len(tokens) == len(want[u])), (seed, pack, u)
             cost[pack] = sum(B for B, _ in runner.steps)
             if pack:
+                yields = {k: n + runner.yields[k] for k, n in yields.items()}
                 rows = [{s: r for r, s in enumerate(slots) if s >= 0} for _, slots in runner.steps]
                 moved += sum(a[s] != b[s] for a, b in zip(rows, rows[1:]) for s in a.keys() & b.keys())
         assert cost[True] < cost[False]
         shrunk += cost[False] - cost[True]
+    assert min(yields.values()) > 20, yields
     assert moved > 20 and shrunk > 0, "the schedules never moved anyone"
     print(f"PASS test_every_user_gets_the_tokens_it_gets_alone ({moved} moves)")
 
