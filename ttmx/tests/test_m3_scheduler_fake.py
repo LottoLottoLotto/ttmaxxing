@@ -109,13 +109,15 @@ def test_five_schedule_no_timing_dependence() -> None:
             ad.reset_slot(s)
 
         if use_prefix_snap:
-            ad.prefill_chunk(target_slot, prompt[:4], start_pos=0, block_table=(target_slot,), sampling=sampling)
-            snap = ad.capture_state(target_slot, tuple(prompt[:4]))
+            saved: list = []
+            ad.prefill_chunk(
+                target_slot, prompt[:4], start_pos=0, block_table=(target_slot,), sampling=sampling,
+                save_at=(4,), on_saved=lambda cut, reads: saved.extend(read() for read in reads),
+            )
             ad.reset_slot(target_slot)
-            ad.restore_state(target_slot, snap, prompt)
             first, _ = ad.prefill_chunk(
                 target_slot, prompt[4:], start_pos=4, block_table=(target_slot,),
-                sampling=sampling, full_prompt_ids=prompt,
+                sampling=sampling, full_prompt_ids=prompt, prefix_state=saved,
             )
             outs[target_slot].append(first)
         else:

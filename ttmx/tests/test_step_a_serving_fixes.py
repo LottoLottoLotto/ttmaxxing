@@ -39,7 +39,7 @@ from ttmx.api.server import (
     _resolve_seed,
 )
 from ttmx.backend.fake.adapter import FakeModelAdapter
-from ttmx.core.interfaces import SamplingConfig, StateSnapshot, StepCmd, StepResult
+from ttmx.core.interfaces import SamplingConfig, StepCmd, StepResult
 from ttmx.core.stop import StopMatcher
 
 
@@ -124,15 +124,11 @@ class _ScriptedSpecAdapter(FakeModelAdapter):
         super().reset_slot(slot)
         self._slot_cursor.pop(slot, None)
 
-    def restore_state(self, slot: int, snapshot: StateSnapshot, full_prompt_ids=None, **kwargs) -> None:
-        self._slot_cursor[slot] = 0
-
     def prefill_chunk(self, slot, token_ids, start_pos, block_table, sampling, **kwargs):
         self.prefill_calls += 1
         self.seen_seeds.append(sampling.seed)
-        cb = kwargs.get("snapshot_cb")
-        if cb is not None and start_pos == 0 and len(token_ids) >= 64:
-            cb(block_table, StateSnapshot(length=64, owner_tokens=tuple(token_ids[:64]), payload={"ok": True}))
+        for cut in kwargs.get("save_at", ()):
+            kwargs["on_saved"](cut, [])
         self._slot_cursor[slot] = 1
         return self._script[0], {"prefill_ms": 0.1}
 
@@ -371,7 +367,7 @@ def test_a1_batched_worker_loop_planted_corruption() -> None:
     finally:
         eng2.close()
 
-    # --- Case 3: Mid-run VERIFY corruption (solo-spec K=3 crossing into read-only block 1 at pos=63, rem_new=1!) ---
+    # --- Case 3: Mid-run VERIFY corruption (solo-spec K=3 crossing into a foreign block 1 at pos=63, rem_new=1!) ---
     ad3 = _CorruptingAdapter()
     ad3.supports_solo_spec = True
     eng3 = InProcessEngine(ad3, total_slots=4)
@@ -379,13 +375,13 @@ def test_a1_batched_worker_loop_planted_corruption() -> None:
     try:
         # Prompt of 63 tokens -> prefill emits 1st token, decode_pos=63; max_new=2 so rem_new=1!
         # With A2, solo-spec K=3 writes positions [63, 64, 65, 66] -> block 1!
-        # Mark block_ids[1] read-only after prefill -> must raise AssertionError even though rem_new == 1!
+        # Take block_ids[1] away after prefill -> must raise AssertionError even though rem_new == 1!
         def _corrupt_verify() -> bool:
             assert eng3._sched is not None
             with eng3._sched_cond:
                 for r in eng3._sched.active.values():
                     if r.tenant_id == "tenant_ver_bad" and len(r.block_ids) >= 2:
-                        eng3._kv_pool.mark_blocks_readonly([r.block_ids[1]], r.req_id)
+                        eng3._kv_pool._meta[r.block_ids[1]].owner_tenant = "another tenant"
                         return True
             return False
 
@@ -397,7 +393,7 @@ def test_a1_batched_worker_loop_planted_corruption() -> None:
         except Exception as e:
             got_err3 = e
         assert isinstance(got_err3, AssertionError), (
-            f"A1/A2 FAILED: verify row crossing into read-only block 1 at decode_pos=63 rem_new=1 was NOT caught! got={got_err3}"
+            f"A1/A2 FAILED: verify row crossing into a foreign block 1 at decode_pos=63 rem_new=1 was NOT caught! got={got_err3}"
         )
         assert ad3.step_count == 0, "Adapter decode_step was called on corrupted verify step!"
         time.sleep(0.05)
@@ -446,7 +442,7 @@ def test_a3_a4_a5_a6_a7_http_all_dialects_and_batched() -> None:
     # --- Part 1: 1-slot server for stop, thinking-stop (A3), cached_tokens+metrics (A4),
     #             all-key sweep (A6), UTF-8 holdback + bad seed (A7), vision 400 ---
     script = [10, 11, 12, 13, 14, 15, 16, 17, 18]
-    ad = _ScriptedSpecAdapter(script, batch_emit=4)
+    ad = _ScriptedSpecAdapter(script, batch_emit=4, max_seq_len=4096)
     eng = InProcessEngine(ad, total_slots=1)
     srv = TTMXHTTPServer(("127.0.0.1", 0), eng, _ScriptedTokenizer(), model_name="fake-model")
     port = srv.server_address[1]
@@ -471,9 +467,8 @@ def test_a3_a4_a5_a6_a7_http_all_dialects_and_batched() -> None:
             return -1.0
         req_before = _metric(m0_txt, "ttmx_requests_served_total")
 
-        # Prime snapshot with a block-aligned (>= 64) prompt so full block 0 is read-only and decode writes block 1
-        eng._snaps.align = 64
-        p_base = [1, 10, 11] + [12] * 65
+        # Save a prefix of 2,048 tokens
+        p_base = [1, 10, 11] + [12] * 2065
         rc, body_p = _post(f"{base}/v1/chat/completions", {
             "prompt_token_ids": p_base, "max_tokens": 2, "temperature": 0.0, "prefix_reuse": True,
         })
@@ -484,7 +479,7 @@ def test_a3_a4_a5_a6_a7_http_all_dialects_and_batched() -> None:
             "prefix_reuse": True, "stop": ["STOP_HERE"],
         })
         assert rc == 200 and body["choices"][0]["finish_reason"] == "stop"
-        assert body["usage"]["prompt_tokens_details"]["cached_tokens"] == 64, (
+        assert body["usage"]["prompt_tokens_details"]["cached_tokens"] == 2048, (
             f"A4 FAILED: cached_tokens lost on early stop! usage={body['usage']}"
         )
         # Streaming with include_usage + early stop also preserves cached_tokens

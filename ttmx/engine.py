@@ -11,6 +11,7 @@ from typing import List, Optional
 from ttmx.api.protocol import run_protocol_loop
 from ttmx.backend.fake import FakeModelAdapter
 from ttmx.core.interfaces import TTModelAdapter
+from ttmx.core.prefix_store import DEFAULT_BUDGET_GB
 from ttmx.core.registry import default_registry
 
 
@@ -27,6 +28,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--max-seq-len", type=int, default=int(os.environ.get("NEMOCHONK_MAX_SEQ_LEN", "32768")))
     p.add_argument("--lock-mode", choices=("self", "emx", "none"), default=os.environ.get("TTMX_LOCK_MODE", "self"))
     p.add_argument("--no-warmup", action="store_true")
+    p.add_argument("--prefix-cache-gb", type=float, default=float(os.environ.get("TTMX_PREFIX_CACHE_GB", DEFAULT_BUDGET_GB)))
     args = p.parse_args(argv)
 
     adapter: Optional[TTModelAdapter] = None
@@ -46,7 +48,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 lock_mode=args.lock_mode,
                 warmup=not args.no_warmup,
             )
-        return run_protocol_loop(adapter, sys.stdin, proto_out)
+        return run_protocol_loop(adapter, sys.stdin, proto_out, prefix_cache_gb=args.prefix_cache_gb)
     finally:
         if adapter is not None:
             print("[ttmx.engine] closing adapter cleanly...", file=sys.stderr, flush=True)

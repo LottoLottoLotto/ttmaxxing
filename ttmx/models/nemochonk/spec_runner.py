@@ -948,11 +948,11 @@ class NemoChonkSpecRunner:
             self.vbufs[M]["mask_pt"].fill_(-1e9)
         self.mtp.reset_state()
 
-    def snapshot_gdp_on_device(self) -> None:
-        """Copy all 32 GDP (S, conv_packed, conv_tail3_rm) states into pre-allocated device snapshot buffers (zero D2H, zero alloc)."""
+    def snapshot_gdp_on_device(self, states: Optional[Dict[int, object]] = None) -> None:
+        """Copy all 32 GDP (S, conv_packed, conv_tail3_rm) states, by default this runner's, into pre-allocated device snapshot buffers (zero D2H, zero alloc)."""
         has_tail3 = True
         for mi in self.gdp_ids:
-            st = self.states[mi]
+            st = (states or self.states)[mi]
             ttnn.copy(st.S, self._snap_S[mi])
             if st.conv_packed is not None:
                 ttnn.copy(st.conv_packed, self._snap_cp[mi])
@@ -968,17 +968,26 @@ class NemoChonkSpecRunner:
         for mi in self.gdp_ids:
             st = self.states[mi]
             st.pos = length
-            if getattr(st, "conv_tail3_rm", None) is not None:
-                if not getattr(st, "_tail3_borrowed", False):
-                    st.conv_tail3_rm.deallocate(True)
-                st.conv_tail3_rm = None
-                st._tail3_borrowed = False
             if self._snap_has_tail3:
-                st.conv_tail3_rm = self._snap_tail3[mi]
-                st._tail3_borrowed = True
+                self.borrow_tail(st, mi)
+            else:
+                self._drop_tail(st)
             ttnn.copy(self._snap_S[mi], st.S)
             if st.conv_packed is not None:
                 ttnn.copy(self._snap_cp[mi], st.conv_packed)
+
+    @staticmethod
+    def _drop_tail(st) -> None:
+        if getattr(st, "conv_tail3_rm", None) is not None and not getattr(st, "_tail3_borrowed", False):
+            st.conv_tail3_rm.deallocate(True)
+        st.conv_tail3_rm = None
+        st._tail3_borrowed = False
+
+    def borrow_tail(self, st, layer: int) -> None:
+        """Let a GDP state use the snapshot buffer as its conv history until its next chunk brings a new one."""
+        self._drop_tail(st)
+        st.conv_tail3_rm = self._snap_tail3[layer]
+        st._tail3_borrowed = True
 
     def _trace_plan(
         self,

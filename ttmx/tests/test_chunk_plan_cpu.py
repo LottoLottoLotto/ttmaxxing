@@ -10,6 +10,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Tuple
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ import torch
 from ttmx.api import server
 from ttmx.backend.fake import FakeModelAdapter
 from ttmx.core import chunk_plan, scheduler
+from ttmx.core.prefix_store import PrefixStore
 from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT, PREPARED_CHUNK_LADDER, is_chunk_cut, prefill_chunks, snapshot_point
 from ttmx.core.interfaces import SamplingConfig
 from ttmx.core.scheduler import HybridScheduler, ScheduledRequest
@@ -129,12 +131,15 @@ def test_the_server_uses_the_plan() -> None:
         eng.close()
 
 
-def adapter_calls(n: int, resume_at: int = 0) -> Tuple[Chunks, List[int]]:
-    """The chunks and the snapshot positions of the single-slot adapter for a prompt of n tokens."""
+def adapter_calls(n: int, resume_at: int = 0, save_at: Tuple[int, ...] = ()) -> Tuple[Chunks, List[int]]:
+    """The chunks and the saved positions of the single-slot adapter for a prompt of n tokens."""
     a, _ = make_adapter()
-    a.runner.snapshot_gdp_on_device = lambda: None
     chunks: Chunks = []
     saved: List[int] = []
+    a.runner.snapshot_gdp_on_device = lambda: None
+    a._prefix_io = SimpleNamespace(
+        state_reads=lambda cut, last_h: [lambda: last_h], resume=lambda states, cut, parts: None,
+        has_draft_rows=lambda parts: True, resume_drafts=lambda cut, parts, token: None)
     pos = [resume_at]
 
     def prefill_chunked(model, toks, states, **kw):
@@ -146,21 +151,20 @@ def adapter_calls(n: int, resume_at: int = 0) -> Tuple[Chunks, List[int]]:
 
     ids = list(range(n))
     with patch("ttmx.models.nemochonk.prefill.prefill_chunked", prefill_chunked):
-        a.prefill_chunk(0, ids[resume_at:], resume_at, (), SamplingConfig(), full_prompt_ids=ids,
-                        snapshot_cb=lambda p, snap: saved.append((p, snap.length, snap.owner_tokens == tuple(ids[:p]))))
-    assert all(p == length and own for p, length, own in saved)
-    return chunks, [p for p, _, _ in saved]
+        a.prefill_chunk(0, ids[resume_at:], resume_at, (), SamplingConfig(), full_prompt_ids=ids, save_at=save_at,
+                        prefix_state=["state"] if resume_at else None, on_saved=lambda cut, reads: saved.append(cut))
+    return chunks, saved
 
 
 def test_the_adapter_saves_and_resumes_at_cuts() -> None:
-    a, _ = make_adapter()
-    for n in (17, 300, 2047, 2048, 2100, 4095, 4096, 4100, 6200, 8192, 12000):
-        chunks, saved = adapter_calls(n)
+    for n in (17, 300, 2047, 2048, 2100, 4095, 4096, 4100, 6200, 8192, 12000, 20000):
+        cuts = PrefixStore(1).save_points("t", list(range(n)))
+        chunks, saved = adapter_calls(n, save_at=cuts)
         assert chunks == prefill_chunks(0, n), (n, chunks)
-        assert saved == ([snapshot_point(n)] if snapshot_point(n) else []), (n, saved)
+        assert tuple(saved) == cuts and (snapshot_point(n) in cuts or not cuts), (n, saved)
         for longer in (n + 5, n + 900, n + 4096):
             for p in saved:
-                if a.can_resume(p, longer):
+                if is_chunk_cut(p, longer):
                     resumed, _ = adapter_calls(longer, resume_at=p)
                     assert resumed == [c for c in prefill_chunks(0, longer) if c[0] >= p], (p, longer)
 
@@ -190,7 +194,7 @@ def test_mutations() -> None:
         must_fail("tails padded to 4,096", test_same_chunks_alone_and_with_others)
     with patch.object(sys.modules[__name__], "is_chunk_cut", lambda p, n: p % 2048 == 0 and 0 < p < n):
         must_fail("resuming at every 2,048", test_resumed_prompts_cut_at_the_same_places)
-    with patch("ttmx.models.nemochonk.adapter.snapshot_point", lambda n: n):
+    with patch("ttmx.core.prefix_store.snapshot_point", lambda n: n):
         must_fail("snapshots at the end of a prompt", test_the_adapter_saves_and_resumes_at_cuts)
     with patch.object(server, "ONE_ROW_PROMPT_LIMIT", 0):
         must_fail("no 1-row path in batches", test_the_server_uses_the_plan)

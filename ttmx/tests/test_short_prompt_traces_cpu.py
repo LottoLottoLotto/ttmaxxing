@@ -19,9 +19,9 @@ import torch
 import ttnn
 
 from ttmx.backend.ttnn.lifecycle import DeviceSession
-from ttmx.core.interfaces import SamplingConfig, StateSnapshot, StepCmd
+from ttmx.core.interfaces import SamplingConfig, StepCmd
 from ttmx.core.lookup_drafter import DraftDepthPolicy
-from ttmx.models.nemochonk.adapter import NemoChonkAdapter, _NemoPrefixPayload
+from ttmx.models.nemochonk.adapter import NemoChonkAdapter
 from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
 
 DSA = 5
@@ -60,7 +60,7 @@ def make_adapter() -> Tuple[NemoChonkAdapter, List[str]]:
     return a, log
 
 
-def ask(a: NemoChonkAdapter, n: int, spec_k: int = -1, start: int = 0) -> None:
+def ask(a: NemoChonkAdapter, n: int, spec_k: int = -1, start: int = 0, **kw) -> None:
     """Prefill tokens start..n of a prompt and decode three steps."""
     ids, sampling = list(range(100, 100 + n)), SamplingConfig(spec_k=spec_k)
 
@@ -69,7 +69,7 @@ def ask(a: NemoChonkAdapter, n: int, spec_k: int = -1, start: int = 0) -> None:
         return torch.zeros(8), torch.zeros(1, 1, 1, 3072)
 
     with patch("ttmx.models.nemochonk.prefill.prefill_chunked", prefill_chunked):
-        a.prefill_chunk(0, ids[start:], start, (), sampling, full_prompt_ids=ids)
+        a.prefill_chunk(0, ids[start:], start, (), sampling, full_prompt_ids=ids, **kw)
     for i in range(3):
         a.decode_step(StepCmd(
             mode="plain" if spec_k == 0 else "spec", slot_ids=(0,), token_ids=(7,), logical_pos=(n + i,),
@@ -102,13 +102,13 @@ def test_reused_prefix() -> None:
     for base, n in ((40, 45), (300, 340), (300, 305)):
         a, log = make_adapter()
         ask(a, base)
-        a.runner.restore_gdp_on_device = lambda length: None
-        payload = _NemoPrefixPayload(mtp_mask_pt=torch.zeros(1, 1, 1, 4096), last_h_norm=torch.zeros(1, 1, 1, 3072))
-        snap = StateSnapshot(length=base, owner_tokens=tuple(range(100, 100 + base)), payload=payload, nbytes=0)
         log.clear()
-        a.restore_state(0, snap, list(range(100, 100 + n)))
+        a._prefix_io = SimpleNamespace(
+            resume=lambda states, cut, parts: None, has_draft_rows=lambda parts: True,
+            resume_drafts=lambda cut, parts, token: a.runner.step_mtp_kv_only(token, cut - 1))
+        a.runner.step_mtp_kv_only(100 + base, base - 1)
         assert log == ["mtp_kv_only"], log  # the draft head's row of the last cached token
-        ask(a, n, start=base)
+        ask(a, n, start=base, prefix_state=["state"])
 
 
 def test_mutations() -> None:

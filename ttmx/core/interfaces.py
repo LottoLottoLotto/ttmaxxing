@@ -15,7 +15,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
-INTERFACE_VERSION = 1
+INTERFACE_VERSION = 2
 
 
 # ---------------------------------------------------------------------------
@@ -208,14 +208,6 @@ class DraftOut:
     device_ms: float = 0.0
 
 
-@dataclass
-class StateSnapshot:
-    length: int
-    owner_tokens: Tuple[int, ...]
-    payload: Any
-    nbytes: int = 0
-
-
 # ---------------------------------------------------------------------------
 # 4. TTModelAdapter
 # ---------------------------------------------------------------------------
@@ -241,9 +233,15 @@ class TTModelAdapter(ABC):
         *,
         is_final: bool = True,
         full_prompt_ids: Optional[Sequence[int]] = None,
-        snapshot_cb: Optional[Callable[[int, StateSnapshot], None]] = None,
+        prefix_state: Optional[Sequence[Any]] = None,
+        save_at: Sequence[int] = (),
+        on_saved: Optional[Callable[[int, List[Callable[[], Any]]], None]] = None,
     ) -> Tuple[int, Dict[str, Any]]:
-        """Prefill token_ids[start_pos : start_pos + len(token_ids)] into slot.
+        """Prefill the prompt's tokens from `start_pos` on, `token_ids`, into slot.
+
+        `prefix_state` is the saved state of the tokens before `start_pos`, whose KV rows are already in the blocks. At
+        each of the `save_at` cuts the model sets its state aside and calls `on_saved(cut, reads)`; the reads return
+        the `prefix_store.Part`s of the state and are valid until the next state is set aside or resumed from.
 
         Returns (first_generated_token_id_or_-1_if_not_final, timing_metadata_dict).
         """
@@ -262,17 +260,19 @@ class TTModelAdapter(ABC):
     ) -> DraftOut:
         raise NotImplementedError("Model does not support standalone draft_step")
 
-    @abstractmethod
-    def capture_state(self, slot: int, owner_tokens: Tuple[int, ...]) -> StateSnapshot:
-        ...
+    # Saved prefixes (core/prefix_store.py). `blocks` hold the rows of the logical blocks `first`, `first` + 1, ...
+    supports_prefix_cache = False
 
-    def can_resume(self, length: int, prompt_len: int) -> bool:
-        """Whether a prompt of `prompt_len` tokens may start from a snapshot of its first `length` tokens."""
-        return True
+    def kv_parts(self, n_blocks: int) -> int:
+        """In how many parts the KV rows of `n_blocks` blocks are read and written."""
+        raise NotImplementedError
 
-    @abstractmethod
-    def restore_state(self, slot: int, snap: StateSnapshot, new_tokens: Sequence[int], spec_k: int = -1) -> None:
-        ...
+    def read_kv(self, first: int, blocks: Sequence[int], part: int) -> Any:
+        """One `prefix_store.Part` of the KV rows in `blocks`."""
+        raise NotImplementedError
+
+    def write_kv(self, first: int, blocks: Sequence[int], part: int, data: Any) -> None:
+        raise NotImplementedError
 
     def encode_images(self, images: Sequence[Any]) -> Any:
         raise NotImplementedError("Model does not support vision inputs")

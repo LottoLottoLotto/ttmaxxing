@@ -14,11 +14,10 @@ import urllib.request
 from pathlib import Path
 
 from ttmx.check_model import check_model
-from ttmx.core.interfaces import CollectivePlan, DeviceGroup, INTERFACE_VERSION, SamplingConfig, StateSnapshot, WeightShardPlan
+from ttmx.core.interfaces import CollectivePlan, DeviceGroup, INTERFACE_VERSION, SamplingConfig, WeightShardPlan
 from ttmx.core.kv_pool import KVBlockPool
 from ttmx.core.registry import ModelManifest, default_registry
 from ttmx.core.scheduler import HybridScheduler, ScheduledRequest
-from ttmx.core.snapshots import SnapshotStore
 from ttmx.tests.test_import_lint import check_imports
 
 
@@ -67,7 +66,7 @@ def test_frozen_interfaces() -> None:
     assert cp.num_links_for_bytes(4_194_304) == 2
 
 
-def test_kv_pool_snapshots_scheduler() -> None:
+def test_kv_pool_and_scheduler() -> None:
     pool = KVBlockPool(num_blocks=32, block_size=64, assert_ownership=True)
     b_a = pool.alloc_blocks(4, "tenant_a", "req_1")
     b_b = pool.alloc_blocks(4, "tenant_b", "req_2")
@@ -80,16 +79,14 @@ def test_kv_pool_snapshots_scheduler() -> None:
     except AssertionError:
         pass
 
-    store = SnapshotStore(align=64, max_snapshots=4)
-    pool.mark_blocks_readonly(b_a, "req_1")
-    toks = list(range(10, 310))
-    store.put("tenant_a", "m", toks, 256, b_a, pool, StateSnapshot(256, tuple(toks[:256]), None))
-    pool.release_blocks(b_a, "req_1")
-    assert store.lookup("tenant_b", "m", toks, pool) is None
-    assert store.lookup("tenant_a", "m", toks, pool) is not None
     pool.release_blocks(b_a, "req_3")
-    assert store.evict_tenant("tenant_a") == 1
-    assert pool.evict_tenant("tenant_a") == 4
+    assert pool.num_free_blocks == 31 - 8, "only the request that uses a block gives it back"
+    pool.hold_blocks(b_a[:2])
+    pool.release_blocks(b_a, "req_1")
+    pool.release_blocks(b_a, "req_1")
+    assert pool.num_free_blocks == 31 - 6 and not set(b_a[:2]) & set(pool.alloc_blocks(25, "tenant_c", "req_4"))
+    pool.release_held_blocks(b_a[:2])
+    assert pool.num_free_blocks == 2 and pool.evict_tenant("tenant_a") == 2
 
     sched = HybridScheduler(max_slots=2, short_prompt_threshold=256, decode_steps_per_prefill_chunk=2)
     r_long = ScheduledRequest("r1", "t1", [1] * 4096, 16, SamplingConfig())
@@ -166,6 +163,6 @@ if __name__ == "__main__":
     test_import_lint()
     test_registry_and_version_check()
     test_frozen_interfaces()
-    test_kv_pool_snapshots_scheduler()
+    test_kv_pool_and_scheduler()
     test_fake_backend_http_and_emx_contract()
     print("ALL TTMX MODULAR + IMPORT-LINT + FAKE-BACKEND + EMX-CONTRACT CPU TESTS PASSED")

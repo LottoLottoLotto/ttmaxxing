@@ -22,14 +22,14 @@ import time
 import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
 
 from ttmx import __version__
-from ttmx.core.interfaces import SamplingConfig, StateSnapshot, StepCmd, TTModelAdapter
+from ttmx.core.interfaces import SamplingConfig, StepCmd, TTModelAdapter
 from ttmx.core.kv_pool import KVBlockPool
+from ttmx.core.prefix_store import DEFAULT_BUDGET_GB, PrefixCache, PrefixStore
 from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT
 from ttmx.core.scheduler import HybridScheduler, ScheduledRequest, compute_yield_policy
-from ttmx.core.snapshots import SnapshotStore, make_compat_hash
 from ttmx.core.stop import StopMatcher, normalize_stop_strings
 
 
@@ -180,6 +180,7 @@ class InProcessEngine:
         wipe_slice_concurrent: Optional[int] = None,
         wipe_slice_idle: Optional[int] = None,
         concurrent_decode_share: Optional[float] = None,
+        prefix_cache_gb: float = DEFAULT_BUDGET_GB,
     ) -> None:
         self.adapter = adapter
         info = adapter.describe()
@@ -218,7 +219,6 @@ class InProcessEngine:
         self.concurrent_prefill_time_s: float = 0.0
         self.lock = threading.Lock()
         self._eos = set(info.eos_token_ids)
-        self._compat_hash = make_compat_hash(info.model_id, quant_mode=str(getattr(adapter, "precision", "bfp8")))
         blocks_per_slot = (info.max_ctx + info.kv_block_size - 1) // info.kv_block_size
         adapter_pool_blocks = getattr(adapter, "kv_pool_blocks", None)
         if adapter_pool_blocks is not None and int(adapter_pool_blocks) > 0:
@@ -246,7 +246,8 @@ class InProcessEngine:
             1,
             int(wipe_slice_idle) if wipe_slice_idle is not None else int(os.environ.get("TTMX_WIPE_SLICE_IDLE_BLOCKS", "512")),
         )
-        self._snaps = SnapshotStore(align=2048, max_snapshots=1)
+        budget = prefix_cache_gb * 1e9 if adapter.supports_prefix_cache else 0
+        self._prefixes = PrefixCache(PrefixStore(int(budget)), adapter, self._kv_pool)
         self._req_n = 0
         self.lone_requests_off_first_blocks = 0  # lone users whose KV blocks are not 1..n (see run_neighbour_gate.py)
         self._closed = False
@@ -272,9 +273,9 @@ class InProcessEngine:
 
     def _assert_batched_prefill_blocks(self, req: ScheduledRequest, start_pos: int, n_tokens: int) -> None:
         assert self._sched is not None
-        if req.pending_wipe_blocks:
+        if req.is_preparing:
             raise AssertionError(
-                f"KV write before wipe finished: req={req.req_id} pending={len(req.pending_wipe_blocks)}"
+                f"KV write before its blocks are ready: req={req.req_id} pending={len(req.pending_wipe_blocks)}"
             )
         bs = self.info.kv_block_size
         with self._sched_cond:
@@ -317,9 +318,9 @@ class InProcessEngine:
         self._kv_pool.assert_valid_step(req_blocks)
         max_verify = (1 + max(0, int(self.info.max_draft_k))) if spec_mode else 1
         for r in live:
-            if r.pending_wipe_blocks:
+            if r.is_preparing:
                 raise AssertionError(
-                    f"KV write before wipe finished: req={r.req_id} pending={len(r.pending_wipe_blocks)}"
+                    f"KV write before its blocks are ready: req={r.req_id} pending={len(r.pending_wipe_blocks)}"
                 )
             if r.is_prefilling:
                 p0, p1 = r.prefill_pos, r.prefill_pos
@@ -343,6 +344,7 @@ class InProcessEngine:
             self._kv_pool.release_blocks(req.block_ids, req.req_id)
             req.block_ids = []
         req.pending_wipe_blocks.clear()
+        req.restore = None
         self._kv_pool.release_req_mutable_blocks(req.req_id)
         req.finished = True
         req.finish_reason = reason
@@ -361,7 +363,7 @@ class InProcessEngine:
                     "finish_reason": reason,
                     "accepted": meta.get("accepted", 0),
                     "drafted": meta.get("drafted", 0),
-                    "reused": 0,
+                    "reused": req.reused_tokens,
                     "device_decode_ms": meta["dev_dec_ms"],
                     "cycles": meta["cycles"],
                 },
@@ -387,6 +389,55 @@ class InProcessEngine:
         req.pending_wipe_blocks.clear()
         return 0
 
+    def _prepare_one_slice(self, req: ScheduledRequest, max_wipe_blocks: int) -> None:
+        """One bounded step towards a request's first prefill: rows of a saved prefix, then the wipe of the other blocks."""
+        if req.cancelled or req.finished:
+            return
+        if req.restore is None or not req.restore.writes:
+            self._wipe_one_slice(req, max_wipe_blocks)
+            return
+        meta = self._req_meta.get(req.req_id)
+        self._mark_started(meta)
+        try:
+            self._prefixes.restore_slice(req.restore)
+        except Exception as exc:
+            if meta is not None:
+                meta["out_q"].put(("error", exc))
+            with self._sched_cond:
+                req.cancelled = True
+                self._finish_batched_req(req, "error")
+
+    def _mark_started(self, meta: Optional[Dict[str, Any]]) -> None:
+        """The request's waiting time ends here."""
+        if meta is not None and meta["t_pre0"] == 0.0:
+            meta["t_pre0"] = time.perf_counter()
+            self.queue_wait_s_total += meta["t_pre0"] - meta["t_sub"]
+
+    def _assign_blocks(self, req: ScheduledRequest, need: int, has_wipe: bool) -> None:
+        """Give an admitted request its blocks, and the longest saved prefix of its prompt."""
+        req.block_ids = self._kv_pool.alloc_blocks(need, req.tenant_id, req.req_id)
+        if req.prefix_reuse:
+            req.restore = self._prefixes.find(req.tenant_id, req.prompt_ids, req.block_ids)
+            if req.restore is not None:
+                req.reused_tokens = req.prefill_pos = req.restore.prefix.cut
+            req.save_points = self._prefixes.store.save_points(req.tenant_id, req.prompt_ids, req.reused_tokens)
+        if has_wipe:  # the rows of a prefix fill their blocks completely
+            req.pending_wipe_blocks = req.block_ids[req.reused_tokens // self.info.kv_block_size :]
+
+    def _prefix_args(self, req: ScheduledRequest, end: int, whole_prompt: bool) -> Dict[str, Any]:
+        """The arguments of `prefill_chunk` that resume from a saved state and save new ones, for tokens up to `end`."""
+        cuts = tuple(c for c in req.save_points if req.prefill_pos < c <= end)
+        restore, req.restore = req.restore, None
+        if cuts or restore is not None or whole_prompt:  # a lone user's drafts also overwrite what a save may still read
+            self._prefixes.finish_state()
+
+        def on_saved(cut: int, reads: List[Callable[[], Any]]) -> None:
+            self._prefixes.start_save(req.tenant_id, req.prompt_ids, cut, req.block_ids, reads)
+            if cut != cuts[-1]:
+                self._prefixes.finish_state()  # the next one needs the buffer
+
+        return {"prefix_state": restore.prefix.state if restore is not None else None, "save_at": cuts, "on_saved": on_saved}
+
     def _batched_worker_loop(self) -> None:
         assert self._sched is not None
         bs = self.info.kv_block_size
@@ -397,7 +448,7 @@ class InProcessEngine:
         while True:
             wip_req: Optional[ScheduledRequest] = None
             with self._sched_cond:
-                while not self._closed and not self._sched.active and not self._sched._tenant_order:
+                while not (self._closed or self._sched.active or self._sched._tenant_order or self._prefixes.saving):
                     self._sched_cond.wait(timeout=0.05)
                 if self._closed:
                     break
@@ -432,9 +483,7 @@ class InProcessEngine:
                         total_pos = min(self.max_ctx, len(r.prompt_ids) + r.max_new_tokens + extra_k)
                         need = max(1, (total_pos + bs - 1) // bs)
                         try:
-                            r.block_ids = self._kv_pool.alloc_blocks(need, r.tenant_id, r.req_id)
-                            if has_wipe:
-                                r.pending_wipe_blocks = list(r.block_ids)
+                            self._assign_blocks(r, need, has_wipe)
                         except RuntimeError as exc:
                             m_err = self._req_meta.get(r.req_id)
                             if m_err is not None:
@@ -443,16 +492,19 @@ class InProcessEngine:
                             self._finish_batched_req(r, "oom")
                 # Never allow a request with unwiped blocks into prefill or decode
                 if batch:
-                    batch = [r for r in batch if not r.pending_wipe_blocks and not r.cancelled and not r.finished]
+                    batch = [r for r in batch if not r.is_preparing and not r.cancelled and not r.finished]
                     if not batch:
                         kind = "idle"
                 for r in sorted(self._sched.active.values(), key=lambda x: x.slot):
-                    if r.pending_wipe_blocks and not r.cancelled and not r.finished:
+                    if r.is_preparing and not r.cancelled and not r.finished:
                         wip_req = r
                         break
+                requests_wait = bool(self._sched._tenant_order)  # perhaps for blocks that a save holds
             if kind == "idle" or not batch:
                 if wip_req is not None:
-                    self._wipe_one_slice(wip_req, self._wipe_slice_idle)
+                    self._prepare_one_slice(wip_req, self._wipe_slice_idle)
+                else:
+                    self._prefixes.save_slice(urgent=True)
                 continue
 
             # B7-2: If >1 request is now active while solo-spec (slot 0 MTP) was active, demote seamlessly (~0.4 ms)
@@ -469,27 +521,27 @@ class InProcessEngine:
                         len(self._sched.active) == 1
                         and not self._sched._tenant_order
                         and batch[0].slot == 0
-                        and batch[0].prefill_pos == 0
+                        and batch[0].prefill_pos == batch[0].reused_tokens
                     )
                 if is_truly_solo:
                     req = batch[0]
                     if req.block_ids != list(range(1, len(req.block_ids) + 1)):
                         self.lone_requests_off_first_blocks += 1
                     meta = self._req_meta.get(req.req_id)
-                    if meta is not None and meta["t_pre0"] == 0.0:
-                        meta["t_pre0"] = time.perf_counter()
-                        self.queue_wait_s_total += meta["t_pre0"] - meta["t_sub"]
+                    self._mark_started(meta)
+                    rest = req.prompt_ids[req.reused_tokens :]
                     try:
-                        self._assert_batched_prefill_blocks(req, 0, len(req.prompt_ids))
+                        self._assert_batched_prefill_blocks(req, req.reused_tokens, len(rest))
                         first_tok, _ = self.adapter.prefill_chunk(
                             0,
-                            req.prompt_ids,
-                            0,
+                            rest,
+                            req.reused_tokens,
                             req.block_ids,
                             req.sampling,
                             is_final=True,
                             use_solo_spec=True,
                             full_prompt_ids=req.prompt_ids,
+                            **self._prefix_args(req, len(req.prompt_ids), whole_prompt=True),
                         )
                     except Exception as exc:
                         if meta is not None:
@@ -499,14 +551,14 @@ class InProcessEngine:
                             self._finish_batched_req(req, "error")
                         continue
                     req.prefill_pos = len(req.prompt_ids)
-                    self.prefill_tokens_total += len(req.prompt_ids)
+                    self.prefill_tokens_total += len(rest)
                     t_now = time.perf_counter()
                     if meta is not None:
                         p_s = t_now - meta["t_pre0"]
                         meta["prompt_ms"] = p_s * 1000.0
                         self.prefill_s_total += p_s
                         meta["t_dec0"] = t_now
-                        meta["out_q"].put(("reused", 0))
+                        meta["out_q"].put(("reused", req.reused_tokens))
                         meta["out_q"].put(("tok", first_tok))
                     req.generated_ids.append(first_tok)
                     req.decode_pos = len(req.prompt_ids)
@@ -523,7 +575,7 @@ class InProcessEngine:
                     r.is_prefilling
                     and not r.cancelled
                     and not r.finished
-                    and not r.pending_wipe_blocks
+                    and not r.is_preparing
                     and len(r.prompt_ids) < ONE_ROW_PROMPT_LIMIT
                 )
 
@@ -531,7 +583,7 @@ class InProcessEngine:
                 with self._sched_cond:
                     long_pf = [
                         r for r in self._sched.active.values()
-                        if r.is_prefilling and not r.cancelled and not r.finished and not r.pending_wipe_blocks and len(r.prompt_ids) >= ONE_ROW_PROMPT_LIMIT
+                        if r.is_prefilling and not r.cancelled and not r.finished and not r.is_preparing and len(r.prompt_ids) >= ONE_ROW_PROMPT_LIMIT
                     ]
                     if long_pf:
                         batch = [long_pf[0]]
@@ -539,7 +591,7 @@ class InProcessEngine:
                         kind = "decode"
                         batch = [
                             r for r in self._sched.active.values()
-                            if not r.cancelled and not r.finished and not r.pending_wipe_blocks and (not r.is_prefilling or _is_short_cobatch(r))
+                            if not r.cancelled and not r.finished and not r.is_preparing and (not r.is_prefilling or _is_short_cobatch(r))
                         ]
             elif kind == "decode":
                 with self._sched_cond:
@@ -558,9 +610,7 @@ class InProcessEngine:
                         self._finish_batched_req(req, "cancelled")
                     continue
                 meta = self._req_meta.get(req.req_id)
-                if meta is not None and meta["t_pre0"] == 0.0:
-                    meta["t_pre0"] = time.perf_counter()
-                    self.queue_wait_s_total += meta["t_pre0"] - meta["t_sub"]
+                self._mark_started(meta)
                 chunk = req.prompt_ids[req.prefill_pos : req.prefill_pos + self._sched.chunk_size_for(req)]
                 is_final = req.prefill_pos + len(chunk) == len(req.prompt_ids)
 
@@ -603,7 +653,7 @@ class InProcessEngine:
                                 if r.slot != req.slot
                                 and not r.cancelled
                                 and not r.finished
-                                and not r.pending_wipe_blocks
+                                and not r.is_preparing
                                 and (not r.is_prefilling or _is_short_cobatch(r))
                             ]
                         if not decs:
@@ -638,6 +688,7 @@ class InProcessEngine:
                         block_yield_cb=(_yield_to_decoders if allow_mid_chunk_yield else None),
                         block_yield_budget_s=cur_yield_budget_s,
                         full_prompt_ids=req.prompt_ids,
+                        **self._prefix_args(req, req.prefill_pos + len(chunk), whole_prompt=False),
                     )
                     if allow_mid_chunk_yield:
                         chunk_wall_s = time.perf_counter() - t_chunk_wall0
@@ -659,7 +710,7 @@ class InProcessEngine:
                         meta["prompt_ms"] = p_s * 1000.0
                         self.prefill_s_total += p_s
                         meta["t_dec0"] = t_now
-                        meta["out_q"].put(("reused", 0))
+                        meta["out_q"].put(("reused", req.reused_tokens))
                         meta["out_q"].put(("tok", first_tok))
                     req.generated_ids.append(first_tok)
                     req.decode_pos = len(req.prompt_ids)
@@ -668,13 +719,14 @@ class InProcessEngine:
                         with self._sched_cond:
                             self._finish_batched_req(req, done_reason)
             elif kind == "decode":
-                live = [r for r in batch if not r.cancelled and not r.finished and not r.pending_wipe_blocks]
+                live = [r for r in batch if not r.cancelled and not r.finished and not r.is_preparing]
                 if not live:
                     continue
                 self._execute_batched_decode_turn(live, force_untraced=False)
-            # Step B-2: Interleave at most ONE bounded wipe slice (<=128 blocks ~12ms) per active turn
-            if wip_req is not None and not wip_req.cancelled and not wip_req.finished and wip_req.pending_wipe_blocks:
-                self._wipe_one_slice(wip_req, self._wipe_slice_concurrent)
+            # Step B-2: Interleave at most ONE bounded wipe or restore slice (~12 ms) per active turn
+            if wip_req is not None and wip_req.is_preparing:
+                self._prepare_one_slice(wip_req, self._wipe_slice_concurrent)
+            self._prefixes.save_slice(urgent=requests_wait)
 
     def _execute_batched_decode_turn(
         self,
@@ -691,10 +743,7 @@ class InProcessEngine:
         rem_in: List[int] = []
         for r in live:
             if r.is_prefilling:
-                meta = self._req_meta.get(r.req_id)
-                if meta is not None and meta["t_pre0"] == 0.0:
-                    meta["t_pre0"] = t_now0
-                    self.queue_wait_s_total += t_now0 - meta["t_sub"]
+                self._mark_started(self._req_meta.get(r.req_id))
                 toks_in.append(r.prompt_ids[r.prefill_pos])
                 pos_in.append(r.prefill_pos)
                 is_last_pf = (r.prefill_pos == len(r.prompt_ids) - 1)
@@ -792,7 +841,7 @@ class InProcessEngine:
                         self.prefill_s_total += p_s
                         meta["t_dec0"] = t_step_done
                         if not r.cancelled:
-                            meta["out_q"].put(("reused", 0))
+                            meta["out_q"].put(("reused", r.reused_tokens))
                             meta["out_q"].put(("tok", first_tok))
                     r.generated_ids.append(first_tok)
                     r.decode_pos = len(r.prompt_ids)
@@ -865,6 +914,7 @@ class InProcessEngine:
         min_p: float,
         seed: int,
         spec_k: int,
+        prefix_reuse: bool,
         tenant_id: str,
     ) -> Iterator[Tuple[str, Any]]:
         assert self._sched is not None
@@ -889,6 +939,7 @@ class InProcessEngine:
                 sampling=SamplingConfig(
                     temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p, seed=seed, spec_k=spec_k),
                 need_blocks=need_blocks,
+                prefix_reuse=prefix_reuse,
                 enqueued_at=time.monotonic(),
             )
             self._req_meta[req_id] = {
@@ -934,7 +985,7 @@ class InProcessEngine:
             yield from self._generate_batched(
                 prompt_ids, max_new,
                 temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-                seed=seed, spec_k=spec_k, tenant_id=tenant_id,
+                seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id,
             )
             return
         t_q0 = time.perf_counter()
@@ -951,41 +1002,30 @@ class InProcessEngine:
             extra_k = 0 if spec_k == 0 else (max(0, int(self.info.max_draft_k)) if spec_k < 0 else min(int(spec_k), int(self.info.max_draft_k)))
             total_pos = min(self.max_ctx, len(prompt_ids) + max_new + extra_k)
             need_blocks = max(1, (total_pos + bs - 1) // bs)
-            hit = (
-                self._snaps.lookup(
-                    tenant_id, self.info.model_id, prompt_ids, self._kv_pool, compat_hash=self._compat_hash,
-                    usable=lambda length: self.adapter.can_resume(length, len(prompt_ids)),
-                )
-                if prefix_reuse
-                else None
-            )
-            shared_blocks: Tuple[int, ...] = ()
-            reused = 0
-            snap_to_restore: Optional[StateSnapshot] = None
-            if hit is not None:
-                reused, shared_blocks, snap_to_restore = hit
-            else:
-                self._snaps.clear()
-
-            all_blocks: List[int] = list(shared_blocks)
+            while self._prefixes.save_slice(urgent=True):  # this request overwrites the rows of the last one
+                pass
+            all_blocks: List[int] = []
             try:
-                suffix_need = max(0, need_blocks - len(shared_blocks))
-                suffix_blocks = self._kv_pool.alloc_blocks(suffix_need, tenant_id, req_id)
-                prep = getattr(self.adapter, "prepare_blocks", None)
-                if prep is not None and suffix_blocks:
-                    prep(suffix_blocks)
-                all_blocks.extend(suffix_blocks)
-                block_table = self._kv_pool.pad_block_table(all_blocks, max(need_blocks, len(all_blocks)))
+                all_blocks = self._kv_pool.alloc_blocks(need_blocks, tenant_id, req_id)
+                block_table = self._kv_pool.pad_block_table(all_blocks, need_blocks)
                 self._kv_pool.assert_valid_step({req_id: (tenant_id, block_table, len(all_blocks))})
                 t_pre0 = time.perf_counter()
-                if snap_to_restore is not None:
-                    self.adapter.restore_state(0, snap_to_restore, prompt_ids, spec_k=spec_k)
-                else:
-                    self.adapter.reset_slot(0)
-                    reused = 0
+                restore = self._prefixes.find(tenant_id, prompt_ids, all_blocks) if prefix_reuse else None
+                reused = restore.prefix.cut if restore is not None else 0
+                prep = getattr(self.adapter, "prepare_blocks", None)
+                if prep is not None:
+                    prep(all_blocks[reused // bs :])
+                self.adapter.reset_slot(0)
+                while restore is not None and restore.writes:
+                    self._prefixes.restore_slice(restore)
+                cuts = self._prefixes.store.save_points(tenant_id, prompt_ids, reused) if prefix_reuse else ()
+
+                def on_saved(cut: int, reads: List[Callable[[], Any]]) -> None:
+                    self._prefixes.start_save(tenant_id, prompt_ids, cut, all_blocks, reads)
+                    if cut != cuts[-1]:
+                        self._prefixes.finish_state()  # the next one needs the buffer
 
                 yield ("reused", reused)
-                new_snaps: List[StateSnapshot] = []
                 first_tok, _ = self.adapter.prefill_chunk(
                     0,
                     prompt_ids[reused:],
@@ -994,22 +1034,10 @@ class InProcessEngine:
                     sampling,
                     is_final=True,
                     full_prompt_ids=prompt_ids,
-                    snapshot_cb=lambda _b, snap: new_snaps.append(snap),
+                    prefix_state=restore.prefix.state if restore is not None else None,
+                    save_at=cuts,
+                    on_saved=on_saved,
                 )
-                if new_snaps:
-                    snap = new_snaps[-1]
-                    snap_n_blocks = max(1, (snap.length + bs - 1) // bs)
-                    snap_blocks = all_blocks[: min(snap_n_blocks, len(all_blocks))]
-                    self._snaps.put(
-                        tenant_id,
-                        self.info.model_id,
-                        prompt_ids,
-                        snap.length,
-                        snap_blocks,
-                        self._kv_pool,
-                        snap,
-                        compat_hash=self._compat_hash,
-                    )
 
                 prompt_s = time.perf_counter() - t_pre0
                 prompt_ms = prompt_s * 1000.0
@@ -1049,6 +1077,7 @@ class InProcessEngine:
                             max_new_remaining=(max_new - generated,),
                         )
                     )
+                    self._prefixes.save_slice(urgent=False)
                     dev_dec_ms += res.device_ms
                     cycles += 1
                     if res.drafted_counts:
@@ -1089,6 +1118,14 @@ class InProcessEngine:
                 )
             finally:
                 self._kv_pool.release_blocks(all_blocks, req_id)
+                if self._prefixes.saving:
+                    threading.Thread(target=self._finish_saves, name="ttmx-prefix-save", daemon=True).start()
+
+    def _finish_saves(self) -> None:
+        """Single slot: save the rest of a prefix after its request, unless the next request does it first."""
+        with self.lock:
+            while not self._closed and self._prefixes.save_slice(urgent=True):
+                pass
 
     def loaded_runtime_info(self) -> Dict[str, Any]:
         """Return actual LOADED runtime configuration from the adapter (never CLI flags)."""
@@ -1105,7 +1142,7 @@ class InProcessEngine:
 
     def evict_tenant(self, tenant_id: str) -> Tuple[int, int]:
         with self.lock:
-            n_s = self._snaps.evict_tenant(tenant_id)
+            n_s = self._prefixes.evict_tenant(tenant_id)
             n_b = self._kv_pool.evict_tenant(tenant_id)
             return n_s, n_b
 
@@ -1361,6 +1398,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "startup_s": srv.engine.startup_s,
                     "requests_served": srv.engine.requests_served,
                     "lone_requests_off_first_blocks": getattr(srv.engine, "lone_requests_off_first_blocks", 0),
+                    "prefix_cache": srv.engine._prefixes.stats() if isinstance(srv.engine, InProcessEngine) else None,
                 },
             )
             return
@@ -2200,6 +2238,7 @@ def serve_in_process(
     max_queue_depth: Optional[int] = None,
     queue_timeout_s: Optional[float] = None,
     concurrent_decode_share: Optional[float] = None,
+    prefix_cache_gb: float = DEFAULT_BUDGET_GB,
 ) -> int:
     engine = InProcessEngine(
         adapter,
@@ -2207,6 +2246,7 @@ def serve_in_process(
         max_queue_depth=max_queue_depth,
         queue_timeout_s=queue_timeout_s,
         concurrent_decode_share=concurrent_decode_share,
+        prefix_cache_gb=prefix_cache_gb,
     )
     try:
         verify_loaded_config(

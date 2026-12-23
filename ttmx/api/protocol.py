@@ -10,12 +10,12 @@ import signal
 import sys
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ttmx import __version__
-from ttmx.core.interfaces import SamplingConfig, StateSnapshot, StepCmd, TTModelAdapter
+from ttmx.core.interfaces import SamplingConfig, StepCmd, TTModelAdapter
 from ttmx.core.kv_pool import KVBlockPool
-from ttmx.core.snapshots import SnapshotStore
+from ttmx.core.prefix_store import DEFAULT_BUDGET_GB, PrefixCache, PrefixStore
 
 
 def parse_gen_line(line: str) -> Tuple[int, Dict[str, str], List[int]]:
@@ -32,7 +32,7 @@ def parse_gen_line(line: str) -> Tuple[int, Dict[str, str], List[int]]:
     return max_new, kv, prompt_ids
 
 
-def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out) -> int:
+def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out, *, prefix_cache_gb: float = DEFAULT_BUDGET_GB) -> int:
     info = adapter.describe()
     eos_set = set(info.eos_token_ids)
     max_ctx = info.max_ctx
@@ -41,8 +41,7 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out) -> int:
         block_size=info.kv_block_size,
         assert_ownership=True,
     )
-    snap_store = SnapshotStore(align=2048, max_snapshots=8)
-    live_snap: Optional[Tuple[str, StateSnapshot]] = None
+    prefixes = PrefixCache(PrefixStore(int(prefix_cache_gb * 1e9) if adapter.supports_prefix_cache else 0), adapter, kv_pool)
 
     stop_flag = threading.Event()
     quit_flag = threading.Event()
@@ -102,15 +101,15 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out) -> int:
 
     req_counter = 0
     while not quit_flag.is_set():
+        while cmd_q.empty() and prefixes.save_slice(urgent=True):
+            pass
         line = cmd_q.get()
         if line is None:
             break
         if line.startswith("EVICT "):
             tenant = line.split(None, 1)[1].strip()
-            n_s = snap_store.evict_tenant(tenant)
+            n_s = prefixes.evict_tenant(tenant)
             n_b = kv_pool.evict_tenant(tenant)
-            if live_snap is not None and live_snap[0] == tenant:
-                live_snap = None
             _emit(f"EVICTED {tenant} {n_s} {n_b}")
             continue
         if not line.startswith("GEN "):
@@ -144,29 +143,27 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out) -> int:
                 spec_k=int(kv.get("spec_k", "-1")),
             )
 
+            while prefixes.save_slice(urgent=True):  # this request overwrites the rows of the last one
+                pass
             need_blocks = (len(prompt_ids) + max_new + info.kv_block_size - 1) // info.kv_block_size
             alloc_blocks = kv_pool.alloc_blocks(need_blocks, tenant_id, req_id)
             block_table = kv_pool.pad_block_table(alloc_blocks, need_blocks)
             kv_pool.assert_valid_step({req_id: (tenant_id, block_table, need_blocks)})
 
             t_pre0 = time.perf_counter()
-            reused = 0
-            if (
-                prefix_reuse
-                and live_snap is not None
-                and live_snap[0] == tenant_id
-                and len(prompt_ids) > live_snap[1].length
-                and tuple(prompt_ids[: live_snap[1].length]) == live_snap[1].owner_tokens
-                and adapter.can_resume(live_snap[1].length, len(prompt_ids))
-            ):
-                adapter.restore_state(0, live_snap[1], prompt_ids, spec_k=sampling.spec_k)
-                reused = live_snap[1].length
-            else:
-                adapter.reset_slot(0)
-                reused = 0
+            restore = prefixes.find(tenant_id, prompt_ids, alloc_blocks) if prefix_reuse else None
+            reused = restore.prefix.cut if restore is not None else 0
+            adapter.reset_slot(0)
+            while restore is not None and restore.writes:
+                prefixes.restore_slice(restore)
+            cuts = prefixes.store.save_points(tenant_id, prompt_ids, reused) if prefix_reuse else ()
+
+            def on_saved(cut: int, reads: List[Callable[[], Any]]) -> None:
+                prefixes.start_save(tenant_id, prompt_ids, cut, alloc_blocks, reads)
+                if cut != cuts[-1]:
+                    prefixes.finish_state()  # the next one needs the buffer
 
             _emit(f"REUSED {reused}")
-            new_snaps: List[StateSnapshot] = []
             first_tok, _ = adapter.prefill_chunk(
                 0,
                 prompt_ids[reused:],
@@ -175,10 +172,10 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out) -> int:
                 sampling,
                 is_final=True,
                 full_prompt_ids=prompt_ids,
-                snapshot_cb=lambda _b, snap: new_snaps.append(snap),
+                prefix_state=restore.prefix.state if restore is not None else None,
+                save_at=cuts,
+                on_saved=on_saved,
             )
-            if new_snaps:
-                live_snap = (tenant_id, new_snaps[-1])
 
             prompt_ms = (time.perf_counter() - t_pre0) * 1000.0
             pf_toks = max(1, len(prompt_ids) - reused)
@@ -212,6 +209,7 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out) -> int:
                         max_new_remaining=(max_new - generated,),
                     )
                 )
+                prefixes.save_slice(urgent=False)
                 device_decode_ms += res.device_ms
                 cycles += 1
                 if res.drafted_counts:

@@ -14,6 +14,7 @@ from ttmx import __version__
 from ttmx.api.server import serve_in_process, serve_subprocess
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.core.fast_prefill import enable_fast_prefill
+from ttmx.core.prefix_store import DEFAULT_BUDGET_GB
 from ttmx.core.registry import default_registry
 
 
@@ -129,6 +130,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=0.50,
         help="Target chip time share [0.10, 0.85] for active decoders during concurrent prefill (default: 0.50)",
     )
+    sp.add_argument(
+        "--prefix-cache-gb",
+        type=float,
+        default=float(os.environ.get("TTMX_PREFIX_CACHE_GB", DEFAULT_BUDGET_GB)),
+        help="Host memory for prompt prefixes that later prompts can start from (default: 64; 0 turns it off)",
+    )
 
     cp = sub.add_parser("check-model", help="Run reusable conformance harness for a registered model")
     cp.add_argument("name", help="Registered model name (e.g. nemochonk)")
@@ -167,6 +174,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("fused_wide_prefill", [sys.executable, str(root / "ttmx/tests/test_fused_wide_prefill_cpu.py")]),
             ("wide_rows_prefill", [sys.executable, str(root / "ttmx/tests/test_wide_rows_prefill_cpu.py")]),
             ("fused_gdp_prefill", [sys.executable, str(root / "ttmx/tests/test_fused_gdp_prefill_cpu.py")]),
+            ("prefix_store", [sys.executable, str(root / "ttmx/tests/test_prefix_store_cpu.py")]),
+            ("prefix_io", [sys.executable, str(root / "ttmx/tests/test_prefix_io_cpu.py")]),
             ("sparse_prefill", [sys.executable, str(root / "ttmx/tests/test_sparse_prefill_cpu.py")]),
             ("sparkdash_bench", [sys.executable, str(root / "ttmx/tests/test_sparkdash_bench_cpu.py")]),
             ("integration_pairs", [sys.executable, str(root / "ttmx/tests/test_integration_pairs_cpu.py")]),
@@ -318,6 +327,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 max_queue_depth=args.max_queue_depth,
                 queue_timeout_s=args.queue_timeout_s,
                 concurrent_decode_share=args.concurrent_decode_share,
+                prefix_cache_gb=args.prefix_cache_gb,
             )
 
         # Resolve registered model plugin (or infer 'nemochonk' when a model dir is passed by emx)
@@ -362,6 +372,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 max_queue_depth=args.max_queue_depth,
                 queue_timeout_s=args.queue_timeout_s,
                 concurrent_decode_share=args.concurrent_decode_share,
+                prefix_cache_gb=args.prefix_cache_gb,
             )
 
         if args.max_num_seqs > 1:
@@ -377,6 +388,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         env["TTMX_LOCK_MODE"] = args.lock_mode
         env["NEMOCHONK_PRECISION"] = args.precision
         env["TTMX_TT_METAL_PIN"] = args.tt_metal_pin
+        env["TTMX_PREFIX_CACHE_GB"] = str(args.prefix_cache_gb)
         script = Path(__file__).resolve().parent / "scripts" / "ttmx_engine.sh"
         return serve_subprocess(
             args.host,

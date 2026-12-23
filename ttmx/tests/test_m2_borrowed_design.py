@@ -8,9 +8,8 @@ Covers:
   2. FakeModelAdapter: hash-of-history oracle, per-KV-slot canary corruption detection,
      and hold()/release() concurrency barrier gate.
   3. Pure-function scheduler `plan_step`: zero side effects, decode-first, round-robin prefill.
-  4. SnapshotStore: compatibility hash + tenant salt + extra restore points (system/prev_turn/grid).
-  5. KVBlockPool: owner_req + always-on assert_can_write (sentinel, shared, foreign tenant/req).
-  6. HTTP server: strict 400 on unsupported params + /metrics split queue/prefill/decode.
+  4. KVBlockPool: owner_req + always-on assert_can_write (sentinel, foreign tenant/req).
+  5. HTTP server: strict 400 on unsupported params + /metrics split queue/prefill/decode.
 """
 from __future__ import annotations
 
@@ -35,7 +34,6 @@ from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.core.interfaces import SamplingConfig, StepCmd
 from ttmx.core.kv_pool import KVBlockPool
 from ttmx.core.scheduler import ScheduledRequest, plan_step
-from ttmx.core.snapshots import SnapshotStore, compute_restore_points, make_compat_hash
 
 
 def test_position_keyed_sampling() -> None:
@@ -157,10 +155,8 @@ def test_pure_scheduler_plan() -> None:
     print("  [PASS] pure-function scheduler plan_step: zero side effects, decode-first, round-robin prefill")
 
 
-def test_snapshots_and_kv_write_assert() -> None:
+def test_kv_write_assert() -> None:
     pool = KVBlockPool(num_blocks=64, block_size=64, assert_ownership=True)
-    snaps = SnapshotStore(align=2048, max_snapshots=8)
-    toks = [10 + (i % 50) for i in range(256)]
     blks = pool.alloc_blocks(4, "tenant_a", "req-1")
     pool.assert_can_write(blks[0], "tenant_a", "req-1")
 
@@ -174,27 +170,7 @@ def test_snapshots_and_kv_write_assert() -> None:
         assert raised, f"assert_can_write failed to reject {bad_args}"
 
     pool.release_blocks(blks, "req-1")
-    ch_rel = make_compat_hash("nemochonk", "release")
-    ch_q4 = make_compat_hash("nemochonk", "q4_bfp8")
-    from ttmx.core.interfaces import StateSnapshot
-    snaps.put("tenant_a", "nemochonk", toks, 128, blks[:2], pool, StateSnapshot(128, tuple(toks[:128]), None), compat_hash=ch_rel)
-
-    # Different compat_hash or tenant MUST miss
-    assert snaps.lookup("tenant_a", "nemochonk", toks, pool, compat_hash=ch_q4) is None
-    assert snaps.lookup("tenant_b", "nemochonk", toks, pool, compat_hash=ch_rel) is None
-    hit = snaps.lookup("tenant_a", "nemochonk", toks, pool, compat_hash=ch_rel)
-    assert hit is not None and hit[0] == 128
-    # Pinned shared block must reject writes!
-    raised_ro = False
-    try:
-        pool.assert_can_write(blks[0], "tenant_a", "req-2")
-    except AssertionError:
-        raised_ro = True
-    assert raised_ro, "assert_can_write failed to reject write to read-only shared block"
-
-    pts = compute_restore_points(5000, align=2048, system_len=300, prev_turn_len=1500)
-    assert pts == [(300, "system_root"), (1500, "prev_turn"), (2048, "grid_2048"), (4096, "grid_2048"), (5000, "full_prompt")], pts
-    print("  [PASS] SnapshotStore (compat_hash + tenant salt + restore points) & KVBlockPool assert_can_write")
+    print("  [PASS] KVBlockPool assert_can_write")
 
 
 def test_http_strict_400_and_metrics() -> None:
@@ -251,7 +227,7 @@ def main() -> int:
     test_position_keyed_sampling()
     test_fake_oracle_canary_and_gate()
     test_pure_scheduler_plan()
-    test_snapshots_and_kv_write_assert()
+    test_kv_write_assert()
     test_http_strict_400_and_metrics()
     print("ALL M2 BORROWED-DESIGN CPU TESTS PASSED")
     return 0

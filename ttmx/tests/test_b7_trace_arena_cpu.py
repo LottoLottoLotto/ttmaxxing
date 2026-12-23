@@ -510,7 +510,7 @@ class _TracedYieldFakeAdapter(FakeModelAdapter):
         block_yield_cb=None,
         block_yield_budget_s: float = 0.045,
         full_prompt_ids=None,
-        snapshot_cb=None,
+        **prefix_args: Any,
     ) -> Tuple[int, Dict[str, Any]]:
         self.yield_cb_seen.append(block_yield_cb is not None)
         if block_yield_cb is not None:
@@ -522,7 +522,7 @@ class _TracedYieldFakeAdapter(FakeModelAdapter):
             is_final=is_final,
             use_solo_spec=use_solo_spec, block_yield_cb=None,
             block_yield_budget_s=block_yield_budget_s,
-            full_prompt_ids=full_prompt_ids, snapshot_cb=snapshot_cb,
+            full_prompt_ids=full_prompt_ids, **prefix_args,
         )
 
     def decode_step(self, cmd: StepCmd) -> StepResult:

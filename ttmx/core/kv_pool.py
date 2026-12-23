@@ -3,7 +3,7 @@
 """Tenant-isolated KV block pool with always-on ownership assertions.
 
 Block 0 is permanently reserved as a null/padding sentinel (never allocated to any request).
-Every allocated block tracks (owner_tenant_id, ref_count, epoch) so cross-tenant reads/writes
+Every allocated block tracks (owner_tenant_id, ref_count) so cross-tenant reads/writes
 and stale block-table tails fail loudly before touching device memory.
 """
 from __future__ import annotations
@@ -107,8 +107,6 @@ class _BlockMeta:
     owner_tenant: Optional[str] = None
     owner_req: Optional[str] = None
     ref_count: int = 0
-    epoch: int = 0
-    read_only_shared: bool = False
 
 
 class KVBlockPool:
@@ -126,9 +124,6 @@ class KVBlockPool:
     @property
     def num_free_blocks(self) -> int:
         return len(self._free)
-
-    def epoch_of(self, block_id: int) -> int:
-        return self._meta[block_id].epoch
 
     def alloc_blocks(self, count: int, tenant_id: str, req_id: str) -> List[int]:
         """Allocate `count` blocks, preferring a contiguous physical run when available.
@@ -164,74 +159,50 @@ class KVBlockPool:
             m.owner_tenant = tenant_id
             m.owner_req = req_id
             m.ref_count = 1
-            m.epoch += 1
-            m.read_only_shared = False
             self._active_mutable[bid] = req_id
             out.append(bid)
         return out
 
     def assert_can_write(self, block_id: int, tenant_id: str, req_id: str) -> None:
-        """Always-on write ownership assertion: refuses sentinel 0, read-only shared, or foreign blocks."""
+        """Always-on write ownership assertion: refuses sentinel 0 and foreign blocks."""
         if not self.assert_ownership:
             return
         if block_id <= 0 or block_id >= self.num_blocks:
             raise AssertionError(f"KV write violation: invalid/sentinel block_id={block_id} by req={req_id}")
         m = self._meta[block_id]
-        if m.read_only_shared:
-            raise AssertionError(f"KV write violation: req={req_id} attempted write to read-only shared block {block_id}")
         if m.owner_tenant != tenant_id or self._active_mutable.get(block_id) != req_id:
             raise AssertionError(
                 f"KV write ownership violation: req={req_id} (tenant={tenant_id}) cannot write block {block_id} "
                 f"(owner_tenant={m.owner_tenant}, active_req={self._active_mutable.get(block_id)})"
             )
 
-    def pin_shared_blocks(self, block_ids: Sequence[int], expected_epochs: Sequence[int], tenant_id: str) -> bool:
-        """Verify epochs and tenant ownership; increment ref_count for read-only prefix sharing."""
-        if len(block_ids) != len(expected_epochs):
-            return False
-        for bid, ep in zip(block_ids, expected_epochs):
-            if bid <= 0 or bid >= self.num_blocks:
-                return False
-            m = self._meta[bid]
-            if m.owner_tenant != tenant_id or m.epoch != ep:
-                return False
-            if bid in self._active_mutable:
-                return False
+    def hold_blocks(self, block_ids: Sequence[int]) -> None:
+        """Keep blocks from being reused after their request has ended, until `release_held_blocks`."""
         for bid in block_ids:
-            m = self._meta[bid]
-            m.ref_count += 1
-            m.read_only_shared = True
-            if bid in self._free:
-                self._free.remove(bid)
-        return True
+            if not 0 < bid < self.num_blocks or self._meta[bid].ref_count < 1:
+                raise AssertionError(f"cannot hold block {bid}: nobody uses it")
+            self._meta[bid].ref_count += 1
 
-    def mark_blocks_readonly(self, block_ids: Sequence[int], req_id: str) -> None:
-        """Transition completed prefix blocks from mutable to read-only (snapshot-eligible)."""
+    def release_held_blocks(self, block_ids: Sequence[int]) -> None:
         for bid in block_ids:
-            if self._active_mutable.get(bid) == req_id:
-                del self._active_mutable[bid]
-            self._meta[bid].read_only_shared = True
+            self._drop_ref(bid)
+
+    def _drop_ref(self, bid: int) -> None:
+        m = self._meta[bid]
+        if m.ref_count > 0:
+            m.ref_count -= 1
+            if m.ref_count == 0:
+                self._free.append(bid)
 
     def release_blocks(self, block_ids: Sequence[int], req_id: str) -> None:
         for bid in block_ids:
             if bid <= 0 or bid >= self.num_blocks:
                 continue
-            m = self._meta[bid]
-            # Never decrement a mutable block owned by a different active request
+            # Only the request that uses the block gives it back, and only once
             # (protects other clients if req.block_ids was corrupted with a foreign block).
-            active_owner = self._active_mutable.get(bid)
-            if active_owner is not None and active_owner != req_id:
-                continue
-            if not m.read_only_shared and m.owner_req is not None and m.owner_req != req_id:
-                continue
-            if active_owner == req_id:
+            if self._active_mutable.get(bid) == req_id:
                 del self._active_mutable[bid]
-            if m.ref_count > 0:
-                m.ref_count -= 1
-            if m.ref_count == 0:
-                # Keep owner_tenant/epoch intact for idle prefix reuse until overwritten or evicted
-                if bid not in self._free:
-                    self._free.append(bid)
+                self._drop_ref(bid)
 
     def release_req_mutable_blocks(self, req_id: str) -> None:
         """Reclaim any mutable blocks still owned by req_id (prevents leaks if block_ids was corrupted)."""
@@ -240,15 +211,13 @@ class KVBlockPool:
             self.release_blocks(owned, req_id)
 
     def evict_tenant(self, tenant_id: str) -> int:
-        """Scrub all idle blocks belonging to tenant_id (bumps epoch, clears owner)."""
+        """Forget that idle blocks belonged to tenant_id; returns how many there were."""
         scrubbed = 0
         for bid in range(1, self.num_blocks):
             m = self._meta[bid]
             if m.owner_tenant == tenant_id and m.ref_count == 0 and bid not in self._active_mutable:
                 m.owner_tenant = None
                 m.owner_req = None
-                m.epoch += 1
-                m.read_only_shared = False
                 scrubbed += 1
         return scrubbed
 
@@ -288,7 +257,6 @@ class KVBlockPool:
                     )
                 if m.ref_count <= 0:
                     raise AssertionError(f"KV use-after-free: req={req_id} block={bid} ref_count={m.ref_count}")
-                if not m.read_only_shared:
-                    if bid in seen_mutable:
-                        raise AssertionError(f"KV mutable aliasing: block {bid} used by two active requests")
-                    seen_mutable.add(bid)
+                if bid in seen_mutable:
+                    raise AssertionError(f"KV mutable aliasing: block {bid} used by two active requests")
+                seen_mutable.add(bid)

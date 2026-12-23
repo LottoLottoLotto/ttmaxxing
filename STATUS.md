@@ -1747,3 +1747,13 @@
 - **Fast prefill takes 324 MiB per chip** for a workspace, so the KV pool of a multi-slot server has about 520 blocks (33,000 tokens) less.
 - **Lane packing (`TTMX_PACK_LANES`) is off by default** until it has passed on cards.
 - **Fixed: servers with several slots did not start with some KV pool sizes**, among them the one `--fast-prefill` leaves ("Cannot load new binaries during trace capture"). tt-metal chooses the program of the scoring matmul by the free L1 memory, which had changed since the warmup. The server now runs all graphs once more when its L1 buffers are in place, which makes the start a little longer.
+
+## 2026-12-23 — `prefix-store`: prompts start from saved prefixes, for all users (CPU-tested, not yet run on cards)
+- **A prompt that begins like an earlier one of the same tenant is not computed again** from its start. The KV rows and the model state of finished prompts are kept in host memory; up to 64 GB by default, `ttmx serve --prefix-cache-gb N` sets it and 0 turns it off. This works on servers with several slots, which had no reuse at all, and for many conversations instead of one.
+- **The answer is the one of an empty server.** A prompt resumes only at places where it is cut into chunks anyway: multiples of 4,096 tokens, and 2,048 for prompts below 4,096. Text that the model wrote itself is computed again when it comes back as part of a prompt.
+- **State is saved** at the last cut of every prompt, every 16,384 tokens, and where a prompt leaves the text of an earlier one.
+- **Saving happens in slices between decode steps** and takes about a tenth of the time while requests run. KV blocks stay in use until their save is done, so `/health` may show fewer free blocks for a moment after a request.
+- **A lone user who continues a prefix that was saved next to other users drafts with text lookup only.** The draft head did not follow such prompts. This changes the speed, not the text.
+- `/health` shows `prefix_cache` (size, hits, saves, errors); `cached_tokens` in the usage of all APIs now also counts on servers with several slots. `prefix_reuse: false` in a request neither uses nor saves prefixes.
+- Requests are compared by tokens, per tenant. `POST /admin/tenants/<id>/evict` also stops saves in progress.
+- Model plugins need `interface_version = 2`: `capture_state` and `restore_state` are replaced by `read_kv`, `write_kv` and three arguments of `prefill_chunk`.

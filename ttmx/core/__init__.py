@@ -12,14 +12,13 @@ from .interfaces import (
     MemoryPlan,
     ModelInfo,
     SamplingConfig,
-    StateSnapshot,
     StepCmd,
     StepResult,
     TTModelAdapter,
     WeightShardPlan,
 )
 from .kv_pool import KVBlockPool
-from .snapshots import SnapshotStore
+from .prefix_store import PrefixCache, PrefixStore
 from .scheduler import HybridScheduler, ScheduledRequest
 
 __all__ = [
@@ -32,13 +31,13 @@ __all__ = [
     "MemoryPlan",
     "ModelInfo",
     "SamplingConfig",
-    "StateSnapshot",
     "StepCmd",
     "StepResult",
     "TTModelAdapter",
     "WeightShardPlan",
     "KVBlockPool",
-    "SnapshotStore",
+    "PrefixCache",
+    "PrefixStore",
     "HybridScheduler",
     "ScheduledRequest",
 ]

@@ -3,7 +3,7 @@
 """Pure-CPU fake backend & tokenizer: deterministic hash-of-history oracle + per-KV-slot canary + hold/release gate.
 
 Zero ttnn/torch imports. Proves no cross-sequence or cross-tenant mixing across scheduler,
-KVBlockPool, SnapshotStore, and speculation with 0 cards.
+KVBlockPool, PrefixStore, and speculation with 0 cards.
 """
 from __future__ import annotations
 
@@ -16,11 +16,11 @@ from ttmx.core.interfaces import (
     MemoryPlan,
     ModelInfo,
     SamplingConfig,
-    StateSnapshot,
     StepCmd,
     StepResult,
     TTModelAdapter,
 )
+from ttmx.core.prefix_store import Part
 
 _MASK64 = 0xFFFFFFFFFFFFFFFF
 
@@ -77,6 +77,8 @@ class FakeTokenizer:
 class FakeModelAdapter(TTModelAdapter):
     """Deterministic hash-of-history oracle + per-KV-slot chained-hash canary + hold/release gate."""
 
+    supports_prefix_cache = True
+
     def __init__(
         self,
         max_seq_len: int = 8192,
@@ -95,6 +97,7 @@ class FakeModelAdapter(TTModelAdapter):
         self._kv_slot_canary: Dict[int, int] = {}  # block_id -> chained canary word
         # Real block-indexed KV storage: (phys_block_id, offset_in_block) -> token_id
         self._kv_mem: Dict[Tuple[int, int], int] = {}
+        self._saved_state: Any = None  # one buffer, as on a device: (number of the save, hash of the history)
         self._hold_event = threading.Event()
         self._hold_event.set()  # open by default; call hold() to pause steps for race tests
 
@@ -175,7 +178,9 @@ class FakeModelAdapter(TTModelAdapter):
         block_yield_cb: Optional[Callable[[], None]] = None,
         block_yield_budget_s: float = 0.045,
         full_prompt_ids: Optional[Sequence[int]] = None,
-        snapshot_cb: Optional[Callable[[int, StateSnapshot], None]] = None,
+        prefix_state: Optional[Sequence[Any]] = None,
+        save_at: Sequence[int] = (),
+        on_saved: Optional[Callable[[int, List[Callable[[], Any]]], None]] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         self._hold_event.wait(timeout=10.0)
         if use_solo_spec and self.supports_solo_spec:
@@ -191,6 +196,9 @@ class FakeModelAdapter(TTModelAdapter):
                 assert bid > 0, f"FakeModelAdapter prefill wrote sentinel block 0 at pos={p}"
                 self._kv_mem[(bid, p % bs)] = tid
             hist = [self._kv_mem.get((int(block_table[p // bs]), p % bs), -1) for p in range(end_pos)]
+            if prefix_state is not None:  # like a recurrent state: it knows its tokens without the KV rows
+                self._saved_state = None
+                assert [p.data for p in prefix_state] == [_history_hash(hist[:start_pos])] * 2, "state and KV rows differ"
         else:
             prompt = list(full_prompt_ids) if full_prompt_ids is not None else list(chunk)
             if start_pos > 0:
@@ -202,11 +210,15 @@ class FakeModelAdapter(TTModelAdapter):
         self._slot_canary[slot] = h
         self._stamp_blocks(block_table, h)
 
-        if snapshot_cb is not None and len(hist) >= 2:
-            snapshot_cb(
-                len(hist),
-                StateSnapshot(length=len(hist), owner_tokens=tuple(hist), payload={"history_hash": h}),
-            )
+        for cut in save_at:
+            assert start_pos < cut <= end_pos, (start_pos, cut, end_pos)
+            saved = self._saved_state = (object(), _history_hash(hist[:cut]))
+
+            def read() -> Part:
+                assert self._saved_state is saved, "the state was overwritten before it was read"
+                return Part(saved[1], 1000)
+
+            on_saved(cut, [read, read])
         first = _oracle_token(h, end_pos - 1, sampling) if is_final else -1
         return first, {"prefill_path": "fake", "prefill_ms": 0.2, "chunked_prefill_ms": 0.2, "trace_recapture_ms": 0.0}
 
@@ -259,17 +271,21 @@ class FakeModelAdapter(TTModelAdapter):
             device_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
-    def capture_state(self, slot: int, owner_tokens: Tuple[int, ...]) -> StateSnapshot:
-        h = _history_hash(owner_tokens)
-        return StateSnapshot(length=len(owner_tokens), owner_tokens=owner_tokens, payload={"history_hash": h})
+    def kv_parts(self, n_blocks: int) -> int:
+        return 2
 
-    def restore_state(self, slot: int, snap: StateSnapshot, new_tokens: Sequence[int], spec_k: int = -1) -> None:
-        assert tuple(new_tokens[: snap.length]) == snap.owner_tokens
-        expected_h = _history_hash(snap.owner_tokens)
-        if isinstance(snap.payload, dict) and "history_hash" in snap.payload:
-            assert snap.payload["history_hash"] == expected_h, "Snapshot history hash mismatch"
-        self._slot_history[slot] = list(snap.owner_tokens)
-        self._slot_canary[slot] = expected_h
+    def _part_rows(self, blocks: Sequence[int], part: int) -> List[Tuple[int, int]]:
+        half = len(blocks) // 2
+        return [(int(b), off) for b in (blocks[half:] if part else blocks[:half]) for off in range(64)]
+
+    def read_kv(self, first: int, blocks: Sequence[int], part: int) -> Part:
+        rows = self._part_rows(blocks, part)
+        return Part([self._kv_mem[at] for at in rows], 100 * len(rows))
+
+    def write_kv(self, first: int, blocks: Sequence[int], part: int, data: Part) -> None:
+        for at, token in zip(self._part_rows(blocks, part), data.data, strict=True):
+            self._kv_mem[at] = token
+            self._kv_slot_canary.pop(at[0], None)
 
     def reset_slot(self, slot: int) -> None:
         self._slot_history.pop(slot, None)

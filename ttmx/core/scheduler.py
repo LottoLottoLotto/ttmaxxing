@@ -10,6 +10,7 @@ from typing import Deque, Dict, List, Literal, Optional, Sequence, Tuple
 
 from .chunk_plan import next_prefill_chunk
 from .interfaces import SamplingConfig
+from .prefix_store import Restore
 
 
 @dataclass(frozen=True)
@@ -100,11 +101,11 @@ def plan_step(
         between the blocks of a chunk.
     """
     prefilling = sorted(
-        [r for r in active_requests if r.is_prefilling and not r.cancelled and not r.pending_wipe_blocks],
+        [r for r in active_requests if r.is_prefilling and not r.cancelled and not r.is_preparing],
         key=lambda r: r.slot,
     )
     decoding = sorted(
-        [r for r in active_requests if not r.is_prefilling and not r.finished and not r.cancelled and not r.pending_wipe_blocks],
+        [r for r in active_requests if not r.is_prefilling and not r.finished and not r.cancelled and not r.is_preparing],
         key=lambda r: r.slot,
     )
     if not prefilling and not decoding:
@@ -142,6 +143,9 @@ class ScheduledRequest:
     slot: int = -1
     block_ids: List[int] = field(default_factory=list)
     pending_wipe_blocks: List[int] = field(default_factory=list)
+    prefix_reuse: bool = True
+    restore: Optional[Restore] = None  # until the first prefill chunk
+    save_points: Tuple[int, ...] = ()
     need_blocks: int = 0
     enqueued_at: float = 0.0
     reused_tokens: int = 0
@@ -151,6 +155,11 @@ class ScheduledRequest:
     finished: bool = False
     cancelled: bool = False
     finish_reason: str = ""
+
+    @property
+    def is_preparing(self) -> bool:
+        """Whether its KV blocks still wait to be wiped or to receive the rows of a saved prefix."""
+        return bool(self.pending_wipe_blocks) or (self.restore is not None and bool(self.restore.writes))
 
     @property
     def is_prefilling(self) -> bool:
