@@ -29,8 +29,7 @@ from ttmx.blocks.ops import (
     exact_rmsnorm,
     rep_mapper,
     safe_reshape_tile,
-    wide_read_tt,
-    wide_write_tt,
+    prefill_wide_ops,
 )
 
 
@@ -1178,6 +1177,7 @@ def prefill_chunked(
     """
     md = model.md
     rep = rep_mapper(md)
+    wide_read, wide_write = prefill_wide_ops()
     T = len(token_ids)
     base_pos = getattr(states[model.blocks[0].mixer_idx], "pos", 0)
     last_h_norm_pt = None
@@ -1286,7 +1286,7 @@ def prefill_chunked(
         for blk_i, blk in enumerate(model.blocks):
             mi = blk.mixer_idx
             tw0 = time.perf_counter()
-            a_read = wide_read_tt(streams, model.attn_read_facs[mi])
+            a_read = wide_read(streams, model.attn_read_facs[mi])
             if C >= 64 and (C % 32 == 0):
                 an_f = ttnn.rms_norm(a_read, epsilon=model.norm_eps, weight=model.attn_norm_w[mi], compute_kernel_config=model.cfgs["hifi4_fp32"])
                 attn_in = ttnn.typecast(an_f, ttnn.bfloat16); an_f.deallocate(True)
@@ -1296,7 +1296,7 @@ def prefill_chunked(
             shortcut_in = None
             if blk.ffn_type == "E":
                 fi = blk.ffn_idx
-                sc_read = wide_read_tt(streams, model.sc_read_facs[fi])
+                sc_read = wide_read(streams, model.sc_read_facs[fi])
                 if C >= 64 and (C % 32 == 0):
                     sn_f = ttnn.rms_norm(sc_read, epsilon=model.norm_eps, weight=model.sc_norm_w[fi], compute_kernel_config=model.cfgs["hifi4_fp32"])
                     shortcut_in = ttnn.typecast(sn_f, ttnn.bfloat16); sn_f.deallocate(True)
@@ -1341,7 +1341,7 @@ def prefill_chunked(
 
             tw1 = time.perf_counter()
             ws, rets = model.attn_write_facs[mi]
-            streams = wide_write_tt(streams, mixer_out, ws, rets)
+            streams = wide_write(streams, mixer_out, ws, rets)
             mixer_out.deallocate(True)
             if layer_hook is not None:
                 layer_hook(f"after_mixer_{mi}", streams[0], C)
@@ -1351,7 +1351,7 @@ def prefill_chunked(
             if blk.ffn_idx is not None:
                 fi = blk.ffn_idx
                 tw2 = time.perf_counter()
-                f_read = wide_read_tt(streams, model.ffn_read_facs[fi])
+                f_read = wide_read(streams, model.ffn_read_facs[fi])
                 if C >= 64 and (C % 32 == 0):
                     fn_f = ttnn.rms_norm(f_read, epsilon=model.norm_eps, weight=model.ffn_norm_w[fi], compute_kernel_config=model.cfgs["hifi4_fp32"])
                     ffn_in = ttnn.typecast(fn_f, ttnn.bfloat16); fn_f.deallocate(True)
@@ -1382,7 +1382,7 @@ def prefill_chunked(
 
                 tw3 = time.perf_counter()
                 ws_f, rets_f = model.ffn_write_facs[fi]
-                streams = wide_write_tt(streams, ffn_out, ws_f, rets_f)
+                streams = wide_write(streams, ffn_out, ws_f, rets_f)
                 ffn_out.deallocate(True)
                 if layer_hook is not None:
                     layer_hook(f"after_ffn_{fi}", streams[0], vlen)
@@ -1410,7 +1410,7 @@ def prefill_chunked(
         need_last_h = is_last_chunk and (return_last_h_norm or (compute_logits and not return_all_logits))
         if need_full_h_norm or need_last_h:
             tl0 = time.perf_counter()
-            h_read = wide_read_tt(streams, model.readout_facs)
+            h_read = wide_read(streams, model.readout_facs)
             for s in streams:
                 s.deallocate(True)
             streams = None

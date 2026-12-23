@@ -15,6 +15,11 @@ import torch
 import ttnn
 
 
+def env_flag(name: str) -> bool:
+    """Whether an opt-in environment flag is set (default off)."""
+    return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 def col_mapper(mesh_device):
     return ttnn.ShardTensor2dMesh(mesh_device, mesh_device.shape, dims=(None, -1))
 
@@ -667,6 +672,48 @@ def wide_write_tt(streams: List, update, write_factors: List[float], ret_factors
     if own_u:
         u_f.deallocate(True)
     return new_streams
+
+
+def _scaled_by(factor: float) -> List:
+    """Operand activation that multiplies by `factor` in FP32, rounded before the binary op reads it."""
+    return [ttnn.UnaryWithParam(ttnn.UnaryOpType.MUL_UNARY_SFPU, factor)]
+
+
+def wide_read_fused_tt(streams: List, read_factors: List[float]):
+    """`wide_read_tt` in 2 launches instead of 5: the same FP32 products and sums in the same order, but the scaled
+    streams stay in L1 instead of going through DRAM (302 MB of DRAM traffic instead of 604 MB at M=4096)."""
+    m01 = ttnn.add(
+        streams[0], streams[1],
+        input_tensor_a_activations=_scaled_by(read_factors[0]),
+        input_tensor_b_activations=_scaled_by(read_factors[1]),
+    )
+    out = ttnn.add(m01, streams[2], input_tensor_b_activations=_scaled_by(read_factors[2]))
+    m01.deallocate(True)
+    return out
+
+
+def wide_write_fused_tt(streams: List, update, write_factors: List[float], ret_factors: List[float]) -> List:
+    """`wide_write_tt` in 3 launches instead of 9, with the same FP32 rounding steps (453 MB instead of 1,057 MB)."""
+    own_u = update.dtype != ttnn.float32  # a BF16 operand would also round its product to BF16
+    u_f = ttnn.typecast(update, ttnn.float32) if own_u else update
+    new_streams = []
+    for s, w, ret in zip(streams, write_factors, ret_factors):
+        new_streams.append(ttnn.add(
+            s, u_f, input_tensor_a_activations=_scaled_by(ret), input_tensor_b_activations=_scaled_by(w)
+        ))
+        s.deallocate(True)
+    if own_u:
+        u_f.deallocate(True)
+    return new_streams
+
+
+def fused_wide_prefill_enabled() -> bool:
+    return env_flag("TTMX_FUSED_WIDE_PREFILL")
+
+
+def prefill_wide_ops() -> Tuple[Callable, Callable]:
+    """The (read, write) pair for chunked prefill."""
+    return (wide_read_fused_tt, wide_write_fused_tt) if fused_wide_prefill_enabled() else (wide_read_tt, wide_write_tt)
 
 
 def pcc(a: torch.Tensor, b: torch.Tensor) -> float:

@@ -9,7 +9,6 @@ Layout A (text-only):
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -26,6 +25,7 @@ from ttmx.blocks.ops import (
     all_gather_tp,
     col_mapper,
     deallocate_oneshot_ar_pool,
+    env_flag,
     exact_rmsnorm,
     init_oneshot_ar_pool,
     make_1d_mcast_cfg,
@@ -86,7 +86,7 @@ class NemoChonkModelTT:
         self.bfp8_classes = set(bfp8_classes) if bfp8_classes else set()
         self.rep_shared_bfp8 = bool(rep_shared_bfp8)
         if moe_device_topk is None:
-            moe_device_topk = os.environ.get("TTMX_MOE_DEVICE_TOPK", "0").strip().lower() in ("1", "true", "yes", "on")
+            moe_device_topk = env_flag("TTMX_MOE_DEVICE_TOPK")
         self.moe_device_topk = bool(moe_device_topk) and use_k1
         self.q4_weights_path = q4_weights_path
         self.max_seq_len = max_seq_len

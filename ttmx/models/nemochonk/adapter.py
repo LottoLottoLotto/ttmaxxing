@@ -27,6 +27,7 @@ from ttmx.core.scheduler import select_batch_bucket
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.mtp import MTPHeadTT
+from ttmx.blocks.ops import fused_wide_prefill_enabled
 from ttmx.kernels.grouped_experts import moe_meta_backend
 from ttmx.models.nemochonk.prefill import prefill_chunked
 from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
@@ -435,6 +436,7 @@ class NemoChonkAdapter(TTModelAdapter):
             "tt_metal_pin": self._loaded_tt_metal_pin,
             "moe_device_topk": self.model.moe_device_topk,
             "moe_meta_backend": moe_meta_backend(),
+            "fused_wide_prefill": fused_wide_prefill_enabled(),
             "prog_cache_guard": self.sess.prog_cache_guard_stats(),
         }
         if self._batched is not None and getattr(self._batched, "kv_pool_sizing_info", None):
