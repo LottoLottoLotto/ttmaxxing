@@ -9,7 +9,8 @@ For C = 64, 512, 4096 rows of 3 FP32 streams [1, 1, C, 3072], against the curren
   - no program-cache growth when the read/write factors change (each layer has its own).
 
 Last, a trial that is not in the engine: read + norm in row blocks with the intermediates in interleaved L1. It is
-reported but does not affect the result; running out of L1 there is recorded, not fatal.
+reported but does not affect the result; running out of L1 there is recorded, not fatal. It is not bit-equal,
+probably because rms_norm picks a streaming kernel with other rounding when less L1 is free.
 """
 from __future__ import annotations
 

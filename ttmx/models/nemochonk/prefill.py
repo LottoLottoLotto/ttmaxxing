@@ -23,13 +23,13 @@ import ttnn
 from nemochonk_ref import sigmoid_bias_topk
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.ops import (
+    PrefillWide,
     all_gather_tp,
     all_reduce_tp,
     clamped_relu2_tt,
     exact_rmsnorm,
     rep_mapper,
     safe_reshape_tile,
-    prefill_wide_ops,
 )
 
 
@@ -1435,7 +1435,6 @@ def prefill_chunked(
     """
     md = model.md
     rep = rep_mapper(md)
-    wide_read, wide_write = prefill_wide_ops()
     T = len(token_ids)
     base_pos = getattr(states[model.blocks[0].mixer_idx], "pos", 0)
     last_h_norm_pt = None
@@ -1534,9 +1533,10 @@ def prefill_chunked(
         emb_4d = ttnn.reshape(emb_sh, (1, 1, C, 768)); emb_sh.deallocate(False)
         emb_bf16 = all_gather_tp(emb_4d, dim=3); emb_4d.deallocate(True)
         emb_fp32 = ttnn.typecast(emb_bf16, ttnn.float32); emb_bf16.deallocate(True)
-        streams = [emb_fp32, ttnn.clone(emb_fp32), ttnn.clone(emb_fp32)]
+        wide = PrefillWide(md, C)
+        streams = wide.start(emb_fp32)
         if layer_hook is not None:
-            layer_hook("embed", streams[0], vlen)
+            wide.call_hook(layer_hook, "embed", streams[0], vlen)
         if timers is not None:
             timers["embed"] += time.perf_counter() - t0
 
@@ -1544,23 +1544,25 @@ def prefill_chunked(
         for blk_i, blk in enumerate(model.blocks):
             mi = blk.mixer_idx
             tw0 = time.perf_counter()
-            a_read = wide_read(streams, model.attn_read_facs[mi])
+            a_read = wide.read(streams, model.attn_read_facs[mi])
             if C >= 64 and (C % 32 == 0):
                 an_f = ttnn.rms_norm(a_read, epsilon=model.norm_eps, weight=model.attn_norm_w[mi], compute_kernel_config=model.cfgs["hifi4_fp32"])
                 attn_in = ttnn.typecast(an_f, ttnn.bfloat16); an_f.deallocate(True)
             else:
                 attn_in = exact_rmsnorm(a_read, model.attn_norm_w[mi], model.norm_eps, out_dtype=ttnn.bfloat16)
             a_read.deallocate(True)
+            attn_in = wide.full_rows(attn_in)
             shortcut_in = None
             if blk.ffn_type == "E":
                 fi = blk.ffn_idx
-                sc_read = wide_read(streams, model.sc_read_facs[fi])
+                sc_read = wide.read(streams, model.sc_read_facs[fi])
                 if C >= 64 and (C % 32 == 0):
                     sn_f = ttnn.rms_norm(sc_read, epsilon=model.norm_eps, weight=model.sc_norm_w[fi], compute_kernel_config=model.cfgs["hifi4_fp32"])
                     shortcut_in = ttnn.typecast(sn_f, ttnn.bfloat16); sn_f.deallocate(True)
                 else:
                     shortcut_in = exact_rmsnorm(sc_read, model.sc_norm_w[fi], model.norm_eps, out_dtype=ttnn.bfloat16)
                 sc_read.deallocate(True)
+                shortcut_in = wide.full_rows(shortcut_in)
             if timers is not None:
                 timers["wide_norm"] += time.perf_counter() - tw0
 
@@ -1599,23 +1601,24 @@ def prefill_chunked(
 
             tw1 = time.perf_counter()
             ws, rets = model.attn_write_facs[mi]
-            streams = wide_write(streams, mixer_out, ws, rets)
+            streams = wide.write(streams, mixer_out, ws, rets)
             mixer_out.deallocate(True)
             if layer_hook is not None:
-                layer_hook(f"after_mixer_{mi}", streams[0], C)
+                wide.call_hook(layer_hook, f"after_mixer_{mi}", streams[0], C)
             if timers is not None:
                 timers["wide_norm"] += time.perf_counter() - tw1
 
             if blk.ffn_idx is not None:
                 fi = blk.ffn_idx
                 tw2 = time.perf_counter()
-                f_read = wide_read(streams, model.ffn_read_facs[fi])
+                f_read = wide.read(streams, model.ffn_read_facs[fi])
                 if C >= 64 and (C % 32 == 0):
                     fn_f = ttnn.rms_norm(f_read, epsilon=model.norm_eps, weight=model.ffn_norm_w[fi], compute_kernel_config=model.cfgs["hifi4_fp32"])
                     ffn_in = ttnn.typecast(fn_f, ttnn.bfloat16); fn_f.deallocate(True)
                 else:
                     ffn_in = exact_rmsnorm(f_read, model.ffn_norm_w[fi], model.norm_eps, out_dtype=ttnn.bfloat16)
                 f_read.deallocate(True)
+                ffn_in = wide.full_rows(ffn_in)
                 if timers is not None:
                     timers["wide_norm"] += time.perf_counter() - tw2
 
@@ -1640,10 +1643,10 @@ def prefill_chunked(
 
                 tw3 = time.perf_counter()
                 ws_f, rets_f = model.ffn_write_facs[fi]
-                streams = wide_write(streams, ffn_out, ws_f, rets_f)
+                streams = wide.write(streams, ffn_out, ws_f, rets_f)
                 ffn_out.deallocate(True)
                 if layer_hook is not None:
-                    layer_hook(f"after_ffn_{fi}", streams[0], vlen)
+                    wide.call_hook(layer_hook, f"after_ffn_{fi}", streams[0], vlen)
                 if timers is not None:
                     timers["wide_norm"] += time.perf_counter() - tw3
             if block_yield_cb is not None and (blk_i + 1) < len(model.blocks):
@@ -1668,7 +1671,7 @@ def prefill_chunked(
         need_last_h = is_last_chunk and (return_last_h_norm or (compute_logits and not return_all_logits))
         if need_full_h_norm or need_last_h:
             tl0 = time.perf_counter()
-            h_read = wide_read(streams, model.readout_facs)
+            h_read = wide.full_rows(wide.read(streams, model.readout_facs))
             for s in streams:
                 s.deallocate(True)
             streams = None
