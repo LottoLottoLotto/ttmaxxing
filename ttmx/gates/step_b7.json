@@ -1,0 +1,21 @@
+{
+  "step": "step_b7",
+  "covers": [
+    "ttmx/api/server.py",
+    "ttmx/backend/ttnn/lifecycle.py",
+    "ttmx/backend/ttnn/trace_arena.py",
+    "ttmx/blocks/gdp.py",
+    "ttmx/cli.py",
+    "ttmx/core/scheduler.py",
+    "ttmx/models/nemochonk/adapter.py",
+    "ttmx/models/nemochonk/batched_runner.py",
+    "ttmx/models/nemochonk/prefill.py",
+    "ttmx/models/nemochonk/spec_runner.py"
+  ],
+  "artifacts": [
+    "raw/b7_s4_exactness_gate.json",
+    "raw/m3a_emx_8client_gate.json",
+    "raw/transition_gate.json",
+    "raw/n4_zero_compile_latency_gate.json"
+  ]
+}

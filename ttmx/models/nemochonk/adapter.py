@@ -426,6 +426,7 @@ class NemoChonkAdapter(TTModelAdapter):
     def loaded_runtime_info(self) -> Dict[str, Any]:
         """Return actual LOADED runtime configuration (never CLI flags or env vars)."""
         actual_slots = self._batched.max_slots if self._batched is not None else 1
+        from ttmx.kernels.grouped_experts import _MOE_META_LIB
         info: Dict[str, Any] = {
             "precision": self._loaded_precision,
             "bfp8_classes": list(self._loaded_bfp8_classes),
@@ -442,6 +443,7 @@ class NemoChonkAdapter(TTModelAdapter):
             "expert_rows": expert_rows(),
             "fused_ffn_act": env_flag("TTMX_FUSED_FFN_ACT"),
             "prog_cache_guard": self.sess.prog_cache_guard_stats(),
+            "moe_meta_fast_loaded": (_MOE_META_LIB is not None),
         }
         if self._batched is not None and getattr(self._batched, "kv_pool_sizing_info", None):
             info["kv_pool_sizing"] = dict(self._batched.kv_pool_sizing_info)
@@ -579,16 +581,6 @@ class NemoChonkAdapter(TTModelAdapter):
             raise NotImplementedError("Single-slot NemoChonkAdapter supports slot 0 only; pass max_slots>1 for batched")
         self.runner.reset_states()
         self._slot_state[slot] = _SlotDecodeState()
-
-    def _release_dangling_solo_traces(self) -> None:
-        """Release any solo traces left live after a lone request finished (`reset_slot(0)` cleared
-        `_solo_active` without releasing traces so a subsequent lone request could reuse them).
-        Must run before entering batched mode so `ensure_trace(B)` never compiles while solo traces live."""
-        if self._batched is None or not self.sess._captured_traces:
-            return
-        batched_names = set(self._batched._trace_names.values())
-        if any(k not in batched_names for k in self.sess._captured_traces):
-            self.sess.release_all_traces()
 
     def ensure_short_traces(self) -> None:
         if self.runner._short_kv_len is not None and "decode_m1_short" not in self.sess._captured_traces:
