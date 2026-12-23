@@ -112,16 +112,23 @@ def test_fused_ops_match_bit_for_bit():
     print("PASS test_fused_ops_match_bit_for_bit")
 
 
-def test_flag_is_opt_in():
+def test_flag_values():
     with patch.dict("os.environ"):
         ops.os.environ.pop("TTMX_FUSED_WIDE_PREFILL", None)
-        assert ops.prefill_wide_ops() == (ops.wide_read_tt, ops.wide_write_tt)
-        ops.os.environ["TTMX_FUSED_WIDE_PREFILL"] = "1"
-        assert ops.prefill_wide_ops() == (ops.wide_read_fused_tt, ops.wide_write_fused_tt)
-    print("PASS test_flag_is_opt_in")
+        assert ops.fused_wide_prefill_mode() == "off"
+        for raw, mode in (("0", "off"), ("1", "fused"), ("rows", "rows")):
+            ops.os.environ["TTMX_FUSED_WIDE_PREFILL"] = raw
+            assert ops.fused_wide_prefill_mode() == mode
+        ops.os.environ["TTMX_FUSED_WIDE_PREFILL"] = "row"
+        try:
+            ops.fused_wide_prefill_mode()
+        except ValueError:
+            print("PASS test_flag_values")
+            return
+    raise AssertionError("a misspelled mode must not silently run the default path")
 
 
 if __name__ == "__main__":
     test_fused_ops_match_bit_for_bit()
-    test_flag_is_opt_in()
+    test_flag_values()
     print("ALL PASSED")

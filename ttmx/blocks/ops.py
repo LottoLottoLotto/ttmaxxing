@@ -707,13 +707,72 @@ def wide_write_fused_tt(streams: List, update, write_factors: List[float], ret_f
     return new_streams
 
 
-def fused_wide_prefill_enabled() -> bool:
-    return env_flag("TTMX_FUSED_WIDE_PREFILL")
+def fused_wide_prefill_mode() -> str:
+    """TTMX_FUSED_WIDE_PREFILL: "off" (default), "fused" (1) or "rows" (fused, and rows split over the chips)."""
+    raw = os.environ.get("TTMX_FUSED_WIDE_PREFILL", "0").strip().lower()
+    if raw == "rows":
+        return "rows"
+    if raw in ("", "0", "false", "no", "off"):
+        return "off"
+    if raw in ("1", "true", "yes", "on"):
+        return "fused"
+    raise ValueError(f"TTMX_FUSED_WIDE_PREFILL={raw!r}: expected 0, 1 or rows")
 
 
-def prefill_wide_ops() -> Tuple[Callable, Callable]:
-    """The (read, write) pair for chunked prefill."""
-    return (wide_read_fused_tt, wide_write_fused_tt) if fused_wide_prefill_enabled() else (wide_read_tt, wide_write_tt)
+# Below this chunk size the gathers and partitions eat what the row split saves. Estimated from the 1-chip op times
+# in raw/fused_wide_1chip.json (about even at 512); stage_wide_rows_4chip.py measures it.
+ROW_SPLIT_MIN_C = 1024
+
+
+class PrefillWide:
+    """The wide-residual streams of one prefill chunk.
+
+    With `split`, each chip keeps C/n_chips rows of the streams, so reads, norms and writes do 1/n_chips of the work.
+    Everything outside this class still sees full [1, 1, C, D] tensors that are equal on all chips: sublayer inputs
+    pass through `full_rows`, and `write` takes the sublayer's all-reduced output and keeps this chip's rows.
+    Reads and writes are elementwise and `ttnn.rms_norm` works row by row, so the split does not change a bit as long
+    as both paths leave the same L1 free: rms_norm switches to a streaming kernel, with other rounding, when its
+    buffers do not fit. All tensors here therefore stay in DRAM.
+    """
+
+    def __init__(self, mesh_device, C: int, mode: Optional[str] = None):
+        mode = fused_wide_prefill_mode() if mode is None else mode
+        chips = int(tuple(mesh_device.shape)[1]) if mode == "rows" else 1
+        self.split = chips > 1 and C >= ROW_SPLIT_MIN_C and C % (32 * chips) == 0
+        self.read = wide_read_tt if mode == "off" else wide_read_fused_tt
+        self._write = wide_write_tt if mode == "off" else wide_write_fused_tt
+
+    def start(self, emb_fp32) -> List:
+        """The 3 initial streams; consumes `emb_fp32`."""
+        first = emb_fp32
+        if self.split:
+            first = self._own_rows(emb_fp32)
+            emb_fp32.deallocate(True)
+        return [first, ttnn.clone(first), ttnn.clone(first)]
+
+    def write(self, streams: List, update, write_factors: List[float], ret_factors: List[float]) -> List:
+        """Add a full-row sublayer output (still owned by the caller) into the streams."""
+        if not self.split:
+            return self._write(streams, update, write_factors, ret_factors)
+        rows = self._own_rows(update)
+        new_streams = self._write(streams, rows, write_factors, ret_factors)
+        rows.deallocate(True)
+        return new_streams
+
+    def full_rows(self, t):
+        """All C rows of a tensor derived from the streams, on every chip; consumes `t`."""
+        return all_gather_tp(t, dim=2) if self.split else t
+
+    def call_hook(self, hook: Callable, name: str, stream, rows: int) -> None:
+        """Pass a full-row view of `stream` to a debug hook."""
+        full = self.full_rows(ttnn.clone(stream)) if self.split else stream
+        hook(name, full, rows)
+        if self.split:
+            full.deallocate(True)
+
+    @staticmethod
+    def _own_rows(t):
+        return ttnn.mesh_partition(t, 2, 1)
 
 
 def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
