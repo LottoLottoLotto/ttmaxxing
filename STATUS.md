@@ -1772,5 +1772,5 @@
 ## 2026-12-23 — Requests without `reasoning_effort` now get `high`
 - **The default is the model card's `high`** in chat completions, messages and responses, also for an explicit `null`. It was `medium`, which is not a value the model knows (`low`, `high`, `max`).
 - **Answers to such requests change, and usually get longer.** To set another default: `ttmx serve --reasoning-effort low`, or `TTMX_REASONING_EFFORT`. `/props` shows it.
-- **Explicit values work as before:** `none` and `medium` still go into the prompt as they are. Anything else is now rejected with 400; until now it reached the model as text.
+- **Explicit values work as before:** `none` and `medium` still go into the prompt as they are. `minimal` now counts as `low` and `xhigh` as `max`, and the request log says so. Unknown words are rejected with 400; until now they reached the model as text.
 - The gates that compare texts, and `run_task_accuracy_eval.py`, now ask for `medium`, so their results stay comparable with the older ones.
