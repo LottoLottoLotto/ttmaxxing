@@ -6,6 +6,7 @@ Mathematically equivalent to sequential 3-Householder GDP recurrence to ~1e-5:
 """
 from __future__ import annotations
 
+import os
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -160,8 +161,7 @@ def gdp_wy_recurrence_pure_device(
     kk.deallocate(True); lmask.deallocate(True)
 
     # Exact recursive block-triangular inverse: 1-launch all-core TRISC-FPU kernel (23x faster than stock!)
-    import os as _os
-    if _os.environ.get("NEMOCHONK_WY_TINV", "1") == "1" and L % 32 == 0 and L >= 64:
+    if os.environ.get("NEMOCHONK_WY_TINV", "1") == "1" and L % 32 == 0 and L >= 64:
         from ttmx.kernels.wy_tinv import run_wy_tinv_fused
         T = ttnn.empty((H_local, nb, L, L), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
         run_wy_tinv_fused(N, T, H_local=H_local, nb=nb, L=L)
@@ -197,9 +197,13 @@ def gdp_wy_recurrence_pure_device(
     vb_bf.deallocate(True); kbg_bf.deallocate(True)
     UW = ttnn.matmul(T_bf, vk_bf, dtype=ttnn.float32, compute_kernel_config=cfg)
     T_bf.deallocate(True); vk_bf.deallocate(True)
-    U = ttnn.slice(UW, [0, 0, 0, 0], [H_local, nb, L, Dv])
-    W = ttnn.slice(UW, [0, 0, 0, Dv], [H_local, nb, L, Dv + Dk])
-    UW.deallocate(True)
+    use_wy_scan = os.environ.get("NEMOCHONK_WY_SCAN", "1") == "1" and Dk == 128 and Dv == 64 and B in (32, 64)
+    if fused and use_wy_scan:
+        U, W = UW, None  # the scan reads both from the stacked tensor
+    else:
+        U = ttnn.slice(UW, [0, 0, 0, 0], [H_local, nb, L, Dv])
+        W = ttnn.slice(UW, [0, 0, 0, Dv], [H_local, nb, L, Dv + Dk])
+        UW.deallocate(True)
 
     # Intra-chunk: (q_blk @ k_sub^T) * exp(clamp(q_g - g_cum^T, max=0)) * q_mask
     if fused:
@@ -229,8 +233,7 @@ def gdp_wy_recurrence_pure_device(
     k_dec.deallocate(True)
 
     # Scan over nb blocks
-    import os as _os
-    if _os.environ.get("NEMOCHONK_WY_SCAN", "1") == "1" and Dk == 128 and Dv == 64 and B in (32, 64):
+    if use_wy_scan:
         from ttmx.kernels.wy_scan import run_wy_scan_fused
         O_out = ttnn.empty((H_local, nb, B, Dv), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
         S_out = ttnn.empty((1, H_local, Dk, Dv), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
@@ -238,7 +241,9 @@ def gdp_wy_recurrence_pure_device(
             U, W, q_decay, intra, k_dec_t, g_last_exp_tt, state_S, O_out, S_out,
             H_local=H_local, nb=nb, B=B, L=L,
         )
-        U.deallocate(False); W.deallocate(False); q_decay.deallocate(False)
+        U.deallocate(False); q_decay.deallocate(False)
+        if W is not None:
+            W.deallocate(False)
         intra.deallocate(False); k_dec_t.deallocate(False); g_last_exp_tt.deallocate(False)
         ttnn.copy(S_out, state_S)
         S_out.deallocate(False)

@@ -208,6 +208,9 @@ def fake_tinv(N, T_out, *, H_local, nb, L):
 
 
 def fake_scan(U, W, q_decay, intra, k_dec_t, g_last_exp, S_in, O_out, S_out, *, H_local, nb, B, L):
+    if W is None:  # one tensor [U | W]
+        assert U.shape[3] == DV + DK and U.buffer.live
+        U, W = FakeTensor(U.data[..., :DV], U.dtype), FakeTensor(U.data[..., DV:], U.dtype)
     for t in (U, W, q_decay, intra, k_dec_t, g_last_exp, S_in):
         assert t.buffer.live and t.dtype == "float32"
     S, out = S_in.data[0], []

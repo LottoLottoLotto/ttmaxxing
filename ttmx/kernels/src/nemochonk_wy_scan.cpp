@@ -71,6 +71,10 @@ void kernel_main() {
     const uint32_t addr_kdec  = get_arg_val<uint32_t>(9);
     const uint32_t addr_gl    = get_arg_val<uint32_t>(10);
     const uint32_t addr_Sin   = get_arg_val<uint32_t>(11);
+    // Tiles per row, and the first column, of the tensors that hold U and W. They may be one tensor [U | W].
+    const uint32_t u_stride   = get_arg_val<uint32_t>(12);
+    const uint32_t w_stride   = get_arg_val<uint32_t>(13);
+    const uint32_t w_col0     = get_arg_val<uint32_t>(14);
 
     constexpr auto a_U     = TensorAccessorArgs<0>();
     constexpr auto a_W     = TensorAccessorArgs<a_U.next_compile_time_args_offset()>();
@@ -110,17 +114,18 @@ void kernel_main() {
         // W [Lt, 4]
         cb_reserve_back(cb_W, n_W);
         uint32_t w_l1 = get_write_ptr(cb_W);
-        uint32_t w_base = hb * n_W;
-        for (uint32_t i = 0; i < n_W; ++i) {
-            noc_async_read(g_W.get_noc_addr(w_base + i), w_l1 + i * kTileBytes, kTileBytes);
+        for (uint32_t lt = 0; lt < Lt; ++lt) {
+            const uint32_t w_row = (hb * Lt + lt) * w_stride + w_col0;
+            for (uint32_t k = 0; k < kDkt; ++k) {
+                noc_async_read(g_W.get_noc_addr(w_row + k), w_l1 + (lt * kDkt + k) * kTileBytes, kTileBytes);
+            }
         }
 
         // U [Lt, dv]
         cb_reserve_back(cb_U, Lt);
         uint32_t u_l1 = get_write_ptr(cb_U);
-        uint32_t u_base = hb * Lt * kDvt;
         for (uint32_t lt = 0; lt < Lt; ++lt) {
-            noc_async_read(g_U.get_noc_addr(u_base + lt * kDvt + dv), u_l1 + lt * kTileBytes, kTileBytes);
+            noc_async_read(g_U.get_noc_addr((hb * Lt + lt) * u_stride + dv), u_l1 + lt * kTileBytes, kTileBytes);
         }
 
         // q_decay [Bt, 4]
