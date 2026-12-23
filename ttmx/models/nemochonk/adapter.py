@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 import ttnn
 
+from ttmx.core.failures import free_frames
 from ttmx.core.kv_pool import size_kv_pool_from_free_dram
 from ttmx.blocks.spec_dispatch import execute_spec_decode_step, feed_prompt_to_drafter
 from ttmx.core.lookup_drafter import (
@@ -354,6 +355,8 @@ class NemoChonkAdapter(TTModelAdapter):
                 self.runner.persistent = frozenset(name for name, _ in solo_traces)
             self.runner.reset_states()
             self._slot_state: Dict[int, _SlotDecodeState] = {s: _SlotDecodeState() for s in range(self.max_slots)}
+            if warmup:
+                self.kv_pool_sizing_info.update(self._check_prefill_memory())
         else:
             self.mtp = MTPHeadTT(
                 md,
@@ -426,14 +429,32 @@ class NemoChonkAdapter(TTModelAdapter):
 
         self.startup_s = round(time.perf_counter() - t0, 2)
 
-    @staticmethod
-    def _prefill_reserve_bytes() -> int:
-        """DRAM per chip that the KV pool leaves free for the scratch of a prefill and a trace arena of 32 MiB.
+    # MiB of DRAM per chip. Found with tt-metal's allocator on a mock device with all 40 blocks: the least that must be free
+    # after the start for eight prompts in prefill at once, each with its state on the device and one at a depth of 254K.
+    PREFILL_NEEDS_MIB = {"fast": 720, "plain": 1040}
+    PREFILL_MARGIN_MIB = 120  # programs that requests compile (at most 32, see the trace arena), and other fragmentation
+    # What the server allocates after the KV pool: the runner of a lone user, buffers that prefill keeps, sealed holes
+    # (280 on the mock device, 47 more on cards), and the binaries of about 3,000 programs (63).
+    START_NEEDS_MIB = 400
 
-        Smallest reserve with which the real allocator, in the layout of a full server, prefills 4,096 tokens at a depth
-        of 254K: 0.8 GiB with the fast prefill flags, 1.2 GiB without. Both get 0.4 GiB on top.
-        """
-        return int((1.2 if fast_prefill_enabled() else 1.6) * 1024 ** 3)
+    @classmethod
+    def _prefill_needs_mib(cls) -> int:
+        return cls.PREFILL_NEEDS_MIB["fast" if fast_prefill_enabled() else "plain"]
+
+    @classmethod
+    def _prefill_reserve_bytes(cls) -> int:
+        """DRAM per chip that the KV pool leaves free, with a trace arena of 32 MiB."""
+        return (cls._prefill_needs_mib() + cls.PREFILL_MARGIN_MIB + cls.START_NEEDS_MIB + 32) * 1024 ** 2
+
+    def _check_prefill_memory(self) -> Dict[str, int]:
+        """Fail at the start, not at the first long prompt next to others, if the free DRAM is too small."""
+        free, need = get_free_dram_bytes(self.model.md) // 1024 ** 2, self._prefill_needs_mib() + 32
+        if free < need:
+            raise RuntimeError(
+                f"{free} MiB of DRAM per chip are free after the start, but prompts in prefill can need {need} MiB. "
+                f"The KV pool has {self.kv_pool_blocks} blocks of 640 KiB: use a smaller --kv-pool-blocks"
+            )
+        return {"free_after_start_mib_per_chip": free, "prefill_needs_mib_per_chip": need}
 
     def _run_all_graphs(self) -> None:
         """Run the graph of every trace this server can capture, now or on demand, then clear what they wrote."""
@@ -487,7 +508,7 @@ class NemoChonkAdapter(TTModelAdapter):
             "moe_meta_fast_loaded": (_MOE_META_LIB is not None),
         }
         if self._batched is not None and getattr(self._batched, "kv_pool_sizing_info", None):
-            info["kv_pool_sizing"] = dict(self._batched.kv_pool_sizing_info)
+            info["kv_pool_sizing"] = dict(self.kv_pool_sizing_info)
         if self._batched is not None and getattr(self._batched, "_trace_arena", None) is not None:
             info["trace_arena"] = self._batched._trace_arena.stats()
             info["trace_arena"]["trace_region_mib_per_chip"] = self._batched.trace_region_mib_per_chip
@@ -652,6 +673,24 @@ class NemoChonkAdapter(TTModelAdapter):
         self._prefix_io.write_kv(first, blocks, part, data)
 
     def prefill_chunk(
+        self, slot: int, token_ids: Sequence[int], start_pos: int, block_table: Sequence[int], sampling: SamplingConfig, **options: Any
+    ) -> Tuple[int, Dict[str, Any]]:
+        """See `TTModelAdapter` and `_prefill_chunk`. After an error the slot has nothing left on the device."""
+        try:
+            return self._prefill_chunk(slot, token_ids, start_pos, block_table, sampling, **options)
+        except Exception as exc:
+            free_frames(exc)
+            states = self._slot_prefill_states.pop(slot, None)
+            if states is not None:
+                self._free_gdp_only_states(states)
+            self._slot_extra_live.pop(slot, None)
+            if self.runner is not None and (self._batched is None or self._solo_active):
+                self.runner.drop_deferred_traces()
+                self.runner.reset_states()
+            self._check_after_prefill()  # programs compiled before the error are accounted for as well
+            raise
+
+    def _prefill_chunk(
         self,
         slot: int,
         token_ids: Sequence[int],
@@ -804,22 +843,8 @@ class NemoChonkAdapter(TTModelAdapter):
                 self._free_gdp_only_states(st_pf)
                 self._slot_prefill_states.pop(slot, None)
                 self._slot_extra_live.pop(slot, None)
-            if keep_live_traces and getattr(self._batched, "_trace_arena", None) is not None and self._batched._trace_names:
-                # Option 1 Rules 1-2: mechanically verify 0 L1 growth and bounded outside-arena
-                # persistent DRAM (or exact 0 unlisted DRAM when prog_cache did not grow) before
-                # acknowledging variable-kv_len prefill program-cache entries.
-                rem_live: List[Tuple[str, Any]] = []
-                for ex in self._slot_extra_live.values():
-                    rem_live.extend(ex)
-                rem_live += self._conv_histories()
-                grew_pf = self.sess.prog_cache_grew() > 0
-                self._batched._trace_arena.assert_post_prefill_zero_leak(
-                    extra_live_tensors=rem_live, prog_cache_grew=grew_pf
-                )
-                if grew_pf:
-                    self.sess.acknowledge_verified_prefill_programs(
-                        arena_protected_traces=self._batched._trace_arena.arena_protected_trace_names()
-                    )
+            if keep_live_traces:
+                self._check_after_prefill()
             if is_final:
                 if sampled:
                     cur_tok = _sampling.draw_token(("dense", lg.float()), sampling, abs_pos=start_pos + len(toks_chunk) - 1)
@@ -1086,6 +1111,19 @@ class NemoChonkAdapter(TTModelAdapter):
             next_draft_k=(st.cur_k,),
             device_ms=(time.perf_counter() - t0) * 1000.0,
         )
+
+    def _check_after_prefill(self) -> None:
+        """With batched traces live: a prefill has left no L1 behind, and in DRAM only what other prompts hold and the
+        programs it has compiled, which are acknowledged."""
+        if self._batched is None or getattr(self._batched, "_trace_arena", None) is None or not self._batched._trace_names:
+            return
+        live = [named for ex in self._slot_extra_live.values() for named in ex] + self._conv_histories()
+        grew = self.sess.prog_cache_grew() > 0
+        self._batched._trace_arena.assert_post_prefill_zero_leak(extra_live_tensors=live, prog_cache_grew=grew)
+        if grew:
+            self.sess.acknowledge_verified_prefill_programs(
+                arena_protected_traces=self._batched._trace_arena.arena_protected_trace_names()
+            )
 
     def _verify_post_prefill_arena(self, *, shape_key: Optional[Any] = None) -> None:
         if self._batched is None or getattr(self._batched, "_trace_arena", None) is None or not self._batched._trace_names:

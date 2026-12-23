@@ -21,8 +21,8 @@ import ttmx.cli as cli
 from ttmx.api.server import EngineClient, InProcessEngine, TTMXHTTPServer
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.backend.ttnn.lifecycle import DeviceSession
-from ttmx.core.fast_prefill import FAST_PREFILL
-from ttmx.models.nemochonk.adapter import NemoChonkAdapter
+from ttmx.core.fast_prefill import FAST_DECODE, FAST_PREFILL
+from ttmx.models.nemochonk.adapter import NemoChonkAdapter, env_flag
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 
 
@@ -32,6 +32,10 @@ class Fake(FakeModelAdapter):
     def loaded_runtime_info(self) -> Dict[str, Any]:
         real = MagicMock()
         real.model.moe_device_topk = False
+        real.runner.coupled_drafts = env_flag("TTMX_COUPLED_DRAFTS")
+        real._lanes = object() if env_flag("TTMX_PACK_LANES") else None
+        real._batched.use_minp = env_flag("TTMX_BATCHED_MINP")
+        real._batched.use_fused_append = env_flag("TTMX_FUSED_KV_APPEND")
         return {"flags": NemoChonkAdapter.loaded_runtime_info(real)["flags"]}
 
 
@@ -53,9 +57,13 @@ def behind_the_protocol() -> EngineClient:
     return EngineClient([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, ready_timeout_s=60.0)
 
 
-SHOWN = {  # what /health must say for the flags of the set, and without them
+SHOWN_PREFILL = {  # what /health must say for the prefill flags, on and off
     "fused_wide_prefill": ("rows", "off"), "fused_gdp_prefill": (True, False),
     "expert_batch": (4, 0), "expert_rows": (True, False), "fused_ffn_act": (True, False), "fast_prefill": (True, False),
+}
+SHOWN_DECODE = {  # what /health must say for the four decode flags, on and off
+    "batched_minp": (True, False), "pack_lanes": (True, False),
+    "fused_kv_append": (True, False), "coupled_drafts": (True, False),
 }
 
 
@@ -76,16 +84,35 @@ def serve(*flags: str, **env: str) -> Dict[str, Any]:
 
 
 def test_switch() -> None:
-    assert len(FAST_PREFILL) == len(SHOWN) - 1
-    # run_container.sh passes every flag on, as "0" if it is not set
-    off = {name: "0" for name in FAST_PREFILL}
-    for env in ({}, off):
-        for flags, which in ((("--fast-prefill",), 0), ((), 1)):
-            info = serve(*flags, **env)
-            got, want = {k: info[k] for k in SHOWN}, {k: v[which] for k, v in SHOWN.items()}
-            assert got == want, (flags, got)
-    one = serve(TTMX_FUSED_GDP_PREFILL="1")
-    assert one["fused_gdp_prefill"] and not one["fast_prefill"], "one flag is not the whole set"
+    assert len(FAST_PREFILL) == len(SHOWN_PREFILL) - 1
+    assert len(FAST_DECODE) == len(SHOWN_DECODE)
+    # Default: both fast_prefill and the four decode flags are ON
+    default = serve()
+    assert {k: default[k] for k in SHOWN_PREFILL} == {k: v[0] for k, v in SHOWN_PREFILL.items()}, default
+    assert {k: default[k] for k in SHOWN_DECODE} == {k: v[0] for k, v in SHOWN_DECODE.items()}, default
+
+    # --no-fast-prefill turns off all 5 prefill flags (decode stays on); --no-fast-decode turns off all 4 decode flags
+    no_pf = serve("--no-fast-prefill")
+    assert {k: no_pf[k] for k in SHOWN_PREFILL} == {k: v[1] for k, v in SHOWN_PREFILL.items()}, no_pf
+    assert {k: no_pf[k] for k in SHOWN_DECODE} == {k: v[0] for k, v in SHOWN_DECODE.items()}, no_pf
+    no_dec = serve("--no-fast-decode")
+    assert {k: no_dec[k] for k in SHOWN_PREFILL} == {k: v[0] for k, v in SHOWN_PREFILL.items()}, no_dec
+    assert {k: no_dec[k] for k in SHOWN_DECODE} == {k: v[1] for k, v in SHOWN_DECODE.items()}, no_dec
+
+    # Explicit --fast-prefill / --fast-decode override "0" in env; explicit "0" in env overrides the default
+    off_pf = {name: "0" for name in FAST_PREFILL}
+    off_dec = {name: "0" for name in FAST_DECODE}
+    forced_pf = serve("--fast-prefill", **off_pf)
+    assert {k: forced_pf[k] for k in SHOWN_PREFILL} == {k: v[0] for k, v in SHOWN_PREFILL.items()}, forced_pf
+    env_off = serve(**off_pf, **off_dec)
+    assert {k: env_off[k] for k in SHOWN_PREFILL} == {k: v[1] for k, v in SHOWN_PREFILL.items()}, env_off
+    assert {k: env_off[k] for k in SHOWN_DECODE} == {k: v[1] for k, v in SHOWN_DECODE.items()}, env_off
+
+    # Individual env var can turn off a single flag while keeping the rest on
+    one_pf = serve(TTMX_FUSED_GDP_PREFILL="0")
+    assert not one_pf["fused_gdp_prefill"] and not one_pf["fast_prefill"] and one_pf["fused_ffn_act"], one_pf
+    one_dec = serve(TTMX_BATCHED_MINP="0")
+    assert not one_dec["batched_minp"] and one_dec["pack_lanes"] and one_dec["coupled_drafts"], one_dec
 
 
 def test_workspace_is_never_allocated_under_a_trace() -> None:

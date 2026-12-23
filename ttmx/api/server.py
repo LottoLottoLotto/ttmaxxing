@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Sequ
 
 from ttmx import __version__
 from ttmx.core.interfaces import SamplingConfig, StepCmd, TTModelAdapter
+from ttmx.core.failures import free_frames
 from ttmx.core.kv_pool import KVBlockPool
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB, PrefixCache, PrefixStore
 from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT
@@ -144,6 +145,7 @@ class EngineDriver(Protocol):
     requests_served: int
     lock: threading.Lock
 
+    def count_served(self) -> None: ...
     def generate(self, prompt_ids: List[int], max_new: int, **kwargs: Any) -> Iterator[Tuple[str, Any]]: ...
     def loaded_runtime_info(self) -> Dict[str, Any]:
         """Return actual LOADED runtime configuration from the adapter (never CLI flags)."""
@@ -193,7 +195,20 @@ class _Events(queue.SimpleQueue):
         super().put(item)
 
 
-class InProcessEngine:
+class _ServedRequests:
+    """Counts every answered request once: when its client takes the end of the answer, or by the HTTP handler when a stop
+    string ends it before. The engine cannot count by itself: it may reach the end while the handler finds the stop."""
+
+    def __init__(self) -> None:
+        self.requests_served = 0
+        self._served_lock = threading.Lock()
+
+    def count_served(self) -> None:
+        with self._served_lock:
+            self.requests_served += 1
+
+
+class InProcessEngine(_ServedRequests):
     """Drives a TTModelAdapter directly in-process (ideal for Docker + emx SIGTERM lifecycle)."""
 
     def __init__(
@@ -217,7 +232,7 @@ class InProcessEngine:
         self.startup_s = float(getattr(adapter, "startup_s", 0.0))
         self.ready = True
         self.health_state = "ready"
-        self.requests_served = 0
+        super().__init__()
         self.queue_wait_s_total = 0.0
         self.prefill_s_total = 0.0
         self.decode_s_total = 0.0
@@ -379,7 +394,6 @@ class InProcessEngine:
             decode_s = max(0.0, time.perf_counter() - meta["t_dec0"]) if meta["t_dec0"] > 0 else 0.0
             self.decode_s_total += decode_s
             self.decode_tokens_total += len(req.generated_ids)
-            self.requests_served += 1
             meta["out_q"].put((
                 "done",
                 {
@@ -428,6 +442,7 @@ class InProcessEngine:
         try:
             self._prefixes.restore_slice(req.restore)
         except Exception as exc:
+            self._report_error(exc)
             if meta is not None:
                 meta["out_q"].put(("error", exc))
             with self._sched_cond:
@@ -464,6 +479,12 @@ class InProcessEngine:
                 self._prefixes.finish_state()  # the next one needs the buffer
 
         return {"prefix_state": restore.prefix.state if restore is not None else None, "save_at": cuts, "on_saved": on_saved}
+
+    @staticmethod
+    def _report_error(exc: Exception) -> None:
+        """Log an error of the model, and free the device memory it holds before anything else runs."""
+        traceback.print_exception(type(exc), exc, exc.__traceback__)
+        free_frames(exc)
 
     def _hand_out(self) -> None:
         """Give the clients the tokens of the last step. Called when the next step is launched, or before other work."""
@@ -580,6 +601,7 @@ class InProcessEngine:
                             **self._prefix_args(req, len(req.prompt_ids), whole_prompt=True),
                         )
                     except Exception as exc:
+                        self._report_error(exc)
                         if meta is not None:
                             meta["out_q"].put(("error", exc))
                         with self._sched_cond:
@@ -733,6 +755,7 @@ class InProcessEngine:
                         self.concurrent_decode_time_s += yield_dec_s[0]
                         self.concurrent_prefill_time_s += max(0.0, chunk_wall_s - yield_dec_s[0])
                 except Exception as exc:
+                    self._report_error(exc)
                     if meta is not None:
                         meta["out_q"].put(("error", exc))
                     with self._sched_cond:
@@ -861,6 +884,7 @@ class InProcessEngine:
             if step_mode == "plain_yield_traced" and getattr(self.adapter, "last_step_traced", True) is False:
                 self.mid_prefill_untraced_fallbacks += 1
         except Exception as exc:
+            self._report_error(exc)
             with self._sched_cond:
                 for r in live:
                     m_err = self._req_meta.get(r.req_id)
@@ -1010,6 +1034,8 @@ class InProcessEngine:
                     break
                 if item[0] == "error":
                     raise item[1]
+                if item[0] == "done":
+                    self.count_served()
                 yield item
         finally:
             if not req.finished:
@@ -1150,7 +1176,7 @@ class InProcessEngine:
                 decode_ms = decode_s * 1000.0
                 self.decode_s_total += decode_s
                 self.decode_tokens_total += generated
-                self.requests_served += 1
+                self.count_served()
                 yield (
                     "done",
                     {
@@ -1210,7 +1236,7 @@ class InProcessEngine:
             self.adapter.close()
 
 
-class EngineClient:
+class EngineClient(_ServedRequests):
     """Drives a resident ttmx.engine subprocess over Strata's stdin/stdout line protocol."""
 
     def __init__(self, cmd: List[str], env: Optional[Dict[str, str]] = None, ready_timeout_s: float = 300.0) -> None:
@@ -1223,7 +1249,7 @@ class EngineClient:
         self.has_vision: bool = False
         self.startup_s: float = 0.0
         self.ready: bool = False
-        self.requests_served: int = 0
+        super().__init__()
         self._closed: bool = False
 
         self.proc = subprocess.Popen(
@@ -1305,7 +1331,7 @@ class EngineClient:
                     yield ("reused", int(s[7:]))
                 elif s.startswith("DONE "):
                     p = s.split()
-                    self.requests_served += 1
+                    self.count_served()
                     yield (
                         "done",
                         {
@@ -1440,6 +1466,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "prog_cache_guard": rt.get("prog_cache_guard"),
                     "moe_meta_fast_loaded": rt.get("moe_meta_fast_loaded"),
                     "trace_arena": rt.get("trace_arena"),
+                    "kv_pool_sizing": rt.get("kv_pool_sizing"),
                     "flags": rt.get("flags", {}),
                     "concurrent_decode_share_target": getattr(srv.engine, "_concurrent_decode_share", None),
                     "concurrent_decode_share_achieved": achieved_share,
@@ -1677,7 +1704,7 @@ class _Handler(BaseHTTPRequestHandler):
             gen_iter.close()
 
         if matcher.stopped and not done_meta:
-            srv.engine.requests_served += 1
+            srv.engine.count_served()
 
         t_end = time.perf_counter()
         wall_decode_ms = (t_end - t_first_tok) * 1000.0 if t_first_tok > 0 else 0.0
@@ -1886,7 +1913,7 @@ class _Handler(BaseHTTPRequestHandler):
                         )
 
             if matcher.stopped and not done_meta:
-                srv.engine.requests_served += 1
+                srv.engine.count_served()
             reused = int(done_meta.get("reused", reused_tokens))
             finish_reason = "stop" if matcher.stopped else done_meta.get("finish_reason", "length")
             _sse(
@@ -2037,7 +2064,7 @@ class _Handler(BaseHTTPRequestHandler):
                         _ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": tail_delta}})
                 _ev("content_block_stop", {"type": "content_block_stop", "index": 0})
                 if matcher.stopped and not done_meta:
-                    srv.engine.requests_served += 1
+                    srv.engine.count_served()
                 if matcher.stopped:
                     stop_reason = "stop_sequence"
                     stop_seq = matcher.matched_stop
@@ -2100,7 +2127,7 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             gen_iter.close()
         if matcher.stopped and not done_meta:
-            srv.engine.requests_served += 1
+            srv.engine.count_served()
         think_ids, final_ids = srv.tok.split_thinking_and_final(generated)
         content_blocks: List[Dict[str, Any]] = []
         if think_ids:
@@ -2207,7 +2234,7 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             gen_iter.close()
         if matcher.stopped and not done_meta:
-            srv.engine.requests_served += 1
+            srv.engine.count_served()
         think_ids, final_ids = srv.tok.split_thinking_and_final(generated)
         out_text = srv.tok.decode(final_ids if final_ids else generated, skip_special_tokens=True)
         if matcher.stopped:

@@ -64,22 +64,23 @@ class StopMatcher:
     def _holdback_len(self, text: str) -> int:
         if not text:
             return 0
-        # A7: Always hold back trailing U+FFFD (incomplete multi-byte UTF-8 sequence split across tokens)
+        # A7: Always hold back trailing U+FFFD (incomplete multi-byte UTF-8 sequence split across tokens), and the begin
+        # of a stop string before it, which the finished character may continue
         ufffd_hb = 0
         while ufffd_hb < len(text) and text[-(ufffd_hb + 1)] == "\ufffd":
             ufffd_hb += 1
-        stop_hb = 0
-        if self.stops:
-            max_check = min(len(text), self.max_len - 1)
-            for k in range(max_check, 0, -1):
-                tail = text[-k:]
-                for s in self.stops:
-                    if len(s) > k and s.startswith(tail):
-                        stop_hb = k
-                        break
-                if stop_hb:
-                    break
+        stop_hb = self._stop_begin_len(text)
+        if ufffd_hb:
+            stop_hb = max(stop_hb, 1 + self._stop_begin_len(text[:-1]))
         return max(ufffd_hb, stop_hb)
+
+    def _stop_begin_len(self, text: str) -> int:
+        """Length of the longest end of `text` with which a stop string begins."""
+        for k in range(min(len(text), self.max_len - 1), 0, -1):
+            tail = text[-k:]
+            if any(len(s) > k and s.startswith(tail) for s in self.stops):
+                return k
+        return 0
 
     def feed(self, full_text: str) -> Tuple[str, bool]:
         if self.stopped:

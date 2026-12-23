@@ -54,7 +54,7 @@ def make_adapter() -> Tuple[NemoChonkAdapter, List[str]]:
         setattr(r, name, lambda *a, **k: None)
     a = object.__new__(NemoChonkAdapter)
     vars(a).update(
-        sess=sess, runner=r, _batched=None, _slot_state={}, _solo_active=False, _default_mtp_policy="fixed_k1",
+        sess=sess, runner=r, _batched=None, _slot_state={}, _slot_prefill_states={}, _slot_extra_live={}, _solo_active=False, _default_mtp_policy="fixed_k1",
         _draft_policy=DraftDepthPolicy(), max_seq_len=33024,
     )
     return a, log

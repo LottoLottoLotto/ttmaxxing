@@ -70,6 +70,7 @@ def _make_adapter_after_lone_finish():
     ad._solo_active = False
     ad.runner = MagicMock()
     ad._slot_prefill_states = {}
+    ad._slot_extra_live = {}
     ad._slot_state = {}
 
     batched = MagicMock()
