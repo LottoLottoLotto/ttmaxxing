@@ -59,6 +59,8 @@ class NemoChonkBatchedRunner:
     drafts: Optional[BatchedDrafts] = None  # with TTMX_BATCHED_MTP
     mtp_k_pool: Optional[ttnn.Tensor] = None
     mtp_v_pool: Optional[ttnn.Tensor] = None
+    MIN_ARENA_BYTES = 32 * 1024 * 1024
+    _min_arena_bytes = MIN_ARENA_BYTES
 
     def __init__(
         self,
@@ -74,11 +76,14 @@ class NemoChonkBatchedRunner:
         bytes_per_block: Optional[int] = None,
         use_trace_arena: bool = True,
         trace_arena_shape: Optional[Tuple[int, int, int, int]] = None,
+        min_arena_bytes: int = MIN_ARENA_BYTES,
         strict_yield_accounting: Optional[bool] = None,
         defer_trace_capture: bool = False,
         mtp: Optional[Any] = None,
     ) -> None:
-        """`mtp`: the draft head, if batched decode shall draft (TTMX_BATCHED_MTP)."""
+        """`mtp`: the draft head, if batched decode shall draft (TTMX_BATCHED_MTP). `min_arena_bytes`: DRAM scratch that
+        the traces of others need, which `capture_persistent_traces` puts into the same arena."""
+        self._min_arena_bytes = max(int(min_arena_bytes), self.MIN_ARENA_BYTES)
         import os
         self.model = model
         self.md = model.md
@@ -493,7 +498,6 @@ class NemoChonkBatchedRunner:
         self._compile_all_traces()
 
     # DRAM scratch of the traces, per chip. All of it must fit the arena: capture fails otherwise.
-    MIN_ARENA_BYTES = 32 * 1024 * 1024
     OTHER_SCRATCH_BYTES = 16 * 1024 * 1024  # everything that does not grow with the KV pool (10.4 MiB at B=8)
 
     def _trace_scratch_bytes_per_token(self) -> int:
@@ -512,7 +516,7 @@ class NemoChonkBatchedRunner:
         """Shape of a BF16 tensor that holds the scratch of every (B, tier) trace."""
         per_token = self._trace_scratch_bytes_per_token()
         need = self.OTHER_SCRATCH_BYTES + self._total_pool_blocks * 64 * per_token if per_token else 0
-        rows = -(-max(need, self.MIN_ARENA_BYTES) // (4096 * 2))
+        rows = -(-max(need, self._min_arena_bytes) // (4096 * 2))
         return (1, 1, -(-rows // 256) * 256, 4096)
 
     def _run_batched_graph(self, B: int, kv_len_limit: Optional[int] = None, users: Optional[int] = None) -> None:

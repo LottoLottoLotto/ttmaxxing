@@ -10,6 +10,7 @@ over several chunks, including padded ones.
 """
 from __future__ import annotations
 
+import contextlib
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -240,12 +241,9 @@ def make_layer(tt: FakeTTNN):
     return layer
 
 
-def run(fused: bool, chunks):
-    """Run chunks of (C, valid rows) through one layer; return every output and state, and the stub."""
-    tt = FakeTTNN()
-    state = SimpleNamespace(pos=0, conv_tail3_rm=None, conv_packed=None, S=FakeTensor(torch.zeros(1, H, DK, DV), "float32"))
-    g = torch.Generator().manual_seed(1)
-    seen = []
+@contextlib.contextmanager
+def on_stub(tt: FakeTTNN, fused: bool = True):
+    """Run the layer's real code on `tt`."""
     wy._CONST_CACHE.clear()
     with patch.object(ops, "ttnn", tt), patch.object(gdp, "ttnn", tt), patch.object(wy, "ttnn", tt), \
             patch.object(gdp, "all_reduce_tp", lambda t, **k: t), \
@@ -253,13 +251,23 @@ def run(fused: bool, chunks):
             patch.object(wy_tinv, "run_wy_tinv_fused", fake_tinv), \
             patch.object(wy_scan, "run_wy_scan_fused", fake_scan), \
             patch.dict("os.environ", {"TTMX_FUSED_GDP_PREFILL": "1" if fused else "0"}):
+        yield
+    wy._CONST_CACHE.clear()
+
+
+def run(fused: bool, chunks):
+    """Run chunks of (C, valid rows) through one layer; return every output and state, and the stub."""
+    tt = FakeTTNN()
+    state = SimpleNamespace(pos=0, conv_tail3_rm=None, conv_packed=None, S=FakeTensor(torch.zeros(1, H, DK, DV), "float32"))
+    g = torch.Generator().manual_seed(1)
+    seen = []
+    with on_stub(tt, fused):
         layer = make_layer(tt)
         for C, valid in chunks:
             x = FakeTensor(torch.randn((1, 1, C, DIM), generator=g), "bfloat16")
             out = layer.forward_k2_k3_inplace(x, state, C, {}, valid_len=valid)
             seen += [(f"out {C}/{valid}", out.data[:, :, :valid].clone()), (f"S {C}/{valid}", state.S.data.clone()),
                      (f"conv tail {C}/{valid}", state.conv_tail3_rm.data.clone())]
-    wy._CONST_CACHE.clear()
     return seen, tt
 
 

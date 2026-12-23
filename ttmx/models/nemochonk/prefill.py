@@ -665,6 +665,77 @@ def _dsa_output(dsa_layer, o_tt, C: int, cfg):
     return all_reduce_tp(y_partial, num_links=2 if C >= 64 else 1, consume_input=True)
 
 
+def moe_route_inputs(moe_layer, shortcut_in_bf16, C: int):
+    """Router logits [1, 1, C, 512] FP32 and the experts' input [1, 1, C, 768] BF16."""
+    cfg = moe_layer.cfgs["hifi2_fp32"] if C >= 64 else moe_layer.cfgs["hifi4_fp32"]
+    if C >= 64 and (C % 32 == 0):
+        gd_tt = ttnn.linear(shortcut_in_bf16, moe_layer.w_gd, dtype=ttnn.float32, compute_kernel_config=cfg)
+        rl_tt = ttnn.slice(gd_tt, [0, 0, 0, 0], [1, 1, C, 512])
+        z_f = ttnn.slice(gd_tt, [0, 0, 0, 512], [1, 1, C, 1280])
+        gd_tt.deallocate(True)
+        z_tt = ttnn.typecast(z_f, ttnn.bfloat16)
+        z_f.deallocate(True)
+    else:
+        rl_tt = ttnn.linear(shortcut_in_bf16, moe_layer.gate_w, dtype=ttnn.float32, compute_kernel_config=cfg)
+        z_tt = ttnn.linear(shortcut_in_bf16, moe_layer.down_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+    return rl_tt, z_tt
+
+
+def moe_shared_expert(moe_layer, ffn_in_bf16, C: int):
+    cfg = moe_layer.cfgs["hifi2_fp32"] if C >= 64 else moe_layer.cfgs["hifi4_fp32"]
+    out_dt = ttnn.bfloat16 if C >= 64 else ttnn.float32
+    sh_h = ttnn.linear(ffn_in_bf16, moe_layer.sh_w1, dtype=out_dt, compute_kernel_config=cfg)
+    sh_a = clamped_relu2_tt(sh_h, clamp_scale=moe_layer.clamp_scale, out_dtype=ttnn.bfloat16)
+    sh_h.deallocate(True)
+    sh_p = ttnn.linear(sh_a, moe_layer.sh_w2, dtype=out_dt, compute_kernel_config=cfg)
+    sh_a.deallocate(True)
+    return sh_p if getattr(moe_layer, "rep_shared_bfp8", False) else all_reduce_tp(sh_p, consume_input=True)
+
+
+def moe_grouped_output(moe_layer, z_tt, metadata, G: int, shared_out, C: int, *, on_routed=None, lap=lambda phase: None):
+    """The layer's output from `metadata` (experts, group map, inverse index) with room for `G` groups. Consumes `z_tt` and
+    `shared_out`. `on_routed` sees the normed sum of the experts, `lap` is told when a phase has been launched."""
+    from ttmx.kernels.grouped_experts import expert_batch, expert_rows, grouped_combine, grouped_pack
+
+    cfg = moe_layer.cfgs["hifi2_fp32"] if C >= 64 else moe_layer.cfgs["hifi4_fp32"]
+    out_dt = ttnn.bfloat16 if C >= 64 else ttnn.float32
+    meta_tt, gmap_tt, inv_tt = metadata
+    xp, rp = grouped_pack(z_tt, gmap_tt, meta_tt, G)
+    z_tt.deallocate(False)
+    lap("moe_pack")
+    max_batch, rows = expert_batch(), expert_rows()
+    if max_batch:
+        experts = moe_layer.get_expert_batches(max_batch, rows)
+        y_buf = experts.run(xp, rp, meta_tt, experts.empty_output(G))
+    else:
+        y_buf = ttnn.empty([1, 1, G * 32, 768], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=moe_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        h_buf = ttnn.empty([1, 1, G * 32, 1024], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=moe_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        moe_layer.get_grouped_experts().run(xp, rp, meta_tt, h_buf, y_buf)
+        h_buf.deallocate(False)
+    xp.deallocate(False); rp.deallocate(False)
+    lap("moe_experts")
+
+    rlat_p = grouped_combine(y_buf, inv_tt, selected=moe_layer.topk)
+    y_buf.deallocate(False)
+    lap("moe_combine")
+    rlat_tt = all_reduce_tp(rlat_p, num_links=2, memory_config=ttnn.DRAM_MEMORY_CONFIG, consume_input=True)
+    rlat_n_f = ttnn.rms_norm(rlat_tt, epsilon=moe_layer.norm_eps, weight=moe_layer.routed_norm_w, compute_kernel_config=moe_layer.cfgs["hifi4_fp32"])
+    rlat_tt.deallocate(True)
+    rlat_n = ttnn.typecast(rlat_n_f, ttnn.bfloat16)
+    rlat_n_f.deallocate(True)
+    if on_routed is not None:
+        on_routed(rlat_n)
+    routed_out = ttnn.linear(rlat_n, moe_layer.up_proj, dtype=out_dt, compute_kernel_config=cfg)
+    rlat_n.deallocate(True)
+    out_b = ttnn.add(routed_out, shared_out)
+    routed_out.deallocate(True); shared_out.deallocate(True)
+    out = ttnn.typecast(out_b, ttnn.float32) if out_dt == ttnn.bfloat16 else out_b
+    if out_dt == ttnn.bfloat16:
+        out_b.deallocate(True)
+    lap("moe_up")
+    return out
+
+
 def _moe_chunk_prefill(
     moe_layer,
     ffn_in_bf16,
@@ -688,37 +759,13 @@ def _moe_chunk_prefill(
     if not (1 <= vlen <= C):
         raise ValueError(f"_moe_chunk_prefill: invalid valid_len={vlen} for C={C}")
     cfg = moe_layer.cfgs["hifi2_fp32"] if C >= 64 else moe_layer.cfgs["hifi4_fp32"]
-    out_dt = ttnn.bfloat16 if C >= 64 else ttnn.float32
 
     # 1. Batched router + latent down_proj FIRST so rl_tt D2H starts before shared_expert!
-    if C >= 64 and (C % 32 == 0):
-        gd_tt = ttnn.linear(shortcut_in_bf16, moe_layer.w_gd, dtype=ttnn.float32, compute_kernel_config=cfg)
-        rl_tt = ttnn.slice(gd_tt, [0, 0, 0, 0], [1, 1, C, 512])
-        z_f = ttnn.slice(gd_tt, [0, 0, 0, 512], [1, 1, C, 1280])
-        gd_tt.deallocate(True)
-        z_tt = ttnn.typecast(z_f, ttnn.bfloat16)
-        z_f.deallocate(True)
-    else:
-        rl_tt = ttnn.linear(shortcut_in_bf16, moe_layer.gate_w, dtype=ttnn.float32, compute_kernel_config=cfg)
-        z_tt = ttnn.linear(shortcut_in_bf16, moe_layer.down_proj, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
-
-    def _launch_shared_expert():
-        sh_h = ttnn.linear(ffn_in_bf16, moe_layer.sh_w1, dtype=out_dt, compute_kernel_config=cfg)
-        sh_a = clamped_relu2_tt(sh_h, clamp_scale=moe_layer.clamp_scale, out_dtype=ttnn.bfloat16)
-        sh_h.deallocate(True)
-        sh_p = ttnn.linear(sh_a, moe_layer.sh_w2, dtype=out_dt, compute_kernel_config=cfg)
-        sh_a.deallocate(True)
-        return sh_p if getattr(moe_layer, "rep_shared_bfp8", False) else all_reduce_tp(sh_p, consume_input=True)
+    rl_tt, z_tt = moe_route_inputs(moe_layer, shortcut_in_bf16, C)
 
     if moe_layer.use_k1 and C > 16:
         # S3: Expert-grouped prefill (handles any C > 16 cleanly without unaligned B=16 tile slice/concat!)
-        from ttmx.kernels.grouped_experts import (
-            build_group_metadata_cpu,
-            expert_batch,
-            expert_rows,
-            grouped_combine,
-            grouped_pack,
-        )
+        from ttmx.kernels.grouped_experts import build_group_metadata_cpu
         router_topk = moe_layer.prefill_router_topk
         if router_topk is not None and C not in router_topk.bias_tt:
             router_topk = None  # not a prepared chunk size
@@ -732,7 +779,7 @@ def _moe_chunk_prefill(
         t_m1 = time.perf_counter()
         # Lever P4: launch shared_expert on device IMMEDIATELY after rl_tt D2H so the 4 chips execute
         # sh_w1 -> clamped_relu2 -> sh_w2 -> all_reduce IN PARALLEL while host computes topk + metadata!
-        shared_out = _launch_shared_expert()
+        shared_out = moe_shared_expert(moe_layer, ffn_in_bf16, C)
         if router_topk is not None:
             G = router_topk.build(cand_ids, cand_logits, rl_tt)
             rl_tt.deallocate(True)
@@ -758,61 +805,31 @@ def _moe_chunk_prefill(
                 routing_log.append(topk_ids[r_i].tolist())
         if moe_shape_log is not None:
             moe_shape_log.append((moe_layer.idx, C, vlen, int(G)))
-        t_m2 = time.perf_counter()
-
+        laps = [("moe_meta_h2d", time.perf_counter())]
+        on_routed = None
         if hessian_hook is not None:
             sc_h_cap = ttnn.to_torch(ttnn.get_device_tensors(shortcut_in_bf16)[0])[0, 0, :C, :].float()
             z_h_cap = ttnn.to_torch(ttnn.get_device_tensors(z_tt)[0])[0, 0, :C, :].float()
-        xp, rp = grouped_pack(z_tt, gmap_tt, meta_tt, G)
-        z_tt.deallocate(False)
-        if router_topk is None:  # otherwise the metadata lives in the model's fixed buffers
-            gmap_tt.deallocate(False)
-        t_m3 = time.perf_counter()
-        max_batch, rows = expert_batch(), expert_rows()
-        if max_batch:
-            experts = moe_layer.get_expert_batches(max_batch, rows)
-            y_buf = experts.run(xp, rp, meta_tt, experts.empty_output(G))
-        else:
-            y_buf = ttnn.empty([1, 1, G * 32, 768], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=moe_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            h_buf = ttnn.empty([1, 1, G * 32, 1024], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=moe_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            moe_layer.get_grouped_experts().run(xp, rp, meta_tt, h_buf, y_buf)
-            h_buf.deallocate(False)
-        xp.deallocate(False); rp.deallocate(False)
-        if router_topk is None:
-            meta_tt.deallocate(False)
-        t_m4 = time.perf_counter()
 
-        rlat_p = grouped_combine(y_buf, inv_tt, selected=moe_layer.topk)
-        y_buf.deallocate(False)
-        if router_topk is None:
-            inv_tt.deallocate(False)
-        t_m5 = time.perf_counter()
-        rlat_tt = all_reduce_tp(rlat_p, num_links=2, memory_config=ttnn.DRAM_MEMORY_CONFIG, consume_input=True)
-        rlat_n_f = ttnn.rms_norm(rlat_tt, epsilon=moe_layer.norm_eps, weight=moe_layer.routed_norm_w, compute_kernel_config=moe_layer.cfgs["hifi4_fp32"])
-        rlat_tt.deallocate(True)
-        rlat_n = ttnn.typecast(rlat_n_f, ttnn.bfloat16)
-        rlat_n_f.deallocate(True)
-        if hessian_hook is not None:
-            rlat_h_cap = ttnn.to_torch(ttnn.get_device_tensors(rlat_n)[0])[0, 0, :C, :].float()
-            hessian_hook("moe", moe_layer.idx, sc_h_cap, z_h_cap, topk_ids, rlat_h_cap)
-        routed_out = ttnn.linear(rlat_n, moe_layer.up_proj, dtype=out_dt, compute_kernel_config=cfg)
-        rlat_n.deallocate(True)
-        out_b = ttnn.add(routed_out, shared_out)
-        routed_out.deallocate(True); shared_out.deallocate(True)
-        out = ttnn.typecast(out_b, ttnn.float32) if out_dt == ttnn.bfloat16 else out_b
-        if out_dt == ttnn.bfloat16:
-            out_b.deallocate(True)
-        t_m6 = time.perf_counter()
+            def on_routed(rlat_n) -> None:
+                rlat_h_cap = ttnn.to_torch(ttnn.get_device_tensors(rlat_n)[0])[0, 0, :C, :].float()
+                hessian_hook("moe", moe_layer.idx, sc_h_cap, z_h_cap, topk_ids, rlat_h_cap)
+
+        out = moe_grouped_output(
+            moe_layer, z_tt, (meta_tt, gmap_tt, inv_tt), int(G), shared_out, C, on_routed=on_routed,
+            lap=lambda phase: laps.append((phase, time.perf_counter())))
+        if router_topk is None:  # otherwise the metadata lives in the model's fixed buffers
+            for t in (meta_tt, gmap_tt, inv_tt):
+                t.deallocate(False)
         if timers is not None:
             timers["moe_d2h_sync"] = timers.get("moe_d2h_sync", 0.0) + (t_m1 - t_m0)
-            timers["moe_meta_h2d"] = timers.get("moe_meta_h2d", 0.0) + (t_m2 - t_m1)
-            timers["moe_pack"] = timers.get("moe_pack", 0.0) + (t_m3 - t_m2)
-            timers["moe_experts"] = timers.get("moe_experts", 0.0) + (t_m4 - t_m3)
-            timers["moe_combine"] = timers.get("moe_combine", 0.0) + (t_m5 - t_m4)
-            timers["moe_up"] = timers.get("moe_up", 0.0) + (t_m6 - t_m5)
+            before = t_m1
+            for phase, at in laps:
+                timers[phase] = timers.get(phase, 0.0) + (at - before)
+                before = at
         return out
 
-    shared_out = _launch_shared_expert()
+    shared_out = moe_shared_expert(moe_layer, ffn_in_bf16, C)
     if moe_layer.use_k1:
         B = 16
         router_b, experts_b = moe_layer.get_k1_for_rows(B)
@@ -967,6 +984,27 @@ def _collect_yield_live_tensors(
     return out
 
 
+def embed_tokens(model: NemoChonkModelTT, ids_tt, C: int):
+    """Embeddings [1, 1, C, 3072] FP32 of the tokens [1, C]."""
+    emb_sh = ttnn.embedding(ids_tt, model.emb_w, layout=ttnn.TILE_LAYOUT)
+    emb_4d = ttnn.reshape(emb_sh, (1, 1, C, 768)); emb_sh.deallocate(False)
+    emb_bf16 = all_gather_tp(emb_4d, dim=3); emb_4d.deallocate(True)
+    emb_fp32 = ttnn.typecast(emb_bf16, ttnn.float32); emb_bf16.deallocate(True)
+    return emb_fp32
+
+
+def sublayer_input(model: NemoChonkModelTT, wide: PrefillWide, streams, C: int, read_facs, norm_w):
+    """The normed mix of the streams, [1, 1, C, 3072] BF16."""
+    x = wide.read(streams, read_facs)
+    if C >= 64 and (C % 32 == 0):
+        n_f = ttnn.rms_norm(x, epsilon=model.norm_eps, weight=norm_w, compute_kernel_config=model.cfgs["hifi4_fp32"])
+        n = ttnn.typecast(n_f, ttnn.bfloat16); n_f.deallocate(True)
+    else:
+        n = exact_rmsnorm(x, norm_w, model.norm_eps, out_dtype=ttnn.bfloat16)
+    x.deallocate(True)
+    return wide.full_rows(n)
+
+
 def _chunk_spans(
     tokens: int, base_pos: int, chunk_size: int, aligned_wy_split: bool, pad_to_prepared_ladder: bool
 ) -> List[Tuple[int, int, int]]:
@@ -1088,13 +1126,9 @@ def prefill_chunked(
         t0 = time.perf_counter()
         chunk_toks = token_ids[start:end] + ([int(pad_token_id)] * (C - vlen) if is_padded else [])
         ids_tt = ttnn.from_torch(torch.tensor([chunk_toks], dtype=torch.int32), device=md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
-        emb_sh = ttnn.embedding(ids_tt, model.emb_w, layout=ttnn.TILE_LAYOUT)
-        ids_tt.deallocate(True)
-        emb_4d = ttnn.reshape(emb_sh, (1, 1, C, 768)); emb_sh.deallocate(False)
-        emb_bf16 = all_gather_tp(emb_4d, dim=3); emb_4d.deallocate(True)
-        emb_fp32 = ttnn.typecast(emb_bf16, ttnn.float32); emb_bf16.deallocate(True)
         wide = PrefillWide(md, C)
-        streams = wide.start(emb_fp32)
+        streams = wide.start(embed_tokens(model, ids_tt, C))
+        ids_tt.deallocate(True)
         if layer_hook is not None:
             wide.call_hook(layer_hook, "embed", streams[0], vlen)
         if timers is not None:
@@ -1104,25 +1138,10 @@ def prefill_chunked(
         for blk_i, blk in enumerate(model.blocks):
             mi = blk.mixer_idx
             tw0 = time.perf_counter()
-            a_read = wide.read(streams, model.attn_read_facs[mi])
-            if C >= 64 and (C % 32 == 0):
-                an_f = ttnn.rms_norm(a_read, epsilon=model.norm_eps, weight=model.attn_norm_w[mi], compute_kernel_config=model.cfgs["hifi4_fp32"])
-                attn_in = ttnn.typecast(an_f, ttnn.bfloat16); an_f.deallocate(True)
-            else:
-                attn_in = exact_rmsnorm(a_read, model.attn_norm_w[mi], model.norm_eps, out_dtype=ttnn.bfloat16)
-            a_read.deallocate(True)
-            attn_in = wide.full_rows(attn_in)
+            attn_in = sublayer_input(model, wide, streams, C, model.attn_read_facs[mi], model.attn_norm_w[mi])
             shortcut_in = None
             if blk.ffn_type == "E":
-                fi = blk.ffn_idx
-                sc_read = wide.read(streams, model.sc_read_facs[fi])
-                if C >= 64 and (C % 32 == 0):
-                    sn_f = ttnn.rms_norm(sc_read, epsilon=model.norm_eps, weight=model.sc_norm_w[fi], compute_kernel_config=model.cfgs["hifi4_fp32"])
-                    shortcut_in = ttnn.typecast(sn_f, ttnn.bfloat16); sn_f.deallocate(True)
-                else:
-                    shortcut_in = exact_rmsnorm(sc_read, model.sc_norm_w[fi], model.norm_eps, out_dtype=ttnn.bfloat16)
-                sc_read.deallocate(True)
-                shortcut_in = wide.full_rows(shortcut_in)
+                shortcut_in = sublayer_input(model, wide, streams, C, model.sc_read_facs[blk.ffn_idx], model.sc_norm_w[blk.ffn_idx])
             if timers is not None:
                 timers["wide_norm"] += time.perf_counter() - tw0
 
@@ -1172,14 +1191,7 @@ def prefill_chunked(
             if blk.ffn_idx is not None:
                 fi = blk.ffn_idx
                 tw2 = time.perf_counter()
-                f_read = wide.read(streams, model.ffn_read_facs[fi])
-                if C >= 64 and (C % 32 == 0):
-                    fn_f = ttnn.rms_norm(f_read, epsilon=model.norm_eps, weight=model.ffn_norm_w[fi], compute_kernel_config=model.cfgs["hifi4_fp32"])
-                    ffn_in = ttnn.typecast(fn_f, ttnn.bfloat16); fn_f.deallocate(True)
-                else:
-                    ffn_in = exact_rmsnorm(f_read, model.ffn_norm_w[fi], model.norm_eps, out_dtype=ttnn.bfloat16)
-                f_read.deallocate(True)
-                ffn_in = wide.full_rows(ffn_in)
+                ffn_in = sublayer_input(model, wide, streams, C, model.ffn_read_facs[fi], model.ffn_norm_w[fi])
                 if timers is not None:
                     timers["wide_norm"] += time.perf_counter() - tw2
 

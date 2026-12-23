@@ -359,20 +359,25 @@ class MTPHeadTT:
                 h_src = ttnn.slice(h_in_bf16, [0, 0, 0, 0], [1, 1, C, 3072])
                 own_h = True
 
-        cfg = self.cfgs["hifi4_fp32"]
         ids_tt = ttnn.from_torch(
             torch.tensor([tok_ids_run], dtype=torch.int32),
             device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep,
         )
-        emb_sh = ttnn.embedding(ids_tt, self.emb_w, layout=ttnn.TILE_LAYOUT)
+        rows = self.rows_of(ids_tt, h_src)
         ids_tt.deallocate(True)
+        if own_h:
+            h_src.deallocate(True)
+        return rows
+
+    def rows_of(self, ids_tt, h_src):
+        """(K, V) for the tokens [1, C] on the device and the hidden states [1, 1, C, 3072] before them."""
+        cfg, C_run = self.cfgs["hifi4_fp32"], int(ids_tt.shape[-1])
+        emb_sh = ttnn.embedding(ids_tt, self.emb_w, layout=ttnn.TILE_LAYOUT)
         emb_4d = ttnn.reshape(emb_sh, (1, 1, C_run, 768)); emb_sh.deallocate(False)
         emb_bf16 = all_gather_tp(emb_4d, dim=3)
         e_norm = exact_rmsnorm(emb_bf16, self.norm_e_w, self.eps, out_dtype=ttnn.bfloat16)
         emb_bf16.deallocate(True)
         h_norm = exact_rmsnorm(h_src, self.norm_h_w, self.eps, out_dtype=ttnn.bfloat16)
-        if own_h:
-            h_src.deallocate(True)
 
         xe = ttnn.linear(e_norm, self.mtp_lin_e, dtype=ttnn.float32, compute_kernel_config=cfg)
         e_norm.deallocate(True)

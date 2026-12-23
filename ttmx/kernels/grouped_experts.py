@@ -304,10 +304,16 @@ class PrefillRouteBuffers:
             self.experts_meta.shape[-1], self.group_map.data_ptr(), self.inverse_idx.data_ptr(),
         )
 
+    def device_buffers(self, C: int, groups: Optional[int] = None):
+        """(experts_meta, group_map, inverse_idx) that `upload` writes for a chunk of C rows with that many groups. Up to
+        1,023 groups, more than 128 rows can need, the buffers do not depend on it."""
+        width = next(w for w in self.META_WIDTHS if (groups or 0) + 1 <= w)
+        return self._meta_tt[width], self._group_map_tt[C], self._inverse_tt[C]
+
     def upload(self, C: int):
         """Write the metadata into the fixed device buffers; return (experts_meta, group_map, inverse_idx)."""
-        width = next(w for w in self.META_WIDTHS if int(self.experts_meta[0, 0]) + 1 <= w)
-        out = (self._meta_tt[width], self._group_map_tt[C], self._inverse_tt[C])
+        out = self.device_buffers(C, int(self.experts_meta[0, 0]))
+        width = int(out[0].shape[-1])
         for host, dev in zip((self.experts_meta[:, :width], self.group_map, self.inverse_idx), out):
             rows = host[: dev.shape[2]].view(torch.uint32)[None, None]
             ttnn.copy_host_to_device_tensor(

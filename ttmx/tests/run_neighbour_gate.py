@@ -7,7 +7,7 @@
 
 A reference is one greedy request without drafts on an otherwise empty server, so its KV blocks are 1..n.
 
-  arrival          prompts of 65..4,200 tokens arrive while another user decodes
+  arrival          prompts of 18..4,200 tokens arrive while another user decodes
   short_arrival    prompts of 2..16 tokens arrive while another user decodes
   crossing         answers that cross 2,048 and 8,192 tokens: alone with drafts, and next to another user
   long_neighbour   a user above 2,048 tokens next to three short ones
@@ -170,7 +170,7 @@ def next_to_a_neighbour(gate: Gate, prompts: Sequence[List[int]], at_once: int, 
 
 
 def arrival(gate: Gate) -> None:
-    lengths = (65, 100, 200, 300, 1000, 2047, 2100, 2164, 2228, 2292, 3000, 4095, 4097, 4111, 4200)
+    lengths = (18, 43, 64, 65, 66, 100, 128, 129, 200, 300, 1000, 2047, 2100, 2164, 2228, 2292, 3000, 4095, 4097, 4111, 4200)
     next_to_a_neighbour(gate, [prompt(n, n) for n in lengths], at_once=5)
 
 

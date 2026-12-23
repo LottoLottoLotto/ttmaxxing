@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import hashlib
 import math
 import os
@@ -37,9 +38,10 @@ from ttmx.kernels.grouped_experts import check_server_expert_flags, expert_batch
 from ttmx.models.nemochonk.prefill import prefill_chunked
 from ttmx.models.nemochonk.prefix_io import PrefixIO
 from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
+from ttmx.models.nemochonk.traced_prefill import TracedPrefill
 from ttmx.backend.ttnn import ChipLockManager, DeviceSession
 from ttmx.backend.ttnn.lifecycle import get_free_dram_bytes
-from ttmx.backend.ttnn.trace_arena import corruptible_allocation_scope
+from ttmx.backend.ttnn.trace_arena import TraceScratchArena, corruptible_allocation_scope
 from ttmx.blocks import sampling as _sampling
 from ttmx.core.interfaces import (
     DeviceGroup,
@@ -271,6 +273,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 bytes_per_block=mem_plan.kv_bytes_per_block_per_chip + (draft_bytes_per_block(self.mtp) if batched_mtp else 0),
                 defer_trace_capture=True,
                 mtp=self.mtp if batched_mtp else None,
+                min_arena_bytes=TracedPrefill.ARENA_BYTES if env_flag("TTMX_TRACED_PREFILL") else 0,
             )
             if env_flag("TTMX_PACK_LANES"):
                 self._lanes = LaneAssigner(buckets)
@@ -334,6 +337,8 @@ class NemoChonkAdapter(TTModelAdapter):
                         skip_recapture=True,
                     )
                 self._warm_sparse_chunk_sizes()
+            if warmup and env_flag("TTMX_TRACED_PREFILL"):
+                self._traced_prefill = TracedPrefill(self.runner)
             self.sess.compile_for_capture(self._run_all_graphs)
             if warmup:
                 # Warm solo block-1 direct-offset short traces + sparse long trace BEFORE persistent batched traces go live!
@@ -357,8 +362,12 @@ class NemoChonkAdapter(TTModelAdapter):
             # DRAM arena, after all warmups. Requests beyond that capture their solo traces on demand.
             self.runner.set_block_table(range(1, min(33, self._batched._blocks_per_slot + 1)))
             solo_traces = self.runner.persistent_traces()
+            if self._traced_prefill is not None:
+                solo_traces = [*solo_traces, *self._traced_prefill.traces()]
             if self._batched.capture_persistent_traces(solo_traces):
                 self.runner.persistent = frozenset(name for name, _ in solo_traces)
+                if self._traced_prefill is not None:
+                    self._traced_prefill.live = True
             self.runner.reset_states()
             self._slot_state: Dict[int, _SlotDecodeState] = {s: _SlotDecodeState() for s in range(self.max_slots)}
             if warmup:
@@ -420,7 +429,11 @@ class NemoChonkAdapter(TTModelAdapter):
                     skip_recapture=True,
                 )
             self._warm_sparse_chunk_sizes()
+            if env_flag("TTMX_TRACED_PREFILL"):
+                self._traced_prefill = TracedPrefill(self.runner)
             self.sess.compile_for_capture(self._run_all_graphs)
+            if self._traced_prefill is not None:
+                self._capture_traced_prefill()
             # Capture short-prompt traces (verify_m2_short + verify_m4_short) at end of warmup
             # so the first real request does not pay the one-time +31..45 ms first short capture.
             self.runner.reset_states()
@@ -470,9 +483,26 @@ class NemoChonkAdapter(TTModelAdapter):
                 self._batched.zero_slot(slot)
         self.runner._write_dummy_inputs()
         self.runner.run_all_graphs()
+        if self._traced_prefill is not None:
+            self._traced_prefill.run_graphs()
         if self._prefix_io is not None:
             self._prefix_io.warm_up()
         self.runner.reset_states()
+
+    def _capture_traced_prefill(self) -> None:
+        """In a server with one slot: capture the prefill traces for its whole life, with an arena of their own."""
+        self._own_arena = TraceScratchArena(self.model.md, arena_shape=(1, 1, TracedPrefill.ARENA_BYTES // 8192, 4096))
+
+        def capture(name: str, graph: Callable[[], None]) -> None:
+            with self.sess.capture_trace(name):
+                graph()
+
+        traces = self._traced_prefill.traces()
+        self._own_arena.capture_batch_into_shared_arena(
+            [(n, functools.partial(capture, n, g), functools.partial(self.sess.release_trace, n)) for n, g in traces],
+            rep_mapper=self.runner.rep)
+        self.runner.persistent = frozenset(n for n, _ in traces)
+        self._traced_prefill.live = True
 
     def _warm_sparse_chunk_sizes(self) -> None:
         """Compile sparse prefill for the chunk sizes that the other warmups reach only below 2,048 tokens."""
@@ -504,6 +534,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 "fused_gdp_prefill": env_flag("TTMX_FUSED_GDP_PREFILL"),
                 "expert_batch": expert_batch(),
                 "expert_rows": expert_rows(),
+                "traced_prefill": bool(self._traced_prefill is not None and self._traced_prefill.live),
                 "fused_ffn_act": env_flag("TTMX_FUSED_FFN_ACT"),
                 "coupled_drafts": bool(self.runner is not None and self.runner.coupled_drafts),
                 "pack_lanes": self._lanes is not None,
@@ -602,10 +633,7 @@ class NemoChonkAdapter(TTModelAdapter):
 
     def _release_solo_traces_only(self) -> None:
         """Release the solo traces captured on demand; persistent batched and solo traces and their arena stay."""
-        if self._batched is None:
-            self.sess.release_all_traces()
-            return
-        keep = set(self._batched.live_trace_names())
+        keep = set(self._batched.live_trace_names()) if self._batched is not None else set()
         if self.runner is not None:
             keep |= self.runner.persistent
         for name in list(self.sess._captured_traces.keys()):
@@ -676,6 +704,20 @@ class NemoChonkAdapter(TTModelAdapter):
             raise NotImplementedError("Single-slot NemoChonkAdapter supports slot 0 only; pass max_slots>1 for batched")
         self.runner.reset_states()
         self._slot_state[slot] = _SlotDecodeState()
+
+    _traced_prefill: Optional[TracedPrefill] = None  # with TTMX_TRACED_PREFILL
+    _own_arena: Optional[TraceScratchArena] = None  # of the traces that stay live in a server with one slot
+
+    def _live_arena(self) -> Optional[TraceScratchArena]:
+        """The arena of the traces that stay live while prompts are prefilled."""
+        if self._batched is None:
+            return self._own_arena
+        return self._batched._trace_arena if self._batched._trace_names else None
+
+    def _prefills_from_traces(self, start: int, tokens: int, prompt: int, save_at: Sequence[int]) -> bool:
+        """Whether these `tokens` from `start` on are a whole prompt that the traces serve."""
+        traced = self._traced_prefill
+        return traced is not None and traced.live and start == 0 and tokens == prompt and not save_at and traced.serves(prompt)
 
     _prefix_io: Optional[PrefixIO] = None  # None: prompts always start from their first token
 
@@ -776,6 +818,9 @@ class NemoChonkAdapter(TTModelAdapter):
                     "chunked_prefill_ms": 0.0,
                     "trace_recapture_ms": recap_ms,
                 }
+
+            if is_final and prefix_state is None and self._prefills_from_traces(start_pos, len(toks_chunk), full_len, save_at):
+                return self._prefill_batched_from_traces(slot, toks_chunk, block_table, sampling, t_pre0)
 
             keep_live_traces = (
                 self.supports_traced_yield
@@ -966,7 +1011,7 @@ class NemoChonkAdapter(TTModelAdapter):
             prefill_path = "chunked"
             t_cp0 = time.perf_counter()
             verify_arena = None
-            if self._batched is not None and getattr(self._batched, "_trace_arena", None) is not None and self._batched._trace_names:
+            if self._live_arena() is not None:
                 shape = ("solo_post_prefill", len(prompt_ids) >= PREPARED_CHUNK_LADDER[0])
                 verify_arena = lambda: self._verify_post_prefill_arena(shape_key=shape)
 
@@ -985,6 +1030,12 @@ class NemoChonkAdapter(TTModelAdapter):
                     **kw,
                 )
 
+            if prefix_state is None and self._prefills_from_traces(pos, len(prompt_ids), len(prompt_ids), save_at):
+                prefill_path = "traced"
+                last_lg, last_h_pt = self.runner.prefill_from_traces(
+                    self._traced_prefill, prompt_ids, draft_rows=need_mtp, capture_spec=(need_mtp or bool(req_verify_widths)),
+                    verify_widths_override=req_verify_widths)
+                pos = len(prompt_ids)
             for cut in save_at:
                 more = cut < len(prompt_ids)  # then the conv histories stay on the device, which the check would report
                 last_lg, last_h_pt, _ = prefill(pos, cut, snapshot_gdp=True, skip_recapture=more, verify=None if more else verify_arena)
@@ -1024,6 +1075,22 @@ class NemoChonkAdapter(TTModelAdapter):
             "chunked_prefill_ms": chunked_prefill_ms,
             "trace_recapture_ms": 0.0,  # see last_recapture_ms after the first decode_step
         }
+
+    def _prefill_batched_from_traces(
+        self, slot: int, tokens: List[int], block_table: Sequence[int], sampling: SamplingConfig, t0: float
+    ) -> Tuple[int, Dict[str, Any]]:
+        """A whole short prompt for a slot of a batch. Allocates nothing, so what other prompts hold stays as it is."""
+        n, drafts = len(tokens), self._batched.drafts
+        draft_rows = drafts is not None and sampling.spec_k != 0 and n < self._draft_policy.mtp_disable_pos
+        pools = (self._batched.mtp_k_pool, self._batched.mtp_v_pool, block_table) if draft_rows else None
+        logits = self._traced_prefill.prefill(tokens, block_table, pools)
+        self._batched.load_slot_from_states(slot, self.runner.states, copy_dsa=False)
+        token = _sampling.draw_token(("dense", logits), sampling, abs_pos=n - 1) if sampling.temperature > 0.0 else int(logits.argmax())
+        if draft_rows:
+            drafts.follow(slot)
+            drafts.start(slot, n, self._traced_prefill.read_last_h(), token)
+        ms = (time.perf_counter() - t0) * 1000.0
+        return token, {"prefill_path": "traced", "prefill_ms": ms, "chunked_prefill_ms": ms, "trace_recapture_ms": 0.0}
 
     def _assign_lanes(self, slots: Sequence[int]) -> Tuple[int, List[int]]:
         """(bucket, row of each slot) for a batched step. Without TTMX_PACK_LANES the row is the slot number."""
@@ -1195,27 +1262,23 @@ class NemoChonkAdapter(TTModelAdapter):
     def _check_after_prefill(self) -> None:
         """With batched traces live: a prefill has left no L1 behind, and in DRAM only what other prompts hold and the
         programs it has compiled, which are acknowledged."""
-        if self._batched is None or getattr(self._batched, "_trace_arena", None) is None or not self._batched._trace_names:
+        arena = self._live_arena()
+        if arena is None:
             return
         live = [named for ex in self._slot_extra_live.values() for named in ex] + self._conv_histories()
         grew = self.sess.prog_cache_grew() > 0
-        self._batched._trace_arena.assert_post_prefill_zero_leak(extra_live_tensors=live, prog_cache_grew=grew)
+        arena.assert_post_prefill_zero_leak(extra_live_tensors=live, prog_cache_grew=grew)
         if grew:
-            self.sess.acknowledge_verified_prefill_programs(
-                arena_protected_traces=self._batched._trace_arena.arena_protected_trace_names()
-            )
+            self.sess.acknowledge_verified_prefill_programs(arena_protected_traces=arena.arena_protected_trace_names())
 
     def _verify_post_prefill_arena(self, *, shape_key: Optional[Any] = None) -> None:
-        if self._batched is None or getattr(self._batched, "_trace_arena", None) is None or not self._batched._trace_names:
+        arena = self._live_arena()
+        if arena is None:
             return
         grew = self.sess.prog_cache_grew() > 0
-        self._batched._trace_arena.assert_post_prefill_zero_leak(
-            prog_cache_grew=grew, shape_key=shape_key
-        )
+        arena.assert_post_prefill_zero_leak(prog_cache_grew=grew, shape_key=shape_key)
         if grew:
-            self.sess.acknowledge_verified_prefill_programs(
-                arena_protected_traces=self._batched._trace_arena.arena_protected_trace_names()
-            )
+            self.sess.acknowledge_verified_prefill_programs(arena_protected_traces=arena.arena_protected_trace_names())
 
     def slot_draft_stats(self, slot: int = 0) -> Dict[str, Any]:
         st = self._slot_state.get(slot)
@@ -1234,6 +1297,8 @@ class NemoChonkAdapter(TTModelAdapter):
         try:
             if self._prefix_io is not None:
                 self._prefix_io.deallocate()
+            if self._traced_prefill is not None:
+                self._traced_prefill.deallocate()
             if getattr(self, "runner", None) is not None:
                 self.runner.close()
             if getattr(self, "_batched", None) is not None:

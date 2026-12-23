@@ -1796,3 +1796,8 @@
 - **Answers to such requests change, and usually get longer.** To set another default: `ttmx serve --reasoning-effort low`, or `TTMX_REASONING_EFFORT`. `/props` shows it.
 - **Explicit values work as before:** `none` and `medium` still go into the prompt as they are. `minimal` now counts as `low` and `xhigh` as `max`, and the request log says so. Unknown words are rejected with 400; until now they reached the model as text.
 - The gates that compare texts, and `run_task_accuracy_eval.py`, now ask for `medium`, so their results stay comparable with the older ones.
+
+## 2026-12-23 — `traced-prefill`: short prompts prefill from traces (CPU-tested, card gates pending)
+- **`TTMX_TRACED_PREFILL=1`** prefills whole prompts of 17 to 128 tokens from traces, in a server with one slot and with eight, also while others decode. Off by default; `/health` shows `traced_prefill`. Shorter and longer prompts, and those that start from a saved prefix, take the same path as before.
+- **The answers must not change:** `stage_traced_server_prefill_4chip.py` compares every length with the untraced prefill bit for bit.
+- Measured in `stage_traced_prefill_4chip.py`: 64 ms less at 43 tokens and 53 ms less at 100, with 33 MiB of the trace region per chip.
