@@ -5,7 +5,8 @@
 
 Runs the real `_moe_chunk_prefill` twice on a torch-backed `ttnn` stub, with full logits readback and with device
 candidates, and requires identical routing (ids, FP32 weight bits, group metadata). The stub ranks with noisy keys
-and arbitrary tie order, so the result may only depend on the host-side selection.
+and arbitrary tie order, so the result may only depend on the host-side selection. Every case runs with the C helper
+and with its numpy fallback.
 """
 from __future__ import annotations
 
@@ -32,6 +33,7 @@ from ttmx.core.scheduler import PREPARED_CHUNK_LADDER  # noqa: E402
 E, K, SCALE = 512, 10, 3.16
 DEVICE_KEY_NOISE = 1e-6
 DRAM_BANKS = 8
+C_LIB = ge._MOE_META_LIB
 
 
 class FakeTensor:
@@ -53,7 +55,7 @@ class FakeTTNN:
 
     def __init__(self) -> None:
         self.tensors: list[FakeTensor] = []
-        self.uploads = 0
+        self.device_allocs = 0
         self.elements_read = 0
         self.mutate_ids = lambda ids: ids
         self.gen = torch.Generator().manual_seed(7)
@@ -66,12 +68,21 @@ class FakeTTNN:
         self.tensors.append(t)
         return t
 
-    def from_torch(self, data, *, dtype, layout, device, mesh_mapper, memory_config=None):
-        self.uploads += 1
+    def from_torch(self, data, *, dtype, layout, mesh_mapper, device=None, memory_config=None):
+        if device is None:
+            return FakeTensor(data.clone(), dtype, layout)
+        self.device_allocs += 1
         return self.new(data.clone(), dtype, layout)
 
     def empty(self, shape, *, dtype, layout, device, memory_config):
         return self.new(torch.zeros(1, 1, 1, 1), dtype, layout)
+
+    def ReplicateTensorToMesh(self, device):
+        return "replicate"
+
+    def copy_host_to_device_tensor(self, host, dev):
+        assert dev.live and host.shape == dev.shape and host.dtype == dev.dtype and host.layout == dev.layout
+        dev.data = host.data
 
     def get_device_tensors(self, t):
         return [t] * 4
@@ -128,15 +139,17 @@ def route(logits: torch.Tensor, biases: torch.Tensor, valid_len=None, *, device_
     seen = SimpleNamespace(routing=[], shapes=[], tt=tt)
 
     def combine(y, inv_tt, selected):
-        seen.inv = inv_tt.data
+        seen.inv = inv_tt.data.to(torch.int64) & 0xFFFFFFFF
         return tt.new(torch.zeros(1, 1, 1, 1))
 
     def pack(z, gmap_tt, meta_tt, G):
-        seen.gmap, seen.meta = gmap_tt.data, meta_tt.data
+        # Fixed buffers have room for more groups; the kernels read the first G rows only.
+        seen.G, seen.gmap = G, gmap_tt.data[:, :, :G].to(torch.int64) & 0xFFFFFFFF
+        seen.meta = meta_tt.data.to(torch.int64)
         return tt.new(torch.zeros(1, 1, 1, 1)), tt.new(torch.zeros(1, 1, 1, 1))
 
     def build(ids, weights, num_experts):
-        seen.ids, seen.weights = ids.clone(), weights.clone()
+        seen.ids, seen.weights = ids.to(torch.int32), weights.clone()
         return real_build(ids, weights, num_experts)
 
     def consume(t, **_):
@@ -144,12 +157,14 @@ def route(logits: torch.Tensor, biases: torch.Tensor, valid_len=None, *, device_
         return tt.new(torch.zeros(1, 1, 1, 1))
 
     real_build = ge.build_group_metadata_cpu
-    with patch.object(moe_mod, "ttnn", tt), patch.object(pf, "ttnn", tt), \
+    with patch.object(moe_mod, "ttnn", tt), patch.object(pf, "ttnn", tt), patch.object(ge, "ttnn", tt), \
             patch.object(pf, "all_reduce_tp", consume), \
             patch.object(pf, "clamped_relu2_tt", lambda t, **_: tt.new(t.data)), \
             patch.object(ge, "build_group_metadata_cpu", build), \
             patch.object(ge, "grouped_pack", pack), patch.object(ge, "grouped_combine", combine):
-        router = moe_mod.PrefillRouterTopk(None, biases, K, SCALE) if device_topk else None
+        router = None
+        if device_topk:
+            router = moe_mod.PrefillRouterTopk("mesh", biases, K, SCALE, ge.PrefillRouteBuffers("mesh", E, K))
         if mutate_ids is not None:
             tt.mutate_ids = mutate_ids
         if tweak is not None:
@@ -157,14 +172,14 @@ def route(logits: torch.Tensor, biases: torch.Tensor, valid_len=None, *, device_
         weight = FakeTensor(torch.zeros(1, 1, 1, 1), "bfloat16")
         w_gd = FakeTensor(torch.cat([logits, torch.zeros(C, 768)], dim=1)[None, None], "gate_and_down")
         layer = SimpleNamespace(
-            idx=5, md=None, use_k1=True, num_experts=E, topk=K, routed_scale=SCALE, router_biases=biases,
+            idx=5, md="mesh", use_k1=True, num_experts=E, topk=K, routed_scale=SCALE, router_biases=biases,
             prefill_router_topk=router, cfgs={"hifi2_fp32": None, "hifi4_fp32": None}, clamp_scale=16.0,
             norm_eps=1e-5, w_gd=w_gd, sh_w1=weight, sh_w2=weight, up_proj=weight, routed_norm_w=weight,
             get_grouped_experts=lambda: SimpleNamespace(run=lambda *a: None),
         )
         x = FakeTensor(torch.zeros(1, 1, C, 1), "bfloat16")
         persistent = list(tt.tensors)
-        tt.uploads = 0
+        tt.device_allocs = 0
         out = pf._moe_chunk_prefill(
             layer, x, x, C, None, routing_log=seen.routing, valid_len=valid_len, moe_shape_log=seen.shapes,
             hessian_hook=hessian_hook,
@@ -172,7 +187,9 @@ def route(logits: torch.Tensor, biases: torch.Tensor, valid_len=None, *, device_
     leaked = [t for t in tt.tensors if t.live and t is not out and t not in persistent]
     assert not leaked, f"{len(leaked)} device tensors left allocated"
     assert all(t.live for t in persistent)
-    assert tt.uploads == 3, "only the 3 metadata tensors may be uploaded per chunk"
+    if router is not None and C in router.bias_tt:
+        assert tt.device_allocs == 0, "metadata must go into the fixed buffers"
+        seen.ids, seen.weights = router.buffers.ids[:len(seen.routing)], router.buffers.weights[:len(seen.routing)]
     seen.reread_rows = router.reread_rows if router is not None else None
     return seen
 
@@ -181,7 +198,7 @@ def same(a: SimpleNamespace, b: SimpleNamespace) -> bool:
     return (
         torch.equal(a.ids, b.ids)
         and torch.equal(a.weights.view(torch.int32), b.weights.view(torch.int32))
-        and torch.equal(a.meta, b.meta) and torch.equal(a.gmap, b.gmap) and torch.equal(a.inv, b.inv)
+        and a.G == b.G and torch.equal(a.meta, b.meta) and torch.equal(a.gmap, b.gmap) and torch.equal(a.inv, b.inv)
         and a.routing == b.routing and a.shapes == b.shapes
     )
 
@@ -264,8 +281,9 @@ def test_padded_rows_are_not_routed():
     assert len(hooked) == 1 and torch.equal(hooked[0], full.ids)
     G = int(dev.meta[0, 0, 0, 0])
     assert (dev.meta[0, 0, 0, 1 : 1 + G] < 200).all()
-    assert (dev.gmap[0, 0, :, :32] < vlen).all()
-    assert (dev.inv[0, 0, vlen:] == -1).all()
+    tokens = dev.gmap[0, 0, :, :32]
+    assert (tokens[tokens != 0xFFFFFFFF] < vlen).all()
+    assert (dev.inv[0, 0, vlen:] == 0xFFFFFFFF).all()
 
     def leak_padded_row(router):
         read = router.read_candidates
@@ -290,11 +308,76 @@ def test_device_id_order():
     print("PASS test_device_id_order (including mutation check)")
 
 
-if __name__ == "__main__":
+def test_thread_count_does_not_change_the_match():
+    """torch.sigmoid's last bit depends on how threads split the logits; the match must hold for any split.
+
+    The best experts sit where a thread's share ends, the only place where scalar code runs. torch 2.5.1 (the engine's)
+    has different bits there; torch 2.16 does not, so on 2.16 this test cannot fail for that reason.
+    """
+    before = torch.get_num_threads()
+    try:
+        for threads in (3, 7, 8):
+            torch.set_num_threads(threads)
+            for C, vlen in ((256, 130), (2048, 1999), (4096, 4069)):
+                for seed in range(4):
+                    logits, biases = random_case(C, seed)
+                    share = -(-vlen * E // min(threads, -(-vlen * E // 32768)))
+                    flat = logits.view(-1)
+                    for end in range(share, vlen * E + 1, share):
+                        flat[end - share % 32 : end] += 3.0
+                    full = route(logits, biases, vlen, device_topk=False)
+                    assert same(full, route(logits, biases, vlen, device_topk=True)), f"{threads} threads, {vlen} rows"
+    finally:
+        torch.set_num_threads(before)
+    print("PASS test_thread_count_does_not_change_the_match")
+
+
+def test_scattered_ties_read_only_their_tile_rows():
+    C, rows = 4096, (3, 1500, 1501, 4090)
+    logits, _ = random_case(C, seed=6)
+    for r in rows:
+        order = logits[r].argsort(descending=True)
+        logits[r, order[4]] = logits[r, order[3]]
+    full = route(logits, torch.zeros(E), device_topk=False)
+    dev = route(logits, torch.zeros(E), device_topk=True)
+    assert same(full, dev) and dev.reread_rows == len(rows)
+    assert dev.tt.elements_read == 2 * C * 32 + 3 * 32 * E
+    print("PASS test_scattered_ties_read_only_their_tile_rows")
+
+
+def test_bad_device_id_is_rejected():
+    logits, biases = random_case(64, seed=7)
+
+    def corrupt(ids):
+        ids[0, 0, 5, 31] = E
+        return ids
+
+    real_gather = FakeTTNN.gather
+    with patch.object(FakeTTNN, "gather", lambda s, t, d, i: real_gather(s, t, d, FakeTensor(i.data % E, i.dtype))):
+        try:
+            route(logits, biases, device_topk=True, mutate_ids=corrupt)
+        except (RuntimeError, IndexError):
+            print("PASS test_bad_device_id_is_rejected")
+            return
+    raise AssertionError("out-of-range expert id was accepted")
+
+
+def run_all():
     test_random_logits_match_full_readback()
     test_tied_logits_match_full_readback()
     test_single_tied_row_rereads_one_tile_row()
+    test_scattered_ties_read_only_their_tile_rows()
     test_crowded_cutoff_is_not_trusted()
     test_padded_rows_are_not_routed()
     test_device_id_order()
+    test_thread_count_does_not_change_the_match()
+    test_bad_device_id_is_rejected()
+
+
+if __name__ == "__main__":
+    assert C_LIB is not None, f"C helper not usable: {ge._MOE_META_FALLBACK_REASON}; run `make host-kernels`"
+    for lib in (C_LIB, None):
+        ge._MOE_META_LIB = lib
+        print(f"--- metadata backend: {ge.moe_meta_backend()}")
+        run_all()
     print("ALL PASSED")

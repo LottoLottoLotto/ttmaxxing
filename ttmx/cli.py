@@ -148,6 +148,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         env = os.environ.copy()
         env["PYTHONPATH"] = f"{root}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(root)
         suites = [
+            ("host_kernels_build", [sys.executable, str(root / "ttmx/kernels/host_build.py")]),
             ("import_lint", [sys.executable, str(root / "ttmx/tests/test_import_lint.py")]),
             ("core_and_mock", [sys.executable, str(root / "ttmx/tests/test_core_and_mock.py")]),
             ("m2_contract", [sys.executable, str(root / "ttmx/tests/test_m2_contract.py")]),

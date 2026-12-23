@@ -917,43 +917,53 @@ def _moe_chunk_prefill(
         # sh_w1 -> clamped_relu2 -> sh_w2 -> all_reduce IN PARALLEL while host computes topk + metadata!
         shared_out = _launch_shared_expert()
         if router_topk is not None:
-            topk_ids, topk_weights = router_topk.select(cand_ids, cand_logits, rl_tt)
+            G = router_topk.build(cand_ids, cand_logits, rl_tt)
             rl_tt.deallocate(True)
+            meta_tt, gmap_tt, inv_tt = router_topk.buffers.upload(C)
+            if routing_log is not None or hessian_hook is not None:
+                topk_ids = router_topk.buffers.ids[:vlen].to(torch.int64)  # the buffer is reused by the next layer
         else:
             topk_ids, topk_weights = sigmoid_bias_topk(
                 r_logits, moe_layer.router_biases, topk=moe_layer.topk, routed_scale=moe_layer.routed_scale
             )
+            if vlen < C:
+                # Build metadata strictly from valid rows [0..vlen), then pad inverse_idx to C with -1 (0xffffffff)
+                meta_h, gmap_h, inv_v, G = build_group_metadata_cpu(topk_ids, topk_weights, moe_layer.num_experts)
+                inv_h = torch.full((1, 1, C, 32), -1, dtype=torch.int32)
+                inv_h[:, :, :vlen, :] = inv_v
+            else:
+                meta_h, gmap_h, inv_h, G = build_group_metadata_cpu(topk_ids, topk_weights, moe_layer.num_experts)
+            meta_tt = ttnn.from_torch(meta_h, device=moe_layer.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
+            gmap_tt = ttnn.from_torch(gmap_h, device=moe_layer.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
+            inv_tt = ttnn.from_torch(inv_h, device=moe_layer.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
         if routing_log is not None:
             for r_i in range(vlen):
                 routing_log.append(topk_ids[r_i].tolist())
-        if vlen < C:
-            # Build metadata strictly from valid rows [0..vlen), then pad inverse_idx to C with -1 (0xffffffff)
-            meta_h, gmap_h, inv_v, G = build_group_metadata_cpu(topk_ids, topk_weights, moe_layer.num_experts)
-            inv_h = torch.full((1, 1, C, 32), -1, dtype=torch.int32)
-            inv_h[:, :, :vlen, :] = inv_v
-        else:
-            meta_h, gmap_h, inv_h, G = build_group_metadata_cpu(topk_ids, topk_weights, moe_layer.num_experts)
         if moe_shape_log is not None:
             moe_shape_log.append((moe_layer.idx, C, vlen, int(G)))
-        meta_tt = ttnn.from_torch(meta_h, device=moe_layer.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
-        gmap_tt = ttnn.from_torch(gmap_h, device=moe_layer.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
-        inv_tt = ttnn.from_torch(inv_h, device=moe_layer.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
         t_m2 = time.perf_counter()
 
         if hessian_hook is not None:
             sc_h_cap = ttnn.to_torch(ttnn.get_device_tensors(shortcut_in_bf16)[0])[0, 0, :C, :].float()
             z_h_cap = ttnn.to_torch(ttnn.get_device_tensors(z_tt)[0])[0, 0, :C, :].float()
         xp, rp = grouped_pack(z_tt, gmap_tt, meta_tt, G)
-        z_tt.deallocate(False); gmap_tt.deallocate(False)
+        z_tt.deallocate(False)
+        if router_topk is None:  # otherwise the metadata lives in the model's fixed buffers
+            gmap_tt.deallocate(False)
         t_m3 = time.perf_counter()
         h_buf = ttnn.empty([1, 1, G * 32, 1024], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=moe_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         y_buf = ttnn.empty([1, 1, G * 32, 768], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=moe_layer.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         moe_layer.get_grouped_experts().run(xp, rp, meta_tt, h_buf, y_buf)
-        xp.deallocate(False); rp.deallocate(False); meta_tt.deallocate(False); h_buf.deallocate(False)
+        xp.deallocate(False); rp.deallocate(False)
+        if router_topk is None:
+            meta_tt.deallocate(False)
+        h_buf.deallocate(False)
         t_m4 = time.perf_counter()
 
         rlat_p = grouped_combine(y_buf, inv_tt, selected=moe_layer.topk)
-        y_buf.deallocate(False); inv_tt.deallocate(False)
+        y_buf.deallocate(False)
+        if router_topk is None:
+            inv_tt.deallocate(False)
         t_m5 = time.perf_counter()
         rlat_tt = all_reduce_tp(rlat_p, num_links=2, memory_config=ttnn.DRAM_MEMORY_CONFIG, consume_input=True)
         rlat_n_f = ttnn.rms_norm(rlat_tt, epsilon=moe_layer.norm_eps, weight=moe_layer.routed_norm_w, compute_kernel_config=moe_layer.cfgs["hifi4_fp32"])
