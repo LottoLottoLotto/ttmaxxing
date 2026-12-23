@@ -71,6 +71,7 @@ CID=$(docker run -d --name "$CNAME" \
   -e TTMX_MOE_DEVICE_TOPK="${TTMX_MOE_DEVICE_TOPK:-0}" \
   -e TTMX_FUSED_WIDE_PREFILL="${TTMX_FUSED_WIDE_PREFILL:-0}" \
   -e TTMX_FUSED_GDP_PREFILL="${TTMX_FUSED_GDP_PREFILL:-0}" \
+  -e TTMX_EXPERT_BATCH="${TTMX_EXPERT_BATCH:-0}" \
   "${EXTRA_ENV[@]}" \
   --entrypoint "$PY" \
   "$IMAGE" \

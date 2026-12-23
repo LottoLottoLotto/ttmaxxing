@@ -19,7 +19,7 @@ import torch
 import ttnn
 
 from nemochonk_ref import decode_mxfp4, sigmoid_bias_topk
-from ttmx.kernels.grouped_experts import PrefillRouteBuffers, moe_meta_backend
+from ttmx.kernels.grouped_experts import NemoChonkExpertBatches, PrefillRouteBuffers, moe_meta_backend
 from ttmx.kernels.k1_moe import (
     NemoChonkBatchedExperts,
     NemoChonkFusedRouter,
@@ -318,6 +318,7 @@ class ShortcutMoETT:
         self.k1_router = None
         self.k1_experts = None
         self.prefill_router_topk: Optional[PrefillRouterTopk] = None
+        self._expert_batches: Dict[int, NemoChonkExpertBatches] = {}
 
         if use_k1:
             if route_buffers is not None:
@@ -580,6 +581,15 @@ class ShortcutMoETT:
                 latent=768, intermediate=1024, num_experts=self.num_experts, splits=4,
             )
         return self._grouped_experts
+
+    def get_expert_batches(self, max_batch: int) -> NemoChonkExpertBatches:
+        """The expert kernel for TTMX_EXPERT_BATCH=max_batch, kept so that its program is built once."""
+        if max_batch not in self._expert_batches:
+            self._expert_batches[max_batch] = NemoChonkExpertBatches(
+                self.md, self.w1_bank, self.w2_bank, max_batch=max_batch,
+                latent=768, intermediate=1024, num_experts=self.num_experts,
+            )
+        return self._expert_batches[max_batch]
 
     def forward_k1_verify_M_inplace(self, ffn_in_bf16, shortcut_in_bf16, M: int, k1_bufs: dict):
         """Fully on-device M-row S6-MoE / K1 ShortcutMoE verify (M in {1, 2, 4}; 10 launches/layer)."""

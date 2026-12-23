@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: © 2026 Lottolabs
+# SPDX-License-Identifier: Apache-2.0
+"""Protocol and buffer checks for the batched expert kernel (`TTMX_EXPERT_BATCH`), without a device.
+
+The kernel source itself runs on the host in kernel_sim/expert_batches_sim.cpp, which reports deadlocks, pushes that
+wrap mid-buffer, reads of unwritten tiles and wrong output tiles.
+"""
+from __future__ import annotations
+
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+try:
+    import ttnn  # noqa: F401
+except ImportError:
+    sys.modules["ttnn"] = MagicMock()
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from ttmx.kernels.grouped_experts import EXPERT_BATCH_SIZES, NemoChonkExpertBatches, expert_batch  # noqa: E402
+
+KERNEL = ROOT / "ttmx" / "kernels" / "src" / "nemochonk_expert_batches.cpp"
+SIM = ROOT / "ttmx" / "tests" / "kernel_sim" / "expert_batches_sim.cpp"
+REAL, TINY = (24, 32), (8, 16)  # latent and hidden tiles
+
+
+def weight_pages(dims, cap: int) -> int:
+    return NemoChonkExpertBatches.plan_buffers(*dims, cap, 1088)[1][0]
+
+
+def build(tmp: Path, dims, cap: int, source: str) -> Path:
+    """Compile the kernel, minus its device headers, into the simulator."""
+    kernel = tmp / "kernel.inc"
+    kernel.write_text(re.sub(r'^#include .*$', "", source, flags=re.M))
+    exe = tmp / f"sim_{dims[0]}_{cap}"
+    subprocess.run(
+        [shutil.which("c++") or "c++", "-std=c++17", "-O1", "-w", "-pthread", f'-DSIM_KERNEL="{kernel}"',
+         f"-DSIM_LATENT={dims[0]}", f"-DSIM_HIDDEN={dims[1]}", f"-DSIM_CAP={cap}", str(SIM), "-o", str(exe)],
+        check=True,
+    )
+    return exe
+
+
+def simulate(exe: Path, dims, cap: int, workers: int, counts) -> str:
+    groups = [str(e) for e, n in enumerate(counts) for _ in range(n)]
+    done = subprocess.run([str(exe), str(weight_pages(dims, cap)), str(workers), *groups],
+                          capture_output=True, text=True, timeout=60)
+    return done.stdout.strip() or f"exit {done.returncode}"
+
+
+def cases(cap: int):
+    rng = random.Random(cap)
+    yield "no groups", []
+    yield "one group", [0, 1]
+    yield "full batches", [cap, 0, cap]
+    yield "short batch", [0, max(1, cap - 1)]
+    yield "more groups than a batch", [2 * cap + 1]
+    yield "mixed", [rng.choice((0, 1, 1, 2, 3, cap, cap + 1, 3 * cap - 1)) for _ in range(12)]
+
+
+def test_kernel_protocol():
+    source = KERNEL.read_text()
+    with tempfile.TemporaryDirectory() as tmp:
+        for dims in (TINY, REAL):
+            for cap in EXPERT_BATCH_SIZES:
+                exe = build(Path(tmp), dims, cap, source)
+                for name, counts in cases(cap):
+                    for workers in (1, 3, 110):
+                        got = simulate(exe, dims, cap, workers, counts)
+                        assert got == "OK", f"{dims}, batch {cap}, {name}, {workers} cores: {got}"
+    print("PASS test_kernel_protocol")
+
+
+def test_simulator_catches_broken_protocols():
+    source, cap = KERNEL.read_text(), 4
+    mutations = {
+        "short pop": ("cb_pop_front(cb_y, cap)", "cb_pop_front(cb_y, n)"),
+        "no end marker": ("send_batch(cb_batch_t, 0, 0);", ""),
+        "push of n groups": ("cb_push_back(cb_x, cap * latent);", "cb_push_back(cb_x, n * latent);"),
+        "h indexed by order": ("g * hidden + column)", "g * hidden + i)"),
+        "input popped early": ("cb_wait_front(cb_route, cap);",
+                               "cb_wait_front(cb_route, cap); cb_pop_front(cb_x, cap * latent);"),
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, (old, new) in mutations.items():
+            assert source.count(old) == 1, name
+            exe = build(Path(tmp), TINY, cap, source.replace(old, new))
+            assert simulate(exe, TINY, cap, 1, [3, 1]).startswith("FAIL"), f"{name} went unnoticed"
+    print("PASS test_simulator_catches_broken_protocols")
+
+
+def test_buffers_fit_and_never_wrap_mid_column():
+    for cap in EXPERT_BATCH_SIZES:
+        pages = NemoChonkExpertBatches.plan_buffers(*REAL, cap, 1088)
+        assert pages[1][0] == 96
+        assert sum(n * size for n, size in pages.values()) <= NemoChonkExpertBatches.L1_BUDGET
+    try:
+        NemoChonkExpertBatches.plan_buffers(*REAL, 16, 1088)
+    except ValueError as e:
+        assert "L1" in str(e)
+    else:
+        raise AssertionError("16 groups do not fit in L1")
+    print("PASS test_buffers_fit_and_never_wrap_mid_column")
+
+
+def test_flag():
+    for raw, want in ((None, 0), ("", 0), ("0", 0), ("4", 4), (" 8 ", 8)):
+        env = {} if raw is None else {"TTMX_EXPERT_BATCH": raw}
+        with patch.dict(os.environ, env):
+            if raw is None:
+                os.environ.pop("TTMX_EXPERT_BATCH", None)
+            assert expert_batch() == want
+    for raw in ("3", "16", "on"):
+        with patch.dict(os.environ, {"TTMX_EXPERT_BATCH": raw}):
+            try:
+                expert_batch()
+            except ValueError:
+                continue
+        raise AssertionError(f"{raw!r} was accepted")
+    print("PASS test_flag")
+
+
+if __name__ == "__main__":
+    test_kernel_protocol()
+    test_simulator_catches_broken_protocols()
+    test_buffers_fit_and_never_wrap_mid_column()
+    test_flag()
+    print("ALL PASSED")

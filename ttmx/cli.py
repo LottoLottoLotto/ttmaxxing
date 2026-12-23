@@ -165,6 +165,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("fused_wide_prefill", [sys.executable, str(root / "ttmx/tests/test_fused_wide_prefill_cpu.py")]),
             ("wide_rows_prefill", [sys.executable, str(root / "ttmx/tests/test_wide_rows_prefill_cpu.py")]),
             ("fused_gdp_prefill", [sys.executable, str(root / "ttmx/tests/test_fused_gdp_prefill_cpu.py")]),
+            ("expert_batches", [sys.executable, str(root / "ttmx/tests/test_expert_batches_cpu.py")]),
             ("lookup_drafter", [sys.executable, str(root / "ttmx/tests/test_lookup_drafter.py")]),
             ("trace_prog_cache_guard", [sys.executable, str(root / "ttmx/tests/test_trace_prog_cache_guard.py")]),
             ("dangling_solo_trace_fix", [sys.executable, str(root / "ttmx/tests/test_dangling_solo_trace_fix.py")]),
