@@ -212,6 +212,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("short_prompt_traces_cpu", [sys.executable, str(root / "ttmx/tests/test_short_prompt_traces_cpu.py")]),
             ("chunk_plan_cpu", [sys.executable, str(root / "ttmx/tests/test_chunk_plan_cpu.py")]),
             ("conv_history_cpu", [sys.executable, str(root / "ttmx/tests/test_conv_history_cpu.py")]),
+            ("batched_tiers", [sys.executable, str(root / "ttmx/tests/test_batched_tiers_cpu.py")]),
             ("decode_tier_cpu", [sys.executable, str(root / "ttmx/tests/test_decode_tier_cpu.py")]),
             ("kv_wipe_cpu", [sys.executable, str(root / "ttmx/tests/test_kv_wipe_cpu.py")]),
             ("neighbour_gate_cpu", [sys.executable, str(root / "ttmx/tests/test_neighbour_gate_cpu.py")]),

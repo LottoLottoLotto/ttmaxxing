@@ -1467,6 +1467,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "moe_meta_fast_loaded": rt.get("moe_meta_fast_loaded"),
                     "trace_arena": rt.get("trace_arena"),
                     "kv_pool_sizing": rt.get("kv_pool_sizing"),
+                    "batched_steps_by_tier": rt.get("batched_steps_by_tier"),
                     "flags": rt.get("flags", {}),
                     "concurrent_decode_share_target": getattr(srv.engine, "_concurrent_decode_share", None),
                     "concurrent_decode_share_achieved": achieved_share,

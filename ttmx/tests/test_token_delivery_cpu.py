@@ -323,7 +323,7 @@ def test_the_model_reports_the_launch() -> None:
             _trace_names=names, rep=None, use_batched_paged_sdpa=True, _use_shared_dsa_pool=False,
             bufs={2: {"toks": None, "slot_ids": None, "pos_list": [None] * 2}},
             session=SimpleNamespace(execute_trace=lambda *a, **k: log.append("launch")),
-            kv_tier_for_pos=lambda pos: 2048,
+            tier_for_step=lambda *a: 2048, steps_by_tier={2048: 0},
             ensure_trace=lambda B, tier: (log.append("capture"), names.update({(B, tier): "t"})),
             _run_batched_graph=lambda B, tier: log.append("untraced"),
             read_logits=MagicMock(side_effect=Read))

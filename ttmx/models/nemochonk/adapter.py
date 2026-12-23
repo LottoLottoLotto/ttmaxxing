@@ -509,6 +509,7 @@ class NemoChonkAdapter(TTModelAdapter):
         }
         if self._batched is not None and getattr(self._batched, "kv_pool_sizing_info", None):
             info["kv_pool_sizing"] = dict(self.kv_pool_sizing_info)
+            info["batched_steps_by_tier"] = {str(k): self._batched.steps_by_tier[k] for k in self._batched.kv_tiers}
         if self._batched is not None and getattr(self._batched, "_trace_arena", None) is not None:
             info["trace_arena"] = self._batched._trace_arena.stats()
             info["trace_arena"]["trace_region_mib_per_chip"] = self._batched.trace_region_mib_per_chip
@@ -1029,8 +1030,7 @@ class NemoChonkAdapter(TTModelAdapter):
                     bt_rows[b] = tuple(int(x) for x in cmd.block_tables[i])
             want = dict(self._logits_request(rows), on_launched=cmd.on_launched)
             if cmd.mode == "plain_yield_traced":
-                max_pos = max((int(p) for s, p in zip(sids, poss) if int(s) >= 0), default=0)
-                kv_lim = self._batched.kv_tier_for_pos(max_pos)
+                kv_lim = self._batched.tier_for_step(sids, poss, bt_rows)
                 if (
                     self._batched.has_live_trace(B, kv_lim)
                     and self._yield_live_tensors is not None

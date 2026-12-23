@@ -13,7 +13,9 @@ Strict bit-identity contract:
 """
 from __future__ import annotations
 
+import collections
 import functools
+import itertools
 import struct
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -47,6 +49,9 @@ from ttmx.models.nemochonk.prefill import prefill_chunked
 class NemoChonkBatchedRunner:
     """Traced multi-sequence decode runner for B in {2, 4, 8} with max_slots=8."""
 
+    # Above 2,048 tokens a step scores the first rows of the KV pool, as many as the smallest of these tiers that holds
+    # all blocks in use, or else the whole pool. The time of a step grows with the rows, the result does not depend on them.
+    SCAN_TIERS = (32768, 131072)
     # min_p candidates reach this far below the largest logit; the same as in NemoChonkSpecRunner.
     MINP_MARGIN = 5.5
 
@@ -91,15 +96,10 @@ class NemoChonkBatchedRunner:
         self.dsa_ids = [b.mixer_idx for b in model.blocks if b.mixer_type != "M"]
         if self.use_batched_paged_sdpa:
             self.kv_tiers = (self.slot_ctx_len,)
-        elif self.use_lc1_sparse:
-            # LC1 sparse decode has exactly 2 distinct graphs per B: <= 2048 (dense) and > 2048 (sparse).
-            tiers = [2048] if 2048 < self.slot_ctx_len else []
-            tiers.append(self.slot_ctx_len)
-            self.kv_tiers = tuple(tiers)
         else:
-            tiers = [k for k in (2048, 8192) if k < self.slot_ctx_len]
-            tiers.append(self.slot_ctx_len)
-            self.kv_tiers = tuple(tiers)
+            # Up to 2,048 tokens every row is found through the block table; the last tier scores the whole pool.
+            # `SCAN_TIERS` come between them when the size of the pool is known.
+            self.kv_tiers = (2048, self.slot_ctx_len) if 2048 < self.slot_ctx_len else (self.slot_ctx_len,)
         self.fast_kv_len: int = self.kv_tiers[0]
         self.batch_buckets = tuple(int(b) for b in batch_buckets)
         self.lc1_bufs: Dict[int, dict] = (
@@ -188,6 +188,12 @@ class NemoChonkBatchedRunner:
             self.usable_pool_blocks = int(sizing["pool_blocks"])
             self._total_pool_blocks = self.usable_pool_blocks + 1
             self.kv_pool_sizing_info = dict(sizing)
+
+        if self.use_lc1_sparse and len(self.kv_tiers) == 2:
+            rows = min(self.slot_ctx_len, self._total_pool_blocks * 64)
+            self.kv_tiers = (self.kv_tiers[0], *(k for k in self.SCAN_TIERS if k < rows), self.kv_tiers[1])
+        self.steps_by_tier: Dict[int, int] = collections.Counter()
+        self._top_blocks: Dict[int, Tuple[Tuple[int, ...], List[int]]] = {}  # slot -> (block table, see `_top_block`)
 
         self._trace_arena: Optional[TraceScratchArena] = (
             TraceScratchArena(
@@ -543,7 +549,7 @@ class NemoChonkBatchedRunner:
                     mixer_out = m.mixers[mi].forward_sparse_decode_inplace(
                         in0, self.dsa_k_pool[mi], self.dsa_v_pool[mi], self.dsa_idx_k_pool[mi],
                         B, vb["pos_list"], vb["pt_rows"], vb["pos_B"], vb["pt_B"],
-                        self.lc1_bufs[B], kv_len_limit=(2048 if kv_lim <= 2048 else None), layer_key=mi,
+                        self.lc1_bufs[B], kv_len_limit=(kv_lim if kv_lim <= 2048 or kv_lim < self.kv_tiers[-1] else None), layer_key=mi,
                         fused_append=self.use_fused_append,
                     )
                 else:
@@ -708,11 +714,32 @@ class NemoChonkBatchedRunner:
                 arena_protected_traces=self._trace_arena.arena_protected_trace_names()
             )
 
-    def kv_tier_for_pos(self, max_pos: int) -> int:
-        for k in self.kv_tiers:
-            if max_pos < k:
-                return k
-        return self.kv_tiers[-1]
+    def tier_for_step(
+        self, slot_ids: Sequence[int], positions: Sequence[int], block_tables: Optional[Sequence[Sequence[int]]]
+    ) -> int:
+        """The tier of a step that appends to `positions`: the smallest one whose graph sees every row in use.
+
+        Above 2,048 tokens the highest block decides, not the position: the top-k kernel takes the scores of block 0 for a
+        block beyond the scored rows, without an error. Blocks that a user has but not reached yet do not count.
+        """
+        users = [(int(s), int(p), i) for i, (s, p) in enumerate(zip(slot_ids, positions)) if int(s) >= 0]
+        if max((p for _, p, _ in users), default=0) < self.kv_tiers[0]:
+            return self.kv_tiers[0]
+        scans = self.kv_tiers[1:-1]
+        if not scans:
+            return self.kv_tiers[-1]
+        if block_tables is None:
+            raise ValueError("a step above 2,048 tokens needs block tables")
+        rows = 64 * (1 + max(self._top_block(s, block_tables[i], p // 64) for s, p, i in users))
+        return next((k for k in scans if rows <= k), self.kv_tiers[-1])
+
+    def _top_block(self, slot: int, table: Sequence[int], last: int) -> int:
+        """The highest of the blocks 0..`last` of `table`."""
+        known = self._top_blocks.get(slot)
+        table = tuple(table)
+        if known is None or known[0] != table:
+            known = self._top_blocks[slot] = (table, list(itertools.accumulate(table, max)))
+        return int(known[1][last])
 
     def ensure_trace(self, B: int, kv_len_limit: Optional[int] = None) -> float:
         """Capture trace for (B, kv_lim) if not active (program cache already warm -> ~180 ms)."""
@@ -908,8 +935,8 @@ class NemoChonkBatchedRunner:
         and `row_sampling` (None for rows that need only the argmax), what `_read_picks` returns for each row.
         `on_launched`: see `StepCmd`."""
         assert len(slot_ids) == B and len(token_ids) == B and len(positions) == B
-        max_pos = max((int(p) for s, p in zip(slot_ids, positions) if int(s) >= 0), default=0)
-        kv_lim = self.kv_tier_for_pos(max_pos)
+        kv_lim = self.tier_for_step(slot_ids, positions, block_tables)
+        self.steps_by_tier[kv_lim] += 1
         has_trace = (B, kv_lim) in self._trace_names
         if skip_trace:
             use_traced = False

@@ -305,9 +305,44 @@ def resume(gate: Gate) -> None:
     ask("saved next to a neighbour, resumed alone", [late], hits=1)
 
 
+def scan_tiers(gate: Gate) -> None:
+    """Batched steps score the first 32K or 128K rows of the KV pool, or all of it, by the highest block in use. Users
+    arrive beyond each limit and leave again while others go on, and one user's answer runs over the first limit."""
+    users = {"first": (prompt(6000, 90), 900), "above 32K": (prompt(2500, 91), 200), "above 128K": (prompt(3000, 92), 100)}
+    expected = {name: gate.reference(p, n) for name, (p, n) in users.items()}
+    # its neighbour takes the blocks 1 to 313
+    growing = prompt((512 - 314) * 64 - 100, 93)
+    expected_growing = gate.reference(growing, 256)
+    gate.wait_free()
+    before = gate.health()["batched_steps_by_tier"]
+
+    def hold(blocks: int, seed: int) -> Request:
+        """Someone on the lowest free blocks, so that the next user gets higher ones."""
+        return Request(gate, prompt(24, seed), blocks * 64 - 24, spec_k=0).wait_for(1)
+
+    requests = {}
+    holders = []
+    for name, blocks in (("first", 512), ("above 32K", 1600), ("above 128K", 0)):
+        p, n = users[name]
+        requests[name] = Request(gate, p, n).wait_for(5)
+        if blocks:
+            holders.append(hold(blocks, 94 + len(holders)))
+    for name in reversed(users):  # the highest one ends first
+        gate.compare(f"{name}, {len(users[name][0])} tokens", requests[name].answer(), expected[name])
+    for h in holders:
+        h.cancel()
+    gate.wait_free()
+    other = neighbour(gate)
+    gate.compare(f"{len(growing)} tokens, over the first limit after 100 more", Request(gate, growing, 256).answer(), expected_growing)
+    other.cancel()
+    steps = {k: n - before[k] for k, n in gate.health()["batched_steps_by_tier"].items()}
+    if min(n for k, n in steps.items() if int(k) > 2048) < 20:
+        gate.failures.append({"what": f"a tier was hardly used, steps by tier: {steps}"})
+
+
 SCENARIOS: Dict[str, Callable[[Gate], None]] = {
     f.__name__: f for f in (
-        arrival, short_arrival, crossing, long_neighbour, two_users, join, sampled, fragmented_pool, resume,
+        arrival, short_arrival, crossing, long_neighbour, two_users, join, sampled, fragmented_pool, scan_tiers, resume,
     )
 }
 

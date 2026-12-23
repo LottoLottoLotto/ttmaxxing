@@ -14,10 +14,14 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from types import MethodType, SimpleNamespace
 from typing import Any, Dict, Iterator, List, Sequence, Tuple
+
+from ttmx.tests import test_dangling_solo_trace_fix as _stub  # noqa: F401  (installs the ttnn stub)
 
 from ttmx.api.server import InProcessEngine, TTMXHTTPServer
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
+from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.tests import run_neighbour_gate as gate
 
 POISON = 777_777
@@ -30,6 +34,12 @@ class Model(FakeModelAdapter):
 
     def __init__(self) -> None:
         super().__init__(max_seq_len=262144, supports_solo_spec=True)
+        self._batched = SimpleNamespace(kv_tiers=(2048, 32768, 131072, 262144), _top_blocks={})
+        self._batched._top_block = MethodType(NemoChonkBatchedRunner._top_block, self._batched)
+        self.steps_by_tier = {str(k): 0 for k in self._batched.kv_tiers}
+
+    def loaded_runtime_info(self):
+        return {"batched_steps_by_tier": dict(self.steps_by_tier)}
 
     def prepare_blocks_slice(self, pending: List[int], max_blocks: int = 128) -> int:
         time.sleep(0.02)
@@ -42,6 +52,9 @@ class Model(FakeModelAdapter):
         time.sleep(0.0005)
         if POISON in cmd.token_ids or any(POISON in self._slot_history.get(s, ()) for s in cmd.slot_ids):
             raise KeyError("no such trace")
+        if not self.is_solo_spec_active():
+            tier = NemoChonkBatchedRunner.tier_for_step(self._batched, cmd.slot_ids, cmd.logical_pos, cmd.block_tables)
+            self.steps_by_tier[str(tier)] += 1
         return self.answer(cmd, super().decode_step(cmd))
 
     def answer(self, cmd, result):
@@ -60,6 +73,16 @@ class NeighbourMatters(Model):
     def answer(self, cmd, result):
         far = max(cmd.logical_pos) > 2048
         return changed(result, [i for i, p in enumerate(cmd.logical_pos) if far and p == 200])
+
+
+class TierByPosition(Model):
+    """The tier follows the positions: users on blocks above it lose context."""
+
+    def answer(self, cmd, result):
+        far = max(cmd.logical_pos)
+        rows = next(k for k in self._batched.kv_tiers if far < k)
+        return changed(result, [i for i, (p, t) in enumerate(zip(cmd.logical_pos, cmd.block_tables))
+                                if 2048 < rows <= 131072 and max(t[: p // 64 + 1]) >= rows // 64])
 
 
 class ChunksMatter(Model):
@@ -110,6 +133,7 @@ def test_the_gate_passes_and_notices() -> None:
     assert failing(Model(), *(n for n in gate.SCENARIOS if n != "crossing")) == []  # crossing takes 10 s on a fake
     assert failing(NeighbourMatters(), "long_neighbour") == ["long_neighbour"]
     assert failing(ChunksMatter(), "short_arrival", "join") == ["join"]
+    assert failing(TierByPosition(), "scan_tiers") == ["scan_tiers"]
     assert failing(HighBlocksMatter(), "two_users", "fragmented_pool") == ["fragmented_pool"]
     assert failing(Model(), "two_users", "fragmented_pool", reuse=True) == []
     assert failing(ResumingMatters(), "two_users") == []

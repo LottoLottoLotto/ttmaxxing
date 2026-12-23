@@ -57,8 +57,9 @@ class Runner:
     def _trace_names(self):
         return {}
 
-    def kv_tier_for_pos(self, pos):
-        return 32 if pos < 32 else 128
+    def tier_for_step(self, slots, positions, block_tables):
+        assert len(slots) == len(positions) == len(block_tables)
+        return 32 if max(p for s, p in zip(slots, positions) if s >= 0) < 32 else 128
 
     def has_live_trace(self, B, tier):
         return (B, tier) != (4, 128)  # one trace is missing, so that both kinds of yield step occur
@@ -70,7 +71,7 @@ class Runner:
     def step_batched(self, B, slots, tokens, positions, *, block_tables, return_logits=False, skip_trace=False,
                      allow_capture=True, on_launched=None):
         if not allow_capture:  # a step between two layers of someone's prefill
-            tier = self.kv_tier_for_pos(max(p for s, p in zip(slots, positions) if s >= 0))
+            tier = self.tier_for_step(slots, positions, block_tables)
             assert skip_trace or self.checked == (B, tier), "a trace was replayed without the arena check for it"
             self.yields["untraced" if skip_trace else "traced"] += 1
             self.checked = None
