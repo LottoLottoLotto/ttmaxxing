@@ -23,7 +23,7 @@ from ttmx.core.lookup_drafter import (
     DraftStats,
     SuffixLookupDrafter,
 )
-from ttmx.core.scheduler import select_batch_bucket
+from ttmx.core.scheduler import LaneAssigner, select_batch_bucket
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.mtp import MTPHeadTT
@@ -111,6 +111,8 @@ def _detect_loaded_ttnn_pin() -> Tuple[str, str]:
 
 class NemoChonkAdapter(TTModelAdapter):
     """Wraps our verified NemoChonk runtime behind TTModelAdapter (single source of truth)."""
+
+    _lanes: Optional[LaneAssigner] = None  # None: a slot's row in a batched step is its slot number
 
     def __init__(
         self,
@@ -265,6 +267,8 @@ class NemoChonkAdapter(TTModelAdapter):
                 bytes_per_block=mem_plan.kv_bytes_per_block_per_chip,
                 defer_trace_capture=True,
             )
+            if os.environ.get("TTMX_PACK_LANES", "1").strip() != "0":
+                self._lanes = LaneAssigner(buckets, max_move_pos=self._batched.lane_move_limit)
             self.kv_pool_blocks = int(self._batched.usable_pool_blocks)
             self.kv_pool_sizing_info = dict(self._batched.kv_pool_sizing_info)
             # B7-2: Share slot 0's DSA KV pool with NemoChonkSpecRunner (0 extra KV!)
@@ -431,6 +435,7 @@ class NemoChonkAdapter(TTModelAdapter):
             "max_ctx": int(self.max_seq_len),
             "ttnn_version": self._loaded_ttnn_version,
             "tt_metal_pin": self._loaded_tt_metal_pin,
+            "pack_lanes": self._lanes is not None,
             "batched_minp": bool(self._batched is not None and self._batched.use_minp),
             "prog_cache_guard": self.sess.prog_cache_guard_stats(),
             "moe_meta_fast_loaded": (_MOE_META_LIB is not None),
@@ -662,28 +667,30 @@ class NemoChonkAdapter(TTModelAdapter):
             chunked_prefill_ms = 0.0
             full_len = len(full_prompt_ids) if full_prompt_ids is not None else (start_pos + len(toks_chunk))
             if full_len < PREFILL_CHUNKED_CROSSOVER:
-                B_pre = select_batch_bucket(max(2, slot + 1), self._batched.batch_buckets)
+                # This user is alone in the step, so with lane packing it always takes row 0 of the smallest bucket.
+                lane = 0 if self._lanes is not None else slot
+                B_pre = select_batch_bucket(max(2, lane + 1), self._batched.batch_buckets)
                 recap_ms = self._batched.ensure_trace(B_pre) * 1000.0
                 if start_pos == 0:
                     self._batched.zero_slot(slot)
                 cur_tok = -1
                 bt_rows: List[Tuple[int, ...]] = [() for _ in range(B_pre)]
-                bt_rows[slot] = tuple(int(x) for x in block_table)
+                bt_rows[lane] = tuple(int(x) for x in block_table)
                 for i, tid in enumerate(toks_chunk):
                     pos_i = start_pos + i
                     is_last = is_final and (i == len(toks_chunk) - 1)
-                    sids = [-1] * B_pre; sids[slot] = slot
-                    t_in = [0] * B_pre; t_in[slot] = tid
-                    p_in = [0] * B_pre; p_in[slot] = pos_i
+                    sids = [-1] * B_pre; sids[lane] = slot
+                    t_in = [0] * B_pre; t_in[lane] = tid
+                    p_in = [0] * B_pre; p_in[lane] = pos_i
                     rows: List[Optional[SamplingConfig]] = [None] * B_pre
                     if is_last:
-                        rows[slot] = sampling
+                        rows[lane] = sampling
                     out_t, lg_b = self._batched.step_batched(
                         B_pre, sids, t_in, p_in, block_tables=bt_rows, **self._logits_request(rows),
                     )
-                    cur_tok = out_t[slot]
+                    cur_tok = out_t[lane]
                     if is_last:
-                        cur_tok = self._pick_token(slot, cur_tok, lg_b, sampling, abs_pos=full_len - 1)
+                        cur_tok = self._pick_token(lane, cur_tok, lg_b, sampling, abs_pos=full_len - 1)
                 return cur_tok, {
                     "prefill_path": "batched_traced",
                     "prefill_ms": (time.perf_counter() - t_pre0) * 1000.0,
@@ -955,6 +962,12 @@ class NemoChonkAdapter(TTModelAdapter):
             "trace_recapture_ms": recap_ms,
         }
 
+    def _assign_lanes(self, slots: Sequence[int], positions: Sequence[int]) -> Tuple[int, List[int]]:
+        """(bucket, row of each slot) for a batched step. With TTMX_PACK_LANES=0 the row is the slot number."""
+        if self._lanes is not None:
+            return self._lanes.assign(slots, positions)
+        return select_batch_bucket(max(2, max(slots) + 1), self._batched.batch_buckets), list(slots)
+
     def _logits_request(self, rows: Sequence[Optional[SamplingConfig]]) -> Dict[str, Any]:
         """`step_batched` arguments that make it return what each row (None: unused) needs to pick its token."""
         if not self._batched.use_minp:
@@ -986,21 +999,20 @@ class NemoChonkAdapter(TTModelAdapter):
             else:
                 self._release_dangling_solo_traces()
             t0 = time.perf_counter()
-            max_slot_needed = max(cmd.slot_ids) + 1
-            B = select_batch_bucket(max(2, max_slot_needed), self._batched.batch_buckets)
+            B, lanes = self._assign_lanes(cmd.slot_ids, cmd.logical_pos)
             sids = [-1] * B
             tids = [0] * B
             poss = [0] * B
             has_bts = bool(cmd.block_tables) and all(bool(bt) for bt in cmd.block_tables)
             bt_rows: Optional[List[Tuple[int, ...]]] = [() for _ in range(B)] if has_bts else None
             rows: List[Optional[SamplingConfig]] = [None] * B
-            for i, s in enumerate(cmd.slot_ids):
-                sids[s] = s
-                rows[s] = cmd.sampling[i] if i < len(cmd.sampling) else SamplingConfig()
-                tids[s] = int(cmd.token_ids[i])
-                poss[s] = int(cmd.logical_pos[i])
+            for i, (s, b) in enumerate(zip(cmd.slot_ids, lanes)):
+                sids[b] = s
+                rows[b] = cmd.sampling[i] if i < len(cmd.sampling) else SamplingConfig()
+                tids[b] = int(cmd.token_ids[i])
+                poss[b] = int(cmd.logical_pos[i])
                 if bt_rows is not None:
-                    bt_rows[s] = tuple(int(x) for x in cmd.block_tables[i])
+                    bt_rows[b] = tuple(int(x) for x in cmd.block_tables[i])
             want = self._logits_request(rows)
             if cmd.mode == "plain_yield_traced":
                 max_pos = max((int(p) for s, p in zip(sids, poss) if int(s) >= 0), default=0)
@@ -1030,7 +1042,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 )
                 self.last_step_traced = bool(self._batched.last_step_traced)
             emitted = [
-                (self._pick_token(s, out_toks[s], lgs, rows[s], abs_pos=poss[s]),) for s in cmd.slot_ids
+                (self._pick_token(b, out_toks[b], lgs, rows[b], abs_pos=poss[b]),) for b in lanes
             ]
             return StepResult(
                 slot_ids=tuple(cmd.slot_ids),

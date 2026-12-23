@@ -8,7 +8,8 @@
 One batched runner per value, one after the other, on the same model. Each runs the same 8 chat prompts at B = 2, 4
 and 8: half of the users sample (min_p, top_p and no-min_p requests among them), the others are greedy. Tokens of every
 user and the full logits of every 16th step must be bit-equal to the first value's, and each user's tokens must be the
-same at every B. Then unsynchronized ms per step for all-greedy users, one sampling user and all-sampling users.
+same at every B. The same users then finish one by one while the others move to the rows of smaller buckets
+(lane packing); their tokens must not change. Then unsynchronized ms per step for all-greedy users, one sampling user and all-sampling users.
 """
 from __future__ import annotations
 
@@ -29,6 +30,7 @@ sys.path.insert(0, str(ROOT))
 
 from ttmx.backend.ttnn.lifecycle import DeviceSession  # noqa: E402
 from ttmx.core.interfaces import SamplingConfig  # noqa: E402
+from ttmx.core.scheduler import LaneAssigner  # noqa: E402
 from ttmx.models.nemochonk.adapter import (  # noqa: E402
     DEFAULT_BFP8_CLASSES,
     DEFAULT_Q4_WEIGHTS_CANDIDATES,
@@ -68,13 +70,18 @@ class Users:
         n = runner._blocks_per_slot
         self.blocks = [tuple(range(1 + s * n, 1 + (s + 1) * n)) for s in range(8)]
 
+    def step_rows(self, slots: List[int], tokens: List[int], positions: List[int], sampling: List[SamplingConfig]):
+        """One step with `slots[r]` in row r (-1: unused). `sampling` is per slot, the other lists are per row."""
+        B = len(slots)
+        rows = [sampling[s] if s >= 0 else None for s in slots]
+        top1, logits = self.r.step_batched(
+            B, slots, tokens, positions, block_tables=[self.blocks[s] if s >= 0 else () for s in slots],
+            **self.pick._logits_request(rows))
+        return [self.pick._pick_token(r, top1[r], logits, rows[r] or GREEDY, positions[r]) for r in range(B)]
+
     def step(self, B: int, tokens: List[int], positions: List[int], sampling: List[SamplingConfig], live=None):
         slots = [s if live is None or s in live else -1 for s in range(B)]
-        rows = [sampling[s] if slots[s] >= 0 else None for s in range(B)]
-        top1, logits = self.r.step_batched(
-            B, slots, tokens, positions, block_tables=[self.blocks[s] if slots[s] >= 0 else () for s in range(B)],
-            **self.pick._logits_request(rows))
-        return [self.pick._pick_token(s, top1[s], logits, rows[s] or GREEDY, positions[s]) for s in range(B)]
+        return self.step_rows(slots, tokens, positions, sampling)
 
     def prefill(self, B: int, sampling: List[SamplingConfig]) -> List[int]:
         first = []
@@ -99,6 +106,26 @@ class Users:
             if check_every and i % check_every == 0:
                 logits.append(self.r.read_logits(B))
         return tokens, logits, ms
+
+
+    def generate_leaving(self, sampling: List[SamplingConfig], lengths: List[int]):
+        """User s generates `lengths[s]` tokens, then leaves; returns (tokens per user, rows that changed)."""
+        lanes = LaneAssigner(self.r.batch_buckets, self.r.lane_move_limit)
+        tokens = [[t] for t in self.prefill(8, sampling)]
+        row_of: Dict[int, int] = {}
+        moves = 0
+        while live := [s for s in range(8) if len(tokens[s]) <= lengths[s]]:
+            at = [len(self.prompts[s]) + len(tokens[s]) - 1 for s in live]
+            B, rows = lanes.assign(live, at)
+            moves += sum(row_of.get(s, r) != r for s, r in zip(live, rows))
+            row_of = dict(zip(live, rows))
+            slots, toks, pos = [-1] * B, [0] * B, [0] * B
+            for s, r, p in zip(live, rows, at):
+                slots[r], toks[r], pos[r] = s, tokens[s][-1], p
+            out = self.step_rows(slots, toks, pos, sampling)
+            for s, r in row_of.items():
+                tokens[s].append(out[r])
+        return tokens, moves
 
 
 def main() -> int:
@@ -137,14 +164,22 @@ def main() -> int:
                         "tokens_as_at_B8": tokens == runs[8][0][:B],
                         "logits_max_abs": max(float((a - b).abs().max()) for a, b in zip(logits, ref[B][1])),
                     }
+                lengths = [6 + 7 * ((3 * s) % 8) for s in range(8)]  # the users of the last rows stay longest
+                lengths = [min(n, args.steps) for n in lengths]
+                tokens, moves = users.generate_leaving(MIXED, lengths)
+                row["exact"]["leaving"] = {
+                    "tokens": all(tokens[s] == runs[8][0][s][: lengths[s] + 1] for s in range(8)),
+                    "moves": moves,
+                }
                 for B in (2, 4, 8):
                     for name, sampling in (("greedy", [GREEDY] * 8), ("one samples", [SAMPLED] + [GREEDY] * 7),
                                            ("all sample", [SAMPLED] * 8)):
                         ms = users.generate(B, sampling, args.steps)[2]
                         row["ms_per_step"][f"B={B} {name}"] = round(statistics.median(ms[4:]), 2)
                     sess.check_health(f"{args.flag}={value} B={B}")
-                row["pass"] = all(
-                    e["tokens"] and e["tokens_as_at_B8"] and e["logits_max_abs"] == 0.0 for e in row["exact"].values())
+                row["pass"] = moves > 0 and all(
+                    e["tokens"] and e.get("tokens_as_at_B8", True) and e.get("logits_max_abs", 0.0) == 0.0
+                    for e in row["exact"].values())
                 res["values"][value] = row
                 print(f"[batched-flag-gate] {args.flag}={value}: {json.dumps(row)}", flush=True)
                 runner.close()
