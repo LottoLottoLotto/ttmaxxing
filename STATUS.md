@@ -1762,3 +1762,12 @@
 - Requests are compared by tokens, per tenant. `POST /admin/tenants/<id>/evict` also stops saves in progress.
 - Model plugins need `interface_version = 2`: `capture_state` and `restore_state` are replaced by `read_kv`, `write_kv` and three arguments of `prefill_chunk`.
 - **Card checks:** `stage_prefix_store_4chip.py` (copies bit for bit, logits of resumed prompts, gaps between tokens while a prefix is saved) and `run_neighbour_gate.py --reuse`, which runs every scenario twice with prefixes on. Start the server with `--prefix-cache-gb 0` for timing runs that repeat their prompts.
+
+## 2026-12-23 — `batched-mtp-2`: two to four users get drafted tokens (CPU-tested, not yet run on cards)
+- **`TTMX_BATCHED_MTP=1`** lets the draft head propose one token per step for each user while two to four users decode. Five to eight users decode without drafts for now. Off by default; `/health` shows `batched_mtp`.
+- **The text is the one of plain decode**, greedy and sampled: a draft counts only if it is the token the model picks itself. `spec_k: 0` in a request turns drafts off for it.
+- Needs lane packing (`TTMX_PACK_LANES=1`) to be useful: without it, a user in slot 5 puts everybody into the step for eight.
+- **The KV pool gets about 9% smaller**, because each block also holds the draft head's keys and values. The recurrent state is kept twice per user, about 8 MiB more per slot and chip.
+- Users above 32,768 tokens and users whose prompt the draft head did not follow take part in the same steps without drafts.
+- A prefix that was saved next to other users now contains the draft head's rows, if this flag is on, so a later lone user drafts at full strength.
+- **Card check:** `stage_batched_drafts_4chip.py`, then `run_neighbour_gate.py` on a server with the flag.

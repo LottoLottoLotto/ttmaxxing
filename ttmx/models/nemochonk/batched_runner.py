@@ -31,15 +31,17 @@ from ttmx.kernels.d3_ops import (
     NemoChonkClampedRelu2,
     NemoChonkLogitRow,
     NemoChonkShardArgmax,
+    MinPRow,
     NemoChonkShardMinPFilter,
     decode_minp_rows,
 )
 from ttmx.kernels.k1_moe import NemoChonkFusedRouter
-from ttmx.blocks.spec_sample import candidates_suffice
+from ttmx.blocks.spec_sample import candidates_suffice, draw_token
 from ttmx.core.interfaces import SamplingConfig
 from ttmx.core.kv_pool import coalesce_block_runs, size_kv_pool_from_free_dram
 from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
 from ttmx.kernels.pool_slot_op import run_pool_slot_op
+from ttmx.models.nemochonk.batched_drafts import DRAFT_SIZES, BatchedDrafts, draft_bytes_per_block
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.models.nemochonk.prefill import prefill_chunked
 
@@ -49,6 +51,9 @@ class NemoChonkBatchedRunner:
 
     # min_p candidates reach this far below the largest logit; the same as in NemoChonkSpecRunner.
     MINP_MARGIN = 5.5
+    drafts: Optional[BatchedDrafts] = None  # with TTMX_BATCHED_MTP
+    mtp_k_pool: Optional[ttnn.Tensor] = None
+    mtp_v_pool: Optional[ttnn.Tensor] = None
 
     def __init__(
         self,
@@ -66,7 +71,9 @@ class NemoChonkBatchedRunner:
         trace_arena_shape: Optional[Tuple[int, int, int, int]] = None,
         strict_yield_accounting: Optional[bool] = None,
         defer_trace_capture: bool = False,
+        mtp: Optional[Any] = None,
     ) -> None:
+        """`mtp`: the draft head, if batched decode shall draft (TTMX_BATCHED_MTP)."""
         import os
         self.model = model
         self.md = model.md
@@ -76,7 +83,7 @@ class NemoChonkBatchedRunner:
         self.use_batched_paged_sdpa = bool(use_batched_paged_sdpa)
         self.use_lc1_sparse = not self.use_batched_paged_sdpa
         # Sampled rows read a short candidate list instead of all logits of all rows (TTMX_BATCHED_MINP).
-        self.use_minp = env_flag("TTMX_BATCHED_MINP")
+        self.use_minp = env_flag("TTMX_BATCHED_MINP") or mtp is not None
         # All lanes append their K, V and indexer rows in one launch per DSA layer (TTMX_FUSED_KV_APPEND).
         self.use_fused_append = env_flag("TTMX_FUSED_KV_APPEND") and self.use_lc1_sparse
         self.use_trace_arena = bool(use_trace_arena)
@@ -109,7 +116,11 @@ class NemoChonkBatchedRunner:
         self.rep = rep_mapper(self.md)
         self._head_shard_mapper = ttnn.ShardTensor2dMesh(self.md, self.md.shape, dims=(None, 1))
 
-        # 1. Per-layer indexed GDP state pools: [1, max_slots * 6, 128, 64] FP32 and [1, max_slots * 6, 96, 32] FP32
+        # A verify step stores the state after the first token of slot s as state s, and after the draft as state
+        # s + max_slots. The next step starts from the one that counts, so a wrong draft needs no rollback.
+        self.gdp_states: int = self.max_slots * (2 if mtp is not None else 1)
+        self._state_of: List[int] = list(range(self.max_slots))
+        # 1. Per-layer indexed GDP state pools: [1, gdp_states * 6, 128, 64] FP32 and [1, gdp_states * 6, 96, 32] FP32
         self.gdp_S_pool: Dict[int, ttnn.Tensor] = {}
         self.gdp_conv_pool: Dict[int, ttnn.Tensor] = {}
         # 2. Shared paged DSA KV + indexer K pools (1-launch batched LC1 sparse decode!)
@@ -153,12 +164,12 @@ class NemoChonkBatchedRunner:
             if blk.mixer_type == "M":
                 mx = model.mixers[mi]
                 self.gdp_S_pool[mi] = ttnn.zeros(
-                    (1, self.max_slots * mx.H, mx.Dk, mx.Dv),
+                    (1, self.gdp_states * mx.H, mx.Dk, mx.Dv),
                     dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
                 self.gdp_conv_pool[mi] = ttnn.zeros(
-                    (1, self.max_slots * mx.H, 3 * 32, 32),
+                    (1, self.gdp_states * mx.H, 3 * 32, 32),
                     dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.md,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
@@ -168,6 +179,8 @@ class NemoChonkBatchedRunner:
             64 * (2 * int(model.mixers[mi].head_dim) + (int(model.mixers[mi].idx_head_dim) if self.use_lc1_sparse else 0)) * 2
             for mi in self.dsa_ids
         )
+        if mtp is not None:
+            layer_bpb += draft_bytes_per_block(mtp)
         if self._use_shared_dsa_pool and self._auto_size_reserve_bytes is not None:
             bpb = int(self._bytes_per_block_arg) if self._bytes_per_block_arg is not None else layer_bpb
             if bpb != layer_bpb:
@@ -238,6 +251,12 @@ class NemoChonkBatchedRunner:
                     for s in range(self.max_slots):
                         self.dsa_states[s][mi] = mx.init_state(max_seq_len=self.slot_ctx_len)
 
+        if mtp is not None:
+            self.mtp_k_pool, self.mtp_v_pool = (
+                ttnn.zeros((self._total_pool_blocks, 1, 64, mtp.head_dim), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                           device=self.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                for _ in range(2))
+
         if self._use_shared_dsa_pool and free_before_kv > 0:
             free_after_kv = get_free_dram_bytes(self.md)
             from ttmx.core.kv_pool import verify_measured_kv_pool_bytes
@@ -268,6 +287,8 @@ class NemoChonkBatchedRunner:
         self.cr2_dense_k: Dict[int, NemoChonkClampedRelu2] = {}
         self.cr2_dense_out: Dict[int, ttnn.Tensor] = {}
         self._trace_names: Dict[Tuple[int, int], str] = {}
+        self._verify_names: Dict[Tuple[int, int], str] = {}  # by (users, tier)
+        self._draft_names: Dict[int, str] = {}
 
         first_moe = next(m for m in model.ffns.values() if isinstance(m, ShortcutMoETT))
         need_dense_masks = (not self.use_batched_paged_sdpa and not self.use_lc1_sparse)
@@ -332,6 +353,12 @@ class NemoChonkBatchedRunner:
                     dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md,
                     mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 ),
+                "slot_ids_out": ttnn.from_torch(
+                    torch.arange(32, dtype=torch.int32).view(1, 1, 1, 32),
+                    dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md,
+                    mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                ) if mtp is not None else None,
+                "uses": 0,  # steps run with these buffers
                 "pos_list": [
                     ttnn.from_torch(
                         torch.zeros((1,), dtype=torch.int32),
@@ -429,6 +456,9 @@ class NemoChonkBatchedRunner:
                 mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
 
+        if mtp is not None:
+            self.drafts = BatchedDrafts(self, mtp, [B for B in DRAFT_SIZES if B in self.batch_buckets and 2 * B in self.batch_buckets])
+
         # Pre-warm DSA KV zeroing + on-device pool_slot_op BEFORE trace capture (0 alloc warns!)
         first_dsa = next(b.mixer_idx for b in model.blocks if b.mixer_type != "M")
         first_gdp = next(b.mixer_idx for b in model.blocks if b.mixer_type == "M")
@@ -479,8 +509,12 @@ class NemoChonkBatchedRunner:
         rows = -(-max(need, self.MIN_ARENA_BYTES) // (4096 * 2))
         return (1, 1, -(-rows // 256) * 256, 4096)
 
-    def _run_batched_graph(self, B: int, kv_len_limit: Optional[int] = None) -> None:
-        """Full 72-sublayer batched decode graph for B lanes at attention length `kv_len_limit`."""
+    def _run_batched_graph(self, B: int, kv_len_limit: Optional[int] = None, users: Optional[int] = None) -> None:
+        """Full 72-sublayer batched decode graph for B lanes at attention length `kv_len_limit`.
+
+        A verify step has B = 2 `users` rows: each user's current token, then each user's draft (see `BatchedDrafts`).
+        Only the recurrent layers treat it differently, because the state of a second row depends on the first.
+        """
         m = self.model
         vb = self.bufs[B]
         kv_lim = self.fast_kv_len if kv_len_limit is None else int(kv_len_limit)
@@ -531,7 +565,7 @@ class NemoChonkBatchedRunner:
             if blk.mixer_type == "M":
                 mixer_out = m.mixers[mi].forward_d3_batched_inplace(
                     in0, self.gdp_S_pool[mi], self.gdp_conv_pool[mi], vb["slot_ids"],
-                    B, self.max_slots, self.k2_bufs[B],
+                    B, self.gdp_states, self.k2_bufs[B], slot_ids_out_tt=vb["slot_ids_out"], users=users,
                 )
             else:
                 if self.use_batched_paged_sdpa:
@@ -607,6 +641,13 @@ class NemoChonkBatchedRunner:
                 ttnn.synchronize_device(self.md)
             if self.use_minp:
                 self._read_logit_row(B, 0)
+        if self.drafts is not None:
+            for B in self.drafts.sizes:
+                self.drafts.run_graph(B)
+                for kv_lim in self.kv_tiers:
+                    self._run_batched_graph(2 * B, kv_lim, users=B)
+                    ttnn.synchronize_device(self.md)
+            self.drafts.warm_up()
 
     def _compile_all_traces(self) -> None:
         t0 = time.perf_counter()
@@ -634,6 +675,12 @@ class NemoChonkBatchedRunner:
                 name = f"m3a_batched_B{B}_K{kv_lim}"
                 graphs.append((name, functools.partial(self._run_batched_graph, B, kv_lim)))
                 self._trace_names[(B, kv_lim)] = name
+        for B in self.drafts.sizes if self.drafts is not None else ():
+            self._draft_names[B] = f"m3a_batched_draft_B{B}"
+            graphs.append((self._draft_names[B], functools.partial(self.drafts.run_graph, B)))
+            for kv_lim in self.kv_tiers:
+                self._verify_names[(B, kv_lim)] = f"m3a_batched_verify_B{B}_K{kv_lim}"
+                graphs.append((self._verify_names[(B, kv_lim)], functools.partial(self._run_batched_graph, 2 * B, kv_lim, B)))
         if self._trace_arena is not None:
             graphs += solo
 
@@ -659,10 +706,14 @@ class NemoChonkBatchedRunner:
               f"trace region MiB per chip: {self.trace_region_mib_per_chip}", flush=True)
         return self._trace_arena is not None
 
+    def live_trace_names(self) -> List[str]:
+        return [*self._trace_names.values(), *self._verify_names.values(), *self._draft_names.values()]
+
     def release_all_traces(self) -> None:
-        for tname in list(self._trace_names.values()):
+        for tname in self.live_trace_names():
             self.session.release_trace(tname)
-        self._trace_names.clear()
+        for names in (self._trace_names, self._verify_names, self._draft_names):
+            names.clear()
         if self._trace_arena is not None:
             self._trace_arena.release_all()
 
@@ -687,19 +738,31 @@ class NemoChonkBatchedRunner:
         on first yield per shape (and after any recapture), or on every yield when strict_accounting
         or force_mem_view is set.
         """
-        if self._trace_arena is None:
-            raise RuntimeError("HARD GUARD: traced yield requested without active TraceScratchArena")
         tname = self._trace_names.get((int(B), int(kv_lim)))
         if tname is None:
             raise RuntimeError(f"HARD GUARD: no live trace for (B={B}, kv_lim={kv_lim})")
+        self.assert_traces_safe([tname], live_tensors_named, shape_key=shape_key, force_mem_view=force_mem_view)
+
+    def assert_traces_safe(
+        self,
+        tnames: Sequence[str],
+        live_tensors_named: Sequence[Tuple[str, Any]],
+        *,
+        shape_key: Optional[Any] = None,
+        force_mem_view: bool = False,
+    ) -> None:
+        """`assert_yield_safe` for traces by name."""
+        if self._trace_arena is None:
+            raise RuntimeError("HARD GUARD: traced yield requested without active TraceScratchArena")
         grew = bool(hasattr(self.session, "prog_cache_grew") and self.session.prog_cache_grew() > 0)
-        self._trace_arena.assert_yield_accounting(
-            tname,
-            live_tensors_named,
-            shape_key=shape_key,
-            force_mem_view=force_mem_view,
-            prog_cache_grew=grew,
-        )
+        for tname in tnames:
+            self._trace_arena.assert_yield_accounting(
+                tname,
+                live_tensors_named,
+                shape_key=shape_key,
+                force_mem_view=force_mem_view,
+                prog_cache_grew=grew,
+            )
         # Option 1 Rules 1-2: ONLY after mechanical DRAM+L1 accounting proves 0 L1 growth and
         # bounded outside-arena persistent DRAM, and ONLY when every live trace is arena-protected,
         # advance the program-cache baseline so decode execute_trace stays guarded.
@@ -744,6 +807,7 @@ class NemoChonkBatchedRunner:
         assert 0 <= slot < self.max_slots
         s_off = slot * 48
         c_off = slot * 18
+        self._state_of[slot] = slot
         for blk in self.model.blocks:
             mi = blk.mixer_idx
             st = states[mi]
@@ -806,10 +870,11 @@ class NemoChonkBatchedRunner:
         if not runs:
             return
         max_chunk_blocks = max(1, self._zero_chunk_rows // 64)
-        for mi in self.dsa_ids:
-            k_pool = self.dsa_k_pool[mi]
-            v_pool = self.dsa_v_pool[mi]
-            ik_pool = self.dsa_idx_k_pool.get(mi)
+        pools = [(self._zero_kv_chunk, pool, 256) for mi in self.dsa_ids for pool in (self.dsa_k_pool[mi], self.dsa_v_pool[mi])]
+        pools += [(self._zero_ik_chunk, pool, self._idx_head_dim) for pool in self.dsa_idx_k_pool.values()]
+        if self.mtp_k_pool is not None:
+            pools += [(self._zero_kv_chunk, pool, 256) for pool in (self.mtp_k_pool, self.mtp_v_pool)]
+        for zeros, pool, width in pools:
             for p_start, n_blk in runs:
                 cur_b = p_start
                 rem_b = n_blk
@@ -819,10 +884,7 @@ class NemoChonkBatchedRunner:
                     step_b = 1 << (cap_b.bit_length() - 1)
                     c_rows = step_b * 64
                     pos0 = cur_b * 64
-                    copy_tiles_to_paged_kv(self._zero_kv_chunk, k_pool, pos0=pos0, C=c_rows, head_dim=256)
-                    copy_tiles_to_paged_kv(self._zero_kv_chunk, v_pool, pos0=pos0, C=c_rows, head_dim=256)
-                    if ik_pool is not None:
-                        copy_tiles_to_paged_kv(self._zero_ik_chunk, ik_pool, pos0=pos0, C=c_rows, head_dim=self._idx_head_dim)
+                    copy_tiles_to_paged_kv(zeros, pool, pos0=pos0, C=c_rows, head_dim=width)
                     cur_b += step_b
                     rem_b -= step_b
         ttnn.synchronize_device(self.md)
@@ -859,6 +921,9 @@ class NemoChonkBatchedRunner:
                 if st is not None:
                     st.cur_len = 0
                     st.block_table = None
+        self._state_of[slot] = slot
+        if self.drafts is not None:
+            self.drafts.forget(slot)
         ttnn.synchronize_device(self.md)
 
     def read_logits(self, B: int) -> torch.Tensor:
@@ -871,80 +936,45 @@ class NemoChonkBatchedRunner:
         self._logit_row_k.run(self.bufs[B]["logits"], row, self._logit_row)
         return torch.cat([ttnn.to_torch(t).reshape(-1) for t in ttnn.get_device_tensors(self._logit_row)]).float()
 
-    def _read_picks(
-        self, B: int, row_sampling: Sequence[Optional[SamplingConfig]]
-    ) -> Tuple[List[int], List[Optional[Tuple[str, object]]]]:
-        """Argmax of every row and what each sampled row needs: ("sparse", (ids, logits)) or ("dense", logits [V])."""
+    def _pick(self, B: int, row: int, picks: Sequence[MinPRow], sampling: SamplingConfig) -> Tuple[str, object]:
+        """What a sampled row needs to draw its token: ("sparse", (ids, logits)) or ("dense", logits [V])."""
+        got = picks[row]
+        if not got.overflow and candidates_suffice(got.values, sampling, self.MINP_MARGIN):
+            return "sparse", (got.ids, got.values)
+        return "dense", self._read_logit_row(B, row)
+
+    def _read_picks(self, B: int) -> List[MinPRow]:
         raw = [ttnn.to_torch(t).reshape(B, 256).tolist() for t in ttnn.get_device_tensors(self.bufs[B]["pick_out"])]
-        rows = decode_minp_rows(raw, B, self.MINP_MARGIN)
-        payloads: List[Optional[Tuple[str, object]]] = []
-        for r, (row, sampling) in enumerate(zip(rows, row_sampling)):
-            if sampling is None:
-                payloads.append(None)
-            elif not row.overflow and candidates_suffice(row.values, sampling, self.MINP_MARGIN):
-                payloads.append(("sparse", (row.ids, row.values)))
-            else:
-                payloads.append(("dense", self._read_logit_row(B, r)))
-        return [row.top1 for row in rows], payloads
+        return decode_minp_rows(raw, B, self.MINP_MARGIN)
 
-    def step_batched(
-        self,
-        B: int,
-        slot_ids: Sequence[int],
-        token_ids: Sequence[int],
-        positions: Sequence[int],
-        *,
-        block_tables: Optional[Sequence[Sequence[int]]] = None,
-        return_logits: bool = False,
-        row_sampling: Optional[Sequence[Optional[SamplingConfig]]] = None,
-        skip_trace: bool = False,
-        allow_capture: bool = True,
-    ) -> Tuple[List[int], object]:
-        """Execute one B-row decode step (traced by default; untraced when skip_trace=True
-        or when allow_capture=False and no trace exists for (B, kv_lim) mid-prefill).
-
-        Returns the argmax of every row and None, all logits [B, V] with `return_logits`, or, with TTMX_BATCHED_MINP
-        and `row_sampling` (None for rows that need only the argmax), what `_read_picks` returns for each row."""
-        assert len(slot_ids) == B and len(token_ids) == B and len(positions) == B
-        max_pos = max((int(p) for s, p in zip(slot_ids, positions) if int(s) >= 0), default=0)
-        kv_lim = self.kv_tier_for_pos(max_pos)
-        has_trace = (B, kv_lim) in self._trace_names
-        if skip_trace:
-            use_traced = False
-        elif has_trace:
-            use_traced = True
-        elif allow_capture:
-            self.ensure_trace(B, kv_lim)
-            use_traced = True
-        else:
-            use_traced = False
-        self.last_step_traced = use_traced
+    def _write_inputs(
+        self, B: int, states: Sequence[int], states_out: Sequence[int], token_ids: Sequence[int], positions: Sequence[int],
+        block_tables: Optional[Sequence[Sequence[int]]],
+    ) -> None:
+        """Put the rows of a step on the device. A row with state -1 stores nothing, one with position -1 appends nothing."""
         vb = self.bufs[B]
-
         tok_h = ttnn.from_torch(
             torch.tensor([list(token_ids)], dtype=torch.int32),
             dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep,
         )
         ttnn.copy_host_to_device_tensor(tok_h, vb["toks"])
 
-        sids_arr = torch.full((1, 1, 1, 32), -1, dtype=torch.int32)
-        for b, s in enumerate(slot_ids):
-            sids_arr[0, 0, 0, b] = int(s)
-        sids_h = ttnn.from_torch(sids_arr, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
-        ttnn.copy_host_to_device_tensor(sids_h, vb["slot_ids"])
+        for name, numbers in (("slot_ids", states), ("slot_ids_out", states_out)):
+            if vb[name] is None:
+                continue
+            sids_arr = torch.full((1, 1, 1, 32), -1, dtype=torch.int32)
+            sids_arr[0, 0, 0, :B] = torch.tensor(list(numbers), dtype=torch.int32)
+            sids_h = ttnn.from_torch(sids_arr, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+            ttnn.copy_host_to_device_tensor(sids_h, vb[name])
 
-        eff_pos_list = []
-        for b, pos in enumerate(positions):
-            # Inactive/padded lanes (slot_id < 0) pass update_idx = -1 so paged_update_cache skips writing!
-            eff_pos = -1 if int(slot_ids[b]) < 0 else int(pos)
-            eff_pos_list.append(eff_pos)
+        for b, eff_pos in enumerate(positions) if not self.use_fused_append else ():  # the fused append reads pos_B
             ph = ttnn.from_torch(torch.tensor([eff_pos], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
             ttnn.copy_host_to_device_tensor(ph, vb["pos_list"][b])
-            if not self.use_batched_paged_sdpa:
+            if not self.use_batched_paged_sdpa and not self.use_lc1_sparse:
                 pf = ttnn.from_torch(torch.full((1, 1, 1, 1), float(max(eff_pos, 0)), dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)
                 ttnn.copy_host_to_device_tensor(pf, vb["pos_f_list"][b])
         if self._use_shared_dsa_pool:
-            pb_h = ttnn.from_torch(torch.tensor(eff_pos_list, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+            pb_h = ttnn.from_torch(torch.tensor(list(positions), dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
             ttnn.copy_host_to_device_tensor(pb_h, vb["pos_B"])
             bps = self._blocks_per_slot
             if block_tables is None:
@@ -964,10 +994,52 @@ class NemoChonkBatchedRunner:
                 ttnn.copy_host_to_device_tensor(pt_b_h, vb["pt_B"])
                 vb["last_pt_key"] = pt_key
 
+    def step_batched(
+        self,
+        B: int,
+        slot_ids: Sequence[int],
+        token_ids: Sequence[int],
+        positions: Sequence[int],
+        *,
+        block_tables: Optional[Sequence[Sequence[int]]] = None,
+        return_logits: bool = False,
+        row_sampling: Optional[Sequence[Optional[SamplingConfig]]] = None,
+        skip_trace: bool = False,
+        allow_capture: bool = True,
+    ) -> Tuple[List[int], object]:
+        """Execute one B-row decode step (traced by default; untraced when skip_trace=True
+        or when allow_capture=False and no trace exists for (B, kv_lim) mid-prefill).
+
+        Returns the argmax of every row and None, all logits [B, V] with `return_logits`, or, with TTMX_BATCHED_MINP
+        and `row_sampling` (None for rows that need only the argmax), what `_pick` returns for each row."""
+        assert len(slot_ids) == B and len(token_ids) == B and len(positions) == B
+        max_pos = max((int(p) for s, p in zip(slot_ids, positions) if int(s) >= 0), default=0)
+        kv_lim = self.kv_tier_for_pos(max_pos)
+        has_trace = (B, kv_lim) in self._trace_names
+        if skip_trace:
+            use_traced = False
+        elif has_trace:
+            use_traced = True
+        elif allow_capture:
+            self.ensure_trace(B, kv_lim)
+            use_traced = True
+        else:
+            use_traced = False
+        self.last_step_traced = use_traced
+        vb = self.bufs[B]
+        slots = [int(s) for s in slot_ids]
+        # Inactive/padded lanes (slot_id < 0) pass update_idx = -1 so paged_update_cache skips writing!
+        self._write_inputs(
+            B, [self._state_of[s] if s >= 0 else -1 for s in slots], [s if s >= 0 else -1 for s in slots],
+            token_ids, [int(p) if s >= 0 else -1 for s, p in zip(slots, positions)], block_tables)
+        vb["uses"] += 1
         if use_traced:
             self.session.execute_trace(self._trace_names[(B, kv_lim)], blocking=False)
         else:
             self._run_batched_graph(B, kv_lim)
+        for s in slots:
+            if s >= 0:
+                self._state_of[s] = s
 
         if return_logits:
             full_lg = self.read_logits(B)
@@ -975,11 +1047,15 @@ class NemoChonkBatchedRunner:
             return toks_out, full_lg
 
         if self.use_minp:
-            toks_out, payloads = self._read_picks(B, row_sampling or [None] * B)
-            return toks_out, payloads if row_sampling is not None else None
+            picks = self._read_picks(B)
+            payloads = None if row_sampling is None else [
+                self._pick(B, r, picks, sc) if sc is not None else None for r, sc in enumerate(row_sampling)]
+            return [p.top1 for p in picks], payloads
+        return self._read_argmax(B), None
 
+    def _read_argmax(self, B: int) -> List[int]:
         # Fast path: on-device NemoChonkShardArgmax (64 B x 4 chips = 256 B D2H instead of 8 MB!)
-        shard_u32 = [ttnn.to_torch(t).reshape(-1).tolist() for t in ttnn.get_device_tensors(vb["pick_out"])]
+        shard_u32 = [ttnn.to_torch(t).reshape(-1).tolist() for t in ttnn.get_device_tensors(self.bufs[B]["pick_out"])]
         toks_out = []
         for b in range(B):
             best_v = float("-inf")
@@ -992,7 +1068,55 @@ class NemoChonkBatchedRunner:
                     best_v = val
                     best_t = cid * 65536 + loc_idx
             toks_out.append(best_t)
-        return toks_out, None
+        return toks_out
+
+    def draft_traces(self, users: int, positions: Sequence[int]) -> Optional[List[str]]:
+        """The traces of a cycle with drafts for `users` lanes whose current tokens are at `positions`, None if they are
+        not live."""
+        names = [self._draft_names.get(users), self._verify_names.get((users, self.kv_tier_for_pos(max(positions) + 1)))]
+        return names if all(names) else None
+
+    def step_drafts(
+        self,
+        users: int,
+        rows: Sequence[Tuple[int, int, int, int, Sequence[int], SamplingConfig, bool]],
+    ) -> List[Tuple[Tuple[int, ...], int]]:
+        """One cycle with drafts: for each user (lane, slot, current token, its position, block table, sampling, whether
+        to draft) its new tokens and how many drafts it had. The tokens are those that plain steps give."""
+        assert self.drafts is not None and self.use_minp
+        traces = self.draft_traces(users, [r[3] for r in rows])
+        assert traces is not None
+        B, vb = 2 * users, self.bufs[2 * users]
+        drafts = self.drafts.draft(
+            users, [(lane, slot, table, sc) for lane, slot, _, _, table, sc, wanted in rows if wanted],
+            lambda: self.session.execute_trace(traces[0], blocking=False))
+        states, states_out, toks, pos = [-1] * B, [-1] * B, [0] * B, [-1] * B
+        tables: List[Sequence[int]] = [()] * B
+        for lane, slot, token, at, table, _, _ in rows:
+            tables[lane] = tables[users + lane] = table
+            states[lane], states_out[lane], toks[lane], pos[lane] = self._state_of[slot], slot, token, at
+            if lane in drafts:
+                second = users + lane
+                states[second], states_out[second], toks[second], pos[second] = slot, slot + self.max_slots, drafts[lane], at + 1
+        self._write_inputs(B, states, states_out, toks, pos, tables)
+        vb["uses"] += 1
+        self.session.execute_trace(traces[1], blocking=False)
+        self.last_step_traced = True
+        picks = self._read_picks(B)
+
+        def token(row: int, sc: SamplingConfig, at: int) -> int:
+            return picks[row].top1 if sc.temperature <= 0.0 else draw_token(self._pick(B, row, picks, sc), sc, at)
+
+        out = []
+        for lane, slot, _, at, _, sc, _ in rows:
+            tokens, own = [token(lane, sc, at)], [lane]
+            if drafts.get(lane) == tokens[0]:
+                own.append(users + lane)
+                tokens.append(token(own[1], sc, at + 1))
+            self._state_of[slot] = states_out[own[-1]]
+            self.drafts.commit(slot, at, B, own, tokens)
+            out.append((tuple(tokens), int(lane in drafts)))
+        return out
 
     def close(self) -> None:
         self.release_all_traces()

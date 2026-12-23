@@ -38,7 +38,7 @@ VOCAB, BLOCK, BUCKETS = 97, 64, (2, 4, 8)
 class Runner:
     """`step_batched` with per-slot state and block-indexed KV memory, as on the device."""
 
-    batch_buckets, use_minp = BUCKETS, False
+    batch_buckets, use_minp, drafts = BUCKETS, False, None
 
     def __init__(self) -> None:
         self.state = [0] * 8
