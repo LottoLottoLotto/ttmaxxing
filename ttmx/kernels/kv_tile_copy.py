@@ -27,6 +27,9 @@ def copy_tiles_to_paged_kv(
     assert pos0 % 32 == 0 and C % 32 == 0 and head_dim % 32 == 0, (
         f"Requires tile alignment: pos0={pos0}, C={C}, head_dim={head_dim}"
     )
+    if int(src.shape[-1]) != head_dim or int(dst_paged.shape[-1]) != head_dim:
+        # The kernel counts tiles, so a wrong width would write to other rows, which can belong to other users.
+        raise ValueError(f"head_dim={head_dim} does not match {tuple(src.shape)} -> {tuple(dst_paged.shape)}")
     Wt = head_dim // 32
     Ht = C // 32
     total_tiles = Ht * Wt
