@@ -1768,3 +1768,8 @@
 - **The pool is only 1% smaller, 6,491 blocks (415,000 tokens) with the default flags:** the lone user's runner had 222 MiB of buffers that nothing used. With `--no-fast-prefill` it has about 5,990 blocks.
 - **The server now checks at the start** that prompts in prefill find enough free memory, and refuses to start with a `--kv-pool-blocks` that leaves too little. `/health` shows both numbers under `kv_pool_sizing`.
 - **A request that fails for lack of device memory no longer breaks the ones after it.** Before, they failed as well.
+
+## 2026-12-23 — `fast-norms`: the wide norms of a decode step without soft floats (CPU-tested, card gates pending)
+- **`TTMX_FAST_NORMS=1`** moves the sums of the norms from soft floats on the RISC cores to the SFPU. Off by default; `/health` shows `fast_norms`. It applies to every decode path at once: alone, verify, batched and the draft head. Prefill has its own norm.
+- **The result is meant to be the same bit for bit:** same order of additions, every step rounded to nearest even, and an exact integer 1 / sqrt. `stage_fast_norms.py` checks that on cards, with the time of both.
+- Estimated saving per step: 3 to 4 ms with 8 users, about 2 ms with 4, 0.6 to 0.8 ms alone.
