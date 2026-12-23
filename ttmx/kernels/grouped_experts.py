@@ -6,6 +6,8 @@ Each group processes up to 32 tokens routed to the same expert, streaming that e
 from __future__ import annotations
 
 import ctypes
+import math
+import os
 import sys
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
@@ -33,6 +35,7 @@ from ttmx.kernels.k1_moe import (
 
 _KERNELS_DIR = Path(__file__).resolve().parent / "src"
 _KERNEL = _KERNELS_DIR / "nemochonk_grouped_experts_kernel.cpp"
+_BATCH_KERNEL = _KERNELS_DIR / "nemochonk_expert_batches.cpp"
 _PACK_KERNEL = _KERNELS_DIR / "nemochonk_grouped_pack.cpp"
 _COMBINE_KERNEL = _KERNELS_DIR / "nemochonk_grouped_combine.cpp"
 
@@ -593,4 +596,138 @@ class NemoChonkGroupedExperts:
         """Run w1 (fused clamped_relu2 * route_weight -> BF16 h_out) then w2 (-> FP32 y_out)."""
         self._run(x_packed, route_packed, experts_meta, h_out, self.w1_bank, fused=True)
         self._run(h_out, route_packed, experts_meta, y_out, self.w2_bank, fused=False)
+        return y_out
+
+
+EXPERT_BATCH_SIZES = (1, 2, 4, 8)
+
+
+def expert_batch() -> int:
+    """TTMX_EXPERT_BATCH: most token groups that share one read of their expert's weights; 0 (default) is off."""
+    raw = os.environ.get("TTMX_EXPERT_BATCH", "0").strip() or "0"
+    if raw not in ("0", *map(str, EXPERT_BATCH_SIZES)):
+        raise ValueError(f"TTMX_EXPERT_BATCH={raw!r}: expected 0 or one of {EXPERT_BATCH_SIZES}")
+    return int(raw)
+
+
+class NemoChonkExpertBatches:
+    """w1 -> activation * route weight -> w2 for whole batches of groups, one core per batch (one launch).
+
+    Bit-identical to `NemoChonkGroupedExperts`, which reads the weights again for every group, reads every input tile
+    on eight cores and sends the hidden activations through DRAM. The protocol is described in the kernel source.
+    """
+
+    MAX_GROUPS = 2047
+    META_BYTES = 8192
+    # The kernel's buffers must fit beside the 64 KB L1_SMALL region and the kernel binaries in 1.5 MB. Tensors that
+    # live in L1 at launch are checked by tt-metal, which refuses the program if a buffer would overlap them.
+    L1_BUDGET = 1_200_000
+
+    def __init__(
+        self,
+        device,
+        w1_bank: ttnn.Tensor,
+        w2_bank: ttnn.Tensor,
+        *,
+        max_batch: int,
+        latent: int = 768,
+        intermediate: int = 1024,
+        num_experts: int = 512,
+        max_workers: Optional[int] = None,
+    ) -> None:
+        if max_batch not in EXPERT_BATCH_SIZES:
+            raise ValueError(f"max_batch={max_batch}: expected one of {EXPERT_BATCH_SIZES}")
+        grid = device.compute_with_storage_grid_size()
+        self.w1_bank, self.w2_bank = w1_bank, w2_bank
+        self.max_batch, self.num_experts = max_batch, num_experts
+        self.banks = device.dram_grid_size().x
+        self.latent, self.hidden = latent // 32, intermediate // 32
+        self.cores, self.core_set = _workers(device, min(max_workers or grid.x * grid.y, grid.x * grid.y))
+        if latent % (32 * self.banks) or intermediate % (32 * self.banks):
+            raise ValueError(f"latent={latent}, intermediate={intermediate}: not whole tiles on {self.banks} banks")
+        if w1_bank.dtype != ttnn.bfloat8_b or w2_bank.dtype != ttnn.bfloat8_b:
+            raise ValueError("expert weights must be BFP8_B")
+        self.weight_tile_bytes = w1_bank.get_tile().get_tile_size(w1_bank.dtype)
+        self.cb_pages = self.plan_buffers(self.latent, self.hidden, max_batch, self.weight_tile_bytes)
+        self._program = None
+        self._signature = None
+
+    @classmethod
+    def plan_buffers(cls, latent: int, hidden: int, batch: int, weight_tile_bytes: int) -> dict:
+        """{cb index: (pages, page bytes)}, checked against the L1 budget and for pushes that never wrap mid-column."""
+        # Weight columns are `latent` tiles for w1 and `hidden` for w2. Both must divide the buffer, and each stage
+        # (hidden * latent tiles) must end where it began, or a column would run past the end of the buffer.
+        step = math.lcm(latent, hidden)
+        weights = step * math.ceil(2 * max(latent, hidden) / step)
+        if (latent * hidden) % weights:
+            raise ValueError(f"no weight buffer size fits columns of {latent} and {hidden} tiles")
+        pages = {
+            0: (batch * latent, 2048),  # x
+            1: (weights, weight_tile_bytes),
+            2: (1, 64),  # batch for the weight reader
+            3: (1, 64),  # batch for compute
+            4: (2 * batch, 4096),  # y
+            5: (batch, 2048),  # route weights
+            6: (batch * hidden, 2048),  # hidden activations
+            7: (1, cls.META_BYTES),
+        }
+        total = sum(n * size for n, size in pages.values())
+        if total > cls.L1_BUDGET:
+            raise ValueError(f"batches of {batch} groups need {total} bytes of L1 per core, over {cls.L1_BUDGET}")
+        return pages
+
+    def _build(self, x, route_weights, experts_meta, y_out):
+        tile = ttnn.TileDescriptor(ttnn.Tile([32, 32]))
+        formats = {0: ttnn.bfloat16, 1: self.w1_bank.dtype, 4: ttnn.float32, 5: ttnn.bfloat16, 6: ttnn.bfloat16}
+        cbs = [
+            _cb(self.core_set, i, formats[i], size, pages, tile) if i in formats
+            else _scratch_cb(self.core_set, i, pages * size)
+            for i, (pages, size) in self.cb_pages.items()
+        ]
+        max_groups = min(int(x.shape[-2]) // 32, int(y_out.shape[-2]) // 32, int(experts_meta.shape[-1]) - 1)
+        meta_bytes = int(experts_meta.shape[-1]) * 4
+        if not 1 <= max_groups <= self.MAX_GROUPS or meta_bytes > self.META_BYTES:
+            raise ValueError(f"expert batches: {max_groups} groups or {meta_bytes} metadata bytes are out of range")
+        widths = tuple(int(t.shape[-1]) for t in (x, y_out, route_weights))
+        if widths != (self.latent * 32, self.latent * 32, 32) or int(route_weights.shape[-2]) < max_groups * 32:
+            raise ValueError(f"expert batches: unexpected widths {widths} or too few route weights")
+        common = [
+            ("latent_tiles", self.latent),
+            ("hidden_tiles", self.hidden),
+            ("banks", self.banks),
+            ("max_batch_groups", self.max_batch),
+            ("max_groups_ct", self.MAX_GROUPS),
+        ]
+        inputs = (x, experts_meta, y_out, route_weights)
+        addresses = [t.buffer_address() for t in inputs]
+        weights = [self.w1_bank.buffer_address(), self.w2_bank.buffer_address()]
+        workers = list(enumerate(self.cores))
+        kernel = UnifiedKernelDescriptor(
+            kernel_source=str(_BATCH_KERNEL),
+            core_ranges=self.core_set,
+            brisc_compile_time_args=[a for t in inputs for a in _accessor_args(t)],
+            brisc_named_compile_time_args=[
+                *common, ("num_experts", self.num_experts), ("max_metadata_bytes_ct", self.META_BYTES)
+            ],
+            ncrisc_named_compile_time_args=[*common, ("weight_tile_bytes", self.weight_tile_bytes)],
+            trisc_named_compile_time_args=common,
+            trisc_compute_config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, dst_full_sync_en=False
+            ),
+            per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
+                brisc_args=[(c, [*addresses, i, len(workers), max_groups, meta_bytes]) for i, c in workers],
+                ncrisc_args=[(c, [*weights, i]) for i, c in workers],
+                trisc_args=[(c, [i]) for i, c in workers],
+            ),
+        )
+        return ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, cbs=cbs, semaphores=[])
+
+    def run(self, x_packed, route_packed, experts_meta, y_out) -> ttnn.Tensor:
+        """Write the FP32 expert outputs of every group in `experts_meta` to `y_out`; other rows are left as they are."""
+        tensors = [x_packed, experts_meta, y_out, route_packed, self.w1_bank, self.w2_bank]
+        signature = tuple((t.buffer_address(), tuple(t.padded_shape), str(t.dtype)) for t in tensors)
+        if signature != self._signature:
+            self._program = self._build(x_packed, route_packed, experts_meta, y_out)
+            self._signature = signature
+        ttnn.generic_op(tensors, self._program)
         return y_out
