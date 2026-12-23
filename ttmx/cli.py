@@ -168,6 +168,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("wide_rows_prefill", [sys.executable, str(root / "ttmx/tests/test_wide_rows_prefill_cpu.py")]),
             ("fused_gdp_prefill", [sys.executable, str(root / "ttmx/tests/test_fused_gdp_prefill_cpu.py")]),
             ("sparse_prefill", [sys.executable, str(root / "ttmx/tests/test_sparse_prefill_cpu.py")]),
+            ("sparkdash_bench", [sys.executable, str(root / "ttmx/tests/test_sparkdash_bench_cpu.py")]),
+            ("integration_pairs", [sys.executable, str(root / "ttmx/tests/test_integration_pairs_cpu.py")]),
             ("fast_prefill", [sys.executable, str(root / "ttmx/tests/test_fast_prefill_cpu.py")]),
             ("expert_batches", [sys.executable, str(root / "ttmx/tests/test_expert_batches_cpu.py")]),
             ("fused_ffn_act", [sys.executable, str(root / "ttmx/tests/test_fused_ffn_act_cpu.py")]),
