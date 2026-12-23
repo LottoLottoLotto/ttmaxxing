@@ -42,7 +42,7 @@ from ttmx.blocks.spec_sample import candidates_suffice, draw_token
 from ttmx.core.interfaces import SamplingConfig
 from ttmx.core.kv_pool import coalesce_block_runs, size_kv_pool_from_free_dram
 from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
-from ttmx.kernels.pool_slot_op import run_pool_slot_op
+from ttmx.kernels.pool_slot_op import copy_pool_slots, run_pool_slot_op
 from ttmx.models.nemochonk.batched_drafts import DRAFT_SIZES, BatchedDrafts, draft_bytes_per_block
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.models.nemochonk.prefill import prefill_chunked
@@ -887,6 +887,15 @@ class NemoChonkBatchedRunner:
                             ttnn.copy(st.idx_k_cache_paged, dst.idx_k_cache_paged)
                     dst.cur_len = st.cur_len
         ttnn.synchronize_device(self.md)
+
+    def load_slot_from_group(self, slot: int, states: Dict[int, Tuple[ttnn.Tensor, ttnn.Tensor]], place: int) -> None:
+        """The recurrent state of a prompt that was prefilled at `place` of a group: `states` holds, by layer, the S of all
+        places in one tensor and the conv history of this one."""
+        self._state_of[slot] = slot
+        copies = []
+        for mi, (S, conv) in states.items():
+            copies += [(S, place * 48, self.gdp_S_pool[mi], slot * 48, 48), (conv, 0, self.gdp_conv_pool[mi], slot * 18, 18)]
+        copy_pool_slots(copies)
 
     def prepare_blocks(self, block_ids: Sequence[int]) -> None:
         """Allocation-free on-device zeroing of physical KV+idx_K blocks safe under live traces.

@@ -659,17 +659,18 @@ def _dsa_chunk_prefill(
     return _dsa_output(dsa_layer, o_tt, C, cfg_pf)
 
 
-def _dsa_output(dsa_layer, o_tt, C: int, cfg):
-    y_partial = ttnn.linear(o_tt, dsa_layer.wo, dtype=ttnn.float32, compute_kernel_config=cfg)
+def _dsa_output(dsa_layer, o_tt, C: int, cfg, linear=None):
+    y_partial = (linear or ttnn.linear)(o_tt, dsa_layer.wo, dtype=ttnn.float32, compute_kernel_config=cfg)
     o_tt.deallocate(True)
     return all_reduce_tp(y_partial, num_links=2 if C >= 64 else 1, consume_input=True)
 
 
-def moe_route_inputs(moe_layer, shortcut_in_bf16, C: int):
-    """Router logits [1, 1, C, 512] FP32 and the experts' input [1, 1, C, 768] BF16."""
+def moe_route_inputs(moe_layer, shortcut_in_bf16, C: int, linear=None):
+    """Router logits [1, 1, C, 512] FP32 and the experts' input [1, 1, C, 768] BF16. `linear`: see `group_prefill`."""
+    linear = linear or ttnn.linear
     cfg = moe_layer.cfgs["hifi2_fp32"] if C >= 64 else moe_layer.cfgs["hifi4_fp32"]
     if C >= 64 and (C % 32 == 0):
-        gd_tt = ttnn.linear(shortcut_in_bf16, moe_layer.w_gd, dtype=ttnn.float32, compute_kernel_config=cfg)
+        gd_tt = linear(shortcut_in_bf16, moe_layer.w_gd, dtype=ttnn.float32, compute_kernel_config=cfg)
         rl_tt = ttnn.slice(gd_tt, [0, 0, 0, 0], [1, 1, C, 512])
         z_f = ttnn.slice(gd_tt, [0, 0, 0, 512], [1, 1, C, 1280])
         gd_tt.deallocate(True)
@@ -692,7 +693,7 @@ def moe_shared_expert(moe_layer, ffn_in_bf16, C: int):
     return sh_p if getattr(moe_layer, "rep_shared_bfp8", False) else all_reduce_tp(sh_p, consume_input=True)
 
 
-def moe_grouped_output(moe_layer, z_tt, metadata, G: int, shared_out, C: int, *, on_routed=None, lap=lambda phase: None):
+def moe_grouped_output(moe_layer, z_tt, metadata, G: int, shared_out, C: int, *, on_routed=None, lap=lambda phase: None, linear=None):
     """The layer's output from `metadata` (experts, group map, inverse index) with room for `G` groups. Consumes `z_tt` and
     `shared_out`. `on_routed` sees the normed sum of the experts, `lap` is told when a phase has been launched."""
     from ttmx.kernels.grouped_experts import expert_batch, expert_rows, grouped_combine, grouped_pack
@@ -725,7 +726,7 @@ def moe_grouped_output(moe_layer, z_tt, metadata, G: int, shared_out, C: int, *,
     rlat_n_f.deallocate(True)
     if on_routed is not None:
         on_routed(rlat_n)
-    routed_out = ttnn.linear(rlat_n, moe_layer.up_proj, dtype=out_dt, compute_kernel_config=cfg)
+    routed_out = (linear or ttnn.linear)(rlat_n, moe_layer.up_proj, dtype=out_dt, compute_kernel_config=cfg)
     rlat_n.deallocate(True)
     out_b = ttnn.add(routed_out, shared_out)
     routed_out.deallocate(True); shared_out.deallocate(True)

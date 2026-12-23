@@ -248,10 +248,10 @@ class DSALayerTT:
         ik.deallocate(True)
         return ik_n
 
-    def compute_indexer_k(self, x_bf16):
+    def compute_indexer_k(self, x_bf16, linear=None):
         """Compute normalized indexer keys [1, 1, T, 64] FP32 on device."""
         cfg = self.cfgs["hifi4_fp32"]
-        ik = ttnn.linear(x_bf16, self.idx_wk, dtype=ttnn.float32, compute_kernel_config=cfg)
+        ik = (linear or ttnn.linear)(x_bf16, self.idx_wk, dtype=ttnn.float32, compute_kernel_config=cfg)
         ik_n = exact_layernorm(ik, self.idx_k_norm_w, self.idx_k_norm_b, self.idx_norm_eps, out_dtype=ttnn.float32)
         ik.deallocate(True)
         return ik_n

@@ -54,13 +54,13 @@ class DenseFFNTT:
         self.pc_w1 = make_1d_mcast_cfg(3072, 3072)
         self.pc_w2 = make_1d_mcast_cfg(3072, 3072)
 
-    def forward(self, x_bf16, cr2_k=None, cr2_out=None):
-        cfg = self.cfgs["hifi4_fp32"]
+    def forward(self, x_bf16, cr2_k=None, cr2_out=None, linear=None):
+        cfg, linear = self.cfgs["hifi4_fp32"], linear or ttnn.linear
         is_small = x_bf16.shape[2] <= 32
         pc1 = self.pc_w1 if is_small else None
         pc2 = self.pc_w2 if is_small else None
         mem = ttnn.L1_MEMORY_CONFIG if is_small else ttnn.DRAM_MEMORY_CONFIG
-        h = ttnn.linear(x_bf16, self.w1, dtype=ttnn.float32, program_config=pc1, memory_config=mem, compute_kernel_config=cfg)
+        h = linear(x_bf16, self.w1, dtype=ttnn.float32, program_config=pc1, memory_config=mem, compute_kernel_config=cfg)
         if is_small and cr2_k is not None and cr2_out is not None:
             cr2_k.run(h, cr2_out)
             h.deallocate(False)
@@ -68,7 +68,7 @@ class DenseFFNTT:
         else:
             a = clamped_relu2_tt(h, clamp_scale=self.clamp_scale, out_dtype=ttnn.bfloat16)
             h.deallocate(True)
-            y_partial = ttnn.linear(a, self.w2, dtype=ttnn.float32, program_config=pc2, memory_config=mem, compute_kernel_config=cfg)
+            y_partial = linear(a, self.w2, dtype=ttnn.float32, program_config=pc2, memory_config=mem, compute_kernel_config=cfg)
             a.deallocate(True)
         return all_reduce_tp(y_partial, num_links=1 if is_small else 2, memory_config=mem, consume_input=True)
 
@@ -148,15 +148,23 @@ class PrefillRouterTopk:
         logits_tt.deallocate(True)
         return ids, logits
 
-    def build(self, cand_ids: torch.Tensor, cand_logits: torch.Tensor, rl_tt) -> int:
+    def build(self, cand_ids: torch.Tensor, cand_logits: torch.Tensor, rl_tt, where: Optional[torch.Tensor] = None) -> int:
         """Route the candidate rows into `self.buffers` (ids, weights, group metadata); return the padded group count.
 
-        `rl_tt` is only read for rows the candidates cannot decide.
+        `rl_tt` is only read for rows the candidates cannot decide. `where`: the rows of the chunk that the candidate rows
+        are, for prompts of up to 64 rows each that share it; without it they are the first ones. Every prompt gets the
+        experts and weights it has alone.
         """
+        G = self._route(cand_ids, cand_logits, rl_tt, where)
+        if where is not None:
+            self.buffers.place_rows(where, rl_tt.shape[2])
+        return G
+
+    def _route(self, cand_ids: torch.Tensor, cand_logits: torch.Tensor, rl_tt, where: Optional[torch.Tensor]) -> int:
         buf = self.buffers
         rows, C = cand_ids.shape[0], rl_tt.shape[2]
-        # Scores must have the bits of a sigmoid over the full [rows, E] logits.
-        in_place = not _sigmoid_without_tail(rows * buf.num_experts)
+        # Scores must have the bits of a sigmoid over the full [rows, E] logits; up to 64 rows that never has a tail.
+        in_place = where is None and not _sigmoid_without_tail(rows * buf.num_experts)
         if in_place:
             ids64 = cand_ids.to(torch.int64)
             full = buf.full_logits[:rows].scatter_(1, ids64, cand_logits)  # other entries are stale and never read
@@ -172,7 +180,7 @@ class PrefillRouterTopk:
         else:
             unproven = self._select_numpy(cand_ids)
         if unproven.numel():
-            logits = self._read_full_rows(rl_tt, unproven)
+            logits = self._read_full_rows(rl_tt, unproven if where is None else where[unproven])
             if in_place:
                 full[unproven] = logits
                 scores = torch.sigmoid(full)[unproven]

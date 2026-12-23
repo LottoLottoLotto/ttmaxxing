@@ -31,6 +31,7 @@ from ttmx.core.chunk_plan import HALF_BLOCK, ONE_ROW_PROMPT_LIMIT, PREPARED_CHUN
 from ttmx.core.scheduler import LaneAssigner, select_batch_bucket
 from ttmx.models.nemochonk.batched_drafts import draft_bytes_per_block
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
+from ttmx.models.nemochonk.group_prefill import PLACES, GroupPrefill
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.mtp import MTPHeadTT
 from ttmx.blocks.ops import env_flag, fused_wide_prefill_mode
@@ -45,6 +46,7 @@ from ttmx.backend.ttnn.trace_arena import TraceScratchArena, corruptible_allocat
 from ttmx.blocks import sampling as _sampling
 from ttmx.core.interfaces import (
     DeviceGroup,
+    GroupPrompt,
     MemoryPlan,
     ModelInfo,
     SamplingConfig,
@@ -274,7 +276,8 @@ class NemoChonkAdapter(TTModelAdapter):
                 bytes_per_block=mem_plan.kv_bytes_per_block_per_chip + (draft_bytes_per_block(self.mtp) if batched_mtp else 0),
                 defer_trace_capture=True,
                 mtp=self.mtp if batched_mtp else None,
-                min_arena_bytes=TracedPrefill.ARENA_BYTES if env_flag("TTMX_TRACED_PREFILL") else 0,
+                min_arena_bytes=0 if not env_flag("TTMX_TRACED_PREFILL") else max(
+                    TracedPrefill.ARENA_BYTES, GroupPrefill.ARENA_BYTES if env_flag("TTMX_GROUP_PREFILL") else 0),
             )
             if env_flag("TTMX_PACK_LANES"):
                 self._lanes = LaneAssigner(buckets)
@@ -340,6 +343,8 @@ class NemoChonkAdapter(TTModelAdapter):
                 self._warm_sparse_chunk_sizes()
             if warmup and env_flag("TTMX_TRACED_PREFILL"):
                 self._traced_prefill = TracedPrefill(self.runner)
+                if env_flag("TTMX_GROUP_PREFILL"):
+                    self._group_prefill = GroupPrefill(self.runner, [p for p in PLACES if p <= self.max_slots])
             self.sess.compile_for_capture(self._run_all_graphs)
             if warmup:
                 # Warm solo block-1 direct-offset short traces + sparse long trace BEFORE persistent batched traces go live!
@@ -365,10 +370,13 @@ class NemoChonkAdapter(TTModelAdapter):
             solo_traces = self.runner.persistent_traces()
             if self._traced_prefill is not None:
                 solo_traces = [*solo_traces, *self._traced_prefill.traces()]
+            if self._group_prefill is not None:
+                solo_traces = [*solo_traces, *self._group_prefill.traces()]
             if self._batched.capture_persistent_traces(solo_traces):
                 self.runner.persistent = frozenset(name for name, _ in solo_traces)
-                if self._traced_prefill is not None:
-                    self._traced_prefill.live = True
+                for traced in (self._traced_prefill, self._group_prefill):
+                    if traced is not None:
+                        traced.live = True
             self.runner.reset_states()
             self._slot_state: Dict[int, _SlotDecodeState] = {s: _SlotDecodeState() for s in range(self.max_slots)}
             if warmup:
@@ -486,6 +494,9 @@ class NemoChonkAdapter(TTModelAdapter):
         self.runner.run_all_graphs()
         if self._traced_prefill is not None:
             self._traced_prefill.run_graphs()
+        if self._group_prefill is not None:
+            self._group_prefill.run_graphs(self._batched.load_slot_from_group)
+            self._batched.zero_slot(0)
         if self._prefix_io is not None:
             self._prefix_io.warm_up()
         self.runner.reset_states()
@@ -535,6 +546,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 "fused_gdp_prefill": env_flag("TTMX_FUSED_GDP_PREFILL"),
                 "expert_batch": expert_batch(),
                 "expert_rows": expert_rows(),
+                "group_prefill": bool(self._group_prefill is not None and self._group_prefill.live),
                 "traced_prefill": bool(self._traced_prefill is not None and self._traced_prefill.live),
                 "fused_ffn_act": env_flag("TTMX_FUSED_FFN_ACT"),
                 "coupled_drafts": bool(self.runner is not None and self.runner.coupled_drafts),
@@ -707,6 +719,7 @@ class NemoChonkAdapter(TTModelAdapter):
         self._slot_state[slot] = _SlotDecodeState()
 
     _traced_prefill: Optional[TracedPrefill] = None  # with TTMX_TRACED_PREFILL
+    _group_prefill: Optional[GroupPrefill] = None  # with TTMX_GROUP_PREFILL
     _own_arena: Optional[TraceScratchArena] = None  # of the traces that stay live in a server with one slot
 
     def _live_arena(self) -> Optional[TraceScratchArena]:
@@ -1093,6 +1106,42 @@ class NemoChonkAdapter(TTModelAdapter):
         ms = (time.perf_counter() - t0) * 1000.0
         return token, {"prefill_path": "traced", "prefill_ms": ms, "chunked_prefill_ms": ms, "trace_recapture_ms": 0.0}
 
+    @property
+    def prefill_group(self) -> int:
+        return max(self._group_prefill.places) if self._group_prefill is not None and self._group_prefill.live else 1
+
+    def groups_prefill(self, tokens: int) -> bool:
+        return self.prefill_group > 1 and self._group_prefill.serves(tokens)
+
+    def prefill_together(self, prompts: Sequence[GroupPrompt]) -> List[Tuple[int, Dict[str, Any]]]:
+        """See `TTModelAdapter`. Allocates nothing, like `_prefill_batched_from_traces`."""
+        t0, group, drafts = time.perf_counter(), self._group_prefill, self._batched.drafts
+        if self._solo_active:
+            self.demote_solo_spec_to_batched()
+        else:
+            self._release_dangling_solo_traces()
+        pools = [
+            (self._batched.mtp_k_pool, self._batched.mtp_v_pool, p.block_table) if drafts is not None and p.sampling.spec_k != 0 else None
+            for p in prompts]
+        try:
+            logits = group.prefill([p.tokens for p in prompts], [p.block_table for p in prompts], pools)
+            last_h = group.read_last_h() if any(pools) else None
+            tokens = []
+            for place, (p, row) in enumerate(zip(prompts, logits)):
+                self._batched.load_slot_from_group(p.slot, group.states(len(prompts), place), place)
+                n = len(p.tokens)
+                tokens.append(_sampling.draw_token(("dense", row), p.sampling, abs_pos=n - 1) if p.sampling.temperature > 0.0 else int(row.argmax()))
+                if pools[place] is not None:
+                    drafts.follow(p.slot)
+                    drafts.start(p.slot, n, last_h[place], tokens[-1])
+        except Exception as exc:
+            free_frames(exc)
+            self._check_after_prefill()
+            raise
+        ms = (time.perf_counter() - t0) * 1000.0
+        info = {"prefill_path": "group", "prefill_ms": ms, "chunked_prefill_ms": ms, "trace_recapture_ms": 0.0}
+        return [(token, dict(info)) for token in tokens]
+
     def _assign_lanes(self, slots: Sequence[int]) -> Tuple[int, List[int]]:
         """(bucket, row of each slot) for a batched step. Without TTMX_PACK_LANES the row is the slot number."""
         if self._lanes is not None:
@@ -1298,8 +1347,9 @@ class NemoChonkAdapter(TTModelAdapter):
         try:
             if self._prefix_io is not None:
                 self._prefix_io.deallocate()
-            if self._traced_prefill is not None:
-                self._traced_prefill.deallocate()
+            for traced in (self._traced_prefill, self._group_prefill):
+                if traced is not None:
+                    traced.deallocate()
             if getattr(self, "runner", None) is not None:
                 self.runner.close()
             if getattr(self, "_batched", None) is not None:

@@ -63,6 +63,16 @@ class DeviceGroup:
         )
 
 
+@dataclass(frozen=True)
+class GroupPrompt:
+    """One prompt of `TTModelAdapter.prefill_together`."""
+
+    slot: int
+    tokens: Tuple[int, ...]
+    block_table: Tuple[int, ...]
+    sampling: "SamplingConfig"
+
+
 # ---------------------------------------------------------------------------
 # 2. WeightShardPlan(N)
 # ---------------------------------------------------------------------------
@@ -253,6 +263,17 @@ class TTModelAdapter(ABC):
         Returns (first_generated_token_id_or_-1_if_not_final, timing_metadata_dict).
         """
         ...
+
+    # Short prompts that can be prefilled together, with the result each has alone.
+    prefill_group = 1  # how many
+
+    def groups_prefill(self, tokens: int) -> bool:
+        """Whether a whole prompt of that many tokens, from an empty slot, can be in a group."""
+        return False
+
+    def prefill_together(self, prompts: Sequence["GroupPrompt"]) -> List[Tuple[int, Dict[str, Any]]]:
+        """Prefill up to `prefill_group` whole prompts; returns what `prefill_chunk` returns for each."""
+        raise NotImplementedError
 
     @abstractmethod
     def decode_step(self, cmd: StepCmd) -> StepResult:

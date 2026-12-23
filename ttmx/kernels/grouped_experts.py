@@ -298,6 +298,15 @@ class PrefillRouteBuffers:
             raise RuntimeError(f"router candidates from the device contain an expert id >= {self.num_experts}")
         return self.unproven[:n].to(torch.int64), _group_rows(G.value)
 
+    def place_rows(self, where: torch.Tensor, C: int) -> None:
+        """The metadata counts the routed rows 0, 1, ...; make them the rows `where` of a chunk of C."""
+        groups = int(self.experts_meta[0, 0])
+        tokens = self.group_map[:groups, :32]
+        row = torch.cat([where.to(torch.int32), torch.tensor([-1], dtype=torch.int32)])  # -1 stays -1
+        tokens.copy_(row[tokens.long()])
+        inverse = self.inverse_idx[: len(where)].clone()
+        self.inverse_idx[:C].fill_(-1)[where] = inverse
+
     def _finish_outputs(self):
         return (
             self.weights.data_ptr(), self.weights_bf16.data_ptr(), self.experts_meta.data_ptr(),

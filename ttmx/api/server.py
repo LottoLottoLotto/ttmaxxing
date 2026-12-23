@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
 
 from ttmx import __version__
-from ttmx.core.interfaces import SamplingConfig, StepCmd, TTModelAdapter
+from ttmx.core.interfaces import GroupPrompt, SamplingConfig, StepCmd, TTModelAdapter
 from ttmx.core.failures import free_frames
 from ttmx.core.kv_pool import KVBlockPool
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB, PrefixCache, PrefixStore
@@ -301,6 +301,7 @@ class InProcessEngine(_ServedRequests):
         self._prefixes = PrefixCache(PrefixStore(int(budget)), adapter, self._kv_pool)
         self._req_n = 0
         self.lone_requests_off_first_blocks = 0  # lone users whose KV blocks are not 1..n (see run_neighbour_gate.py)
+        self.prompts_prefilled_together = 0
         self._closed = False
         self._sched: Optional[HybridScheduler] = None
         self._sched_cond = threading.Condition()
@@ -454,12 +455,7 @@ class InProcessEngine(_ServedRequests):
         try:
             self._prefixes.restore_slice(req.restore)
         except Exception as exc:
-            self._report_error(exc)
-            if meta is not None:
-                meta["out_q"].put(("error", exc))
-            with self._sched_cond:
-                req.cancelled = True
-                self._finish_batched_req(req, "error")
+            self._fail(req, exc)
 
     def _mark_started(self, meta: Optional[Dict[str, Any]]) -> None:
         """The request's waiting time ends here."""
@@ -503,6 +499,78 @@ class InProcessEngine(_ServedRequests):
         for events in self._holding:
             events.hand_out()
         self._holding.clear()
+
+    def _end_of_prompt(self, req: ScheduledRequest, tokens: int, first_tok: int) -> None:
+        """The last `tokens` of a prompt are prefilled and gave its first token."""
+        req.prefill_pos = req.decode_pos = len(req.prompt_ids)
+        self.prefill_tokens_total += tokens
+        meta, t_now = self._req_meta.get(req.req_id), time.perf_counter()
+        if meta is not None:
+            p_s = t_now - meta["t_pre0"]
+            meta["prompt_ms"] = p_s * 1000.0
+            self.prefill_s_total += p_s
+            meta["t_dec0"] = t_now
+            meta["out_q"].put(("reused", req.reused_tokens))
+            meta["out_q"].put(("tok", first_tok))
+        req.generated_ids.append(first_tok)
+        done_reason = "stop" if first_tok in self._eos else ("length" if len(req.generated_ids) >= req.max_new_tokens else "")
+        if done_reason:
+            with self._sched_cond:
+                self._finish_batched_req(req, done_reason)
+
+    def _prefill_group(self, first: ScheduledRequest) -> List[ScheduledRequest]:
+        """`first`, whose turn it is, and the short prompts that can be prefilled with it, in the order they came. Takes
+        only requests that are here already. The wipe of their blocks may take one slice in all."""
+        room = int(getattr(self.adapter, "prefill_group", 1))
+
+        def fits(r: ScheduledRequest) -> bool:
+            return (r.is_prefilling and r.prefill_pos == 0 and not r.cancelled and not r.finished and bool(r.block_ids)
+                    and r.restore is None and not r.save_points and self.adapter.groups_prefill(len(r.prompt_ids)))
+
+        if room <= 1 or not fits(first):
+            return [first]
+        with self._sched_cond:
+            others = sorted((r for r in self._sched.active.values() if r is not first and fits(r)), key=lambda r: r.enqueued_at)
+        group, wipe = [first], self._wipe_slice_concurrent
+        for r in others:
+            if len(group) == room:
+                break
+            if len(r.pending_wipe_blocks) <= wipe:
+                wipe -= self._wipe_one_slice(r, wipe) if r.pending_wipe_blocks else 0
+                group.append(r)
+        return group
+
+    def _prefill_together(self, group: Sequence[ScheduledRequest]) -> None:
+        ready = []
+        for r in group:
+            self._mark_started(self._req_meta.get(r.req_id))
+            try:
+                if not r.cancelled:  # otherwise the next turn frees its slot and blocks
+                    self._assert_batched_prefill_blocks(r, 0, len(r.prompt_ids))
+                    ready.append(r)
+            except Exception as exc:
+                self._fail(r, exc)
+        if not ready:
+            return
+        try:
+            first_tokens = self.adapter.prefill_together([
+                GroupPrompt(slot=r.slot, tokens=tuple(r.prompt_ids), block_table=tuple(r.block_ids), sampling=r.sampling) for r in ready])
+        except Exception as exc:
+            for r in ready:
+                self._fail(r, exc)
+            return
+        self.prompts_prefilled_together += len(ready)
+        for r, (token, _) in zip(ready, first_tokens, strict=True):
+            self._end_of_prompt(r, len(r.prompt_ids), token)
+
+    def _fail(self, req: ScheduledRequest, exc: Exception) -> None:
+        self._report_error(exc)
+        meta = self._req_meta.get(req.req_id)
+        if meta is not None:
+            meta["out_q"].put(("error", exc))
+        with self._sched_cond:
+            req.cancelled = True
+            self._finish_batched_req(req, "error")
 
     def _batched_worker_loop(self) -> None:
         assert self._sched is not None
@@ -613,29 +681,9 @@ class InProcessEngine(_ServedRequests):
                             **self._prefix_args(req, len(req.prompt_ids), whole_prompt=True),
                         )
                     except Exception as exc:
-                        self._report_error(exc)
-                        if meta is not None:
-                            meta["out_q"].put(("error", exc))
-                        with self._sched_cond:
-                            req.cancelled = True
-                            self._finish_batched_req(req, "error")
+                        self._fail(req, exc)
                         continue
-                    req.prefill_pos = len(req.prompt_ids)
-                    self.prefill_tokens_total += len(rest)
-                    t_now = time.perf_counter()
-                    if meta is not None:
-                        p_s = t_now - meta["t_pre0"]
-                        meta["prompt_ms"] = p_s * 1000.0
-                        self.prefill_s_total += p_s
-                        meta["t_dec0"] = t_now
-                        meta["out_q"].put(("reused", req.reused_tokens))
-                        meta["out_q"].put(("tok", first_tok))
-                    req.generated_ids.append(first_tok)
-                    req.decode_pos = len(req.prompt_ids)
-                    done_reason = "stop" if first_tok in self._eos else ("length" if len(req.generated_ids) >= req.max_new_tokens else "")
-                    if done_reason:
-                        with self._sched_cond:
-                            self._finish_batched_req(req, done_reason)
+                    self._end_of_prompt(req, len(rest), first_tok)
                     continue
 
             # Short prompts join the decode steps row by row, as they do alone. The tail of a longer prompt must not:
@@ -673,7 +721,11 @@ class InProcessEngine(_ServedRequests):
                     seen = {r.req_id for r in batch}
                     batch = list(batch) + [r for r in short_pf if r.req_id not in seen]
 
-            if kind == "prefill":
+            group = self._prefill_group(batch[0]) if kind == "prefill" else []
+            if len(group) > 1:
+                self._hand_out()
+                self._prefill_together(group)
+            elif kind == "prefill":
                 self._hand_out()
                 req = batch[0]
                 if req.cancelled:
@@ -767,30 +819,13 @@ class InProcessEngine(_ServedRequests):
                         self.concurrent_decode_time_s += yield_dec_s[0]
                         self.concurrent_prefill_time_s += max(0.0, chunk_wall_s - yield_dec_s[0])
                 except Exception as exc:
-                    self._report_error(exc)
-                    if meta is not None:
-                        meta["out_q"].put(("error", exc))
-                    with self._sched_cond:
-                        req.cancelled = True
-                        self._finish_batched_req(req, "error")
+                    self._fail(req, exc)
                     continue
-                req.prefill_pos += len(chunk)
-                self.prefill_tokens_total += len(chunk)
                 if is_final:
-                    t_now = time.perf_counter()
-                    if meta is not None:
-                        p_s = t_now - meta["t_pre0"]
-                        meta["prompt_ms"] = p_s * 1000.0
-                        self.prefill_s_total += p_s
-                        meta["t_dec0"] = t_now
-                        meta["out_q"].put(("reused", req.reused_tokens))
-                        meta["out_q"].put(("tok", first_tok))
-                    req.generated_ids.append(first_tok)
-                    req.decode_pos = len(req.prompt_ids)
-                    done_reason = "stop" if first_tok in self._eos else ("length" if len(req.generated_ids) >= req.max_new_tokens else "")
-                    if done_reason:
-                        with self._sched_cond:
-                            self._finish_batched_req(req, done_reason)
+                    self._end_of_prompt(req, len(chunk), first_tok)
+                else:
+                    req.prefill_pos += len(chunk)
+                    self.prefill_tokens_total += len(chunk)
             elif kind == "decode":
                 live = [r for r in batch if not r.cancelled and not r.finished and not r.is_preparing]
                 if not live:
@@ -1502,6 +1537,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "startup_s": srv.engine.startup_s,
                     "requests_served": srv.engine.requests_served,
                     "lone_requests_off_first_blocks": getattr(srv.engine, "lone_requests_off_first_blocks", 0),
+                    "prompts_prefilled_together": getattr(srv.engine, "prompts_prefilled_together", 0),
                     "prefix_cache": srv.engine._prefixes.stats() if isinstance(srv.engine, InProcessEngine) else None,
                 },
             )

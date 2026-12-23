@@ -369,9 +369,9 @@ class MTPHeadTT:
             h_src.deallocate(True)
         return rows
 
-    def rows_of(self, ids_tt, h_src):
+    def rows_of(self, ids_tt, h_src, linear=None):
         """(K, V) for the tokens [1, C] on the device and the hidden states [1, 1, C, 3072] before them."""
-        cfg, C_run = self.cfgs["hifi4_fp32"], int(ids_tt.shape[-1])
+        cfg, C_run, linear = self.cfgs["hifi4_fp32"], int(ids_tt.shape[-1]), linear or ttnn.linear
         emb_sh = ttnn.embedding(ids_tt, self.emb_w, layout=ttnn.TILE_LAYOUT)
         emb_4d = ttnn.reshape(emb_sh, (1, 1, C_run, 768)); emb_sh.deallocate(False)
         emb_bf16 = all_gather_tp(emb_4d, dim=3)
@@ -379,17 +379,17 @@ class MTPHeadTT:
         emb_bf16.deallocate(True)
         h_norm = exact_rmsnorm(h_src, self.norm_h_w, self.eps, out_dtype=ttnn.bfloat16)
 
-        xe = ttnn.linear(e_norm, self.mtp_lin_e, dtype=ttnn.float32, compute_kernel_config=cfg)
+        xe = linear(e_norm, self.mtp_lin_e, dtype=ttnn.float32, compute_kernel_config=cfg)
         e_norm.deallocate(True)
-        xh = ttnn.linear(h_norm, self.mtp_lin_h, dtype=ttnn.float32, compute_kernel_config=cfg)
+        xh = linear(h_norm, self.mtp_lin_h, dtype=ttnn.float32, compute_kernel_config=cfg)
         h_norm.deallocate(True)
         residual = ttnn.add(xe, xh)
         xe.deallocate(True); xh.deallocate(True)
 
         normed_attn = exact_rmsnorm(residual, self.attn_norm_w, self.eps, out_dtype=ttnn.bfloat16)
         residual.deallocate(True)
-        k_chunk = ttnn.linear(normed_attn, self.wk, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
-        v_chunk = ttnn.linear(normed_attn, self.wv, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+        k_chunk = linear(normed_attn, self.wk, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
+        v_chunk = linear(normed_attn, self.wv, dtype=ttnn.bfloat16, compute_kernel_config=cfg)
         normed_attn.deallocate(True)
         return k_chunk, v_chunk
 

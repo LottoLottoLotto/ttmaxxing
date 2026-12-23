@@ -9,6 +9,7 @@ A reference is one greedy request without drafts on an otherwise empty server, s
 
   arrival          prompts of 18..4,200 tokens arrive while another user decodes
   short_arrival    prompts of 2..16 tokens arrive while another user decodes
+  burst            several prompts of 17..64 tokens at once, on an empty server and while another user decodes; some leave early
   crossing         answers that cross 2,048 and 8,192 tokens: alone with drafts, and next to another user
   long_neighbour   a user above 2,048 tokens next to three short ones
   two_users        exactly two users
@@ -178,6 +179,32 @@ def short_arrival(gate: Gate) -> None:
     next_to_a_neighbour(gate, [prompt(n, n) for n in (2, 3, 5, 9, 15, 16, 17)], at_once=4)
 
 
+def burst(gate: Gate) -> None:
+    """A server with TTMX_GROUP_PREFILL takes them in groups, which /health must show."""
+    prompts = [prompt(n, n) for n in (17, 64, 31, 43, 32, 50, 33, 18)]
+    options = [dict(spec_k=0) if i % 3 == 1 else dict(temperature=0.8, seed=i) if i % 3 == 2 else {} for i in range(len(prompts))]
+    expected = [gate.reference(p, **{k: v for k, v in o.items() if k != "spec_k"}) for p, o in zip(prompts, options)]
+    before = gate.health()["prompts_prefilled_together"]
+    for neighbours in (0, 1, 3):
+        for first in (0, 3):  # other prompts share a group
+            gate.wait_free()
+            others = [neighbour(gate, 900 + i) for i in range(neighbours)]
+            users = [(first + i) % len(prompts) for i in range(8 - neighbours)]
+            requests = [Request(gate, prompts[u], **options[u]) for u in users]
+            leaving = requests[2]
+            leaving.wait_for(1).cancel()
+            for u, r in zip(users, requests):
+                if r is not leaving:
+                    gate.compare(f"{len(prompts[u])} tokens, {len(users)} at once next to {neighbours}", r.answer(), expected[u])
+            for other in others:
+                if other.error or other.finished:
+                    gate.failures.append({"what": "a neighbour ended before the others", "error": other.error})
+                other.cancel()
+    health = gate.health()
+    if health["flags"].get("group_prefill") and health["prompts_prefilled_together"] - before < 12:
+        gate.failures.append({"what": f"only {health['prompts_prefilled_together'] - before} prompts were prefilled together"})
+
+
 def crossing(gate: Gate) -> None:
     prompts = [prompt(n, n) for n in (1980, 8050)]
     for p in prompts:
@@ -342,7 +369,7 @@ def scan_tiers(gate: Gate) -> None:
 
 SCENARIOS: Dict[str, Callable[[Gate], None]] = {
     f.__name__: f for f in (
-        arrival, short_arrival, crossing, long_neighbour, two_users, join, sampled, fragmented_pool, scan_tiers, resume,
+        arrival, short_arrival, burst, crossing, long_neighbour, two_users, join, sampled, fragmented_pool, scan_tiers, resume,
     )
 }
 

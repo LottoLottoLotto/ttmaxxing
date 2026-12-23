@@ -216,6 +216,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("trace_prog_cache_guard", [sys.executable, str(root / "ttmx/tests/test_trace_prog_cache_guard.py")]),
             ("dangling_solo_trace_fix", [sys.executable, str(root / "ttmx/tests/test_dangling_solo_trace_fix.py")]),
             ("traced_prefill_cpu", [sys.executable, str(root / "ttmx/tests/test_traced_prefill_cpu.py")]),
+            ("group_prefill_cpu", [sys.executable, str(root / "ttmx/tests/test_group_prefill_cpu.py")]),
             ("short_prompt_traces_cpu", [sys.executable, str(root / "ttmx/tests/test_short_prompt_traces_cpu.py")]),
             ("chunk_plan_cpu", [sys.executable, str(root / "ttmx/tests/test_chunk_plan_cpu.py")]),
             ("conv_history_cpu", [sys.executable, str(root / "ttmx/tests/test_conv_history_cpu.py")]),

@@ -111,6 +111,39 @@ class ResumingMatters(Model):
         return tok + (1 if prefix_state is not None and kw.get("is_final", True) else 0), info
 
 
+class Groups(Model):
+    """Prefills short prompts together, like TTMX_GROUP_PREFILL."""
+
+    prefill_group = 4
+
+    def groups_prefill(self, tokens: int) -> bool:
+        return 17 <= tokens <= 64
+
+    def loaded_runtime_info(self):
+        return {**super().loaded_runtime_info(), "flags": {"group_prefill": True}}
+
+    def prefill_chunk(self, *args, **kw):
+        time.sleep(0.05)
+        return super().prefill_chunk(*args, **kw)
+
+    def prefill_together(self, prompts):
+        time.sleep(0.1)
+        return [Model.prefill_chunk(self, p.slot, p.tokens, 0, p.block_table, p.sampling, full_prompt_ids=p.tokens) for p in prompts]
+
+
+class MatesMatter(Groups):
+    """The last prompt of a group answers differently."""
+
+    def prefill_together(self, prompts):
+        *right, (token, info) = super().prefill_together(prompts)
+        return [*right, (token + 1, info)]
+
+
+class NeverGroups(Groups):
+    def groups_prefill(self, tokens: int) -> bool:
+        return False
+
+
 @contextmanager
 def server(model: Model) -> Iterator[str]:
     engine = InProcessEngine(model, total_slots=8)
@@ -132,6 +165,8 @@ def failing(model: Model, *names: str, reuse: bool = False) -> List[str]:
 def test_the_gate_passes_and_notices() -> None:
     assert failing(Model(), *(n for n in gate.SCENARIOS if n != "crossing")) == []  # crossing takes 10 s on a fake
     assert failing(NeighbourMatters(), "long_neighbour") == ["long_neighbour"]
+    assert failing(Groups(), "burst", "short_arrival") == []
+    assert failing(MatesMatter(), "burst") == failing(NeverGroups(), "burst") == ["burst"]
     assert failing(ChunksMatter(), "short_arrival", "join") == ["join"]
     assert failing(TierByPosition(), "scan_tiers") == ["scan_tiers"]
     assert failing(HighBlocksMatter(), "two_users", "fragmented_pool") == ["fragmented_pool"]

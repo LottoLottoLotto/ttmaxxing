@@ -1809,3 +1809,8 @@
 - **The KV pool of an 8-slot server has 5,827 blocks (373,000 tokens) by default,** 664 fewer than before. `TTMX_BATCHED_MTP=0` gives them back.
 - `TTMX_BATCHED_MINP=0` also turns off the drafts for several users, which need it.
 - `deploy/emx/ttmx.yaml` passes both variables through.
+
+## 2026-12-23 — `group-prefill`: several short prompts prefill together (not run on cards as a whole yet)
+- **`TTMX_GROUP_PREFILL=1`, off by default,** needs several slots and the traced prefill. When a prompt of 17 to 64 tokens starts, up to three others that are already waiting start with it. Nobody waits for more to come. `/health` shows `group_prefill` in the flags and counts `prompts_prefilled_together`.
+- **The answers should not change:** on cards every op gave each prompt of a group of two or four the bits it has alone. `stage_group_server_prefill_4chip.py` compares the server's own buffers, and the new scenario `burst` of `run_neighbour_gate.py` the texts.
+- Device time measured for one / two / four prompts: 64 / 97 / 139 ms. Users who decode wait once for the group instead of once for each prompt with a step between.
