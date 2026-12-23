@@ -14,6 +14,7 @@ import math
 import struct
 import os
 import time
+from itertools import accumulate
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -178,6 +179,7 @@ class NemoChonkSpecRunner:
             init_pt_1, device=self.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep,
         )
         self._last_block_table: Optional[Tuple[int, ...]] = None
+        self._highest_block: List[int] = []  # per table entry: the highest block up to it
         for M in self.verify_widths:
             ar_v = torch.empty((1, M, 1, mask_alloc_len), dtype=torch.float32)
             base_ar = torch.arange(mask_alloc_len, dtype=torch.float32)
@@ -798,6 +800,50 @@ class NemoChonkSpecRunner:
             return None
         return r0
 
+    def _rows_needed(self, end: int, strict: bool = True) -> int:
+        """How many rows of the shared index-key pool must be scored to cover positions 0..end-1.
+
+        A tier of b rows scores the pool's first b rows only, and the top-k kernel takes the scores of block 0 for any
+        block above them, without an error. So the highest block in use decides, not the position. With `strict` the
+        block table must reach `end`; otherwise the table's last block stands in for the positions after it.
+        """
+        if self._external_dsa_states is None:
+            return end
+        top = self._highest_block
+        if not top:
+            if strict:
+                raise RuntimeError("a decode step needs a block table")
+            return end
+        bs = int(self.states[self.dsa_ids[0]].block_size)
+        blocks = (end + bs - 1) // bs
+        if strict and blocks > len(top):
+            raise RuntimeError(f"position {end - 1} is beyond the block table ({len(top)} blocks)")
+        return (top[min(blocks, len(top)) - 1] + 1) * bs if blocks else 0
+
+    @property
+    def _verify_rows(self) -> Optional[int]:
+        """Rows the full-length verify trace scores, None for the whole pool."""
+        return self._verify_max_len if self._verify_max_len < self.max_seq_len else None
+
+    def can_verify(self, pos: int) -> bool:
+        """Whether verify steps can run at `pos`, with a margin of one block."""
+        if pos >= self._verify_max_len - 64:
+            return False
+        return self._verify_rows is None or self._rows_needed(pos + 65, strict=False) <= self._verify_rows
+
+    def _tier_trace(self, base: str, end: int, full_rows: Optional[int]) -> str:
+        """Name of the live trace of `base` for a step that ends at `end`; the full-length one if no tier is live."""
+        live = self.sess._captured_traces
+        if self._short_kv_len is not None and end <= self._short_kv_len and f"{base}_short" in live:
+            return f"{base}_short"  # finds every row through the block table and scores nothing
+        rows = self._rows_needed(end)
+        for b in self._sparse_buckets:
+            if rows <= b and f"{base}_b{b}" in live:
+                return f"{base}_b{b}"
+        if full_rows is not None and rows > full_rows:
+            raise RuntimeError(f"{base} scores {full_rows} rows of the pool, this step needs {rows}")
+        return base
+
     def set_block_table(self, block_table: Sequence[int]) -> None:
         """Bind a real physical block_table from KVBlockPool into solo M=1, verify M, and prefill states.
 
@@ -819,6 +865,7 @@ class NemoChonkSpecRunner:
             rb = ttnn.from_torch(row.repeat(M, 1), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
             ttnn.copy_host_to_device_tensor(rb, vb["pt_B"])
         self._last_block_table = bt_key
+        self._highest_block = list(accumulate(bt_key, max))
         # If a short direct-slice trace is active and the block table moved or became non-contiguous,
         # invalidate traces so the next step recaptures with the new offset (or gather if fragmented).
         cap_off = getattr(self, "_captured_direct_row_offset", None)
@@ -940,15 +987,15 @@ class NemoChonkSpecRunner:
         # Only recapture the ONE active bucket reachable from cur_end (saves ~0.2-0.5s TTFT per prefill!)
         # When capture_spec=True and cur_end is set (short/mid prompt), decode uses verify_m4 + mtp,
         # not step_m1 (step_m1 lazily recaptures if ever invoked), saving ~35 ms on every short TTFT!
-        active_sparse = [
-            b for b in self._sparse_buckets
-            if cur_end is None or cur_end < b - 64
-        ]
+        def fits(b: int, margin: int) -> bool:
+            return cur_end is None or self._rows_needed(cur_end + margin, strict=False) < b
+
+        active_sparse = [b for b in self._sparse_buckets if fits(b, 64)]
         if cur_end is not None and active_sparse:
             active_sparse = [] if (self._short_kv_len is not None and need_short) else [active_sparse[0]]
-        need_verify = capture_spec and ((cur_end is None) or (cur_end < self._verify_max_len - 64))
+        need_verify = capture_spec and ((cur_end is None) or self.can_verify(cur_end))
         skip_eager_m1 = bool(capture_spec and need_verify and (cur_end is not None) and (cur_end < 16384))
-        need_full_m1 = (not skip_eager_m1) and ((cur_end is None) or (not (self._short_kv_len is not None and need_short) and ((not active_sparse) or (cur_end >= active_sparse[-1] - 512))))
+        need_full_m1 = (not skip_eager_m1) and ((cur_end is None) or (not (self._short_kv_len is not None and need_short) and ((not active_sparse) or not fits(active_sparse[-1], 512))))
         if verify_widths_override is not None:
             active_verify_widths = [M for M in self.verify_widths if M in verify_widths_override]
         else:
@@ -996,8 +1043,8 @@ class NemoChonkSpecRunner:
                     with self.sess.capture_trace(f"verify_m{M}_short", cq_id=0):
                         self._run_verify_M_graph(M, kv_len_limit=self._short_kv_len)
                 else:
-                    v_sparse = [b for b in self._verify_sparse_buckets if cur_end is None or cur_end < b - 64]
-                    if cur_end is not None and v_sparse and cur_end < v_sparse[0] - 512:
+                    v_sparse = [b for b in self._verify_sparse_buckets if fits(b, 64)]
+                    if cur_end is not None and v_sparse and fits(v_sparse[0], 512):
                         with self.sess.capture_trace(f"verify_m{M}_b{v_sparse[0]}", cq_id=0):
                             self._run_verify_M_graph(M, kv_len_limit=v_sparse[0])
                     else:
@@ -1132,14 +1179,7 @@ class NemoChonkSpecRunner:
         ttnn.copy_host_to_device_tensor(self._get_pos_h(pos), self.pos_m1)
         ttnn.copy_host_to_device_tensor(self._get_pos_f(pos), self.pos_f_m1)
 
-        t_name = "decode_m1"
-        if self._short_kv_len is not None and pos < self._short_kv_len and "decode_m1_short" in self.sess._captured_traces:
-            t_name = "decode_m1_short"
-        else:
-            for b in self._sparse_buckets:
-                if pos < b and f"decode_m1_b{b}" in self.sess._captured_traces:
-                    t_name = f"decode_m1_b{b}"
-                    break
+        t_name = self._tier_trace("decode_m1", pos + 1, None)
         if t_name not in self.sess._captured_traces:
             self.sess.release_all_traces()
             need_s = (self._short_kv_len is not None) and (pos < self._short_kv_len - 128)
@@ -1147,14 +1187,7 @@ class NemoChonkSpecRunner:
             ttnn.copy_host_to_device_tensor(th, self.tok_m1)
             ttnn.copy_host_to_device_tensor(self._get_pos_h(pos), self.pos_m1)
             ttnn.copy_host_to_device_tensor(self._get_pos_f(pos), self.pos_f_m1)
-            t_name = "decode_m1"
-            if self._short_kv_len is not None and pos < self._short_kv_len and "decode_m1_short" in self.sess._captured_traces:
-                t_name = "decode_m1_short"
-            else:
-                for b in self._sparse_buckets:
-                    if pos < b and f"decode_m1_b{b}" in self.sess._captured_traces:
-                        t_name = f"decode_m1_b{b}"
-                        break
+            t_name = self._tier_trace("decode_m1", pos + 1, None)
         self.sess.execute_trace(t_name, cq_id=0, blocking=False)
 
         if return_logits:
@@ -1212,14 +1245,7 @@ class NemoChonkSpecRunner:
         pb_h = ttnn.from_torch(torch.tensor([start_pos + r for r in range(M)], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         ttnn.copy_host_to_device_tensor(pb_h, vb["pos_B"])
 
-        t_name = f"verify_m{M}"
-        if self._short_kv_len is not None and start_pos + M <= self._short_kv_len and f"verify_m{M}_short" in self.sess._captured_traces:
-            t_name = f"verify_m{M}_short"
-        else:
-            for b in self._sparse_buckets:
-                if start_pos + M <= b and f"verify_m{M}_b{b}" in self.sess._captured_traces:
-                    t_name = f"verify_m{M}_b{b}"
-                    break
+        t_name = self._tier_trace(f"verify_m{M}", start_pos + M, self._verify_rows)
         if t_name not in self.sess._captured_traces:
             self.sess.release_all_traces()
             need_s = (self._short_kv_len is not None) and (start_pos + M <= self._short_kv_len - 128)
@@ -1232,14 +1258,7 @@ class NemoChonkSpecRunner:
             for r in range(M):
                 ttnn.copy_host_to_device_tensor(self._get_pos_h(start_pos + r), vb["pos_list"][r])
             ttnn.copy_host_to_device_tensor(pb_h, vb["pos_B"])
-            t_name = f"verify_m{M}"
-            if self._short_kv_len is not None and start_pos + M <= self._short_kv_len and f"verify_m{M}_short" in self.sess._captured_traces:
-                t_name = f"verify_m{M}_short"
-            else:
-                for b in self._sparse_buckets:
-                    if start_pos + M <= b and f"verify_m{M}_b{b}" in self.sess._captured_traces:
-                        t_name = f"verify_m{M}_b{b}"
-                        break
+            t_name = self._tier_trace(f"verify_m{M}", start_pos + M, self._verify_rows)
         self.sess.execute_trace(t_name, cq_id=0, blocking=False)
 
         if return_logits:

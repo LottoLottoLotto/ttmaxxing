@@ -42,7 +42,7 @@ def make_adapter() -> Tuple[NemoChonkAdapter, List[str]]:
         sess=sess, md=None, rep=None, _am_comp=None, model=None, gdp_ids=[], dsa_ids=[DSA], verify_widths=(2, 4), max_M=4,
         mtp=SimpleNamespace(reset_state=lambda: None), states={DSA: SimpleNamespace(cur_len=0)}, max_seq_len=33024,
         _short_kv_len=2048, _sparse_buckets=[8192, 32768], _verify_sparse_buckets=[8192], _verify_max_len=33024,
-        _mtp_buckets=[2048, 8192], _mtp_captured_buckets=[], _external_dsa_states=None, _last_block_table=None,
+        _mtp_buckets=[2048, 8192], _mtp_captured_buckets=[], _external_dsa_states=None, _last_block_table=None, _highest_block=[],
         _pos_h_cache={}, _pos_f_cache={}, _minp_margin=5.5, _mtp_mask_pt=torch.zeros(1, 1, 1, 4096),
         _mask_m1_pt=torch.zeros(1, 1, 1, 32), h_norm_m1=SimpleNamespace(dtype=ttnn.bfloat16),
         vbufs={M: dict(pos_f=0, pos_list=[0] * M, pos_B=0, toks=0, minp_out=("minp", M)) for M in (2, 4)},

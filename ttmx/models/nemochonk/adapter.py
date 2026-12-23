@@ -703,9 +703,7 @@ class NemoChonkAdapter(TTModelAdapter):
             self.ensure_short_traces()
 
         # Policy-driven verify widths (zero mid-stream recapture; no M=4 TTFT tax unless needed)
-        # Note: spec_runner caps verify scratch buffers at _verify_max_len (32K); never request
-        # verify widths or allow lookup/MTP verify beyond _verify_max_len - 64.
-        verify_allowed = len(prompt_ids) < (self.runner._verify_max_len - 64)
+        verify_allowed = self.runner.can_verify(len(prompt_ids))
         need_mtp = verify_allowed and (K > 0) and not (is_auto and len(prompt_ids) >= self._draft_policy.mtp_disable_pos)
         lookup_on = verify_allowed and is_auto and self._draft_policy.enable_lookup
         if not need_mtp and not lookup_on:
@@ -857,7 +855,7 @@ class NemoChonkAdapter(TTModelAdapter):
         sampling = cmd.sampling[0] if cmd.sampling else st.sampling
         sampled = sampling.temperature > 0.0
 
-        eff_verify_k = st.supported_verify_k if cur_pos < (self.runner._verify_max_len - 64) else ()
+        eff_verify_k = st.supported_verify_k if self.runner.can_verify(cur_pos) else ()
         t0 = time.perf_counter()
         committed, cur_K, n_acc, next_k, next_ema, primed, _src = execute_spec_decode_step(
             self.runner,
