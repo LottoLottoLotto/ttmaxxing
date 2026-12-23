@@ -73,7 +73,7 @@ def main() -> int:
             max_seq_len=MAX_SEQ, k1_cache_dir=K1_CACHE,
         )
         sr = NemoChonkSpecRunner(m, mtp, sess, max_seq_len=MAX_SEQ, verify_widths=(2, 4))
-        res["mtp_buckets"] = list(sr._mtp_captured_buckets)
+        res["mtp_buckets"] = list(sr._mtp_buckets)
 
         # 1. verify M=2 & M=4 == plain + rollback (0.0 full-vocab logits)
         p0 = tok.format_chat([{"role": "user", "content": PROMPTS_8[3]}], reasoning_effort="medium")

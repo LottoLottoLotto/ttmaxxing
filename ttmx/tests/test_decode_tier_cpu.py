@@ -84,7 +84,7 @@ class LoneUser:
 
 def scored_rows(trace: str) -> Optional[int]:
     """Rows of the pool a trace scores; None if it looks every position up through the block table."""
-    if trace.endswith("_short"):
+    if trace.endswith(("_short", "_short_gather")):
         return None
     tier = re.search(r"_b(\d+)$", trace)
     if tier:

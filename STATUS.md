@@ -1733,3 +1733,9 @@
 - **`top_p` ties:** among tokens with equal logits at the cut, the lower ids are kept. The choice was arbitrary before, so batched `top_p` output can change too when such a tie occurs.
 - **`top_k` works.** All four HTTP APIs accept an integer (0, -1 or null = off, anything else below 0 = 400); they answered 400 for every `top_k` before. The `GEN` line accepted and ignored it; it now applies it and answers `ERR` for a negative value. Order of the filters: temperature, `top_k` (then renormalize), `top_p`, `min_p`.
 - **Cost:** a `top_p` step reads one row of logits (256 KB per chip) for each token it draws, not the whole 8 MB tile row. With `top_k` the read is needed only when the k best tokens are not all among the candidates the device returns.
+
+## 2026-12-23 — Short prompts, one user, on `p1-short-ttft` (CPU-tested, card gates pending)
+- **The first token is sent before the decode traces are captured.** The capture time moves from the prompt to the first decode step, so `prompt_ms` drops and the reported decode tok/s of a single request drops with it when a capture is needed. The time to the second token should not grow; `run_short_ttft_http.py` measures both.
+- **Servers with several slots capture nothing for a lone request up to 2,048 tokens.** Its traces are captured once at startup and live in the same guarded arena as the batched ones. The trace region grows from 192 to 256 MiB per chip, about 1.6% of the KV pool. `/health` shows how much of it is used (`trace_arena.trace_region_mib_per_chip`).
+- **Fixed for one user with MTP on:** prompts of 2 to 16 tokens, and reused prefixes on a single-slot server, failed because a trace was missing.
+- **`TTMX_EXPERT_BATCH=8` stops the server at start** with a message that names 4, the largest value that fits next to the L1 buffers of an 8-slot server (measured on a mock device). Without the check the server starts, and its first prefill with batched experts fails.

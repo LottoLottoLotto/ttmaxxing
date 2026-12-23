@@ -215,8 +215,8 @@ def assert_same(ref, out, what: str) -> None:
 
 
 def test_all_consumers_get_the_same_bits():
-    # A full 1024 chunk (split) plus 100 tokens padded to 128 (too small to split); and 900 tokens padded to 1024.
-    for n_tokens, expected_rows in ((1124, {1024 // CHIPS, 128}), (900, {1024 // CHIPS})):
+    # A full 4096 chunk (split) plus 100 tokens padded to 128 (too small to split); and 900 tokens padded to 1024.
+    for n_tokens, expected_rows in ((4196, {4096 // CHIPS, 128}), (900, {1024 // CHIPS})):
         ref, _ = run("0", n_tokens, 1024)
         fused, _ = run("1", n_tokens, 1024)
         rows, stream_rows = run("rows", n_tokens, 1024)

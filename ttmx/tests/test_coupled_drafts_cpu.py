@@ -49,7 +49,8 @@ def logits_after(history: List[int], drafter: bool) -> torch.Tensor:
 class Runner:
     """The device side: only what `execute_spec_decode_step` calls, with the real `step_mtp`."""
 
-    _minp_margin, _mtp_captured_buckets, _short_kv_len = MARGIN, (), None
+    _minp_margin, _mtp_buckets, _short_kv_len = MARGIN, (), None
+    _live_mtp_tier = spec_runner.NemoChonkSpecRunner._live_mtp_tier
 
     def __init__(self, coupled: bool) -> None:
         self.coupled_drafts = coupled

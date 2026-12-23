@@ -13,9 +13,10 @@ Strict bit-identity contract:
 """
 from __future__ import annotations
 
+import functools
 import struct
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import ttnn
@@ -86,6 +87,7 @@ class NemoChonkBatchedRunner:
             else (os.environ.get("TTMX_STRICT_YIELD_ACCOUNTING", "0") == "1")
         )
         self.last_step_traced: bool = False
+        self.trace_region_mib_per_chip: Dict[str, float] = {}
         self.dsa_ids = [b.mixer_idx for b in model.blocks if b.mixer_type != "M"]
         if self.use_batched_paged_sdpa:
             self.kv_tiers = (self.slot_ctx_len,)
@@ -616,37 +618,42 @@ class NemoChonkBatchedRunner:
             flush=True,
         )
 
-    def capture_persistent_traces(self) -> None:
-        """Capture ALL (B, kv_lim) batched traces ONCE into ONE shared DRAM arena and keep them
-        for the life of the server (zero serve-time recaptures, zero hole-plug growth)."""
+    def capture_persistent_traces(self, solo: Sequence[Tuple[str, Callable[[], None]]] = ()) -> bool:
+        """Capture every (B, kv_lim) batched trace, and the solo runner's (name, graph) list, once for the life of the
+        server. All of them share one DRAM arena, which keeps prefill off their scratch. Returns whether the solo traces
+        were captured: without an arena they would not survive a prefill.
+        """
         t0 = time.perf_counter()
-        pairs = [(B, kv_lim) for B in self.batch_buckets for kv_lim in self.kv_tiers]
+        graphs: List[Tuple[str, Callable[[], None]]] = []
+        for B in self.batch_buckets:
+            for kv_lim in self.kv_tiers:
+                name = f"m3a_batched_B{B}_K{kv_lim}"
+                graphs.append((name, functools.partial(self._run_batched_graph, B, kv_lim)))
+                self._trace_names[(B, kv_lim)] = name
         if self._trace_arena is not None:
-            items = []
-            for B, kv_lim in pairs:
-                tname = f"m3a_batched_B{B}_K{kv_lim}"
-                def _make_cap(b_val: int, k_val: int, tn: str):
-                    def _cap() -> None:
-                        with self.session.capture_trace(tn):
-                            self._run_batched_graph(b_val, k_val)
-                    return _cap
-                def _make_rel(tn: str):
-                    return lambda: self.session.release_trace(tn)
-                items.append((tname, _make_cap(B, kv_lim, tname), _make_rel(tname)))
-            self._trace_arena.capture_batch_into_shared_arena(items, rep_mapper=self.rep)
-            for B, kv_lim in pairs:
-                self._trace_names[(B, kv_lim)] = f"m3a_batched_B{B}_K{kv_lim}"
+            graphs += solo
+
+        def capture(name: str, graph: Callable[[], None]) -> None:
+            with self.session.capture_trace(name):
+                graph()
+
+        if self._trace_arena is not None:
+            self._trace_arena.capture_batch_into_shared_arena(
+                [(n, functools.partial(capture, n, g), functools.partial(self.session.release_trace, n)) for n, g in graphs],
+                rep_mapper=self.rep,
+            )
         else:
-            for B, kv_lim in pairs:
-                tname = f"m3a_batched_B{B}_K{kv_lim}"
-                with self.session.capture_trace(tname):
-                    self._run_batched_graph(B, kv_lim)
-                self._trace_names[(B, kv_lim)] = tname
+            for name, graph in graphs:
+                capture(name, graph)
         ttnn.synchronize_device(self.md)
-        print(
-            f"[BatchedRunner] captured {len(pairs)} persistent traces into shared arena in {time.perf_counter() - t0:.2f}s",
-            flush=True,
-        )
+        region = ttnn.device.get_memory_view(self.md, ttnn.BufferType.TRACE)
+        self.trace_region_mib_per_chip = {
+            "used": round(region.total_bytes_allocated_per_bank * region.num_banks / 2**20, 1),
+            "size": round(region.total_bytes_per_bank * region.num_banks / 2**20, 1),
+        }
+        print(f"[BatchedRunner] captured {len(graphs)} persistent traces in {time.perf_counter() - t0:.2f}s, "
+              f"trace region MiB per chip: {self.trace_region_mib_per_chip}", flush=True)
+        return self._trace_arena is not None
 
     def release_all_traces(self) -> None:
         for tname in list(self._trace_names.values()):

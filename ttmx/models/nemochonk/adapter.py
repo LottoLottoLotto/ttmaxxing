@@ -29,7 +29,7 @@ from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.mtp import MTPHeadTT
 from ttmx.blocks.ops import env_flag, fused_wide_prefill_mode
-from ttmx.kernels.grouped_experts import expert_batch, expert_rows, moe_meta_backend
+from ttmx.kernels.grouped_experts import check_server_expert_flags, expert_batch, expert_rows, moe_meta_backend
 from ttmx.models.nemochonk.prefill import prefill_chunked
 from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
 from ttmx.backend.ttnn import ChipLockManager, DeviceSession
@@ -132,6 +132,7 @@ class NemoChonkAdapter(TTModelAdapter):
         enable_lookup_draft: Optional[bool] = None,
         moe_device_topk: Optional[bool] = None,
     ) -> None:
+        check_server_expert_flags()
         eff_prec = (precision or os.environ.get("NEMOCHONK_PRECISION", "bfp8")).strip().lower()
         if eff_prec not in ("bfp8", "release"):
             raise ValueError(f"Unsupported NemoChonk precision {eff_prec!r}; expected 'bfp8' or 'release'")
@@ -199,7 +200,7 @@ class NemoChonkAdapter(TTModelAdapter):
 
         t0 = time.perf_counter()
         prev_sigterm = signal.getsignal(signal.SIGTERM)
-        trace_mb = 192 if self.max_slots > 1 else 128
+        trace_mb = 256 if self.max_slots > 1 else 128
         self.sess = DeviceSession(trace_region_size=trace_mb * 1024 * 1024, deadline_s=None)
         self.sess.__enter__()
         signal.signal(signal.SIGTERM, prev_sigterm)
@@ -344,9 +345,13 @@ class NemoChonkAdapter(TTModelAdapter):
                     )
                     self.sess.release_all_traces()
                 self.runner.reset_states()
-            # Capture ALL 6 persistent batched traces ONCE into ONE shared DRAM arena
-            # AFTER BatchedRunner + SpecRunner + prefill ladder warmups (zero serve-time recaptures!).
-            self._batched.capture_persistent_traces()
+            # Capture the batched traces of every tier and the solo traces up to 2,048 tokens once, into one shared
+            # DRAM arena, after all warmups. Requests beyond that capture their solo traces on demand.
+            self.runner.set_block_table(range(1, min(33, self._batched._blocks_per_slot + 1)))
+            solo_traces = self.runner.persistent_traces()
+            if self._batched.capture_persistent_traces(solo_traces):
+                self.runner.persistent = frozenset(name for name, _ in solo_traces)
+            self.runner.reset_states()
             self._slot_state: Dict[int, _SlotDecodeState] = {s: _SlotDecodeState() for s in range(self.max_slots)}
         else:
             self.mtp = MTPHeadTT(
@@ -375,6 +380,7 @@ class NemoChonkAdapter(TTModelAdapter):
         self._yield_shape_key: Optional[Any] = None
         self._slot_extra_live: Dict[int, List[Tuple[str, Any]]] = {}
         self.last_step_traced: bool = False
+        self.last_recapture_ms: float = 0.0
 
         if warmup and self._batched is None:
             for warm_L, do_lg in ((2048, False), (1024, False), (512, False), (256, False), (64, True), (63, True)):
@@ -445,6 +451,7 @@ class NemoChonkAdapter(TTModelAdapter):
             info["kv_pool_sizing"] = dict(self._batched.kv_pool_sizing_info)
         if self._batched is not None and getattr(self._batched, "_trace_arena", None) is not None:
             info["trace_arena"] = self._batched._trace_arena.stats()
+            info["trace_arena"]["trace_region_mib_per_chip"] = self._batched.trace_region_mib_per_chip
         return info
 
     def describe(self) -> ModelInfo:
@@ -525,13 +532,15 @@ class NemoChonkAdapter(TTModelAdapter):
         ]
 
     def _release_solo_traces_only(self) -> None:
-        """Release ONLY solo spec_runner traces, leaving persistent batched traces + shared arena intact."""
+        """Release the solo traces captured on demand; persistent batched and solo traces and their arena stay."""
         if self._batched is None:
             self.sess.release_all_traces()
             return
-        batched_names = set(self._batched._trace_names.values())
+        keep = set(self._batched._trace_names.values())
+        if self.runner is not None:
+            keep |= self.runner.persistent
         for name in list(self.sess._captured_traces.keys()):
-            if name not in batched_names:
+            if name not in keep:
                 self.sess.release_trace(name)
 
     def _release_dangling_solo_traces(self) -> None:
@@ -554,6 +563,7 @@ class NemoChonkAdapter(TTModelAdapter):
         if not self._solo_active or self._batched is None or self.runner is None:
             return
         self._release_solo_traces_only()
+        self.runner.drop_deferred_traces()
         self._batched.load_slot_from_states(0, self.runner.states, copy_dsa=False)
         self._solo_active = False
 
@@ -586,11 +596,6 @@ class NemoChonkAdapter(TTModelAdapter):
             raise NotImplementedError("Single-slot NemoChonkAdapter supports slot 0 only; pass max_slots>1 for batched")
         self.runner.reset_states()
         self._slot_state[slot] = _SlotDecodeState()
-
-    def ensure_short_traces(self) -> None:
-        if self.runner._short_kv_len is not None and "decode_m1_short" not in self.sess._captured_traces:
-            self._release_solo_traces_only()
-            self.runner.recapture_traces(preserve_state=True, need_short=True, cur_end=0)
 
     def capture_state(
         self,
@@ -838,11 +843,8 @@ class NemoChonkAdapter(TTModelAdapter):
         last_lg = None
         pos = reused
         prefill_path = "decode_m4"
-        recap_ms = 0.0
+        self.runner.drop_deferred_traces()  # of a request that ended with its first token
         chunked_prefill_ms = 0.0
-
-        if len(prompt_ids) < ONE_ROW_PROMPT_LIMIT:
-            self.ensure_short_traces()
 
         # Policy-driven verify widths (zero mid-stream recapture; no M=4 TTFT tax unless needed)
         verify_allowed = self.runner.can_verify(len(prompt_ids))
@@ -896,24 +898,19 @@ class NemoChonkAdapter(TTModelAdapter):
                     verify_widths_override=req_verify_widths,
                     snapshot_gdp=(end == save_at),
                     post_prefill_verify_cb=verify_arena,
+                    defer_recapture=True,  # the first token goes out first; decode_step captures
                     **kw,
                 )
 
             if reused < save_at < len(prompt_ids):
                 _, last_h_pt, _ = prefill(reused, save_at, skip_recapture=True)
                 snapshot_cb(save_at, self.capture_state(slot, tuple(prompt_ids[:save_at]), last_h_override=last_h_pt, skip_gdp_snap=True))
-                last_lg, last_h_pt, recap_s = prefill(save_at, len(prompt_ids))
+                last_lg, last_h_pt, _ = prefill(save_at, len(prompt_ids))
             else:
-                last_lg, last_h_pt, recap_s = prefill(reused, len(prompt_ids))
+                last_lg, last_h_pt, _ = prefill(reused, len(prompt_ids))
             cur_tok = int(last_lg.argmax().item())
-            recap_ms = recap_s * 1000.0
-            chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0 - recap_ms
-            h_dt = self.runner.h_norm_m1.dtype
-            h_pt = last_h_pt.float() if h_dt == ttnn.float32 else last_h_pt.to(torch.bfloat16)
-            ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(h_pt, dtype=h_dt, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.runner.rep),
-                self.runner.h_norm_m1,
-            )
+            chunked_prefill_ms = (time.perf_counter() - t_cp0) * 1000.0
+            self.runner.set_last_h(last_h_pt)
             pos = len(prompt_ids)
             if save_at == len(prompt_ids):
                 snapshot_cb(save_at, self.capture_state(slot, tuple(prompt_ids), last_h_override=last_h_pt, skip_gdp_snap=True))
@@ -943,7 +940,7 @@ class NemoChonkAdapter(TTModelAdapter):
             "prefill_path": prefill_path,
             "prefill_ms": (time.perf_counter() - t_pre0) * 1000.0,
             "chunked_prefill_ms": chunked_prefill_ms,
-            "trace_recapture_ms": recap_ms,
+            "trace_recapture_ms": 0.0,  # see last_recapture_ms after the first decode_step
         }
 
     def _assign_lanes(self, slots: Sequence[int]) -> Tuple[int, List[int]]:
@@ -1038,6 +1035,7 @@ class NemoChonkAdapter(TTModelAdapter):
         sampling = cmd.sampling[0] if cmd.sampling else st.sampling
         sampled = sampling.temperature > 0.0
 
+        self.last_recapture_ms = self.runner.capture_deferred_traces() * 1000.0
         eff_verify_k = st.supported_verify_k if self.runner.can_verify(cur_pos) else ()
         t0 = time.perf_counter()
         committed, cur_K, n_acc, next_k, next_ema, primed, _src = execute_spec_decode_step(

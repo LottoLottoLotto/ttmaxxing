@@ -180,6 +180,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("conv_history_cpu", [sys.executable, str(root / "ttmx/tests/test_conv_history_cpu.py")]),
             ("decode_tier_cpu", [sys.executable, str(root / "ttmx/tests/test_decode_tier_cpu.py")]),
             ("neighbour_gate_cpu", [sys.executable, str(root / "ttmx/tests/test_neighbour_gate_cpu.py")]),
+            ("solo_traces_cpu", [sys.executable, str(root / "ttmx/tests/test_solo_traces_cpu.py")]),
             ("master_followup_cpu", [sys.executable, str(root / "ttmx/tests/test_master_followup_cpu.py")]),
             ("b7_trace_arena_cpu", [sys.executable, str(root / "ttmx/tests/test_b7_trace_arena_cpu.py")]),
             ("preflight_check", [sys.executable, str(root / "preflight_check.py")]),

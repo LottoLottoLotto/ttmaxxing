@@ -66,9 +66,9 @@ def _gen_plain(sr: NemoChonkSpecRunner, seq: list[int], n_new: int = 32) -> list
 
 def _gen_k3(sr: NemoChonkSpecRunner, seq: list[int], n_new: int = 32, force_full: bool = False) -> list[int]:
     t0 = _prefill_real(sr, seq)
-    orig_buckets = list(sr._mtp_captured_buckets)
+    orig_buckets = sr._mtp_buckets
     if force_full:
-        sr._mtp_captured_buckets = []
+        sr._mtp_buckets = []
     try:
         out = [t0]
         cur_tok = t0
@@ -99,7 +99,7 @@ def _gen_k3(sr: NemoChonkSpecRunner, seq: list[int], n_new: int = 32, force_full
             cpos += n_acc + 1
         return out
     finally:
-        sr._mtp_captured_buckets = orig_buckets
+        sr._mtp_buckets = orig_buckets
 
 
 def _step_mtp_logits(sr: NemoChonkSpecRunner, tid: int, pos: int, tname: str, lm_head_w_cpu: torch.Tensor):
