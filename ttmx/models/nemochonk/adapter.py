@@ -422,6 +422,7 @@ class NemoChonkAdapter(TTModelAdapter):
     def loaded_runtime_info(self) -> Dict[str, Any]:
         """Return actual LOADED runtime configuration (never CLI flags or env vars)."""
         actual_slots = self._batched.max_slots if self._batched is not None else 1
+        from ttmx.kernels.grouped_experts import _MOE_META_LIB
         info: Dict[str, Any] = {
             "precision": self._loaded_precision,
             "bfp8_classes": list(self._loaded_bfp8_classes),
@@ -431,6 +432,7 @@ class NemoChonkAdapter(TTModelAdapter):
             "ttnn_version": self._loaded_ttnn_version,
             "tt_metal_pin": self._loaded_tt_metal_pin,
             "prog_cache_guard": self.sess.prog_cache_guard_stats(),
+            "moe_meta_fast_loaded": (_MOE_META_LIB is not None),
         }
         if self._batched is not None and getattr(self._batched, "kv_pool_sizing_info", None):
             info["kv_pool_sizing"] = dict(self._batched.kv_pool_sizing_info)

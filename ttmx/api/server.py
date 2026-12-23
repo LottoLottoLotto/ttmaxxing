@@ -578,12 +578,17 @@ class InProcessEngine:
                 yield_dec_s = [0.0]
                 last_yield_end_t = [time.perf_counter()]
 
+                eff_share = (
+                    min(self._concurrent_decode_share, 0.35)
+                    if rem_toks > 32768
+                    else self._concurrent_decode_share
+                )
                 if self._yield_budget_override_s is not None:
                     cur_yield_budget_s = self._yield_budget_override_s
                     cur_steps_per_yield = [1]
                 else:
                     _b_s, _n_st = compute_yield_policy(
-                        self._concurrent_decode_share, self._last_decode_step_ms, block_ms=self._last_pf_slice_ms
+                        eff_share, self._last_decode_step_ms, block_ms=self._last_pf_slice_ms
                     )
                     cur_yield_budget_s = _b_s
                     cur_steps_per_yield = [_n_st]
@@ -598,7 +603,7 @@ class InProcessEngine:
                         self._last_pf_slice_ms = 0.6 * self._last_pf_slice_ms + 0.4 * pf_slice_ms
                         if self._yield_budget_override_s is None:
                             _, _n_st_new = compute_yield_policy(
-                                self._concurrent_decode_share, self._last_decode_step_ms, block_ms=self._last_pf_slice_ms
+                                eff_share, self._last_decode_step_ms, block_ms=self._last_pf_slice_ms
                             )
                             cur_steps_per_yield[0] = _n_st_new
                             self._decode_steps_per_yield = _n_st_new
@@ -628,6 +633,9 @@ class InProcessEngine:
                         r.slot != req.slot and not r.cancelled and not r.finished and not r.is_prefilling
                         for r in self._sched.active.values()
                     )
+                # No mid-chunk yield on short chunks (C <= 256, ~120ms): lets simultaneous short
+                # requests reach full steady batch B immediately without hurting ITL.
+                allow_mid_chunk_yield = has_other_decoders and len(chunk) > 256
                 try:
                     self._assert_batched_prefill_blocks(req, req.prefill_pos, len(chunk))
                     t_chunk_wall0 = time.perf_counter()
@@ -639,11 +647,11 @@ class InProcessEngine:
                         req.sampling,
                         is_final=is_final,
                         finalize_to_decode=finalize_to_decode,
-                        block_yield_cb=(_yield_to_decoders if has_other_decoders else None),
+                        block_yield_cb=(_yield_to_decoders if allow_mid_chunk_yield else None),
                         block_yield_budget_s=cur_yield_budget_s,
                         full_prompt_ids=req.prompt_ids,
                     )
-                    if has_other_decoders:
+                    if allow_mid_chunk_yield:
                         chunk_wall_s = time.perf_counter() - t_chunk_wall0
                         self.concurrent_decode_time_s += yield_dec_s[0]
                         self.concurrent_prefill_time_s += max(0.0, chunk_wall_s - yield_dec_s[0])
@@ -1349,6 +1357,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "ttnn_version": rt["ttnn_version"],
                     "tt_metal_pin": rt["tt_metal_pin"],
                     "prog_cache_guard": rt.get("prog_cache_guard"),
+                    "moe_meta_fast_loaded": rt.get("moe_meta_fast_loaded"),
                     "trace_arena": rt.get("trace_arena"),
                     "concurrent_decode_share_target": getattr(srv.engine, "_concurrent_decode_share", None),
                     "concurrent_decode_share_achieved": achieved_share,
