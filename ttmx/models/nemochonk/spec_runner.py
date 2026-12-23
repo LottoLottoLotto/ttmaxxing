@@ -37,7 +37,7 @@ from ttmx.backend.ttnn.lifecycle import TraceAllocationAuditor
 from ttmx.backend.ttnn.trace_arena import corruptible_allocation_scope
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.moe import ShortcutMoETT
-from ttmx.blocks.mtp import MTPHeadTT
+from ttmx.blocks.mtp import DRAFT_WINDOW, MTPHeadTT
 from ttmx.blocks.ops import all_gather_tp, col_mapper, env_flag, exact_rmsnorm, rep_mapper, wide_read_tt
 from ttmx.blocks.spec_sample import (
     candidates_suffice,
@@ -255,6 +255,10 @@ class NemoChonkSpecRunner:
         self._mtp_mask_pt = torch.full((1, 1, 1, mtp_mask_len), -1e9, dtype=torch.float32)
         # Q4: Context-bucketed MTP ladder (2048, 8192) for dense path; paged SDPA is O(cur_pos) natively!
         self._mtp_buckets: List[int] = [] if self.use_paged_sdpa else [b for b in (2048, 8192) if b < mtp_mask_len]
+        # Beyond the first tier a draft step attends to the last rows only, so that it costs the same at every position.
+        self._mtp_window = None
+        if DRAFT_WINDOW in self._mtp_buckets and env_flag("TTMX_DRAFT_WINDOW", default=True):
+            self._mtp_buckets, self._mtp_window = [DRAFT_WINDOW], self.mtp.alloc_window()
         self._arange_mtp_b: Dict[int, ttnn.Tensor] = {}
         self._mtp_mask_b: Dict[int, ttnn.Tensor] = {}
         for b in self._mtp_buckets:
@@ -640,14 +644,15 @@ class NemoChonkSpecRunner:
         eff_lim = kv_len_limit if kv_len_limit is not None else self._mtp_full_len
         arange_t = self._arange_mtp_b[kv_len_limit] if kv_len_limit is not None else self._arange_mtp_full
         mask_t = self._mtp_mask_b[kv_len_limit] if kv_len_limit is not None else self.mtp_mask
-        if not self.use_paged_sdpa:
+        window = self._mtp_window if kv_len_limit is None else None
+        if not self.use_paged_sdpa and window is None:
             gt_mtp = ttnn.gt(arange_t, self.mtp_pos_f)
             ttnn.mul(gt_mtp, -1e9, output_tensor=mask_t)
             gt_mtp.deallocate(True)
         self.mtp.forward_step_inplace(
             self.mtp_tok, self.mtp_h_in, self.mtp_pos, mask_t, self.mtp_k1_bufs,
             self.mtp_h_out, self.mtp_logits, self.mtp_am_idx, self.mtp_am_val,
-            kv_len_limit=eff_lim, use_paged_sdpa=self.use_paged_sdpa,
+            kv_len_limit=eff_lim, use_paged_sdpa=self.use_paged_sdpa, window=window,
         )
         # Chain mtp_h_out -> mtp_h_in on device (eliminates host D2H+tilize+H2D round-trip!)
         ttnn.copy(self.mtp_h_out, self.mtp_h_in)
@@ -1555,6 +1560,8 @@ class NemoChonkSpecRunner:
             self._arange_mtp_b[b].deallocate(True)
             self._mtp_mask_b[b].deallocate(True)
         for t in (self.mtp_tok, self.mtp_pos, self.mtp_pos_f, self.mtp_mask, self.mtp_h_in, self.mtp_h_out, self.mtp_logits, self.mtp_am_idx, self.mtp_am_val, self.mtp_am_out):
+            t.deallocate(True)
+        for t in (self._mtp_window or {}).values():
             t.deallocate(True)
         if self._external_dsa_states is not None:
             for mi in self.gdp_ids:

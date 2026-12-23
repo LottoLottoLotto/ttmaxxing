@@ -38,6 +38,7 @@ from ttmx.kernels.k1_moe import (
     shuffle_for_banks,
     to_bank_sharded_bfp8,
 )
+from ttmx.kernels.sparse_kv_gather import run_sparse_kv_gather
 from ttmx.blocks.ops import (
     all_gather_tp,
     all_reduce_tp,
@@ -50,6 +51,9 @@ from ttmx.blocks.ops import (
     to_norm_weight_fp32,
     to_weight_tile,
 )
+
+
+DRAFT_WINDOW = 2048  # rows a draft step can attend to at any position: the last ones of the context
 
 
 def _clamped_relu2_ref(x: torch.Tensor, scale: float = 16.0) -> torch.Tensor:
@@ -499,8 +503,12 @@ class MTPHeadTT:
         argmax_val_buf,
         kv_len_limit: Optional[int] = None,
         use_paged_sdpa: bool = False,
+        window: Optional[Dict[str, object]] = None,
     ):
-        """Single traced MTP step: (tok_id_buf, h_in_buf) -> updates h_out_buf, logits_out_buf, argmax_*."""
+        """Single traced MTP step: (tok_id_buf, h_in_buf) -> updates h_out_buf, logits_out_buf, argmax_*.
+
+        With `window` (see `alloc_window`) it attends to the last `DRAFT_WINDOW` rows, like the draft head of a batch, and
+        costs the same at every position. Otherwise to the first `kv_len_limit` rows, under `mask_buf`."""
         cfg = self.cfgs["hifi4_fp32"]
 
         # 1. Embedding + megatron input norms + mtp_linear
@@ -547,9 +555,14 @@ class MTPHeadTT:
             q_4h.deallocate(True)
         else:
             max_len = self.k_cache_paged.shape[0] * self.block_size
-            k2 = ttnn.reshape(self.k_cache_paged, (1, 1, max_len, self.head_dim))
-            v2 = ttnn.reshape(self.v_cache_paged, (1, 1, max_len, self.head_dim))
-            if kv_len_limit is not None and kv_len_limit < max_len:
+            k2 = ttnn.reshape(self.k_cache_paged, (1, 1, max_len, self.head_dim)) if window is None else None
+            v2 = ttnn.reshape(self.v_cache_paged, (1, 1, max_len, self.head_dim)) if window is None else None
+            if window is not None:
+                run_sparse_kv_gather(
+                    self.k_cache_paged, self.v_cache_paged, pos_buf, pos_buf, self.page_table, window["k"], window["v"], window["mask"],
+                    B=1, K=DRAFT_WINDOW, direct_pos=True, window=True)
+                k_use, v_use, mask_buf, own_kv_use = window["k"], window["v"], window["mask"], False
+            elif kv_len_limit is not None and kv_len_limit < max_len:
                 k_use = ttnn.slice(k2, [0, 0, 0, 0], [1, 1, kv_len_limit, self.head_dim])
                 v_use = ttnn.slice(v2, [0, 0, 0, 0], [1, 1, kv_len_limit, self.head_dim])
                 k2.deallocate(False); v2.deallocate(False)
@@ -638,6 +651,15 @@ class MTPHeadTT:
             lg_sh.deallocate(True)
             ttnn.copy(am, argmax_idx_buf); am.deallocate(True)
             ttnn.copy(mv, argmax_val_buf); mv.deallocate(True)
+
+    def alloc_window(self) -> Dict[str, object]:
+        """Buffers for the rows that a windowed step attends to."""
+        zeros = lambda shape, kind, dtype: ttnn.from_torch(
+            torch.zeros(shape, dtype=kind), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=self.md, mesh_mapper=rep_mapper(self.md),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        rows = (1, 1, DRAFT_WINDOW, self.head_dim)
+        return {"k": zeros(rows, torch.bfloat16, ttnn.bfloat16), "v": zeros(rows, torch.bfloat16, ttnn.bfloat16),
+                "mask": zeros((1, 1, 1, DRAFT_WINDOW), torch.float32, ttnn.float32)}
 
     def deallocate(self):
         for t in (

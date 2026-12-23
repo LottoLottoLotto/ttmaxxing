@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Sequence, Set, Tuple, 
 import torch
 import ttnn
 
+from ttmx.blocks.mtp import DRAFT_WINDOW
 from ttmx.blocks.ops import all_gather_tp, all_reduce_tp, exact_rmsnorm, make_1d_mcast_cfg
 from ttmx.blocks.sparse_prefill import write_chunk
 from ttmx.blocks.spec_sample import coupled_draft
@@ -33,7 +34,7 @@ from ttmx.kernels.row_copy import copy_rows
 from ttmx.kernels.sparse_kv_gather import run_sparse_kv_gather
 
 DIM = 3072
-WINDOW = 2048  # rows the draft head attends to: the last ones of a context
+WINDOW = DRAFT_WINDOW
 MAX_GAPS = 64  # rows that may be missing among a user's before drafting stops for it
 DRAFT_SIZES = (2, 4)  # users per draft step
 
