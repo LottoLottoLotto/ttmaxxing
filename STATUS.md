@@ -26,7 +26,7 @@ ttmx test        # all CPU tests; no cards needed
 ## Options and defaults
 | Option | Default | Meaning |
 |---|---|---|
-| `--max-num-seqs` | 1 | users at once; more than 1 needs `--in-process`. Measured with 1 and 8 |
+| `--max-num-seqs` | 1 | users at once, 1 to 8; more than 1 needs `--in-process`. Measured with 1 and 8 |
 | `--max-seq-len` | 262,144 | tokens per request |
 | `--precision` | `bfp8` | or `release` |
 | `--reasoning-effort` | `high` | for requests that leave it out |
@@ -1981,3 +1981,10 @@ Soak test (b3b5d99, 24 Dec): 61 minutes, 1,895 mixed requests of up to 8 users, 
 - **`timings` of `/v1/chat/completions` and `/v1/completions` has new fields,** in a stream in its last event: `slot_was_free` when the request came, `slot_ms` until it had a slot and KV blocks, `prefill_start_ms`, `prefill_end_ms`, how many turns of other prompts passed before its own (`turns_waited`, `long_turns_waited`), and `failed_guess`. All ms count from its arrival.
 - **`run_soak_http.py` keeps them for every request** and names the reason of every wait above 3 s for a first token.
 - **`/slots` shows all slots.** It always reported one. `/admin/status` and `/metrics` counted no busy slot on servers with several; they do now.
+
+## 2026-12-24 — `sizes`: any number of slots from 1 to 8, and short contexts (mock device only, not yet on cards)
+- **`--max-num-seqs` 3, 5, 6 and 7 work.** Before, every request failed as soon as more users were active at once than the next smaller of 2 and 4. A step now has the next larger number of rows. 0 or more than 8 slots are refused at the start.
+- **With `--max-seq-len 2048` prompts above 1,024 tokens no longer fail,** and with 4,096 and 8,192 no request compiles a program after the start. The start had skipped every warm-up prompt that was longer than the context.
+- Servers with a context above 8,292 tokens and 1, 2, 4 or 8 slots start and run as before, but for one more program run at the start.
+- `ttmx-cand.yaml` passes the same `TTMX_...` variables on as `ttmx.yaml`.
+- `test_no_new_programs_mock.py` also tries three such servers; with `--sizes` it tries 1 to 8 slots with 2,048 to 262,144 tokens.

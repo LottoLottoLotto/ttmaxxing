@@ -65,6 +65,32 @@ launch:
     - TT_METAL_TRACE_ALLOC_TRACEBACKS=1
     - -e
     - TTMX_API_KEY
+    - -e
+    - TTMX_FUSED_WIDE_PREFILL
+    - -e
+    - TTMX_FUSED_GDP_PREFILL
+    - -e
+    - TTMX_EXPERT_BATCH
+    - -e
+    - TTMX_EXPERT_ROWS
+    - -e
+    - TTMX_FUSED_FFN_ACT
+    - -e
+    - TTMX_TRACED_PREFILL
+    - -e
+    - TTMX_GROUP_PREFILL
+    - -e
+    - TTMX_BATCHED_MINP
+    - -e
+    - TTMX_PACK_LANES
+    - -e
+    - TTMX_FUSED_KV_APPEND
+    - -e
+    - TTMX_ROW_POOL
+    - -e
+    - TTMX_COUPLED_DRAFTS
+    - -e
+    - TTMX_BATCHED_MTP
     - "{pre_args}"
     - --entrypoint
     - "{python}"

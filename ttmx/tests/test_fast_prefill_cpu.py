@@ -87,6 +87,16 @@ def serve(*flags: str, **env: str) -> Dict[str, Any]:
     return seen[0]
 
 
+def test_number_of_slots() -> None:
+    for slots in (0, 9):
+        try:
+            NemoChonkAdapter(model_dir="none", stock_cache="none", k1_cache="none", max_slots=slots)
+        except ValueError as exc:
+            assert "1 to 8 users" in str(exc), exc
+        else:
+            raise AssertionError(f"started with {slots} slots")
+
+
 def test_switch() -> None:
     assert len(SERVE_PREFILL) == len(SHOWN_PREFILL) - 1
     assert len(SERVE_DECODE) == len(SHOWN_DECODE)
@@ -153,7 +163,7 @@ def test_workspace_is_never_allocated_under_a_trace() -> None:
 
 
 def main() -> int:
-    for test in (test_switch, test_traces_do_not_change_the_memory_reserve, test_workspace_is_never_allocated_under_a_trace):
+    for test in (test_number_of_slots, test_switch, test_traces_do_not_change_the_memory_reserve, test_workspace_is_never_allocated_under_a_trace):
         test()
         print(f"PASS {test.__name__}", flush=True)
     print("ALL PASSED")

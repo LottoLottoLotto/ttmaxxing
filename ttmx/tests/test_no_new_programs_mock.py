@@ -5,7 +5,8 @@
 
 The real server on tt-metal's mock device (mock_server.py) gets prompts of every number of tile rows up to 2,048 tokens, whole
 and not, longer ones, scattered KV blocks, chats, drafts, saved prefixes, and all this next to another user. The number of
-programs must stay what it was after the start. About four minutes in tt-metal's image, without cards; the first run on a
+programs must stay what it was after the start. Then some servers with other numbers of slots and shorter contexts get a few
+prompts each; `--sizes` tries all of them instead, in half an hour. About seven minutes in tt-metal's image, without cards; the first run on a
 machine also compiles all kernels, which takes about half an hour. Where the image or the model is missing, it says so and checks nothing.
 """
 from __future__ import annotations
@@ -145,19 +146,60 @@ def sweep(slots: int) -> List[str]:
     return grown
 
 
+# Numbers of slots between two numbers of rows of a step, and the contexts that have a warm-up of their own: prompts in one
+# chunk, in two, and with whole blocks of 4,096 tokens.
+SIZES = ((5, 2048), (3, 4096), (1, 8192))
+ALL_SIZES = tuple((slots, context) for context in (2048, 4096, 8192, 32768, 262144) for slots in range(1, 9))
+
+
+def few(slots: int, context: int) -> List[str]:
+    """What goes wrong with a few prompts of every kind of length, one after the other and from all users at once."""
+    adapter = mock_server.start(slots, "--max-seq-len", str(context))
+    from ttmx.api.server import InProcessEngine
+
+    engine, wrong, t0 = InProcessEngine(adapter, total_slots=slots), [], time.time()
+    count = adapter.sess.mesh_device.num_program_cache_entries
+    started = count()
+
+    def ask(n: int, spec_k: int, new: int) -> None:
+        before = count()
+        try:
+            got = sum(kind == "tok" for kind, _ in engine.generate([1000 + i % 50_000 for i in range(n)], new, spec_k=spec_k, prefix_reuse=False))
+            assert got >= 1
+        except Exception as exc:
+            wrong.append(f"{n} tokens, spec_k {spec_k}: {type(exc).__name__}: {exc}")
+        if count() != before:
+            wrong.append(f"{n} tokens, spec_k {spec_k}: {count() - before} new programs")
+
+    for n in (5, 20, 64, 100, 200, 300, 600, 1100, 2030, 2060, 2100, 2200, 2400, 3000, 3500, 4120, 4200, 5000, 6200, 8300, context - 1):
+        if n < context:
+            ask(n, 0, 1)
+            ask(n, -1, min(3, context - n))
+    users = [threading.Thread(target=ask, args=(n, spec_k, 30)) for n in (5, 30, 100, min(context, 9000) // 3) for spec_k in (0, -1)][:slots]
+    for u in users:
+        u.start()
+    for u in users:
+        u.join()
+    for line in wrong:
+        print(f"  WRONG with {slots} slots and {context} tokens: {line[:300]}", flush=True)
+    print(f"  {slots} slots, {context} tokens: {started} programs after the start, {count()} now, {time.time() - t0:.0f} s after the start", flush=True)
+    return wrong
+
+
 def main() -> int:
     if "TT_METAL_MOCK_CLUSTER_DESC_PATH" in os.environ:  # in the image
-        grown = sweep(int(sys.argv[1]))
+        grown = sweep(int(sys.argv[1])) if len(sys.argv) == 2 else few(int(sys.argv[1]), int(sys.argv[2]))
         sys.stdout.flush()
         os._exit(1 if grown else 0)  # closing a mock device waits for hardware
     lacks = mock_server.missing()
     if lacks:
         print(f"SKIPPED, nothing was checked: {lacks}")
         return 0
-    for slots in (8, 1):
+    for size in ALL_SIZES if "--sizes" in sys.argv else ((8,), (1,), *SIZES):
         t0 = time.monotonic()
-        mock_server.run_in_image(Path(__file__).resolve(), str(slots), timeout_s=1800.0)
-        print(f"PASS no new programs with {slots} slots ({time.monotonic() - t0:.0f} s)", flush=True)
+        mock_server.run_in_image(Path(__file__).resolve(), *map(str, size), timeout_s=1800.0)
+        what = f"{size[0]} slots" + (f" and {size[1]} tokens" if len(size) > 1 else "")
+        print(f"PASS no new programs with {what} ({time.monotonic() - t0:.0f} s)", flush=True)
     print("ALL PASSED")
     return 0
 

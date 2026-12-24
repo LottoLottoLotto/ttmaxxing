@@ -181,6 +181,7 @@ class BatchedDrafts:
             copy_rows(self._inbox, self.bufs[B]["h"], [(0, 0)])
         for rows in {r for B in self.sizes for r in (B, 2 * B)}:
             copy_rows(self.runner.bufs[rows]["h_norm"], self.bufs[self.sizes[0]]["h"], [(0, 0)])
+        self.take_over((1,), 2)  # writes a block as `_PromptRows` does. In long contexts sparse prefill does it, too.
 
     # --- which rows the head has ---
 

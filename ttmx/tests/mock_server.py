@@ -101,8 +101,8 @@ def _end_with_stdin() -> None:
     os._exit(1)
 
 
-def start(slots: int = 8) -> Any:
-    """The adapter that `ttmx serve` starts, with its default flags. Only in the image."""
+def start(slots: int = 8, *options: str) -> Any:
+    """The adapter that `ttmx serve` starts, with its default flags and these options. Only in the image."""
     if "TT_METAL_MOCK_CLUSTER_DESC_PATH" not in os.environ:
         raise RuntimeError("this would open the real cards")
     if ENDS_WITH_STDIN in os.environ:
@@ -205,5 +205,5 @@ def start(slots: int = 8) -> Any:
         if hasattr(target, name):
             setattr(target, name, new)
     with patch.object(cli, "serve_in_process", lambda host, port, adapter, *a, **k: made.append(adapter) or 0):
-        cli.main(["serve", "--model", str(MODEL), "--in-process", "--max-num-seqs", str(slots)])
+        cli.main(["serve", "--model", str(MODEL), "--in-process", "--max-num-seqs", str(slots), *options])
     return made[0]

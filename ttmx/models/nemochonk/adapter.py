@@ -58,6 +58,7 @@ from ttmx.core.interfaces import (
 
 EOS_ID = 2
 MODEL_ID = "NemoChonk-Nano-95B-A7B-Preview"
+BATCH_BUCKETS = (2, 4, 8)  # rows of a batched step
 DEFAULT_BFP8_CLASSES = frozenset({
     "lm_head", "gdp_qkvgdb", "dense_ffn", "shared_ffn",
     "dsa_proj", "latent_proj", "gdp_wo", "router_gate", "mtp_head",
@@ -203,6 +204,8 @@ class NemoChonkAdapter(TTModelAdapter):
             env_slots = os.environ.get("NEMOCHONK_MAX_SLOTS", "").strip()
             if env_slots.isdigit() and int(env_slots) > 1:
                 max_slots = int(env_slots)
+        if not 1 <= max_slots <= BATCH_BUCKETS[-1]:
+            raise ValueError(f"{max_slots} slots (--max-num-seqs): this model serves 1 to {BATCH_BUCKETS[-1]} users at once")
 
         self._default_mtp_policy = os.environ.get("NEMOCHONK_MTP_POLICY", "fixed_k1").strip().lower()
         self._weight_override_sha256: Optional[str] = None
@@ -221,7 +224,7 @@ class NemoChonkAdapter(TTModelAdapter):
         self.stock_cache = stock_cache
         self.k1_cache = k1_cache
         self.max_seq_len = int(max_seq_len)
-        self.max_slots = max(1, int(max_slots))
+        self.max_slots = int(max_slots)
         self._kv_pool_blocks_cap: Optional[int] = int(kv_pool_blocks) if kv_pool_blocks is not None else None
         self.kv_pool_blocks: Optional[int] = None
         self.kv_pool_sizing_info: Dict[str, Any] = {}
@@ -286,7 +289,7 @@ class NemoChonkAdapter(TTModelAdapter):
             # then reads GetMemoryView(DRAM) and sizes the shared DSA KV pool from true layer dims
             # (655,360 B/block: K=256 + V=256 + idx_K=128 BF16 x 64 x 8 layers).
             mem_plan = self.plan_memory(self.device_group, self.max_slots, slot_ctx)
-            buckets = tuple(b for b in (2, 4, 8) if b <= max(2, self.max_slots))
+            buckets = tuple(b for b in BATCH_BUCKETS if b < 2 * self.max_slots)  # up to the first that has room for all
             # A step with drafts has two rows per user, so it needs the step for four, and it picks from min_p candidates.
             batched_mtp = env_flag("TTMX_BATCHED_MTP") and 4 in buckets and env_flag("TTMX_BATCHED_MINP", default=True)
             self._batched = NemoChonkBatchedRunner(
@@ -514,12 +517,13 @@ class NemoChonkAdapter(TTModelAdapter):
 
     def _warm_prefill(self) -> None:
         """Compile every program that a prompt can need (test_no_new_programs_mock.py), before any trace is captured."""
-        prompts = [(tokens, draft_rows, None) for tokens, draft_rows in self.WARM_PROMPTS]
+        longest = self.runner.max_seq_len - 1  # a short context has shorter prompts, whose last chunks are padded to the same sizes
+        prompts = list(dict.fromkeys((min(tokens, longest), draft_rows, None) for tokens, draft_rows in self.WARM_PROMPTS))
         usual = self.runner._last_block_table
         if usual is not None:  # a shared pool can give a prompt scattered blocks
             prompts += [(200, True, (1, 3, 2, 4)), (600, False, (1, 3, 2, *range(4, 11)))]  # copied by few cores, and by all
         for tokens, draft_rows, blocks in prompts:
-            if tokens <= self.runner.max_seq_len - 4:
+            if tokens <= longest:
                 if usual is not None:
                     self.runner.set_block_table(blocks or usual)
                 self.runner.reset_states()
@@ -538,13 +542,22 @@ class NemoChonkAdapter(TTModelAdapter):
 
     def _warm_sparse_chunk_sizes(self) -> None:
         """Compile sparse prefill for the chunk sizes that the other warmups reach only below 2,048 tokens."""
-        if self.runner.max_seq_len < 2 * CHUNKS.block:
+        def prompt(*chunks: int) -> None:  # one prompt, a chunk per call
+            self.runner.reset_states()
+            for size in chunks:
+                self.runner.prefill_chunked_suffix(
+                    [1] * size, aligned_wy_split=True, pad_to_prepared_ladder=True, skip_recapture=True,
+                )
+
+        longest, half = self.runner.max_seq_len - 1, CHUNKS.half_block
+        if longest >= max(tokens for tokens, _ in self.WARM_PROMPTS):  # they have the other sizes
+            prompt(4096, 1024, 512, 256, 64)
             return
-        self.runner.reset_states()
-        for size in (4096, 1024, 512, 256, 64):  # one prompt, a chunk per call
-            self.runner.prefill_chunked_suffix(
-                [1] * size, aligned_wy_split=True, pad_to_prepared_ladder=True, skip_recapture=True,
-            )
+        if longest >= CHUNKS.block:
+            prompt(CHUNKS.block)
+        for size in CHUNKS.sizes[1:]:
+            if longest - half > size // 2:  # else no prompt has a last chunk of this size
+                prompt(half, min(size, longest - half))
 
     def loaded_runtime_info(self) -> Dict[str, Any]:
         """Return actual LOADED runtime configuration (never CLI flags or env vars)."""
