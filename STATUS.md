@@ -1837,3 +1837,4 @@
 - **An error of the engine gives 500, or an error event in a stream,** on all four APIs.
 - **A client that leaves frees its slot within a second,** also without a stream, while it waits in the queue, and while the answer is hidden thinking. A prompt in prefill still ends its current chunk.
 - `run_soak_http.py` sends the wrong values as well.
+- **On a kept connection every answer without a stream came 40 ms late** (0.8 -> 42 ms with the fake model), because its header and its body were sent separately and TCP held the second back. Now it takes less than 1 ms.

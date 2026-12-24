@@ -1605,6 +1605,9 @@ class TTMXHTTPServer(ThreadingHTTPServer):
 
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # An answer goes out in several small writes. Without this each waits until the client has acknowledged the one before,
+    # which on a kept connection takes the client up to 40 ms.
+    disable_nagle_algorithm = True
     _answering = False  # a status line is out
 
     def send_response(self, code: int, message: Optional[str] = None) -> None:

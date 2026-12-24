@@ -237,6 +237,16 @@ def test_a_body_that_does_not_come() -> None:
         works(at)
 
 
+def test_a_kept_connection_is_as_fast() -> None:
+    with serve(InProcessEngine(Model(), total_slots=8)) as at:
+        conn, ms = http.client.HTTPConnection(*at, timeout=10.0), []
+        for _ in range(21):
+            t0 = time.perf_counter()
+            assert ask(at, COMPLETIONS, IDS, conn=conn)[0] == 200
+            ms.append((time.perf_counter() - t0) * 1e3)
+        assert sorted(ms)[10] < 20.0, ms  # 41 when the body waits for the header to be acknowledged
+
+
 def test_engine_errors() -> None:
     for engine in engines():
         with serve(engine) as at, contextlib.redirect_stderr(io.StringIO()):
@@ -359,7 +369,7 @@ def main() -> int:
     engine = InProcessEngine(FakeModelAdapter(max_seq_len=4096), total_slots=1)
     works.want = [v for k, v in engine.generate(IDS["prompt_token_ids"], IDS["max_tokens"]) if k == "tok"]
     engine.close()
-    for test in (test_token_ids, test_the_line_protocol_checks_by_itself, test_wrong_values, test_a_body_that_does_not_come, test_engine_errors,
+    for test in (test_token_ids, test_the_line_protocol_checks_by_itself, test_wrong_values, test_a_body_that_does_not_come, test_a_kept_connection_is_as_fast, test_engine_errors,
                  test_clients_that_leave, test_fuzz):
         t0 = time.monotonic()
         with contextlib.redirect_stderr(io.StringIO()):
