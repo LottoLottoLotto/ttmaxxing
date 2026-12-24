@@ -15,7 +15,9 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
-INTERFACE_VERSION = 2
+from .chunk_plan import ChunkPlan
+
+INTERFACE_VERSION = 3
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +155,8 @@ class ModelInfo:
     max_ctx: int
     kv_block_size: int
     n_kv_layers: int
+    chunks: ChunkPlan
+    prefill_tokens_per_s: float  # about; the engine weighs waiting prompts by it
     has_mtp: bool = False
     max_draft_k: int = 0
     has_vision: bool = False

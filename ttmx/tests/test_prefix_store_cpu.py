@@ -25,6 +25,7 @@ from ttmx.api.server import InProcessEngine  # noqa: E402
 from ttmx.backend.fake import FakeModelAdapter  # noqa: E402
 from ttmx.core import prefix_store as ps  # noqa: E402
 from ttmx.core.kv_pool import KVBlockPool  # noqa: E402
+from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
 
 
 def text(n: int, seed: int) -> List[int]:
@@ -53,7 +54,7 @@ def cut_of(store: ps.PrefixStore, tenant: str, tokens: Sequence[int]) -> int:
 
 
 def test_segments_are_shared_and_counted() -> None:
-    store = ps.PrefixStore(10_000)
+    store = ps.PrefixStore(10_000, CHUNKS)
     a = text(8192, 0) + text(8192, 1)
     b = a[:8192] + text(8192, 2)
     assert save(store, "t", a, 16384) and store.used_bytes == 4 * 100 + 10
@@ -70,7 +71,7 @@ def test_segments_are_shared_and_counted() -> None:
 
 
 def test_tenants_do_not_see_each_other() -> None:
-    store = ps.PrefixStore(10_000)
+    store = ps.PrefixStore(10_000, CHUNKS)
     a = text(5000, 0)
     assert save(store, "one", a, 4096) and save(store, "two", a, 4096)
     assert store.used_bytes == 2 * 110, "nothing is shared between tenants"
@@ -80,7 +81,7 @@ def test_tenants_do_not_see_each_other() -> None:
 
 
 def test_only_cuts_are_used() -> None:
-    store = ps.PrefixStore(10_000)
+    store = ps.PrefixStore(10_000, CHUNKS)
     a = text(9000, 0)
     assert save(store, "t", a, 2048) and save(store, "t", a, 4096)
     for n, want in ((2048, 0), (2049, 2048), (4095, 2048), (4096, 0), (4097, 4096), (9000, 4096)):
@@ -90,7 +91,7 @@ def test_only_cuts_are_used() -> None:
 
 
 def test_the_budget_holds_and_the_oldest_goes() -> None:
-    store = ps.PrefixStore(350)
+    store = ps.PrefixStore(350, CHUNKS)
     prompts = [text(4100, i) for i in range(4)]
     for p in prompts[:3]:
         assert save(store, "t", p, 4096)
@@ -99,11 +100,11 @@ def test_the_budget_holds_and_the_oldest_goes() -> None:
     assert store.used_bytes <= 350 and [cut_of(store, "t", p) for p in prompts] == [4096, 0, 4096, 4096]
     assert not save(store, "t", text(16384, 9), 16384) and store.counts["too_large"] == 1
     assert store.used_bytes <= 350 and cut_of(store, "t", prompts[3]) == 4096, "a prefix that never fits evicts nobody"
-    assert ps.PrefixStore(0).save_points("t", prompts[0]) == ()
+    assert ps.PrefixStore(0, CHUNKS).save_points("t", prompts[0]) == ()
 
 
 def test_where_states_are_saved() -> None:
-    store = ps.PrefixStore(10 ** 6)
+    store = ps.PrefixStore(10 ** 6, CHUNKS)
     assert store.save_points("t", text(2047, 0)) == ()
     assert store.save_points("t", text(3000, 0)) == (2048,)
     assert store.save_points("t", text(4096, 0)) == (4096,)
@@ -121,7 +122,7 @@ def test_where_states_are_saved() -> None:
 def test_random_histories() -> None:
     """Whatever is saved and evicted: the sizes add up, every segment leads to a state, and every find is a true prefix."""
     rng = random.Random(5)
-    store, base = ps.PrefixStore(2500), text(20000, 0)
+    store, base = ps.PrefixStore(2500, CHUNKS), text(20000, 0)
     for step in range(600):
         shared = rng.randrange(0, 5) * 4096
         tokens = base[:shared] + text(rng.randrange(1, 9000), rng.randrange(6))
@@ -355,7 +356,7 @@ def test_saves_take_a_small_share_of_the_time() -> None:
             clock[0] += 0.005
             return ps.Part(None, 1)
 
-    cache = ps.PrefixCache(ps.PrefixStore(10 ** 9), Slow(), pool)
+    cache = ps.PrefixCache(ps.PrefixStore(10 ** 9, CHUNKS), Slow(), pool)
     tokens = text(16384, 0)
     cache.start_save("t", tokens, 16384, pool.alloc_blocks(256, "t", "r"), [])
     with patch.object(ps.time, "perf_counter", lambda: clock[0]):
@@ -403,7 +404,7 @@ def test_mutations() -> None:
     for name, target, attr, new, test in (
         ("saved blocks are not held", KVBlockPool, "hold_blocks", no_hold, test_a_cancelled_request_and_the_reuse_of_its_blocks),
         ("the state is read too late", ps.PrefixCache, "finish_state", late, test_long_prompts_save_several_states),
-        ("tenants share prefixes", ps.PrefixStore, "_path", staticmethod(lambda t, x: real_path("", x)), test_reuse),
+        ("tenants share prefixes", ps.PrefixStore, "_path", lambda self, t, x: real_path(self, "", x), test_reuse),
         ("part of the rows is missing", ps.PrefixCache, "restore_slice", lambda self, r, budget_s=0: r.writes.clear(), test_reuse),
     ):
         with patch.object(target, attr, new):

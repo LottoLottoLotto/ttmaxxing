@@ -26,7 +26,7 @@ from ttmx.blocks.gdp import _l2_normalize_unscaled
 from ttmx.blocks.gdp_wy_prefill import gdp_wy_recurrence_pure_device
 from ttmx.blocks.moe import PrefillRouterTopk
 from ttmx.blocks.ops import PrefillWide, activation, all_reduce_tp, clamped_relu2_tt, exact_rmsnorm, safe_reshape_tile
-from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT
+from ttmx.models.nemochonk.chunks import CHUNKS
 from ttmx.kernels.d3_ops import NemoChonkLogitRow
 from ttmx.kernels.gdp_conv_split import run_gdp_conv_silu_split
 from ttmx.kernels.grouped_experts import PrefillRouteBuffers, max_group_rows
@@ -304,7 +304,7 @@ class GroupPrefill:
 
     @staticmethod
     def serves(tokens: int) -> bool:
-        return ONE_ROW_PROMPT_LIMIT <= tokens <= ROWS
+        return CHUNKS.one_row_limit <= tokens <= ROWS
 
     # --- start-up ---
 

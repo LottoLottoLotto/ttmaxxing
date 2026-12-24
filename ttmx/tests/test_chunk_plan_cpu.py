@@ -10,6 +10,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Tuple
 from unittest.mock import patch
@@ -20,18 +21,19 @@ import torch
 
 from ttmx.api import server
 from ttmx.backend.fake import FakeModelAdapter
-from ttmx.core import chunk_plan, scheduler
 from ttmx.core.prefix_store import PrefixStore
-from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT, PREPARED_CHUNK_LADDER, is_chunk_cut, prefill_chunks, snapshot_point
 from ttmx.core.interfaces import SamplingConfig
-from ttmx.core.scheduler import HybridScheduler, ScheduledRequest
+from ttmx.core.chunk_plan import ChunkPlan
+from ttmx.core.scheduler import HybridScheduler, PrefillTurns, ScheduledRequest
 from ttmx.models.nemochonk import prefill
+from ttmx.models.nemochonk.chunks import CHUNKS, PREFILL_TOKENS_PER_S
 from ttmx.tests.test_short_prompt_traces_cpu import fake_device, make_adapter
 
 SAMPLES = (12289, 14336, 14337, 16383, 16384, 16385, 20000, 32768, 33001, 65600, 122417, 239000, 249761, 262140)
 LENGTHS = (*range(1, 12289), *SAMPLES)
 
 Chunks = List[Tuple[int, int, int]]
+ENGINE_PLAN = CHUNKS  # what the model tells the engine; the mutations replace it
 
 
 def spans(start: int, stop: int) -> Chunks:
@@ -41,7 +43,7 @@ def spans(start: int, stop: int) -> Chunks:
 
 def scheduled(n: int, others: bool) -> Chunks:
     """The chunks of a prompt that the scheduler hands out one by one, with or without decoding neighbours."""
-    sched = HybridScheduler(max_slots=4)
+    sched = HybridScheduler(PrefillTurns(ENGINE_PLAN, PREFILL_TOKENS_PER_S), max_slots=4)
     req = ScheduledRequest("p", "t", [1] * n, 4, SamplingConfig(), slot=3)
     if others:
         for slot in range(2):
@@ -63,22 +65,22 @@ def test_same_chunks_alone_and_with_others() -> None:
         for (_, stop, _), (start, _, _) in zip(alone, alone[1:]):
             assert stop == start
         for i, (start, stop, size) in enumerate(alone):
-            assert size in PREPARED_CHUNK_LADDER and stop - start <= size
-            assert size == PREPARED_CHUNK_LADDER[-1] or stop - start > size // 2, "padded further than needed"
+            assert size in CHUNKS.sizes and stop - start <= size
+            assert size == CHUNKS.sizes[-1] or stop - start > size // 2, "padded further than needed"
             assert stop - start == size or i == len(alone) - 1, "only the last chunk may be padded"
 
 
 def test_resumed_prompts_cut_at_the_same_places() -> None:
     for n in (*range(1, 12289, 7), 2047, 2048, 2049, 4095, 4096, 4097, 6144, 6145, *SAMPLES):
-        cold = prefill_chunks(0, n)
+        cold = CHUNKS.split(0, n)
         for p in {1, 40, 300, 2048, 4096, 6144, 8192, 10240, n - n % 4096, n - 1, n}:
-            same = 0 < p < n and prefill_chunks(p, n) == [c for c in cold if c[0] >= p] and any(c[0] == p for c in cold)
-            assert is_chunk_cut(p, n) == same, (p, n)
-        saved = snapshot_point(n)
+            same = 0 < p < n and CHUNKS.split(p, n) == [c for c in cold if c[0] >= p] and any(c[0] == p for c in cold)
+            assert CHUNKS.is_cut(p, n) == same, (p, n)
+        saved = CHUNKS.snapshot_point(n)
         assert 0 <= saved <= n
         for longer in (n + 1, n + 100, n + 5000):
             if saved >= 4096 or (saved and longer < 4096):
-                assert is_chunk_cut(saved, longer), (saved, longer)
+                assert CHUNKS.is_cut(saved, longer), (saved, longer)
 
 
 def test_the_server_uses_the_plan() -> None:
@@ -88,6 +90,9 @@ def test_the_server_uses_the_plan() -> None:
             super().__init__(max_ctx=8192, kv_block_size=64, max_draft_k=0)
             self.chunks: Dict[int, Chunks] = {}
             self.rows: Dict[int, int] = {}
+
+        def describe(self):
+            return replace(super().describe(), chunks=ENGINE_PLAN)
 
         def prefill_chunk(self, slot, token_ids, start_pos, block_table, sampling, **kw):
             n = len(kw["full_prompt_ids"])
@@ -123,10 +128,10 @@ def test_the_server_uses_the_plan() -> None:
         t.join(10.0)
         for n in lengths:
             rows = ad.rows.get(200_000 + n, 0)
-            if n < ONE_ROW_PROMPT_LIMIT:
+            if n < CHUNKS.one_row_limit:
                 assert n not in ad.chunks and rows == n, (n, ad.chunks.get(n), rows)
             else:
-                assert ad.chunks[n] == prefill_chunks(0, n) and rows == 0, (n, ad.chunks[n], rows)
+                assert ad.chunks[n] == CHUNKS.split(0, n) and rows == 0, (n, ad.chunks[n], rows)
     finally:
         eng.close()
 
@@ -158,27 +163,36 @@ def adapter_calls(n: int, resume_at: int = 0, save_at: Tuple[int, ...] = ()) -> 
 
 def test_the_adapter_saves_and_resumes_at_cuts() -> None:
     for n in (17, 300, 2047, 2048, 2100, 4095, 4096, 4100, 6200, 8192, 12000, 20000):
-        cuts = PrefixStore(1).save_points("t", list(range(n)))
+        cuts = PrefixStore(1, ENGINE_PLAN).save_points("t", list(range(n)))
         chunks, saved = adapter_calls(n, save_at=cuts)
-        assert chunks == prefill_chunks(0, n), (n, chunks)
-        assert tuple(saved) == cuts and (snapshot_point(n) in cuts or not cuts), (n, saved)
+        assert chunks == CHUNKS.split(0, n), (n, chunks)
+        assert tuple(saved) == cuts and (CHUNKS.snapshot_point(n) in cuts or not cuts), (n, saved)
         for longer in (n + 5, n + 900, n + 4096):
             for p in saved:
-                if is_chunk_cut(p, longer):
+                if CHUNKS.is_cut(p, longer):
                     resumed, _ = adapter_calls(longer, resume_at=p)
-                    assert resumed == [c for c in prefill_chunks(0, longer) if c[0] >= p], (p, longer)
+                    assert resumed == [c for c in CHUNKS.split(0, longer) if c[0] >= p], (p, longer)
 
 
 def test_mutations() -> None:
-    real = chunk_plan.next_prefill_chunk
+    here = sys.modules[__name__]
 
-    def old_scheduler_rule(pos: int, end: int) -> Tuple[int, int]:
-        # the largest prepared size that fits, 2,048 at most: what a prompt got next to other users
-        size = next((c for c in PREPARED_CHUNK_LADDER if c <= min(end - pos, 2048)), end - pos)
-        return size, max(size, 64)
+    class OldSchedulerRule(ChunkPlan):
+        def next(self, pos: int, end: int) -> Tuple[int, int]:
+            # the largest prepared size that fits, 2,048 at most: what a prompt got next to other users
+            size = next((c for c in self.sizes if c <= min(end - pos, 2048)), end - pos)
+            return size, max(size, 64)
 
-    def old_lone_tail(pos: int, end: int) -> Tuple[int, int]:
-        return (end - pos, 4096) if pos and 2048 < end - pos < 4096 else real(pos, end)
+    class OldLoneTail(ChunkPlan):
+        def next(self, pos: int, end: int) -> Tuple[int, int]:
+            return (end - pos, 4096) if pos and 2048 < end - pos < 4096 else super().next(pos, end)
+
+    class SavesAtTheEnd(ChunkPlan):
+        def snapshot_point(self, end: int) -> int:
+            return end
+
+    def mutated(kind: type) -> ChunkPlan:
+        return kind(CHUNKS.sizes, CHUNKS.one_row_limit)
 
     def must_fail(what: str, *tests: Callable[[], None]) -> None:
         for test in tests:
@@ -188,15 +202,15 @@ def test_mutations() -> None:
                 continue
             raise AssertionError(f"{test.__name__} does not notice: {what}")
 
-    with patch.object(scheduler, "next_prefill_chunk", old_scheduler_rule):
+    with patch.object(here, "ENGINE_PLAN", mutated(OldSchedulerRule)):
         must_fail("the old scheduler rule", test_same_chunks_alone_and_with_others, test_the_server_uses_the_plan)
-    with patch.object(chunk_plan, "next_prefill_chunk", old_lone_tail):
+    with patch.object(prefill, "CHUNKS", mutated(OldLoneTail)):
         must_fail("tails padded to 4,096", test_same_chunks_alone_and_with_others)
-    with patch.object(sys.modules[__name__], "is_chunk_cut", lambda p, n: p % 2048 == 0 and 0 < p < n):
+    with patch.object(ChunkPlan, "is_cut", lambda self, p, n: p % 2048 == 0 and 0 < p < n):
         must_fail("resuming at every 2,048", test_resumed_prompts_cut_at_the_same_places)
-    with patch("ttmx.core.prefix_store.snapshot_point", lambda n: n):
+    with patch.object(here, "ENGINE_PLAN", mutated(SavesAtTheEnd)):
         must_fail("snapshots at the end of a prompt", test_the_adapter_saves_and_resumes_at_cuts)
-    with patch.object(server, "ONE_ROW_PROMPT_LIMIT", 0):
+    with patch.object(here, "ENGINE_PLAN", replace(CHUNKS, one_row_limit=0)):
         must_fail("no 1-row path in batches", test_the_server_uses_the_plan)
 
 

@@ -35,7 +35,7 @@ import ttmx.blocks.sparse_prefill as sp  # noqa: E402
 import ttmx.kernels.kv_block_copy as bc  # noqa: E402
 import ttmx.kernels.kv_tile_copy as tile_copy  # noqa: E402
 import ttmx.models.nemochonk.prefill as pf  # noqa: E402
-from ttmx.core.chunk_plan import prefill_chunks  # noqa: E402
+from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
 
 DIM, TOPK, NONE = 3072, 512, 0xFFFFFFFF
 SIM = ROOT / "ttmx" / "tests" / "kernel_sim" / "dataflow_programs_sim.hpp"
@@ -257,7 +257,7 @@ class Setup:
 def run(tt, s: Setup, x: torch.Tensor, table: Sequence[int]) -> Dict[int, torch.Tensor]:
     """Prefill the rows x with the server's chunks; returns the output of the sparse chunks by their start."""
     out, state, n = {}, s.state(table), len(x)
-    for start, stop, size in prefill_chunks(0, n):
+    for start, stop, size in CHUNKS.split(0, n):
         rows = torch.zeros((1, 1, size, DIM))
         rows[0, 0, : stop - start] = x[start:stop]
         rows[0, 0, stop - start :] = 5.0  # what padding tokens turn into must not matter

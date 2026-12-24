@@ -34,6 +34,7 @@ sys.path.insert(0, str(ROOT))
 from nemochonk_ref import sigmoid_bias_topk  # noqa: E402
 from ttmx.backend.ttnn.lifecycle import SingleDeviceSession  # noqa: E402
 from ttmx.blocks.moe import PrefillRouterTopk  # noqa: E402
+from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
 from ttmx.kernels.grouped_experts import (  # noqa: E402
     PrefillRouteBuffers,
     build_group_metadata_cpu,
@@ -228,7 +229,7 @@ def main() -> int:
     warn_if_numpy_moe_meta()
     with SingleDeviceSession(device_id=0, deadline_s=args.deadline) as sess:
         dev = sess.device
-        buffers = PrefillRouteBuffers(dev, E, K)
+        buffers = PrefillRouteBuffers(dev, E, K, chunk_sizes=CHUNKS.sizes)
         router = PrefillRouterTopk(dev, biases, K, SCALE, buffers)
         for C in CHUNKS:
             sess.check_health(f"C={C}")

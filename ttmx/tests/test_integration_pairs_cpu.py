@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from ttmx.core.chunk_plan import next_prefill_chunk
+from ttmx.models.nemochonk.chunks import CHUNKS
 from ttmx.core.fast_prefill import FAST_PREFILL
 from ttmx.core.interfaces import SamplingConfig
 from ttmx.tests import run_integration_pairs_gate as gate
@@ -91,7 +91,7 @@ class FakeRig:
         start = user.prefilled
         if start == 0:
             self.state[slot], self.far[slot] = 0, self.prefill_error()
-        size, _ = next_prefill_chunk(start, user.n)
+        size, _ = CHUNKS.next(start, user.n)
         if during:
             during()
         self.write(slot, user, start, user.prompt[start : start + size])

@@ -47,7 +47,7 @@ import ttmx.api.server as server_module  # noqa: E402
 import ttmx.blocks.dsa as dsa_module  # noqa: E402
 from ttmx.api.server import InProcessEngine, TTMXHTTPServer  # noqa: E402
 from ttmx.blocks.ops import all_gather_tp, all_reduce_tp  # noqa: E402
-from ttmx.core.chunk_plan import prefill_chunks  # noqa: E402
+from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
 from ttmx.core.fast_prefill import enable_fast_prefill  # noqa: E402
 from ttmx.core.interfaces import SamplingConfig, StepCmd  # noqa: E402
 from ttmx.kernels.k1_moe import NemoChonkBatchedExperts  # noqa: E402
@@ -348,7 +348,7 @@ def real_steps(adapter: NemoChonkAdapter, prompts: List[List[int]], steps: int) 
         tables.append(tuple(range(free, free + n)))
         free += n
         adapter.prepare_blocks(tables[-1])
-        for start, stop, _ in prefill_chunks(0, len(text)):
+        for start, stop, _ in CHUNKS.split(0, len(text)):
             token, _ = adapter.prefill_chunk(slot, text[start:stop], start, tables[-1], sampling[slot], is_final=stop == len(text),
                                              full_prompt_ids=text)
         last.append(token)

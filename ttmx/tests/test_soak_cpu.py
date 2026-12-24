@@ -204,8 +204,9 @@ def test_slow_answers() -> None:
 
 def test_behind_a_long_prompt() -> None:
     """The soak meets a long prompt that is alone only now and then, so its rule is tried on one here."""
-    for block, waits in ((server_module.PREFILL_BLOCK, False), (1 << 30, True)):  # by chunks, and in one call as before
-        with tempfile.TemporaryDirectory() as tmp, fakes.server(SlowPrompts()) as url, patch.object(server_module, "PREFILL_BLOCK", block):
+    by_chunks = server_module.InProcessEngine._lone_call_tokens
+    for lone_call, waits in ((by_chunks, False), (lambda self, r: r.tokens_left, True)):  # by chunks, and in one call as before
+        with tempfile.TemporaryDirectory() as tmp, fakes.server(SlowPrompts()) as url, patch.object(server_module.InProcessEngine, "_lone_call_tokens", lone_call):
             s = soak.Soak(url, 3, 10.0, Path(tmp), max_first_s=1.5)
             s.first_health = s.wait_idle([])
             s.slots, s.kv_blocks = s.first_health["total_slots"], s.first_health["kv_blocks_total"]

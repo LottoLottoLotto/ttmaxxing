@@ -8,7 +8,7 @@ import heapq
 from dataclasses import dataclass, field
 from typing import Deque, Dict, List, Literal, Optional, Sequence, Tuple
 
-from .chunk_plan import next_prefill_chunk
+from .chunk_plan import ChunkPlan
 from .interfaces import SamplingConfig
 from .prefix_store import Restore
 
@@ -93,20 +93,28 @@ class PrefillTurns:
     up to a second later: that is the shortest first, but nobody waits for ever.
     """
 
-    TOKENS_PER_S = 4096.0  # about
     START_S = 1.0  # what short prompts may take before the first long chunk: about the time of one
 
-    def __init__(self) -> None:
+    def __init__(self, chunks: ChunkPlan, tokens_per_s: float) -> None:
+        self.chunks, self.tokens_per_s = chunks, tokens_per_s
         self._credit_s = self.START_S
         self._turns = 0  # of long prompts
         self._served: Dict[str, int] = {}  # request -> number of its last turn
 
+    def next_tokens(self, req: "ScheduledRequest") -> int:
+        """Tokens of the request's next prefill chunk."""
+        return self.chunks.next(req.prefill_pos, len(req.prompt_ids))[0]
+
+    def is_one_chunk(self, req: "ScheduledRequest") -> bool:
+        """Whether one chunk is all that its prompt needs. The last chunk of a longer one does not count: it has waited."""
+        return req.prefill_pos == req.reused_tokens and self.next_tokens(req) == req.tokens_left
+
     def choose(self, prefilling: Sequence["ScheduledRequest"]) -> "ScheduledRequest":
         """The next of `prefilling`, which is not empty. Changes nothing."""
-        short = [r for r in prefilling if r.is_one_chunk]
-        long = [r for r in prefilling if not r.is_one_chunk]
+        short = [r for r in prefilling if self.is_one_chunk(r)]
+        long = [r for r in prefilling if not self.is_one_chunk(r)]
         if short and (self._credit_s > 0.0 or not long):
-            return min(short, key=lambda r: (r.enqueued_at + r.tokens_left / self.TOKENS_PER_S, r.slot))
+            return min(short, key=lambda r: (r.enqueued_at + r.tokens_left / self.tokens_per_s, r.slot))
         least = min(long, key=lambda r: (r.tokens_left, r.enqueued_at, r.slot))
         if self._turns % 2 == 0 or len(long) == 1:
             return least
@@ -115,7 +123,7 @@ class PrefillTurns:
     def took(self, req: "ScheduledRequest", was_short: bool, seconds: float, others: Sequence["ScheduledRequest"]) -> None:
         """`req` had its turn, for `seconds` without the decode steps in between. `others`: the prompts that wait now."""
         if was_short:
-            waiting = any(not r.is_one_chunk for r in others)
+            waiting = any(not self.is_one_chunk(r) for r in others)
             self._credit_s = self._credit_s - seconds if waiting else max(self._credit_s, self.START_S)
             return
         self._credit_s = min(self._credit_s, 0.0) + seconds
@@ -129,14 +137,14 @@ def plan_step(
     *,
     decode_turns_since_prefill: int,
     decode_steps_per_prefill_chunk: int,
-    turns: Optional[PrefillTurns] = None,
+    turns: PrefillTurns,
     batch_buckets: Tuple[int, ...] = (1, 2, 4, 8),
 ) -> StepPlan:
     """Pure function returning the next StepPlan without mutating any request or scheduler state.
 
     Policy (M3a / survey A3):
       - One permanent slot per request, no preemption.
-      - Decode first with trace bucket selection B in {1, 2, 4, 8}; then one chunk of `chunk_plan` for the
+      - Decode first with trace bucket selection B in {1, 2, 4, 8}; then one chunk of the model's plan for the
         prompt that `PrefillTurns` chooses. Its size never depends on the other requests; decode steps run in
         between the blocks of a chunk.
     """
@@ -152,11 +160,11 @@ def plan_step(
         return StepPlan(kind="idle", batch_bucket=0, next_decode_turns_since_prefill=0)
 
     if prefilling and (not decoding or decode_turns_since_prefill >= decode_steps_per_prefill_chunk):
-        chosen = (turns or PrefillTurns()).choose(prefilling)
+        chosen = turns.choose(prefilling)
         return StepPlan(
             kind="prefill",
             slot_ids=(chosen.slot,),
-            chunk_sizes=(next_prefill_chunk(chosen.prefill_pos, len(chosen.prompt_ids))[0],),
+            chunk_sizes=(turns.next_tokens(chosen),),
             batch_bucket=1,
             next_decode_turns_since_prefill=0,
         )
@@ -201,11 +209,6 @@ class ScheduledRequest:
         return len(self.prompt_ids) - self.prefill_pos
 
     @property
-    def is_one_chunk(self) -> bool:
-        """Whether one chunk is all that its prompt needs. The last chunk of a longer one does not count: it has waited."""
-        return self.prefill_pos == self.reused_tokens and next_prefill_chunk(self.prefill_pos, len(self.prompt_ids))[0] == self.tokens_left
-
-    @property
     def is_preparing(self) -> bool:
         """Whether its KV blocks still wait to be wiped or to receive the rows of a saved prefix."""
         return bool(self.pending_wipe_blocks) or (self.restore is not None and bool(self.restore.writes))
@@ -219,7 +222,7 @@ class HybridScheduler:
     """Strict prefill-or-decode turn scheduler (NATIVE_ENGINE_DESIGN.md §1).
 
     - Short prompts (<= short_prompt_threshold) are admitted ahead of queued long prefills.
-    - Prefill chunks come from `chunk_plan`.
+    - Prefill chunks come from the model's `ChunkPlan`.
     - While decode requests are active, interleaves `decode_steps_per_prefill_chunk` (default 128)
       decode turns per prefill chunk so active users never stall behind long prompts.
     - Assigns stable physical slot IDs [0..max_slots-1] with zero row-shifting condensation.
@@ -227,6 +230,7 @@ class HybridScheduler:
 
     def __init__(
         self,
+        prefill_turns: PrefillTurns,
         max_slots: int = 1,
         short_prompt_threshold: int = 256,
         decode_steps_per_prefill_chunk: int = 128,
@@ -247,7 +251,7 @@ class HybridScheduler:
         self._tenant_order: Deque[str] = deque()
         self.active: Dict[int, ScheduledRequest] = {}  # slot -> request
         self._decode_turns_since_prefill: int = 0
-        self.prefill_turns = PrefillTurns()
+        self.prefill_turns = prefill_turns
         self._blocked_head_req_id: Optional[str] = None
         self._head_bypass_count: int = 0
 
@@ -423,7 +427,7 @@ class HybridScheduler:
 
     def chunk_size_for(self, req: ScheduledRequest) -> int:
         """Tokens of the request's next prefill chunk."""
-        return next_prefill_chunk(req.prefill_pos, len(req.prompt_ids))[0]
+        return self.prefill_turns.next_tokens(req)
 
     def release(self, slot: int) -> Optional[ScheduledRequest]:
         req = self.active.pop(slot, None)

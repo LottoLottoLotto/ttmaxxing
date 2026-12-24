@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prompt prefixes in host memory, so that a prompt that starts like an earlier one is not computed again.
 
-A prefix ends at a cut of `chunk_plan`: only there does a resumed prompt run the chunks it would run from the start, and
+A prefix ends at a cut of the model's `ChunkPlan`: only there does a resumed prompt run the chunks it would run from the start, and
 give the same bits. It consists of the KV rows of its tokens and of the model's recurrent state after its last token.
-KV rows are kept once per segment of 4,096 tokens and shared by all prefixes that begin with them. A state exists only
+KV rows are kept once per segment of a block (4,096 tokens) and shared by all prefixes that begin with them. A state exists only
 where one was saved. Tokens that the model generated are never part of a prefix: decode writes their KV rows with other
 sums than prefill does.
 
@@ -22,10 +22,10 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Deque, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
-from .chunk_plan import BLOCK, HALF_BLOCK, is_chunk_cut, snapshot_point
+from .chunk_plan import ChunkPlan
 from .kv_pool import KVBlockPool
 
-STATE_EVERY = 4 * BLOCK  # long prompts also save their state at these cuts, for prompts that share only a part
+STATE_EVERY = 4  # blocks: long prompts also save their state at these cuts, for prompts that share only a part
 SAVE_SHARE = 0.10  # of the time, while requests are running
 RESTORE_SLICE_S = 0.012  # like a wipe slice
 DEFAULT_BUDGET_GB = 64.0
@@ -69,7 +69,8 @@ class PrefixStore:
     The least recently used states go first, and with each the segments that no other state needs.
     """
 
-    def __init__(self, budget_bytes: int) -> None:
+    def __init__(self, budget_bytes: int, chunks: ChunkPlan) -> None:
+        self.chunks = chunks
         self.budget_bytes = max(0, int(budget_bytes))
         self.used_bytes = 0
         self._nodes: Dict[bytes, _Node] = {}
@@ -77,11 +78,11 @@ class PrefixStore:
         self._lock = threading.RLock()
         self.counts = {"lookups": 0, "hits": 0, "hit_tokens": 0, "saved": 0, "evicted": 0, "too_large": 0}
 
-    @staticmethod
-    def _path(tenant: str, tokens: Sequence[int]) -> List[Tuple[int, int, bytes]]:
+    def _path(self, tenant: str, tokens: Sequence[int]) -> List[Tuple[int, int, bytes]]:
         """(start, end, key) of every segment. A key stands for the tenant and all tokens up to `end`."""
         n = len(tokens)
-        ends = list(range(BLOCK, n + 1, BLOCK)) or ([HALF_BLOCK] if n >= HALF_BLOCK else [])
+        block, half = self.chunks.block, self.chunks.half_block
+        ends = list(range(block, n + 1, block)) or ([half] if n >= half else [])
         key, start, path = hashlib.sha256(tenant.encode("utf-8")).digest(), 0, []
         for end in ends:
             key = hashlib.sha256(key + array("q", tokens[start:end]).tobytes()).digest()
@@ -98,7 +99,7 @@ class PrefixStore:
                 node = self._nodes.get(key)
                 if node is None:
                     break
-                if node.state is not None and is_chunk_cut(end, len(tokens)):
+                if node.state is not None and self.chunks.is_cut(end, len(tokens)):
                     best = node
             if best is None:
                 return None
@@ -112,12 +113,13 @@ class PrefixStore:
             return Prefix(best.segment.end, segments[::-1], best.state)
 
     def save_points(self, tenant: str, tokens: Sequence[int], resumed_at: int = 0) -> Tuple[int, ...]:
-        """The cuts at which the prefill of `tokens` should save its state: the last one, every `STATE_EVERY` tokens,
+        """The cuts at which the prefill of `tokens` should save its state: the last one, every `STATE_EVERY` blocks,
         and where the prompt leaves the path of an earlier one, because others may branch off there too."""
         if not self.budget_bytes:
             return ()
         with self._lock:
-            wanted: Set[int] = {snapshot_point(len(tokens)), *range(STATE_EVERY, len(tokens) + 1, STATE_EVERY)}
+            every = STATE_EVERY * self.chunks.block
+            wanted: Set[int] = {self.chunks.snapshot_point(len(tokens)), *range(every, len(tokens) + 1, every)}
             has_state: Set[int] = set()
             common = 0
             for _, end, key in self._path(tenant, tokens):

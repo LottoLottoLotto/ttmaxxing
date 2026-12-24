@@ -41,7 +41,7 @@ import ttnn  # noqa: E402
 
 from ttmx.blocks import dsa, gdp, moe  # noqa: E402
 from ttmx.blocks.dsa import alloc_lc1_scratch_bufs  # noqa: E402
-from ttmx.core.chunk_plan import prefill_chunks  # noqa: E402
+from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
 from ttmx.core.fast_prefill import SERVE_DECODE, SERVE_PREFILL  # noqa: E402
 from ttmx.core.interfaces import SamplingConfig, StepCmd  # noqa: E402
 from ttmx.kernels.d2_wide import NemoChonkWideRMSNorm  # noqa: E402
@@ -271,7 +271,7 @@ class Profile:
             table, text = self.table(context, u), self.text(u)
             self.ad.prepare_blocks(table)
             prompt, token = text[:context], -1
-            for start, stop, _ in prefill_chunks(0, context):
+            for start, stop, _ in CHUNKS.split(0, context):
                 token, _ = self.ad.prefill_chunk(u, prompt[start:stop], start, table, DRAFTS, is_final=stop == context, full_prompt_ids=prompt)
             out.append(User(u, table, text[context:], context, token))
         return out

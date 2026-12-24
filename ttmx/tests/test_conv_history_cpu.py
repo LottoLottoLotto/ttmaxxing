@@ -19,7 +19,7 @@ from ttmx.tests import test_dangling_solo_trace_fix as _stub  # noqa: F401  (ins
 import torch
 
 from ttmx.blocks.gdp import GDPStateTT
-from ttmx.core.chunk_plan import prefill_chunks
+from ttmx.models.nemochonk.chunks import CHUNKS
 from ttmx.core.interfaces import SamplingConfig
 from ttmx.models.nemochonk import adapter as adapter_mod
 from ttmx.models.nemochonk.adapter import NemoChonkAdapter
@@ -107,7 +107,7 @@ def test_chunk_by_chunk_equals_one_call() -> None:
     for n in (64, 2048, 2100, 2164, 4096, 4111, 6200, 12300):
         expected = one_call(n)
         a, gdp = make()
-        for start, stop, _ in prefill_chunks(0, n):
+        for start, stop, _ in CHUNKS.split(0, n):
             run(a, 1, n, start, stop)
         assert gdp.kernels == expected, (n, gdp.kernels)
         assert {k for _, k in gdp.kernels} == {"parallel"}, (n, gdp.kernels)

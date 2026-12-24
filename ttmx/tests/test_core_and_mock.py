@@ -17,7 +17,8 @@ from ttmx.check_model import check_model
 from ttmx.core.interfaces import CollectivePlan, DeviceGroup, INTERFACE_VERSION, SamplingConfig, WeightShardPlan
 from ttmx.core.kv_pool import KVBlockPool
 from ttmx.core.registry import ModelManifest, default_registry
-from ttmx.core.scheduler import HybridScheduler, ScheduledRequest
+from ttmx.core.scheduler import HybridScheduler, PrefillTurns, ScheduledRequest
+from ttmx.models.nemochonk.chunks import CHUNKS, PREFILL_TOKENS_PER_S
 from ttmx.tests.test_import_lint import check_imports
 
 
@@ -88,7 +89,7 @@ def test_kv_pool_and_scheduler() -> None:
     pool.release_held_blocks(b_a[:2])
     assert pool.num_free_blocks == 2 and pool.evict_tenant("tenant_a") == 2
 
-    sched = HybridScheduler(max_slots=2, short_prompt_threshold=256, decode_steps_per_prefill_chunk=2)
+    sched = HybridScheduler(PrefillTurns(CHUNKS, PREFILL_TOKENS_PER_S), max_slots=2, short_prompt_threshold=256, decode_steps_per_prefill_chunk=2)
     r_long = ScheduledRequest("r1", "t1", [1] * 4096, 16, SamplingConfig())
     r_short = ScheduledRequest("r2", "t1", [1] * 64, 16, SamplingConfig())
     sched.submit(r_long)

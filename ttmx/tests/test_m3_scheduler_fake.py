@@ -12,7 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from ttmx.backend.fake.adapter import FakeModelAdapter
 from ttmx.core.interfaces import SamplingConfig, StepCmd
-from ttmx.core.scheduler import HybridScheduler, ScheduledRequest, plan_step, select_batch_bucket
+from ttmx.core.scheduler import HybridScheduler, PrefillTurns, ScheduledRequest, plan_step, select_batch_bucket
+from ttmx.models.nemochonk.chunks import CHUNKS, PREFILL_TOKENS_PER_S
 
 
 def test_batch_buckets_and_concurrent_prefill_cap() -> None:
@@ -34,6 +35,7 @@ def test_batch_buckets_and_concurrent_prefill_cap() -> None:
     # Decode turn picks bucket 4 for 3 active decoding slots
     sp_dec = plan_step(
         reqs, decode_turns_since_prefill=0, decode_steps_per_prefill_chunk=4,
+        turns=PrefillTurns(CHUNKS, PREFILL_TOKENS_PER_S),
     )
     assert sp_dec.kind == "decode"
     assert sp_dec.slot_ids == (0, 1, 2)
@@ -42,6 +44,7 @@ def test_batch_buckets_and_concurrent_prefill_cap() -> None:
     # The chunk is the same with and without active decode
     sp_pf = plan_step(
         reqs, decode_turns_since_prefill=4, decode_steps_per_prefill_chunk=4,
+        turns=PrefillTurns(CHUNKS, PREFILL_TOKENS_PER_S),
     )
     assert sp_pf.kind == "prefill"
     assert sp_pf.slot_ids == (3,)
@@ -50,13 +53,14 @@ def test_batch_buckets_and_concurrent_prefill_cap() -> None:
 
     sp_solo = plan_step(
         [reqs[3]], decode_turns_since_prefill=0, decode_steps_per_prefill_chunk=4,
+        turns=PrefillTurns(CHUNKS, PREFILL_TOKENS_PER_S),
     )
     assert sp_solo.kind == "prefill"
     assert sp_solo.chunk_sizes == (4096,)
 
 
 def test_drr_tenant_fairness() -> None:
-    sched = HybridScheduler(max_slots=4)
+    sched = HybridScheduler(PrefillTurns(CHUNKS, PREFILL_TOKENS_PER_S), max_slots=4)
     # Tenant A floods 6 requests, Tenant B submits 2
     for i in range(6):
         sched.submit(ScheduledRequest(f"a{i}", "tenant_a", [10, 20], 8, SamplingConfig()))

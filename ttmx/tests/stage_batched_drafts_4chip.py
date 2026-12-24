@@ -39,7 +39,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from ttmx.api.server import InProcessEngine  # noqa: E402
-from ttmx.core.chunk_plan import prefill_chunks  # noqa: E402
+from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
 from ttmx.core.fast_prefill import enable_fast_prefill  # noqa: E402
 from ttmx.core.interfaces import SamplingConfig  # noqa: E402
 from ttmx.kernels.kv_block_copy import copy_blocks  # noqa: E402
@@ -130,7 +130,7 @@ class Users:
         for slot, (text, table) in enumerate(zip(self.prompts, self.tables)):
             self.ad.reset_slot(slot)
             self.ad.prepare_blocks(table)
-            for start, stop, _ in prefill_chunks(0, len(text)):
+            for start, stop, _ in CHUNKS.split(0, len(text)):
                 first, _ = self.ad.prefill_chunk(slot, text[start:stop], start, table, GREEDY, is_final=stop == len(text), full_prompt_ids=text)
             self.tokens.append([first])
         self.logits: List[Dict[int, torch.Tensor]] = [{} for _ in self.prompts]

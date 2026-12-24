@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 
 from ttmx.core.interfaces import SamplingConfig
-from ttmx.core.scheduler import HybridScheduler, ScheduledRequest
+from ttmx.core.scheduler import HybridScheduler, PrefillTurns, ScheduledRequest
+from ttmx.models.nemochonk.chunks import CHUNKS, PREFILL_TOKENS_PER_S
 from ttmx.api.server import InProcessEngine
 from ttmx.backend.fake import FakeModelAdapter
 
@@ -26,7 +27,7 @@ class _CountingFakeAdapter(FakeModelAdapter):
 
 
 def test_lowest_slot_min_heap_after_8_to_4() -> None:
-    sched = HybridScheduler(max_slots=8, batch_buckets=(2, 4, 8))
+    sched = HybridScheduler(PrefillTurns(CHUNKS, PREFILL_TOKENS_PER_S), max_slots=8, batch_buckets=(2, 4, 8))
     # 1. Admit 8 requests -> slots 0..7
     for i in range(8):
         sched.submit(ScheduledRequest(req_id=f"r8_{i}", tenant_id="t0", prompt_ids=[1, 2, 3], max_new_tokens=16, sampling=SamplingConfig()))

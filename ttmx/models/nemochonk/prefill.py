@@ -21,7 +21,7 @@ import torch.nn.functional as F
 import ttnn
 
 from nemochonk_ref import sigmoid_bias_topk
-from ttmx.core.chunk_plan import prefill_chunks
+from ttmx.models.nemochonk.chunks import CHUNKS
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.sparse_prefill import SparsePrefillWorkspace, sparse_attention, write_chunk
 from ttmx.kernels.kv_block_copy import copy_blocks, copy_blocks_of, holds_rows
@@ -1044,7 +1044,7 @@ def _chunk_spans(
 ) -> List[Tuple[int, int, int]]:
     """(start, stop, prepared size) of every chunk, relative to `base_pos`."""
     if pad_to_prepared_ladder:
-        return [(a - base_pos, b - base_pos, size) for a, b, size in prefill_chunks(base_pos, base_pos + tokens)]
+        return [(a - base_pos, b - base_pos, size) for a, b, size in CHUNKS.split(base_pos, base_pos + tokens)]
     spans, pos = [], 0
     while pos < tokens:
         size = min(chunk_size, tokens - pos)
@@ -1082,7 +1082,7 @@ def prefill_chunked(
 ):
     """Prefill `token_ids` in chunks of `chunk_size`, updating `states`, and return last-position FP32 logits [262144].
     When use_k3=True (default): GDP conv1d + 3x Householder recurrence runs 100% on-device via K3 (zero host CPU!).
-    When pad_to_prepared_ladder=True: cuts where `chunk_plan` says (`chunk_size` is ignored) and pads the final chunk
+    When pad_to_prepared_ladder=True: cuts where `CHUNKS` says (`chunk_size` is ignored) and pads the final chunk
     up to the smallest prepared ladder
     size C_pad in (64, 128, 256, 512, 1024, 2048, 4096) with exact valid_len masking across GDP, DSA, MoE,
     LM head, and MTP (zero serve-time JIT compiles, single-launch short/tail prefill).

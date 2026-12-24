@@ -42,7 +42,7 @@ import ttnn
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from ttmx.core.chunk_plan import prefill_chunks  # noqa: E402
+from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
 from ttmx.core.fast_prefill import enable_fast_prefill  # noqa: E402
 from ttmx.core.interfaces import SamplingConfig  # noqa: E402
 from ttmx.models.nemochonk.adapter import NemoChonkAdapter  # noqa: E402
@@ -74,7 +74,7 @@ class Prompt:
         self.table, self.own = tuple(chosen[:n]), chosen[n:]
         adapter.reset_slot(0)
         adapter.prepare_blocks(chosen)
-        for start, stop, _ in prefill_chunks(0, len(text)):  # never the final chunk: that one frees the state
+        for start, stop, _ in CHUNKS.split(0, len(text)):  # never the final chunk: that one frees the state
             adapter.prefill_chunk(0, text[start:stop], start, self.table, SamplingConfig(temperature=0.0), is_final=False,
                                   full_prompt_ids=text)
         self.state = adapter._slot_prefill_states[0]

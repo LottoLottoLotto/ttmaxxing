@@ -22,6 +22,7 @@ from ttmx.blocks.gdp import GDPLayerTT, GDPStateTT
 from ttmx.blocks.moe import DenseFFNTT, ShortcutMoETT
 from ttmx.blocks.sparse_prefill import SparsePrefillWorkspace
 from ttmx.kernels.grouped_experts import PrefillRouteBuffers, warn_if_numpy_moe_meta
+from ttmx.models.nemochonk.chunks import CHUNKS
 from ttmx.blocks.ops import (
     all_gather_tp,
     col_mapper,
@@ -150,7 +151,7 @@ class NemoChonkModelTT:
         self.moe_route_buffers: Optional[PrefillRouteBuffers] = None
         if self.moe_device_topk:
             moe = self.params["moe"]
-            self.moe_route_buffers = PrefillRouteBuffers(mesh_device, moe["num_experts"], moe["num_experts_per_tok"])
+            self.moe_route_buffers = PrefillRouteBuffers(mesh_device, moe["num_experts"], moe["num_experts_per_tok"], chunk_sizes=CHUNKS.sizes)
         moe_loaded = 0
         for b_idx, blk in enumerate(self.blocks):
             if session is not None:

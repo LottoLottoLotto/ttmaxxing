@@ -13,7 +13,6 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ttmx import __version__
-from ttmx.core.chunk_plan import takes_guess
 from ttmx.core.interfaces import SamplingConfig, StepCmd, TTModelAdapter
 from ttmx.core.kv_pool import KVBlockPool
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB, PrefixCache, PrefixStore
@@ -43,7 +42,7 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out, *, prefix_ca
         block_size=info.kv_block_size,
         assert_ownership=True,
     )
-    prefixes = PrefixCache(PrefixStore(int(prefix_cache_gb * 1e9) if adapter.supports_prefix_cache else 0), adapter, kv_pool)
+    prefixes = PrefixCache(PrefixStore(int(prefix_cache_gb * 1e9) if adapter.supports_prefix_cache else 0, info.chunks), adapter, kv_pool)
 
     stop_flag = threading.Event()
     quit_flag = threading.Event()
@@ -140,7 +139,7 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out, *, prefix_ca
                 spec_k=int(kv.get("spec_k", "-1")),
             )
 
-            guess = int(kv["guess"]) if "guess" in kv and adapter.takes_guesses and max_new >= 2 and takes_guess(len(prompt_ids)) else None
+            guess = int(kv["guess"]) if "guess" in kv and adapter.takes_guesses and max_new >= 2 and info.chunks.takes_guess(len(prompt_ids)) else None
             while prefixes.save_slice(urgent=True):  # this request overwrites the rows of the last one
                 pass
             need_blocks = (len(prompt_ids) + max_new + info.kv_block_size - 1) // info.kv_block_size

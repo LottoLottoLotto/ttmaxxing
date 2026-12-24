@@ -45,7 +45,7 @@ import ttnn  # noqa: E402
 
 from ttmx.api.server import InProcessEngine  # noqa: E402
 from ttmx.blocks import sampling  # noqa: E402
-from ttmx.core.chunk_plan import prefill_chunks  # noqa: E402
+from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
 from ttmx.core.fast_prefill import enable_fast_prefill  # noqa: E402
 from ttmx.core.interfaces import GroupPrompt  # noqa: E402
 from ttmx.models.nemochonk.adapter import NemoChonkAdapter  # noqa: E402
@@ -191,7 +191,7 @@ def check_others(s: Groups, places: int) -> Dict[str, Any]:
         s.ad.reset_slot(6)
         s.ad.prepare_blocks(tables[6])
         first = None
-        for start, stop, _ in prefill_chunks(0, len(long)):
+        for start, stop, _ in CHUNKS.split(0, len(long)):
             first, _ = s.ad.prefill_chunk(6, long[start:stop], start, tables[6], GREEDY, is_final=stop == len(long), full_prompt_ids=long)
             if start == 0 and arrives:
                 s.group(slots, [s.prompt(n) for n in mix], [tuple(300 + 10 * u + i for i in range(4)) for u in range(places)], read=False)

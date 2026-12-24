@@ -20,7 +20,7 @@ from ttmx.tests import test_conv_history_cpu as device  # first: it installs the
 from ttmx.api import server as server_module
 from ttmx.api.server import InProcessEngine
 from ttmx.backend.fake import FakeModelAdapter
-from ttmx.core.chunk_plan import next_prefill_chunk, prefill_chunks
+from ttmx.models.nemochonk.chunks import CHUNKS, PREFILL_TOKENS_PER_S
 from ttmx.core.interfaces import SamplingConfig
 from ttmx.core.scheduler import PrefillTurns, ScheduledRequest
 from ttmx.models.nemochonk import adapter as adapter_module
@@ -32,7 +32,7 @@ RATE = 4096.0  # tokens per second
 
 def simulate(arrivals: List[Tuple[float, int]], slots: int = 8) -> List[float]:
     """The seconds each prompt (arrival, tokens) waits for its first token once it has a slot, chunk by chunk."""
-    turns, now, done = PrefillTurns(), 0.0, [0.0] * len(arrivals)
+    turns, now, done = PrefillTurns(CHUNKS, PREFILL_TOKENS_PER_S), 0.0, [0.0] * len(arrivals)
     order = sorted(range(len(arrivals)), key=lambda i: arrivals[i][0])
     active: List[ScheduledRequest] = []
     while order or active:
@@ -41,7 +41,7 @@ def simulate(arrivals: List[Tuple[float, int]], slots: int = 8) -> List[float]:
             now = max(now, arrivals[i][0])
             active.append(ScheduledRequest(str(i), "t", range(arrivals[i][1]), 1, SamplingConfig(), slot=i, enqueued_at=now if len(active) == slots - 1 else arrivals[i][0]))
         r = turns.choose(active)
-        n, short = next_prefill_chunk(r.prefill_pos, len(r.prompt_ids))[0], r.is_one_chunk
+        n, short = CHUNKS.next(r.prefill_pos, len(r.prompt_ids))[0], turns.is_one_chunk(r)
         now += n / RATE
         r.prefill_pos += n
         if not r.is_prefilling:
@@ -162,7 +162,7 @@ def test_behind_a_long_prompt() -> None:
         assert users[0].first < 2 * LONG / 4096 * 0.08 * (2 if company else 1), users[0].first
         lone = [c[3] for c in model.chunks if c[0] == LONG]
         assert lone[0] == (not company) and not lone[-1], "the long prompt was not handed over to the batch"
-        assert [c[1] for c in model.chunks if c[0] == LONG] == [start for start, _, _ in prefill_chunks(0, LONG)], "its chunks have changed"
+        assert [c[1] for c in model.chunks if c[0] == LONG] == [start for start, _, _ in CHUNKS.split(0, LONG)], "its chunks have changed"
         for u in others:
             u.gone = True
             u.join()
@@ -211,7 +211,7 @@ def test_saved_prefixes_in_turns() -> None:
 def test_without_the_rule_it_is_noticed() -> None:
     model = Timed()
     engine = InProcessEngine(model, total_slots=8, prefix_cache_gb=0)
-    with patch.object(server_module, "PREFILL_BLOCK", 1 << 30):  # a lone prompt in one call, as before
+    with patch.object(InProcessEngine, "_lone_call_tokens", lambda self, r: r.tokens_left):  # a lone prompt in one call, as before
         first = User(engine, prompt(LONG))
         time.sleep(0.2)
         short = User(engine, prompt(30))

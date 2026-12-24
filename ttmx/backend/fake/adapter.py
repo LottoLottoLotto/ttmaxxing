@@ -11,6 +11,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from ttmx.core.chunk_plan import ChunkPlan
 from ttmx.core.interfaces import (
     DeviceGroup,
     MemoryPlan,
@@ -143,6 +144,8 @@ class FakeModelAdapter(TTModelAdapter):
             max_ctx=self.max_seq_len,
             kv_block_size=64,
             n_kv_layers=8,
+            chunks=ChunkPlan(sizes=(4096, 2048, 1024, 512, 256, 128, 64), one_row_limit=17),
+            prefill_tokens_per_s=4096.0,
             has_mtp=True,
             max_draft_k=3,
             has_vision=False,

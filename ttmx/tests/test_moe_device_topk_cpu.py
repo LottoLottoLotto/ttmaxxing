@@ -28,7 +28,7 @@ if not hasattr(torch.jit, "script"):
 import ttmx.blocks.moe as moe_mod  # noqa: E402
 import ttmx.kernels.grouped_experts as ge  # noqa: E402
 import ttmx.models.nemochonk.prefill as pf  # noqa: E402
-from ttmx.core.chunk_plan import PREPARED_CHUNK_LADDER  # noqa: E402
+from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
 
 E, K, SCALE = 512, 10, 3.16
 DEVICE_KEY_NOISE = 1e-6
@@ -164,7 +164,7 @@ def route(logits: torch.Tensor, biases: torch.Tensor, valid_len=None, *, device_
             patch.object(ge, "grouped_pack", pack), patch.object(ge, "grouped_combine", combine):
         router = None
         if device_topk:
-            router = moe_mod.PrefillRouterTopk("mesh", biases, K, SCALE, ge.PrefillRouteBuffers("mesh", E, K))
+            router = moe_mod.PrefillRouterTopk("mesh", biases, K, SCALE, ge.PrefillRouteBuffers("mesh", E, K, chunk_sizes=CHUNKS.sizes))
         if mutate_ids is not None:
             tt.mutate_ids = mutate_ids
         if tweak is not None:
@@ -209,13 +209,13 @@ def random_case(C: int, seed: int):
 
 
 def test_random_logits_match_full_readback():
-    for C in PREPARED_CHUNK_LADDER + (96,):  # 96 is not a prepared size
+    for C in CHUNKS.sizes + (96,):  # 96 is not a prepared size
         logits, biases = random_case(C, seed=C)
         for vlen in (None, C - 27, 1):
             full = route(logits, biases, vlen, device_topk=False)
             dev = route(logits, biases, vlen, device_topk=True)
             assert same(full, dev), f"C={C} valid_len={vlen}"
-            if C in PREPARED_CHUNK_LADDER:
+            if C in CHUNKS.sizes:
                 # Two [C, 32] tensors, plus at most a natural key tie or two; never the whole [C, 512].
                 assert dev.reread_rows <= 2, f"C={C}: {dev.reread_rows} rows re-read"
                 if dev.reread_rows == 0:

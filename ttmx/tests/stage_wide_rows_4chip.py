@@ -33,7 +33,7 @@ sys.path.insert(0, str(ROOT))
 
 import ttmx.blocks.ops as ops  # noqa: E402
 from ttmx.backend.ttnn.lifecycle import DeviceSession  # noqa: E402
-from ttmx.core.chunk_plan import PREPARED_CHUNK_LADDER  # noqa: E402
+from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
 
 DIM, EPS = 3072, 1e-5
 MODES = ("0", "1", "rows")
@@ -203,7 +203,7 @@ def main() -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     with DeviceSession(deadline_s=args.deadline) as sess:
         md = sess.mesh_device
-        for C in sorted(c for c in PREPARED_CHUNK_LADDER if c >= 128):
+        for C in sorted(c for c in CHUNKS.sizes if c >= 128):
             row = run_ops(md, sess, C, args.reps)
             out["ops"][str(C)] = row
             print(f"[wide-rows-4chip] C={C}: {json.dumps(row)}", flush=True)

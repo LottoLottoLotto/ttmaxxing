@@ -32,8 +32,7 @@ from ttmx.core.interfaces import GroupPrompt, SamplingConfig, StepCmd, TTModelAd
 from ttmx.core.failures import free_frames
 from ttmx.core.kv_pool import KVBlockPool
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB, PrefixCache, PrefixStore
-from ttmx.core.chunk_plan import BLOCK as PREFILL_BLOCK, ONE_ROW_PROMPT_LIMIT, takes_guess
-from ttmx.core.scheduler import HybridScheduler, ScheduledRequest, compute_yield_policy
+from ttmx.core.scheduler import HybridScheduler, PrefillTurns, ScheduledRequest, compute_yield_policy
 from ttmx.core import requests
 from ttmx.core.requests import ClientGone, InvalidRequest, Options
 from ttmx.core.stop import StopMatcher
@@ -379,7 +378,7 @@ class InProcessEngine(_Engine):
         )
         budget = prefix_cache_gb * 1e9 if adapter.supports_prefix_cache else 0
         self._batches_draft = bool(adapter.batches_draft)
-        self._prefixes = PrefixCache(PrefixStore(int(budget)), adapter, self._kv_pool)
+        self._prefixes = PrefixCache(PrefixStore(int(budget), info.chunks), adapter, self._kv_pool)
         self._req_n = 0
         self.lone_requests_off_first_blocks = 0  # lone users whose KV blocks are not 1..n (see run_neighbour_gate.py)
         self.prompts_prefilled_together = 0
@@ -400,6 +399,7 @@ class InProcessEngine(_Engine):
                     self._concurrent_decode_share, self._last_decode_step_ms, block_ms=self._last_pf_slice_ms
                 )
             self._sched = HybridScheduler(
+                PrefillTurns(info.chunks, info.prefill_tokens_per_s),
                 max_slots=self.total_slots,
                 decode_steps_per_prefill_chunk=d_quant,
             )
@@ -547,7 +547,7 @@ class InProcessEngine(_Engine):
         """Get the blocks of new short prompts ready at once, next to a prompt in prefill. Else they would miss this turn and
         wait for another long chunk. For longer ones, a slice per turn is enough."""
         with self._sched_cond:
-            new = sorted((r for r in self._preparing() if r.tokens_left <= PREFILL_BLOCK), key=lambda r: r.tokens_left)
+            new = sorted((r for r in self._preparing() if r.tokens_left <= self.info.chunks.block), key=lambda r: r.tokens_left)
             busy = any(r.is_prefilling and not r.is_preparing for r in self._sched.active.values())
         if not new or not busy:
             return
@@ -632,6 +632,11 @@ class InProcessEngine(_Engine):
         if done_reason:
             with self._sched_cond:
                 self._finish_batched_req(req, done_reason)
+
+    def _lone_call_tokens(self, req: ScheduledRequest) -> int:
+        """What a lone user's prompt runs in one call. A long one goes chunk by chunk: whoever comes meanwhile, or cancels,
+        waits for one chunk only."""
+        return req.tokens_left if req.tokens_left <= self.info.chunks.block else self._sched.chunk_size_for(req)
 
     def _prefill_group(self, first: ScheduledRequest) -> List[ScheduledRequest]:
         """`first`, whose turn it is, and the short prompts that can be prefilled with it, in the order they came. Takes
@@ -777,8 +782,7 @@ class InProcessEngine(_Engine):
                     req.lone = True
                     meta = self._req_meta.get(req.req_id)
                     self._mark_started(meta)
-                    # A long prompt chunk by chunk: whoever comes meanwhile, or cancels, waits for one chunk only
-                    n = req.tokens_left if req.tokens_left <= PREFILL_BLOCK else self._sched.chunk_size_for(req)
+                    n = self._lone_call_tokens(req)
                     is_final, t0 = n == req.tokens_left, time.perf_counter()
                     try:
                         self._assert_batched_prefill_blocks(req, req.prefill_pos, n)
@@ -813,11 +817,11 @@ class InProcessEngine(_Engine):
                     and not r.cancelled
                     and not r.finished
                     and not r.is_preparing
-                    and len(r.prompt_ids) < ONE_ROW_PROMPT_LIMIT
+                    and len(r.prompt_ids) < self.info.chunks.one_row_limit
                 )
 
             turn_of, t_turn0 = batch[0] if kind == "prefill" else None, time.perf_counter()
-            turn_is_short = turn_of is not None and turn_of.is_one_chunk
+            turn_is_short = turn_of is not None and self._sched.prefill_turns.is_one_chunk(turn_of)
             decode_s = [0.0]  # of steps for other users within this turn
 
             def took_turn() -> None:
@@ -1248,7 +1252,7 @@ class InProcessEngine(_Engine):
 
         `gone` tells whether the client has left. Then the request ends with `ClientGone`, also if it had no token to send."""
         need_blocks = self.validate_admission(prompt_ids, max_new, spec_k=spec_k, guess=guess)
-        if guess is not None and not (self.adapter.takes_guesses and max_new >= 2 and takes_guess(len(prompt_ids))):
+        if guess is not None and not (self.adapter.takes_guesses and max_new >= 2 and self.info.chunks.takes_guess(len(prompt_ids))):
             guess = None
         if self.total_slots > 1:
             yield from self._generate_batched(

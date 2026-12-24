@@ -188,7 +188,7 @@ def test_the_gate_passes_and_notices() -> None:
     assert failing(MatesMatter(), "burst") == failing(NeverGroups(), "burst") == ["burst"]
     assert failing(ChunksMatter(), "short_arrival", "join") == ["join"]
     assert failing(TierByPosition(), "scan_tiers") == ["scan_tiers"]
-    with patch.object(server_module, "PREFILL_BLOCK", 1 << 30):
+    with patch.object(server_module.InProcessEngine, "_lone_call_tokens", lambda self, r: r.tokens_left):
         assert failing(OneAfterTheOther(), "behind_long") == ["behind_long"]
     assert failing(OneAfterTheOther(), "behind_long") == []
     assert failing(SlowDraws(), "expensive") == ["expensive"]

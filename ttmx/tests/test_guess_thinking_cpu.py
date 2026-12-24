@@ -32,7 +32,7 @@ from ttmx.api.protocol import run_protocol_loop  # noqa: E402
 from ttmx.api.server import InProcessEngine, TTMXHTTPServer  # noqa: E402
 from ttmx.backend.fake.adapter import FakeModelAdapter, FakeTokenizer  # noqa: E402
 from ttmx.blocks import sampling as draws  # noqa: E402
-from ttmx.core.chunk_plan import is_chunk_cut, prefill_chunks, snapshot_point, takes_guess  # noqa: E402
+from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
 from ttmx.core.interfaces import GroupPrompt, SamplingConfig  # noqa: E402
 from ttmx.models.nemochonk.group_prefill import GroupPrefill  # noqa: E402
 from ttmx.models.nemochonk.tekken_fast import FastTekkenV15  # noqa: E402
@@ -43,12 +43,12 @@ lone = group.lone
 
 def test_chunks() -> None:
     for n in (*range(2, 400), *range(2000, 2100), *range(4000, 4200), *range(6100, 6200), *range(8180, 8200)):
-        if not takes_guess(n):
+        if not CHUNKS.takes_guess(n):
             assert n < 16 or n % 2048 in (0, 2047), n
             continue
-        chunks = prefill_chunks(0, n + 1)
-        assert chunks[-1][1] - chunks[-1][0] >= 2 and chunks[:-1] == prefill_chunks(0, n)[:-1], n
-        assert snapshot_point(n) == snapshot_point(n + 1) <= n and all(is_chunk_cut(start, n + 1) for start, *_ in chunks[1:]), n
+        chunks = CHUNKS.split(0, n + 1)
+        assert chunks[-1][1] - chunks[-1][0] >= 2 and chunks[:-1] == CHUNKS.split(0, n)[:-1], n
+        assert CHUNKS.snapshot_point(n) == CHUNKS.snapshot_point(n + 1) <= n and all(CHUNKS.is_cut(start, n + 1) for start, *_ in chunks[1:]), n
 
 
 def test_adapter() -> None:
@@ -144,7 +144,7 @@ def test_alone() -> None:
             for right in (True, False):
                 prefills.clear()
                 check(engine, case, right)
-                guessed = case[1] >= 2 and takes_guess(len(case[0]))
+                guessed = case[1] >= 2 and CHUNKS.takes_guess(len(case[0]))
                 assert any(prefills) == guessed
                 wrong += guessed and not right
         assert engine.wrong_guesses == wrong > 0

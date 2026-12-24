@@ -33,7 +33,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from ttmx.core.chunk_plan import next_prefill_chunk  # noqa: E402
+from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
 from ttmx.core.fast_prefill import FAST_PREFILL, enable_fast_prefill  # noqa: E402
 from ttmx.core.interfaces import SamplingConfig, StepCmd  # noqa: E402
 
@@ -130,7 +130,7 @@ class Rig:
     def chunk(self, slot: int, user: User, during: Optional[Callable[[], None]] = None) -> None:
         """The next prefill chunk of the user, as the server cuts it. `during` runs between its layers."""
         start = user.prefilled
-        size, _ = next_prefill_chunk(start, user.n)
+        size, _ = CHUNKS.next(start, user.n)
         self.ad.prefill_chunk(
             slot, user.prompt[start : start + size], start, user.blocks, GREEDY, is_final=start + size == user.n,
             full_prompt_ids=user.prompt, block_yield_cb=(lambda live: during()) if during else None, block_yield_budget_s=0.05)

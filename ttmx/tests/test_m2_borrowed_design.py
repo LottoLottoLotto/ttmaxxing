@@ -34,6 +34,7 @@ from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.core.interfaces import SamplingConfig, StepCmd
 from ttmx.core.kv_pool import KVBlockPool
 from ttmx.core.scheduler import PrefillTurns, ScheduledRequest, plan_step
+from ttmx.models.nemochonk.chunks import CHUNKS, PREFILL_TOKENS_PER_S
 
 
 def test_position_keyed_sampling() -> None:
@@ -127,17 +128,18 @@ def test_pure_scheduler_plan() -> None:
     r1 = ScheduledRequest("r1", "t1", [1] * 9000, 16, SamplingConfig(), slot=1, prefill_pos=0)
     r2 = ScheduledRequest("r2", "t2", [1] * 100, 16, SamplingConfig(), slot=2, prefill_pos=100)  # decoding
 
+    turns = PrefillTurns(CHUNKS, PREFILL_TOKENS_PER_S)
     # Pure plan: decode-first while decode_turns_since_prefill < threshold
     sp0 = plan_step(
         [r0, r1, r2],
         decode_turns_since_prefill=0,
         decode_steps_per_prefill_chunk=4,
+        turns=turns,
     )
     assert sp0.kind == "decode" and sp0.slot_ids == (2,) and sp0.next_decode_turns_since_prefill == 1
     assert r0.prefill_pos == 0 and r2.decode_pos == 0  # zero side effects!
 
     # Two equally long prompts take turns when the threshold is reached
-    turns = PrefillTurns()
     sp1 = plan_step(
         [r0, r1, r2],
         decode_turns_since_prefill=4,

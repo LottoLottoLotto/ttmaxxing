@@ -23,7 +23,7 @@ import ttnn
 
 from ttmx.blocks.moe import PrefillRouterTopk
 from ttmx.blocks.ops import PrefillWide, exact_rmsnorm
-from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT
+from ttmx.models.nemochonk.chunks import CHUNKS
 from ttmx.kernels.d3_ops import NemoChonkLogitRow
 from ttmx.kernels.grouped_experts import PrefillRouteBuffers, max_group_rows
 from ttmx.kernels.kv_block_copy import BLOCK_ROWS, copy_blocks_of
@@ -116,7 +116,7 @@ class TracedPrefill:
 
     @staticmethod
     def serves(tokens: int) -> bool:
-        return ONE_ROW_PROMPT_LIMIT <= tokens <= SIZES[-1]
+        return CHUNKS.one_row_limit <= tokens <= SIZES[-1]
 
     # --- the graph ---
 

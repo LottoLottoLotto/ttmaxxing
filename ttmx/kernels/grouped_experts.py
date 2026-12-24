@@ -17,7 +17,6 @@ import torch
 import ttnn
 
 from ttmx.blocks.ops import env_flag
-from ttmx.core.chunk_plan import PREPARED_CHUNK_LADDER
 from ttmx.kernels.host_build import LIBRARY
 from ttmx.kernels.unified_kernel_descriptor import (
     PerCoreRuntimeArgsDescriptor,
@@ -229,7 +228,8 @@ class PrefillRouteBuffers:
         num_experts: int = 512,
         topk: int = 10,
         candidates: int = 32,
-        chunk_sizes: Sequence[int] = PREPARED_CHUNK_LADDER,
+        *,
+        chunk_sizes: Sequence[int],
     ) -> None:
         self.num_experts, self.topk, self.candidates = num_experts, topk, candidates
         self.chunk_sizes = tuple(chunk_sizes)

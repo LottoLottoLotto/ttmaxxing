@@ -31,7 +31,8 @@ from ttmx.api.server import InProcessEngine, TTMXHTTPServer
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.core.interfaces import SamplingConfig, StepCmd, StepResult
 from ttmx.core.kv_pool import size_kv_pool_from_free_dram
-from ttmx.core.scheduler import HybridScheduler, ScheduledRequest
+from ttmx.core.scheduler import HybridScheduler, PrefillTurns, ScheduledRequest
+from ttmx.models.nemochonk.chunks import CHUNKS, PREFILL_TOKENS_PER_S
 
 
 class _SlicedWipeBlockAdapter(FakeModelAdapter):
@@ -198,7 +199,7 @@ def test_sliced_wipe_interleaving_and_isolation() -> None:
 
 
 def test_admission_bypass_and_antistarvation() -> None:
-    sched = HybridScheduler(max_slots=4)
+    sched = HybridScheduler(PrefillTurns(CHUNKS, PREFILL_TOKENS_PER_S), max_slots=4)
     r0 = ScheduledRequest("r0", "t0", [1, 2], 4, SamplingConfig(), need_blocks=80)
     sched.submit(r0)
     sched.next_turn(free_blocks=128)

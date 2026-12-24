@@ -27,7 +27,7 @@ from ttmx.core.lookup_drafter import (
     SuffixLookupDrafter,
 )
 from ttmx.core.fast_prefill import fast_prefill_enabled
-from ttmx.core.chunk_plan import HALF_BLOCK, ONE_ROW_PROMPT_LIMIT, PREPARED_CHUNK_LADDER
+from ttmx.models.nemochonk.chunks import CHUNKS, PREFILL_TOKENS_PER_S
 from ttmx.core.scheduler import LaneAssigner, select_batch_bucket
 from ttmx.models.nemochonk.batched_drafts import draft_bytes_per_block
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
@@ -318,7 +318,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 external_dsa_states=self._batched.dsa_states[0],
                 defer_trace_capture=True,
             )
-            if slot_ctx > HALF_BLOCK:
+            if slot_ctx > CHUNKS.half_block:
                 self._prefix_io = PrefixIO(
                     self.runner, (self._batched.mtp_k_pool, self._batched.mtp_v_pool) if batched_mtp else None)
             if warmup:
@@ -389,7 +389,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 verify_widths=(2, 4),
                 defer_trace_capture=bool(warmup),
             )
-            if warmup and self.max_seq_len > HALF_BLOCK:
+            if warmup and self.max_seq_len > CHUNKS.half_block:
                 self._prefix_io = PrefixIO(self.runner)
             self._slot_state = {0: _SlotDecodeState()}
         self._closed = False
@@ -538,7 +538,7 @@ class NemoChonkAdapter(TTModelAdapter):
 
     def _warm_sparse_chunk_sizes(self) -> None:
         """Compile sparse prefill for the chunk sizes that the other warmups reach only below 2,048 tokens."""
-        if self.runner.max_seq_len < 2 * PREPARED_CHUNK_LADDER[0]:
+        if self.runner.max_seq_len < 2 * CHUNKS.block:
             return
         self.runner.reset_states()
         for size in (4096, 1024, 512, 256, 64):  # one prompt, a chunk per call
@@ -600,6 +600,8 @@ class NemoChonkAdapter(TTModelAdapter):
             max_ctx=self.max_seq_len,
             kv_block_size=64,
             n_kv_layers=8,
+            chunks=CHUNKS,
+            prefill_tokens_per_s=PREFILL_TOKENS_PER_S,
             has_mtp=True,
             max_draft_k=3,
             has_vision=False,
@@ -874,7 +876,7 @@ class NemoChonkAdapter(TTModelAdapter):
             recap_ms = 0.0
             chunked_prefill_ms = 0.0
             full_len = len(full_prompt_ids) if full_prompt_ids is not None else (start_pos + len(toks_chunk))
-            if full_len < ONE_ROW_PROMPT_LIMIT:
+            if full_len < CHUNKS.one_row_limit:
                 # This user is alone in the step, so with lane packing it always takes row 0 of the smallest bucket.
                 lane = 0 if self._lanes is not None else slot
                 B_pre = select_batch_bucket(max(2, lane + 1), self._batched.batch_buckets)
@@ -1076,12 +1078,12 @@ class NemoChonkAdapter(TTModelAdapter):
             req_verify_widths = (2,)
             st.supported_verify_k = (1,)
 
-        if len(prompt_ids) >= ONE_ROW_PROMPT_LIMIT:
+        if len(prompt_ids) >= CHUNKS.one_row_limit:
             prefill_path = "chunked"
             t_cp0 = time.perf_counter()
             verify_arena = None
             if self._live_arena() is not None:
-                shape = ("solo_post_prefill", len(prompt_ids) >= PREPARED_CHUNK_LADDER[0])
+                shape = ("solo_post_prefill", len(prompt_ids) >= CHUNKS.block)
                 verify_arena = lambda: self._verify_post_prefill_arena(shape_key=shape)
 
             def prefill(start: int, stop: int, verify=verify_arena, more=False, **kw):
