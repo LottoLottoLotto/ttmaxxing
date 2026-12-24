@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
+import time
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
@@ -217,6 +219,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("lane_packing", [sys.executable, str(root / "ttmx/tests/test_lane_packing_cpu.py")]),
             ("kv_row_append", [sys.executable, str(root / "ttmx/tests/test_kv_row_append_cpu.py")]),
             ("tile_copy", [sys.executable, str(root / "ttmx/tests/test_tile_copy_cpu.py")]),
+            ("mock_server_cpu", [sys.executable, str(root / "ttmx/tests/test_mock_server_cpu.py")]),
             ("no_new_programs", [sys.executable, str(root / "ttmx/tests/test_no_new_programs_mock.py")]),
             ("row_kv_gather", [sys.executable, str(root / "ttmx/tests/test_row_kv_gather_cpu.py")]),
             ("l1_scores", [sys.executable, str(root / "ttmx/tests/test_l1_scores_cpu.py")]),
@@ -244,9 +247,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         ]
         for name, cmd in suites:
             print(f"=== ttmx test: {name} ===", flush=True)
+            t0 = time.monotonic()
             rc = subprocess.call(cmd, cwd=str(root), env=env)
             if rc != 0:
-                print(f"FAILED: {name} (rc={rc})", flush=True)
+                how = f"rc={rc}"
+                if rc < 0:
+                    sent = signal.Signals(-rc)
+                    outside = sent in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGKILL)
+                    how += f", ended by {sent.name}" + (" from outside, no check failed" if outside else "")
+                print(f"FAILED: {name} ({how}) after {time.monotonic() - t0:.0f} s", flush=True)
                 return rc, len(suites)
         return 0, len(suites)
 

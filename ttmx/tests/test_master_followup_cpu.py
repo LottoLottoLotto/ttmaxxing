@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""CPU tests + mutations for master-followup (1a preflight registration, 1b min-heap lowest slot, 1c co-batch short)."""
+"""CPU tests + mutations for master-followup (1a preflight registration, 1b min-heap lowest slot)."""
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 from pathlib import Path
 
 from ttmx.core.interfaces import SamplingConfig
@@ -37,18 +36,19 @@ def test_lowest_slot_min_heap_after_8_to_4() -> None:
 
 def test_preflight_catches_unregistered_test_file() -> None:
     root = Path(__file__).resolve().parents[2]
-    fake_test = root / "ttmx" / "tests" / "test__tmp_unregistered_mutation_check.py"
-    try:
-        fake_test.write_text("# temporary unregistered test file for preflight mutation check\n")
-        p = subprocess.run(
-            [sys.executable, str(root / "preflight_check.py")],
-            capture_output=True,
-            text=True,
-        )
+    with tempfile.TemporaryDirectory() as tmp:  # a copy, because other tests may be reading this tree
+        shutil.copytree(root / "ttmx", Path(tmp) / "ttmx", ignore=shutil.ignore_patterns("__pycache__", "*.so"))
+        for f in root.glob("*.py"):
+            shutil.copy(f, tmp)
+
+        def preflight() -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, f"{tmp}/preflight_check.py"], capture_output=True, text=True)
+
+        assert preflight().returncode == 0, preflight().stdout
+        (Path(tmp) / "ttmx/tests/test__tmp_unregistered_mutation_check.py").write_text("# not registered\n")
+        p = preflight()
         assert p.returncode != 0, "preflight_check.py did NOT fail on unregistered test_*.py!"
         assert "unregistered test file" in (p.stderr + p.stdout), f"Missing error msg: {p.stderr}"
-    finally:
-        fake_test.unlink(missing_ok=True)
     print("  [mutation] preflight_check caught unregistered test_*.py file", flush=True)
 
 
