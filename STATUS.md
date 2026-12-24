@@ -67,7 +67,7 @@ Prefill of one prompt alone (15ab1ec, 24 Dec): 8K tokens 2.07 s, 32K 7.73 s, 128
 
 Users who decode next to a prompt in prefill (5390577, 24 Dec): with 4 users and a prompt of 32K tokens half of the gaps between two tokens are below 46 ms, and 99% below 181 ms.
 
-Accuracy of `bfp8` against `release` (b079372, 22 Dec): 821 against 820 of 874 tasks right in IFEval, GSM8K and HumanEval together; the difference is within chance. It has not been measured again since. Prefill and sampling have changed since then; see the entries of 23 December.
+Accuracy (026ed03, 23 Dec; greedy, effort `medium`, 8 users): GSM8K 194 of 200, IFEval 471 of 510 prompts. On 9a098ec and 32ad827, earlier that day, it was 195 and 465. There is no newer full run; the gates since then compare greedy tokens, not accuracy, and found them unchanged. `bfp8` was compared with `release` once (b079372, 22 Dec): 821 against 820 of 874 tasks in IFEval, GSM8K and HumanEval together, a difference within chance.
 
 Soak test (b3b5d99, 24 Dec): 61 minutes, 1,895 mixed requests of up to 8 users, none failed. 80 of them, repeated alone, gave the same text. No program was compiled after the start, and host memory grew by 52 MiB, not counting saved prefixes.
 
