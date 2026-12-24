@@ -233,7 +233,7 @@ class NemoChonkBatchedRunner:
         free_before_kv = get_free_dram_bytes(self.md) if self._use_shared_dsa_pool else 0
         in_rows = env_flag("TTMX_ROW_POOL")
         if in_rows and not (self.use_lc1_sparse and self.use_fused_append):
-            raise ValueError("TTMX_ROW_POOL needs TTMX_FUSED_KV_APPEND, and no dense attention")
+            raise ValueError("TTMX_ROW_POOL needs TTMX_FUSED_KV_APPEND and sparse attention: without them set TTMX_ROW_POOL=0 too")
         for blk in model.blocks:
             mi = blk.mixer_idx
             if blk.mixer_type != "M":

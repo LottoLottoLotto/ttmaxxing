@@ -207,7 +207,8 @@ def main() -> int:
     ap.add_argument("--k1-cache", default=os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache"))
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
-    os.environ.update({**SERVE_PREFILL, **SERVE_DECODE})
+    rows = os.environ.get("TTMX_ROW_POOL", "1")
+    os.environ.update({**SERVE_PREFILL, **SERVE_DECODE, "TTMX_ROW_POOL": rows})
     path = Path(args.out)
     path.parent.mkdir(parents=True, exist_ok=True)
     want: Optional[Dict[str, Any]] = json.loads(Path(args.against).read_text()) if args.against else None

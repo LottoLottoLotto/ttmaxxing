@@ -113,7 +113,7 @@ class NemoChonkSpecRunner:
         )
         if holds_rows(self.states[self.dsa_ids[0]].k_cache_paged):
             if not self.use_fused_append:
-                raise ValueError("TTMX_ROW_POOL needs TTMX_LONE_FUSED_APPEND, and no dense attention")
+                raise ValueError("TTMX_ROW_POOL needs TTMX_LONE_FUSED_APPEND and sparse attention: without them set TTMX_ROW_POOL=0 too")
             if self._short_kv_len is not None:
                 first_rows = alloc_first_rows(self.md, self._short_kv_len)
                 for bufs in self.lc1_bufs.values():

@@ -145,7 +145,7 @@ def main() -> int:
     ap.add_argument("--k1-cache", default=os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache"))
     ap.add_argument("--out", default="")
     args = ap.parse_args()
-    os.environ.update({**SERVE_PREFILL, **SERVE_DECODE})
+    os.environ.update({**SERVE_PREFILL, **SERVE_DECODE, "TTMX_ROW_POOL": "0"})  # the append of before writes tiles
     path = Path(args.out or ROOT / "raw" / f"lone_append_{args.slots}slot.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     res: Dict[str, Any] = {"load_average": os.getloadavg(), "answers": {}}

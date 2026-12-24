@@ -92,6 +92,8 @@ launch:
     - -e
     - TTMX_FUSED_KV_APPEND
     - -e
+    - TTMX_ROW_POOL
+    - -e
     - TTMX_COUPLED_DRAFTS
     - -e
     - TTMX_BATCHED_MTP

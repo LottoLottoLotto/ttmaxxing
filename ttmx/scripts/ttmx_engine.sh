@@ -77,6 +77,7 @@ exec docker run -i --rm --init --name "$CNAME" \
   -e TTMX_BATCHED_MINP="${TTMX_BATCHED_MINP:-1}" \
   -e TTMX_PACK_LANES="${TTMX_PACK_LANES:-1}" \
   -e TTMX_FUSED_KV_APPEND="${TTMX_FUSED_KV_APPEND:-1}" \
+  -e TTMX_ROW_POOL="${TTMX_ROW_POOL:-1}" \
   -e TTMX_COUPLED_DRAFTS="${TTMX_COUPLED_DRAFTS:-1}" \
   -e TTMX_BATCHED_MTP="${TTMX_BATCHED_MTP:-1}" \
   --entrypoint "$PY" \

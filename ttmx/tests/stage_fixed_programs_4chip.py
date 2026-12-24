@@ -133,7 +133,7 @@ def main() -> int:
     ap.add_argument("--k1-cache", default=os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache"))
     ap.add_argument("--out", default=str(ROOT / "raw" / "fixed_programs.json"))
     args = ap.parse_args()
-    os.environ.update({**SERVE_PREFILL, **SERVE_DECODE})
+    os.environ.update({**SERVE_PREFILL, **SERVE_DECODE, "TTMX_ROW_POOL": "0"})  # the copies of before write tiles
     path = Path(args.out)
     path.parent.mkdir(parents=True, exist_ok=True)
     res: Dict[str, Any] = {"load_average": os.getloadavg(), "prefills": {}, "new_programs": 0}

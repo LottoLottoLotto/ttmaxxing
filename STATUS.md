@@ -1,6 +1,6 @@
 # ttmx — current state
 
-State of 2026-12-24, commit 64a799e (`gap-gates`). Numbers name the commit and the day they were measured. Everything below the line "History" is a log: each entry was true when it was written, and later entries override earlier ones.
+State of 2026-12-24, branch `release-1` (64a799e plus `row-pool`, `request-times` and `model-interface`). It has not run on cards as a whole yet. Numbers name the commit and the day they were measured. Everything below the line "History" is a log: each entry was true when it was written, and later entries override earlier ones.
 
 ## What it is
 `ttmx` is an inference engine for Tenstorrent cards with its own kernels. It serves one model, NemoChonk-Nano-95B-A7B-Preview (text only), on two P300c cards: four Blackhole chips in a ring, with 32 GB each. One process holds the cards and answers HTTP requests of up to eight users at once.
@@ -44,6 +44,7 @@ Flags are environment variables, for tests and for going back. All are on in `tt
 | `TTMX_TRACED_PREFILL`, `TTMX_GROUP_PREFILL` | prompts of 17 to 128 tokens from traces; up to four of 17 to 64 tokens together |
 | `TTMX_BATCHED_MTP`, `TTMX_COUPLED_DRAFTS` | drafts for two to four users; drafts for sampled requests |
 | `TTMX_BATCHED_MINP`, `TTMX_PACK_LANES`, `TTMX_FUSED_KV_APPEND`, `TTMX_LONE_FUSED_APPEND` | cheaper decode steps |
+| `TTMX_ROW_POOL` | each K and V row in one page: cheaper steps with several users and in long contexts. Needs the two appends of the line above |
 | `TTMX_SCAN_TIERS`, `TTMX_L1_SCORES`, `TTMX_DRAFT_WINDOW` | cheaper steps in long contexts |
 | `TTMX_MOE_DEVICE_TOPK` | **off:** the cards choose the experts in prefill; it was not part of the accuracy gates |
 
@@ -63,6 +64,8 @@ sparkDash with 400 tokens per answer, 8-slot server, medians of three runs, of e
 | 4 | 241.1 | 149 ms | 5390577, 24 Dec |
 | 8 | 350.1 | 236 ms | 15ab1ec, 24 Dec |
 
+These runs had the KV pool in tiles. With rows, the default now, a step takes 1.4 to 4.5 ms less with several users, and 0.7 to 2.6 ms less for one user in contexts above 2,048 tokens (a71ed13, 24 Dec, whole model without HTTP).
+
 Prefill of one prompt alone (15ab1ec, 24 Dec): 8K tokens 2.07 s, 32K 7.73 s, 128K 31.0 s, 256K 64.1 s, so 4,000 to 4,300 tok/s.
 
 Users who decode next to a prompt in prefill (5390577, 24 Dec): with 4 users and a prompt of 32K tokens half of the gaps between two tokens are below 46 ms, and 99% below 181 ms.
@@ -76,8 +79,7 @@ Soak test (b3b5d99, 24 Dec): 61 minutes, 1,895 mixed requests of up to 8 users, 
 - **A long prompt next to users who decode** takes up to twice as long as alone: they get half of the time, and 35% while more than 32,768 tokens of it are left.
 - **The thinking on `/v1/messages` is not sent,** so its first visible text comes late.
 - **One model, one machine:** four chips are fixed in many places, and the caches' default paths belong to one user.
-- **Row-major KV pool** (`row-pool`, `TTMX_ROW_POOL`) is not merged. On one card it made a step of 8 users in long contexts about 4.3 ms shorter; the whole model has not run with it.
-- The new gate `expensive` and the new limits for gaps between tokens (64a799e) have not run on cards yet.
+- **The reasons for long waits** can be read from the `timings` of an answer since `request-times`; no soak has run with them yet.
 
 ## Where to look
 | | |
@@ -1963,10 +1965,12 @@ Soak test (b3b5d99, 24 Dec): 61 minutes, 1,895 mixed requests of up to 8 users, 
 - **Stop strings cost the same for every character,** however many and long they are: 0.03 ms per token instead of 3.7 ms for 64 of 1,024 characters. A request may have at most 64 of at most 1,024 characters; more get 400. Before there was no limit, and 10,000 short ones took 37 ms per token.
 - **The gates judge the gaps between the tokens of users who decode:** in `run_neighbour_gate.py` next to a long prompt and, new, next to the most expensive settings (`expensive`), in `run_b7_s4_server_gate.py`, and in the soak test (`--max-gap-ms`).
 
-## 2026-12-24 — `row-pool`: K and V rows in one piece (off by default; the gather is measured on a card, the rest runs on the mock device only)
-- **With `TTMX_ROW_POOL=1` the pool keeps each K and V row as one page of DRAM** instead of 16 pieces in 8 tiles. A step above 2,048 tokens then reads a selected row at once. On one card the gather for 8 users at 30,016 tokens took 124 instead of 662 us, with the same bits: about 4.3 ms less per step. Up to 2,048 tokens a step can take up to 0.17 ms longer.
-- The pool keeps its size, and saved prefixes their format. The index keys and the draft head's own rows stay tiles.
-- Checks on cards: `stage_row_kv_gather_1chip.py`, `stage_row_pool_writes_4chip.py` (prefill time and bits) and `stage_row_pool_4chip.py` (two runs of the server, compared). `/health` shows `row_pool` in the flags.
+## 2026-12-24 — `row-pool`: K and V rows in one piece (on by default since `release-1`; passed on cards at a71ed13)
+- **The KV pool keeps each K and V row as one page of DRAM** instead of 16 pieces in 8 tiles, so a step that attends to selected rows reads each of them at once. On one chip the gather took 0.19 of its former time, with the same bits.
+- **Every step with more than about 2,000 tokens of context is faster, and with several users every step.** Whole model, ms per step, tiles -> rows: 8 users in long contexts 32.9 -> 28.6; 4 users there with drafts 36.2 -> 31.7; 2 users there with drafts 30.5 -> 28.2; one user at 30,000 tokens with one draft 26.1 -> 24.3. Short chats of several users: 1.4 to 2.5 ms less. One user below 2,000 tokens: as before.
+- **Nothing else changes:** in 69 cases with 8 slots and 18 with one, tokens, logits, recurrent states and KV rows had the same bits. Prefill of 40 to 30,016 tokens is as fast as before. The pool keeps its size (5,827 blocks), and saved prefixes their format. The index keys and the draft head's own rows stay tiles.
+- **To go back to tiles:** `TTMX_ROW_POOL=0`. `--no-fast-decode` does it too. Whoever turns off `TTMX_FUSED_KV_APPEND` or `TTMX_LONE_FUSED_APPEND` must also turn off `TTMX_ROW_POOL`, or the server refuses to start. `/health` shows `row_pool` in the flags.
+- Checks on cards: `stage_row_kv_gather_1chip.py`, `stage_row_pool_writes_4chip.py` (prefill time and bits) and `stage_row_pool_4chip.py` (two runs of the server, compared).
 
 ## 2026-12-24 — `model-interface`: what the server assumed about NemoChonk is now part of the model (CPU tests only)
 - **Nothing changes for NemoChonk's answers or speed.** Only the 400 for an unknown `reasoning_effort` has another text: it lists the values.

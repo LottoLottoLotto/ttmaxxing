@@ -37,7 +37,7 @@ from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
 from ttmx.core.fast_prefill import FAST_PREFILL, enable_fast_prefill  # noqa: E402
 from ttmx.core.interfaces import SamplingConfig, StepCmd  # noqa: E402
 
-DECODE_FLAGS = {"TTMX_FUSED_KV_APPEND": "1", "TTMX_BATCHED_MINP": "1", "TTMX_COUPLED_DRAFTS": "1", "TTMX_PACK_LANES": "1"}
+DECODE_FLAGS = {"TTMX_FUSED_KV_APPEND": "1", "TTMX_ROW_POOL": "1", "TTMX_BATCHED_MINP": "1", "TTMX_COUPLED_DRAFTS": "1", "TTMX_PACK_LANES": "1"}
 GREEDY = SamplingConfig(temperature=0.0, spec_k=0)
 STEPS = 48
 KL_FACTOR, KL_FLOOR = 1.5, 1e-4

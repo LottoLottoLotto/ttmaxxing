@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from unittest.mock import patch
 
 os.environ.setdefault("TT_METAL_OPERATION_TIMEOUT_SECONDS", "10")  # a hung kernel raises instead of blocking
-for name in ("TTMX_BATCHED_MINP", "TTMX_FUSED_KV_APPEND", "TTMX_PACK_LANES", "TTMX_COUPLED_DRAFTS"):
+for name in ("TTMX_BATCHED_MINP", "TTMX_FUSED_KV_APPEND", "TTMX_ROW_POOL", "TTMX_PACK_LANES", "TTMX_COUPLED_DRAFTS"):
     os.environ.setdefault(name, "1")
 
 import torch

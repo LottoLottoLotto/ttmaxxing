@@ -20,6 +20,7 @@ FAST_DECODE: Dict[str, str] = {
     "TTMX_BATCHED_MINP": "1",
     "TTMX_PACK_LANES": "1",
     "TTMX_FUSED_KV_APPEND": "1",
+    "TTMX_ROW_POOL": "1",  # needs the one before
     "TTMX_COUPLED_DRAFTS": "1",
     "TTMX_BATCHED_MTP": "1",
 }

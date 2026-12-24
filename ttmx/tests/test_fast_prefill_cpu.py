@@ -67,7 +67,7 @@ SHOWN_PREFILL = {  # what /health must say for the prefill flags, on and off
 }
 SHOWN_DECODE = {  # what /health must say for the decode flags, on and off
     "batched_minp": (True, False), "pack_lanes": (True, False),
-    "fused_kv_append": (True, False), "coupled_drafts": (True, False), "batched_mtp": (True, False),
+    "fused_kv_append": (True, False), "row_pool": (True, False), "coupled_drafts": (True, False), "batched_mtp": (True, False),
 }
 
 
@@ -117,6 +117,7 @@ def test_switch() -> None:
     assert not one_pf["fused_gdp_prefill"] and not one_pf["fast_prefill"] and one_pf["fused_ffn_act"], one_pf
     one_dec = serve(TTMX_BATCHED_MINP="0")
     assert not one_dec["batched_minp"] and one_dec["pack_lanes"] and one_dec["coupled_drafts"], one_dec
+    assert serve(TTMX_ROW_POOL="0") == {**default, "row_pool": False}
     no_drafts = serve(TTMX_BATCHED_MTP="0", TTMX_TRACED_PREFILL="0")
     assert no_drafts == {**default, "batched_mtp": False, "traced_prefill": False, "group_prefill": False}, no_drafts
     no_groups = serve(TTMX_GROUP_PREFILL="0")
