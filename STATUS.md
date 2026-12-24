@@ -1,6 +1,98 @@
-# NemoChonk-Nano-95B-A7B-Preview — Status Log
+# ttmx — current state
 
-## Headline Table (Updated 2026-12-22 19:20Z — `master` @ `e4731c8`, `max_seq_len = 262,144` Default, Idle CPU, `ttmx serve` 8-Prompt Token-Weighted, LC1 Exact Sparse Top-2048 + Padded Prepared-Ladder Prefill + N5 Host Suffix-Lookup Drafter (`min_match=4`, `len100`) + Live-Trace Program-Cache Guard)
+State of 2026-12-24, commit 64a799e (`gap-gates`). Numbers name the commit and the day they were measured. Everything below the line "History" is a log: each entry was true when it was written, and later entries override earlier ones.
+
+## What it is
+`ttmx` is an inference engine for Tenstorrent cards with its own kernels. It serves one model, NemoChonk-Nano-95B-A7B-Preview (text only), on two P300c cards: four Blackhole chips in a ring, with 32 GB each. One process holds the cards and answers HTTP requests of up to eight users at once.
+
+- **Model:** 72 sublayers: 32 recurrent (GDP), 8 with sparse attention (DSA, the best 2,048 rows of the context per token), 28 mixture-of-experts and 4 dense. A draft head (MTP) proposes tokens that the model then checks.
+- **Weights:** the routed experts are exact. Most other weights are BFP8, calibrated with GPTQ; `--precision release` keeps them as published, and is slower.
+- **Context:** 262,144 tokens per request, prompt and answer together.
+- **Same answer everywhere:** a request gets the same tokens alone, next to others, from a saved prefix, and with or without drafts. The gates check this, greedy and sampled.
+
+## Running it
+The server needs `ttnn`, so it runs in tt-metal's image (see README.md). `deploy/emx/ttmx.yaml` has the full container command.
+
+```bash
+ttmx serve --model nemochonk --in-process --max-num-seqs 8 --port 8010
+ttmx test        # all CPU tests; no cards needed
+```
+
+- **APIs:** `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses` (no stream), `/v1/models`. Also `/health`, `/props`, `/metrics` and `/admin/status`.
+- **Key:** `TTMX_API_KEY` sets one. Without it everybody who reaches the port may ask; the default host is 127.0.0.1.
+- **`/health`** shows the flags in use, free KV blocks, memory and counters. It answers 503 with a `problem` when the engine cannot serve any more.
+- **Start:** about 90 s with filled caches (5390577, 24 Dec).
+
+## Options and defaults
+| Option | Default | Meaning |
+|---|---|---|
+| `--max-num-seqs` | 1 | users at once; more than 1 needs `--in-process`. Measured with 1 and 8 |
+| `--max-seq-len` | 262,144 | tokens per request |
+| `--precision` | `bfp8` | or `release` |
+| `--reasoning-effort` | `high` | for requests that leave it out |
+| `--prefix-cache-gb` | 64 | host memory for saved prefixes; 0 turns them off |
+| `--concurrent-decode-share` | 0.5 | share of the time for users who decode while a prompt is in prefill |
+| `--kv-pool-blocks` | from free memory | with 8 users 5,827 blocks of 64 tokens |
+| `--max-queue-depth`, `--queue-timeout-s` | 64, 300 | then 429 |
+| `--fast-prefill`, `--fast-decode` | on | each switches a group of flags; `--no-...` turns the group off |
+
+Flags are environment variables, for tests and for going back. All are on in `ttmx serve` unless the table says otherwise.
+
+| Flag | What it does |
+|---|---|
+| `TTMX_FUSED_WIDE_PREFILL`, `TTMX_FUSED_GDP_PREFILL`, `TTMX_FUSED_FFN_ACT`, `TTMX_EXPERT_BATCH`, `TTMX_EXPERT_ROWS` | fewer and larger launches in prefill |
+| `TTMX_TRACED_PREFILL`, `TTMX_GROUP_PREFILL` | prompts of 17 to 128 tokens from traces; up to four of 17 to 64 tokens together |
+| `TTMX_BATCHED_MTP`, `TTMX_COUPLED_DRAFTS` | drafts for two to four users; drafts for sampled requests |
+| `TTMX_BATCHED_MINP`, `TTMX_PACK_LANES`, `TTMX_FUSED_KV_APPEND`, `TTMX_LONE_FUSED_APPEND` | cheaper decode steps |
+| `TTMX_SCAN_TIERS`, `TTMX_L1_SCORES`, `TTMX_DRAFT_WINDOW` | cheaper steps in long contexts |
+| `TTMX_MOE_DEVICE_TOPK` | **off:** the cards choose the experts in prefill; it was not part of the accuracy gates |
+
+## Limits
+- `prompt + max_tokens` up to the context length. All users share 373,000 tokens of KV rows; who finds no room waits in the queue.
+- `temperature` 0 to 2, `top_p`, `min_p` (default 0.005), `top_k`, `seed`, up to 64 stop strings of 1,024 characters, bodies up to 32 MiB. Other values get 400, larger bodies 413.
+- No images, penalties, `n` above 1, or streams on `/v1/responses`.
+- The draft head stops for a user above 32,768 tokens. With five to eight users nobody gets drafts.
+
+## Numbers
+sparkDash with 400 tokens per answer, 8-slot server, medians of three runs, of eight for 8 users:
+
+| Users | tok/s together | First token | Commit |
+|---:|---:|---:|---|
+| 1 | 85.8 | 84 ms | 5390577, 24 Dec |
+| 2 | 144.9 | 108 ms | 5390577, 24 Dec |
+| 4 | 241.1 | 149 ms | 5390577, 24 Dec |
+| 8 | 350.1 | 236 ms | 15ab1ec, 24 Dec |
+
+Prefill of one prompt alone (15ab1ec, 24 Dec): 8K tokens 2.07 s, 32K 7.73 s, 128K 31.0 s, 256K 64.1 s, so 4,000 to 4,300 tok/s.
+
+Users who decode next to a prompt in prefill (5390577, 24 Dec): with 4 users and a prompt of 32K tokens half of the gaps between two tokens are below 46 ms, and 99% below 181 ms.
+
+Accuracy of `bfp8` against `release` (b079372, 22 Dec): 821 against 820 of 874 tasks right in IFEval, GSM8K and HumanEval together; the difference is within chance. It has not been measured again since. Prefill and sampling have changed since then; see the entries of 23 December.
+
+Soak test (b3b5d99, 24 Dec): 61 minutes, 1,895 mixed requests of up to 8 users, none failed. 80 of them, repeated alone, gave the same text. No program was compiled after the start, and host memory grew by 52 MiB, not counting saved prefixes.
+
+## Known gaps
+- **Waiting behind long prompts:** in that soak 34 of 782 short prompts waited more than 2 s for their first token, 11 of them because all slots were taken. The longest wait was 13.6 s.
+- **A long prompt next to users who decode** takes up to twice as long as alone: they get half of the time, and 35% while more than 32,768 tokens of it are left.
+- **The thinking on `/v1/messages` is not sent,** so its first visible text comes late.
+- `/slots` always reports one slot. `/admin/status` has the right numbers.
+- **One model, one machine:** four chips are fixed in many places, and the caches' default paths belong to one user.
+- **Row-major KV pool** (`row-pool`, `TTMX_ROW_POOL`) is not merged. On one card it made a step of 8 users in long contexts about 4.3 ms shorter; the whole model has not run with it.
+- The new gate `expensive` and the new limits for gaps between tokens (64a799e) have not run on cards yet.
+
+## Where to look
+| | |
+|---|---|
+| `ttmx/api`, `ttmx/core` | HTTP server and engine loop; scheduler, KV pool, saved prefixes, request checks |
+| `ttmx/models/nemochonk`, `ttmx/blocks`, `ttmx/kernels` | the model, its layers, the kernels |
+| `ttmx/tests` | `test_*_cpu.py` without cards, `stage_*` parts on cards, `run_*_gate.py` and `run_soak_http.py` against a server |
+| `docs/ADDING_A_MODEL.md`, `docs/KERNEL_HASH_AUDIT.md` | model plugins; what makes a kernel launch reuse its program |
+
+---
+
+# History
+
+## Headline table of 2026-12-22, out of date (Updated 2026-12-22 19:20Z — `master` @ `e4731c8`, `max_seq_len = 262,144` Default, Idle CPU, `ttmx serve` 8-Prompt Token-Weighted, LC1 Exact Sparse Top-2048 + Padded Prepared-Ladder Prefill + N5 Host Suffix-Lookup Drafter (`min_match=4`, `len100`) + Live-Trace Program-Cache Guard)
 | Build | `tt-metal` Pin | Plain `tok/s` | K=1 / Auto Default `tok/s` | Sampled Default `tok/s` | TTFT `64` / `1K` / `8K` / `33K` | `stat14` vs FP32 Ref (`rt / top1 / KL`) | `100-prompt` vs Release `v0.86` (`top1 / KL / HC flips`) | Gates |
 |---|---|---:|---:|---:|---|---|---|---|
 | **Q4(h) BFP8+GPTQ + N5 Host Lookup Drafter + Live-Trace Prog-Cache Guard (`master e4731c8`, `262K`)** | `v0.86.0` (`33a2dc1c`) | **`65.88`** | **`83.31` (chat) / `127.6` (code edit, `+35.5%`) / `104.0` (RAG, `+15.4%`, ans `140.2` `+41.5%`) / `102.8` (JSON, `+11.5%`)** | **`79.63`** (`exact vs K=1`, `0` hitch) | **`268 ms`** (`100`: `335 ms`, tok1 `362 ms`) / **`598 ms`** / **`3.45 s`** / **`15.54 s`** (`0` JIT, `0` alloc) | `93.24% / 84.49% / 0.539` (`6/567` HC) | *(exact bit-identical verify path)* | **`PREMERGE PASS` (`e4731c8`, 15/15 CPU + 3/3 artifacts):** `14/14` exact across chat/code/RAG/JSON/multiturn/`>32K`, `8/8` solo & `8/8` concurrent exact, `0` JIT compiles, `0` alloc warns, live-trace `num_program_cache_entries()` guard active (`0` growth, `7.4–8.2 us/check`, fail-fast if missing) (`raw/n5_lookup_card_gate.json`, `raw/n5_lookup_card_gate_clean_4216f74.json`, `raw/n4_zero_compile_latency_gate.json`, `raw/n4_8client_exact_gate.json`) |
