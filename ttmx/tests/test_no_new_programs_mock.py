@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import random
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, List
@@ -21,7 +22,56 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from ttmx.core.requests import ClientGone  # noqa: E402
 from ttmx.tests import mock_server  # noqa: E402
+
+
+def in_turns(engine: Any, ids: Any, ask: Any) -> None:
+    """Prompts that arrive while a lone one is in the middle of its own: the batch takes that one over. Then the device must
+    hold what it held before."""
+    import ttnn
+
+    md = engine.adapter.sess.mesh_device
+    held = lambda: [ttnn.device.get_memory_view(md, t).total_bytes_allocated_per_bank for t in (ttnn.BufferType.DRAM, ttnn.BufferType.L1)]
+    while engine._sched.active:
+        time.sleep(0.01)
+    before, errors, chunks = held(), [], []
+    real = engine.adapter.prefill_chunk
+
+    def chunk(slot: int, tokens: Any, start: int, *a: Any, use_solo_spec: bool = False, full_prompt_ids: Any = (), **k: Any) -> Any:
+        chunks.append((len(full_prompt_ids), start, use_solo_spec))
+        return real(slot, tokens, start, *a, use_solo_spec=use_solo_spec, full_prompt_ids=full_prompt_ids, **k)
+
+    def user(n: int, spec_k: int, stay: int) -> None:
+        try:
+            t0 = time.monotonic()
+            for _ in engine.generate(ids(n), 4, spec_k=spec_k, prefix_reuse=n > 9000, gone=lambda: time.monotonic() - t0 > stay):
+                pass
+        except ClientGone:
+            pass
+        except Exception as exc:
+            errors.append(f"{n} tokens: {type(exc).__name__}: {exc}")
+
+    engine.adapter.prefill_chunk = chunk
+    for spec_k in (-1, 0):
+        users = [threading.Thread(target=user, args=(20_000 + spec_k, spec_k, 100))]
+        users[0].start()
+        while not any(n == 20_000 + spec_k and start > 0 for n, start, _ in chunks):
+            time.sleep(0.005)
+        users += [threading.Thread(target=user, args=(n, spec_k, stay)) for n, stay in ((40, 100), (50, 100), (100, 100), (700, 100), (9500, 100), (9000, 1))]
+        for u in users[1:]:
+            u.start()
+        for u in users:
+            u.join()
+        ways = [lone for n, _, lone in chunks if n == 20_000 + spec_k]
+        if ways[0] is not True or ways[-1] is not False:
+            errors.append(f"the batch did not take over: {ways}")
+    engine.adapter.prefill_chunk = real
+    ask("after prompts in turns", ids(300))
+    while engine._sched.active or engine._prefixes.saving:
+        time.sleep(0.01)
+    if errors or held() != before:
+        raise AssertionError(f"{errors}, bytes per bank {before} -> {held()}")
 
 
 def sweep(slots: int) -> List[str]:
@@ -89,6 +139,8 @@ def sweep(slots: int) -> List[str]:
         for n in some:
             ask("scattered blocks next to a user", ids(n))
         other.close()
+        scattered = False
+        in_turns(engine, ids, ask)
     print(f"  {slots} slots: {asked} prompts in {time.time() - t0:.0f} s, {started} programs after the start, {count()} now", flush=True)
     return grown
 

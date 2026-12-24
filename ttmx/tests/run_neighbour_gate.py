@@ -16,6 +16,8 @@ A reference is one greedy request without drafts on an otherwise empty server, s
   join             other users join while a lone answer with drafts is running
   sampled          several sampled users with different settings, against each one alone
   fragmented_pool  a lone user of 3,000 and of 9,000 tokens whose blocks are scattered, and mostly high in the pool
+  behind_long      short prompts, and a second long one, arrive while a prompt of 100,000 tokens is being prefilled, which was
+                   alone before or had a neighbour: also their first tokens must come within FIRST_TOKEN_S
   resume           prompts that start from saved prefixes: saved and resumed alone, next to others, and one after the other
 
 References never use saved prefixes, and by default only `resume` does. With `--reuse` all compared requests save and use
@@ -42,6 +44,7 @@ if str(ROOT) not in sys.path:
 from ttmx.tests.arena_health import assert_arena_guard_active  # noqa: E402
 
 TOKENS = 128
+LONG_PROMPT, FIRST_TOKEN_S = 100_000, 4.0  # a chunk takes up to two seconds next to users who decode
 Answer = Dict[str, Any]
 
 
@@ -57,6 +60,7 @@ class Request(threading.Thread):
         self.text: List[str] = []
         self.error: Optional[str] = None
         self.finished = False
+        self.started, self.first_s = time.monotonic(), None  # seconds to the first piece of text
         self.tokens = threading.Semaphore(0)
         self._stop_reading = threading.Event()
         self.start()
@@ -79,6 +83,7 @@ class Request(threading.Thread):
                     raise RuntimeError(f"stream error: {event['error']}")
                 choice = event["choices"][0]
                 if choice.get("text"):
+                    self.first_s = self.first_s or time.monotonic() - self.started
                     self.text.append(choice["text"])
                     self.tokens.release()
                 self.finished = self.finished or choice.get("finish_reason") is not None
@@ -294,6 +299,31 @@ def fragmented_pool(gate: Gate) -> None:
             gate.failures.append({"what": f"{n} tokens: the user was not alone when its prompt started; run it again"})
 
 
+def behind_long(gate: Gate) -> None:
+    long, second = prompt(LONG_PROMPT, 81), prompt(LONG_PROMPT // 5, 82)
+    shorts = [prompt(n, 83 + n) for n in (5, 30, 60, 700, 2000)]
+    expected = {len(p): gate.reference(p, 32) for p in (long, second, *shorts)}
+    for neighbours in (0, 1):
+        gate.wait_free()
+        others = [neighbour(gate) for _ in range(neighbours)]
+        what = f"behind {LONG_PROMPT} tokens, {neighbours} neighbours"
+        first = Request(gate, long, 32)
+        time.sleep(1.0)
+        requests = [Request(gate, p, 32) for p in shorts]
+        time.sleep(1.0)
+        requests += [Request(gate, second, 32), Request(gate, shorts[1], 32)]  # behind two long ones
+        for r in (first, *requests):
+            n = len(r.body["prompt_token_ids"])
+            gate.compare(f"{n} tokens {what}", r.answer(), expected[n])
+            if n <= 2048 and not (r.first_s and r.first_s <= FIRST_TOKEN_S):
+                gate.failures.append({"what": f"{n} tokens {what}: first token after {r.first_s} s, limit {FIRST_TOKEN_S}"})
+        print(f"[neighbour-gate] {what}: first tokens after {[round(r.first_s or -1, 2) for r in (first, *requests)]} s", flush=True)
+        for other in others:
+            if other.error or other.finished:
+                gate.failures.append({"what": "the neighbour ended before the others", "error": other.error})
+            other.cancel()
+
+
 def resume(gate: Gate) -> None:
     if not gate.health()["prefix_cache"]["budget_gb"]:
         raise RuntimeError("the server runs with --prefix-cache-gb 0")
@@ -369,7 +399,7 @@ def scan_tiers(gate: Gate) -> None:
 
 SCENARIOS: Dict[str, Callable[[Gate], None]] = {
     f.__name__: f for f in (
-        arrival, short_arrival, burst, crossing, long_neighbour, two_users, join, sampled, fragmented_pool, scan_tiers, resume,
+        arrival, short_arrival, burst, crossing, long_neighbour, two_users, join, sampled, fragmented_pool, scan_tiers, behind_long, resume,
     )
 }
 

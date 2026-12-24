@@ -327,7 +327,7 @@ def test_engine_wipe_limit() -> None:
         sizes.append([len(p.block_table) for p in prompts])
 
     adapter.during = check
-    with patch.dict("os.environ", TTMX_WIPE_SLICE_BLOCKS="8"):
+    with patch.dict("os.environ", TTMX_WIPE_SLICE_BLOCKS="8"), patch("ttmx.api.server.SHORT_PREPARE_S", 0.0):  # not wiped before
         got = together(adapter, (30, 20, 21, 22, 23, 24), steps=200)
     assert all(right(got, n, 200) for n in got)
     assert sizes and all(len(s) == 3 and sum(s[1:]) <= 8 for s in sizes[:1]), sizes

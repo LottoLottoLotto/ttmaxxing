@@ -30,7 +30,7 @@ def test_lowest_slot_min_heap_after_8_to_4() -> None:
     # 1. Admit 8 requests -> slots 0..7
     for i in range(8):
         sched.submit(ScheduledRequest(req_id=f"r8_{i}", tenant_id="t0", prompt_ids=[1, 2, 3], max_new_tokens=16, sampling=SamplingConfig()))
-    sched._admit_waiting()
+    sched.admit()
     assert sorted(sched.active.keys()) == list(range(8))
 
     # 2. Release all 8 in ascending order 0, 1, 2, 3, 4, 5, 6, 7 (worst case for LIFO stack!)
@@ -41,7 +41,7 @@ def test_lowest_slot_min_heap_after_8_to_4() -> None:
     # 3. Admit 4 requests -> MUST get slots {0, 1, 2, 3}, NEVER {4, 5, 6, 7}!
     for i in range(4):
         sched.submit(ScheduledRequest(req_id=f"r4_{i}", tenant_id="t0", prompt_ids=[1, 2, 3], max_new_tokens=16, sampling=SamplingConfig()))
-    sched._admit_waiting()
+    sched.admit()
     got_slots = sorted(sched.active.keys())
     assert got_slots == [0, 1, 2, 3], f"Expected lowest slots [0,1,2,3], got {got_slots}"
 

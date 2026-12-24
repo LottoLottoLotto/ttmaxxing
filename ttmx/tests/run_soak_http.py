@@ -15,6 +15,8 @@ after the other, chosen by the seed:
   leave     the client disconnects: in the middle of its request, before the first token, or after some tokens
   invalid   a request that must be refused with 400 or 404
 
+A prompt of up to 2,048 tokens must get its first token within `--max-first-s` if a slot was free, whatever else is in prefill.
+
 Greedy and sampled, streamed or not, with and without drafts and saved prefixes, max_tokens from 1 up. After each round the
 server must be idle again: all KV blocks free, no slot lost, no program compiled, no step without its trace. Then two fixed
 prompts are timed alone; their texts must stay the same, and their times must not rise. At the end a sample of all requests,
@@ -112,6 +114,7 @@ class Call(threading.Thread):
         self.t0, self.t1 = time.monotonic(), 0.0  # t1 is 0 until it is over
         self.completion_tokens = self.cached = 0
         self.left = self.late = self.recorded = False
+        self.slot_free = False  # when it was sent, a slot was, and KV blocks for it
         self.allowed = 0.0  # seconds to the first piece of text, or to the end if it is not streamed
         self._sock: Optional[socket.socket] = None
 
@@ -280,12 +283,12 @@ def percentile(values: Sequence[float], q: float) -> Optional[float]:
 class Soak:
     def __init__(self, base_url: str, seed: int, seconds: float, out: Path, *, round_seconds: float = 240.0, shortest: int = 2, longest: int = 60_000, most_tokens: int = 800,
                  huge: int = 3, huge_tokens: int = 200_000, patience: float = 120.0, pause: float = 3.0, repeat: int = 80, max_growth_mib: float = 300.0,
-                 max_drift: float = 0.10, memory: Optional[Callable[[], Dict[str, float]]] = None) -> None:
+                 max_drift: float = 0.10, max_first_s: float = 5.0, memory: Optional[Callable[[], Dict[str, float]]] = None) -> None:
         host, port = base_url.split("//")[-1].rstrip("/").split(":")
         self.address, self.seed, self.seconds, self.out, self.shortest = (host, int(port)), seed, seconds, out, shortest
         self.round_seconds, self.longest, self.most_tokens, self.huge, self.huge_tokens = min(round_seconds, seconds), longest, most_tokens, huge, huge_tokens
         self.patience, self.pause, self.repeat = patience, pause, repeat
-        self.max_growth_mib, self.max_drift, self.memory = max_growth_mib, max_drift, memory
+        self.max_growth_mib, self.max_drift, self.max_first_s, self.memory = max_growth_mib, max_drift, max_first_s, memory
         self.calls: List[Call] = []
         self.failures: List[Dict[str, Any]] = []
         self.idle: List[Dict[str, Any]] = []  # one entry per round
@@ -296,6 +299,7 @@ class Soak:
         out.mkdir(parents=True, exist_ok=True)
         self.log = (out / "requests.jsonl").open("w")
         self.first_health: Dict[str, Any] = {}
+        self.slots = self.kv_blocks = 0
         self.probe_texts: Dict[str, Dict[str, str]] = {}
 
     # --- requests ---
@@ -328,7 +332,10 @@ class Soak:
         """A request may take as long as its own work and that of all requests before it."""
         with self.lock:
             work = sum(c.cost for c in self.calls if c.t1 == 0.0)
-            for call in calls:
+            running = [c for c in self.calls if c.t1 == 0.0]
+            for i, call in enumerate(calls):
+                tokens = sum(c.prompt_tokens + c.max_tokens for c in (*running, *calls[: i + 1]))  # they must fit the KV pool, too
+                call.slot_free = len(running) + i < self.slots and tokens < 0.9 * 64 * self.kv_blocks
                 work += call.cost
                 call.allowed = self.patience + work
                 self.calls.append(call)
@@ -368,8 +375,21 @@ class Soak:
             self.fail(f"HTTP {call.status}: {call.error}", [call])
         elif call.status != call.expected:
             self.fail(f"HTTP {call.status} instead of {call.expected}: {call.error}", [call])
+        elif self.waited_too_long(call):
+            self.fail(f"{call.prompt_tokens} tokens got their first token after {call.pieces[0] - call.t0:.1f} s, although a slot was free: the limit is "
+                      f"{self.max_first_s:.1f} s", [call], at_the_same_time=self.next_to(call))
         elif call.status == 200 and not 1 <= call.completion_tokens <= call.max_tokens:
             self.fail(f"{call.completion_tokens} tokens, max_tokens={call.max_tokens}", [call])
+
+    def waited_too_long(self, call: Call) -> bool:
+        """A short prompt may wait for the chunk of a longer one that is running, not for its end. Only what the client sees
+        counts: /v1/messages does not send the thinking."""
+        return (call.kind in ("prompt", "chat", "burst", "leave") and call.slot_free and call.prompt_tokens <= 2048 and call.path != MESSAGES and
+                bool(call.pieces) and call.pieces[0] - call.t0 > self.max_first_s)
+
+    def next_to(self, call: Call) -> List[str]:
+        with self.lock:
+            return [c.name for c in self.calls if c is not call and c.t0 < (call.t1 or math.inf) and (c.t1 == 0.0 or c.t1 > call.t0)][:20]
 
     # --- what users do ---
 
@@ -608,7 +628,7 @@ class Soak:
                 a, b = c.text.get(part, ""), again.text.get(part, "")
                 same = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
                 self.fail("alone it gives another text", [c], equal_characters=same, of=len(b), got=a[same : same + 60], alone=b[same : same + 60],
-                          at_the_same_time=[o.name for o in self.calls if o is not c and o.t0 < c.t1 and o.t1 > c.t0][:20])
+                          at_the_same_time=self.next_to(c))
         return len(chosen)
 
     def check_trends(self) -> Dict[str, Any]:
@@ -657,6 +677,7 @@ class Soak:
 
     def run(self) -> Dict[str, Any]:
         self.first_health = self.wait_idle([])
+        self.slots, self.kv_blocks = int(self.first_health["total_slots"]), int(self.first_health["kv_blocks_total"])
         res: Dict[str, Any] = {"seed": self.seed, "minutes": self.seconds / 60, "health": self.first_health}
         g = random.Random(f"{self.seed}.huge")
         huge = sorted(self.seconds * g.uniform(0.02, 0.85) for _ in range(self.huge))
@@ -704,11 +725,12 @@ def main() -> int:
     ap.add_argument("--pid", type=int, default=None, help="the server's process on this host; default: search for it, 0: do not measure its memory")
     ap.add_argument("--max-growth-mib", type=float, default=300.0)
     ap.add_argument("--max-drift", type=float, default=0.10)
+    ap.add_argument("--max-first-s", type=float, default=5.0, help="for prompts of up to 2,048 tokens when a slot is free")
     ap.add_argument("--out", required=True, help="a directory")
     args = ap.parse_args()
     pid = args.pid if args.pid is not None else find_server(int(args.base_url.rstrip("/").rsplit(":", 1)[1]))
     soak = Soak(args.base_url, args.seed, args.minutes * 60, Path(args.out), huge=args.huge, repeat=args.repeat, max_growth_mib=args.max_growth_mib,
-                max_drift=args.max_drift, memory=(lambda: memory_of(pid)) if pid else None)
+                max_drift=args.max_drift, max_first_s=args.max_first_s, memory=(lambda: memory_of(pid)) if pid else None)
     slots = soak.get("/health")["total_slots"]
     if slots < 2:
         raise SystemExit(f"this needs a server with several slots, it has {slots}")

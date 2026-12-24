@@ -72,6 +72,14 @@ class Compiles(Model):
         return super().prefill_chunk(slot, token_ids, *args, **kw)
 
 
+class SlowPrompts(Model):
+    """4,096 tokens of a prompt take half a second."""
+
+    def prefill_chunk(self, slot, token_ids, *args, **kw):
+        time.sleep(len(token_ids) / 4096 * 0.5)
+        return super().prefill_chunk(slot, token_ids, *args, **kw)
+
+
 class Fails(Model):
     def decode_step(self, cmd):
         if len(cmd.slot_ids) >= 3 and max(cmd.logical_pos) % 50 == 0:
@@ -189,8 +197,26 @@ def test_counters_and_times() -> None:
     expect("slower: ms_per_token", run(Ages(), seconds=12.0, round_seconds=1.0, max_drift=0.5), also="slower: first_ms")
 
 
+def test_behind_a_long_prompt() -> None:
+    """The soak meets a long prompt that is alone only now and then, so its rule is tried on one here."""
+    for block, waits in ((server_module.PREFILL_BLOCK, False), (1 << 30, True)):  # by chunks, and in one call as before
+        with tempfile.TemporaryDirectory() as tmp, fakes.server(SlowPrompts()) as url, patch.object(server_module, "PREFILL_BLOCK", block):
+            s = soak.Soak(url, 3, 10.0, Path(tmp), max_first_s=1.5)
+            s.first_health = s.wait_idle([])
+            s.slots, s.kv_blocks = s.first_health["total_slots"], s.first_health["kv_blocks_total"]
+            body = {"max_tokens": 2, "temperature": 0.0, "stream": True}
+            calls = [s.send("1.long", "huge", soak.COMPLETIONS, {"prompt_token_ids": [300] * 25_000, **body}, 25_000)]
+            time.sleep(0.3)
+            calls += [s.send(f"1.{n}", "prompt", soak.COMPLETIONS, {"prompt_token_ids": [301] * n, **body}, n) for n in (30, 900)]
+            for c in calls:
+                s.wait(c)
+            assert [f["requests"] for f in s.failures] == [["1.30"], ["1.900"]] * waits, s.failures
+            assert all("although a slot was free" in f["what"] and "1.long" in f["at_the_same_time"] for f in s.failures)
+
+
 def main() -> int:
-    for test in (test_a_healthy_server_passes, test_wrong_answers, test_leaks, test_a_stuck_request, test_errors_and_refusals, test_counters_and_times):
+    for test in (test_a_healthy_server_passes, test_wrong_answers, test_leaks, test_a_stuck_request, test_errors_and_refusals, test_counters_and_times,
+                 test_behind_a_long_prompt):
         t0 = time.monotonic()
         with open(os.devnull, "w") as null, patch.object(sys, "stdout", null), patch.object(sys, "stderr", null):
             test()

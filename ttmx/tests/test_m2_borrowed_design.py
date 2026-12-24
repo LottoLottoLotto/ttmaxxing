@@ -7,7 +7,7 @@ Covers:
      chi-square goodness-of-fit over 20,000 positions, greedy bit-identity.
   2. FakeModelAdapter: hash-of-history oracle, per-KV-slot canary corruption detection,
      and hold()/release() concurrency barrier gate.
-  3. Pure-function scheduler `plan_step`: zero side effects, decode-first, round-robin prefill.
+  3. Pure-function scheduler `plan_step`: zero side effects, decode-first, prompts of the same length in turns.
   4. KVBlockPool: owner_req + always-on assert_can_write (sentinel, foreign tenant/req).
   5. HTTP server: strict 400 on unsupported params + /metrics split queue/prefill/decode.
 """
@@ -33,7 +33,7 @@ from ttmx.api.server import InProcessEngine, TTMXHTTPServer
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.core.interfaces import SamplingConfig, StepCmd
 from ttmx.core.kv_pool import KVBlockPool
-from ttmx.core.scheduler import ScheduledRequest, plan_step
+from ttmx.core.scheduler import PrefillTurns, ScheduledRequest, plan_step
 
 
 def test_position_keyed_sampling() -> None:
@@ -123,8 +123,8 @@ def test_fake_oracle_canary_and_gate() -> None:
 
 
 def test_pure_scheduler_plan() -> None:
-    r0 = ScheduledRequest("r0", "t0", [1] * 4096, 16, SamplingConfig(), slot=0, prefill_pos=0)
-    r1 = ScheduledRequest("r1", "t1", [1] * 4096, 16, SamplingConfig(), slot=1, prefill_pos=0)
+    r0 = ScheduledRequest("r0", "t0", [1] * 9000, 16, SamplingConfig(), slot=0, prefill_pos=0)
+    r1 = ScheduledRequest("r1", "t1", [1] * 9000, 16, SamplingConfig(), slot=1, prefill_pos=0)
     r2 = ScheduledRequest("r2", "t2", [1] * 100, 16, SamplingConfig(), slot=2, prefill_pos=100)  # decoding
 
     # Pure plan: decode-first while decode_turns_since_prefill < threshold
@@ -132,27 +132,28 @@ def test_pure_scheduler_plan() -> None:
         [r0, r1, r2],
         decode_turns_since_prefill=0,
         decode_steps_per_prefill_chunk=4,
-        prefill_rr_cursor=0,
     )
     assert sp0.kind == "decode" and sp0.slot_ids == (2,) and sp0.next_decode_turns_since_prefill == 1
     assert r0.prefill_pos == 0 and r2.decode_pos == 0  # zero side effects!
 
-    # Prefill round-robin when threshold reached
+    # Two equally long prompts take turns when the threshold is reached
+    turns = PrefillTurns()
     sp1 = plan_step(
         [r0, r1, r2],
         decode_turns_since_prefill=4,
         decode_steps_per_prefill_chunk=4,
-        prefill_rr_cursor=0,
+        turns=turns,
     )
+    turns.took(r0, False, 1.0, [r1])
     sp2 = plan_step(
         [r0, r1, r2],
         decode_turns_since_prefill=4,
         decode_steps_per_prefill_chunk=4,
-        prefill_rr_cursor=sp1.next_prefill_rr_cursor,
+        turns=turns,
     )
     assert sp1.kind == "prefill" and sp1.slot_ids == (0,) and sp1.chunk_sizes == (4096,)
     assert sp2.kind == "prefill" and sp2.slot_ids == (1,) and sp2.chunk_sizes == (4096,)
-    print("  [PASS] pure-function scheduler plan_step: zero side effects, decode-first, round-robin prefill")
+    print("  [PASS] pure-function scheduler plan_step: zero side effects, decode-first, prompts in turns")
 
 
 def test_kv_write_assert() -> None:

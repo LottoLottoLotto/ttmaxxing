@@ -32,7 +32,7 @@ from ttmx.core.interfaces import GroupPrompt, SamplingConfig, StepCmd, TTModelAd
 from ttmx.core.failures import free_frames
 from ttmx.core.kv_pool import KVBlockPool
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB, PrefixCache, PrefixStore
-from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT, takes_guess
+from ttmx.core.chunk_plan import BLOCK as PREFILL_BLOCK, ONE_ROW_PROMPT_LIMIT, takes_guess
 from ttmx.core.scheduler import HybridScheduler, ScheduledRequest, compute_yield_policy
 from ttmx.core import requests
 from ttmx.core.requests import ClientGone, InvalidRequest, Options
@@ -80,6 +80,8 @@ FAILURES_BEFORE_PROBE = 3  # requests in a row that the engine could not answer;
 PROBE_S, PROBE_AGAIN_S = 5.0, 30.0
 STUCK_S = 180.0  # with several slots: without a step or a chunk of a prompt although there is work
 STUCK_LONE_S = 1800.0  # with one slot, whose prompts run in one call
+
+SHORT_PREPARE_S = 0.1  # for the blocks of new short prompts before a turn: a slice takes about 12 ms
 
 
 def _never() -> bool:
@@ -561,6 +563,23 @@ class InProcessEngine(_Engine):
         except Exception as exc:
             self._fail(req, exc)
 
+    def _preparing(self) -> List[ScheduledRequest]:
+        return [r for r in self._sched.active.values() if r.is_preparing and not r.cancelled and not r.finished]
+
+    def _prepare_short_prompts(self) -> None:
+        """Get the blocks of new short prompts ready at once, next to a prompt in prefill. Else they would miss this turn and
+        wait for another long chunk. For longer ones, a slice per turn is enough."""
+        with self._sched_cond:
+            new = sorted((r for r in self._preparing() if r.tokens_left <= PREFILL_BLOCK), key=lambda r: r.tokens_left)
+            busy = any(r.is_prefilling and not r.is_preparing for r in self._sched.active.values())
+        if not new or not busy:
+            return
+        self._hand_out()
+        until = time.perf_counter() + SHORT_PREPARE_S
+        for r in new:
+            while r.is_preparing and not r.cancelled and time.perf_counter() < until:
+                self._prepare_one_slice(r, self._wipe_slice_concurrent)
+
     def _mark_started(self, meta: Optional[Dict[str, Any]]) -> None:
         """The request's waiting time ends here."""
         if meta is not None and meta["t_pre0"] == 0.0:
@@ -730,9 +749,7 @@ class InProcessEngine(_Engine):
                     r = self._sched.active[s]
                     if r.cancelled:
                         self._finish_batched_req(r, "cancelled")
-                kind, batch = self._sched.next_turn(
-                    free_blocks=self._kv_pool.num_free_blocks,
-                )
+                self._sched.admit(free_blocks=self._kv_pool.num_free_blocks)
                 for r in list(self._sched.active.values()):
                     if not r.block_ids and not r.cancelled:
                         extra_k = 0 if r.sampling.spec_k == 0 else max(0, int(self.info.max_draft_k))
@@ -746,15 +763,15 @@ class InProcessEngine(_Engine):
                                 m_err["out_q"].put(("error", exc))
                             r.cancelled = True
                             self._finish_batched_req(r, "oom")
+            self._prepare_short_prompts()
+            with self._sched_cond:
+                kind, batch = self._sched.plan_turn()
                 # Never allow a request with unwiped blocks into prefill or decode
                 if batch:
                     batch = [r for r in batch if not r.is_preparing and not r.cancelled and not r.finished]
                     if not batch:
                         kind = "idle"
-                for r in sorted(self._sched.active.values(), key=lambda x: x.slot):
-                    if r.is_preparing and not r.cancelled and not r.finished:
-                        wip_req = r
-                        break
+                wip_req = min(self._preparing(), key=lambda r: (r.tokens_left, r.slot), default=None)
                 requests_wait = bool(self._sched._tenant_order)  # perhaps for blocks that a save holds
             if kind == "idle" or not batch:
                 self._hand_out()
@@ -768,6 +785,9 @@ class InProcessEngine(_Engine):
             if getattr(self.adapter, "is_solo_spec_active", lambda: False)():
                 with self._sched_cond:
                     n_live_all = sum(1 for r in self._sched.active.values() if not r.cancelled and not r.finished)
+                    if n_live_all > 1:
+                        for r in self._sched.active.values():
+                            r.lone = False
                 if n_live_all > 1:
                     self._hand_out()
                     self.adapter.demote_solo_spec_to_batched()
@@ -775,37 +795,41 @@ class InProcessEngine(_Engine):
             # B7-2: Lone request on slot 0 uses NemoChonkSpecRunner directly (100% parity with 1-slot!)
             if kind == "prefill" and getattr(self.adapter, "supports_solo_spec", False):
                 with self._sched_cond:
-                    is_truly_solo = (
-                        len(self._sched.active) == 1
-                        and not self._sched._tenant_order
-                        and batch[0].slot == 0
-                        and batch[0].prefill_pos == batch[0].reused_tokens
-                    )
+                    is_truly_solo = len(self._sched.active) == 1 and batch[0].slot == 0 and (
+                        batch[0].lone or not self._sched._tenant_order and batch[0].prefill_pos == batch[0].reused_tokens)
                 if is_truly_solo:
                     req = batch[0]
-                    if req.block_ids != list(range(1, len(req.block_ids) + 1)):
+                    if not req.lone and req.block_ids != list(range(1, len(req.block_ids) + 1)):
                         self.lone_requests_off_first_blocks += 1
+                    req.lone = True
                     meta = self._req_meta.get(req.req_id)
                     self._mark_started(meta)
-                    rest = req.prompt_ids[req.reused_tokens :]
+                    # A long prompt chunk by chunk: whoever comes meanwhile, or cancels, waits for one chunk only
+                    n = req.tokens_left if req.tokens_left <= PREFILL_BLOCK else self._sched.chunk_size_for(req)
+                    is_final, t0 = n == req.tokens_left, time.perf_counter()
                     try:
-                        self._assert_batched_prefill_blocks(req, req.reused_tokens, len(rest))
+                        self._assert_batched_prefill_blocks(req, req.prefill_pos, n)
                         first_tok, info = self.adapter.prefill_chunk(
                             0,
-                            rest,
-                            req.reused_tokens,
+                            req.prompt_ids[req.prefill_pos : req.prefill_pos + n],
+                            req.prefill_pos,
                             req.block_ids,
                             req.sampling,
-                            is_final=True,
+                            is_final=is_final,
                             use_solo_spec=True,
                             full_prompt_ids=req.prompt_ids,
-                            last_is_guess=req.guess is not None,
-                            **self._prefix_args(req, len(req.prompt_ids), whole_prompt=True),
+                            last_is_guess=is_final and req.guess is not None,
+                            **self._prefix_args(req, req.prefill_pos + n, whole_prompt=True),
                         )
                     except Exception as exc:
                         self._fail(req, exc)
                         continue
-                    self._end_of_prompt(req, len(rest), first_tok, info)
+                    if is_final:
+                        self._end_of_prompt(req, n, first_tok, info)
+                    else:
+                        self._sched.prefill_turns.took(req, False, time.perf_counter() - t0, [])
+                        req.prefill_pos += n
+                        self.prefill_tokens_total += n
                     continue
 
             # Short prompts join the decode steps row by row, as they do alone. The tail of a longer prompt must not:
@@ -819,20 +843,22 @@ class InProcessEngine(_Engine):
                     and len(r.prompt_ids) < ONE_ROW_PROMPT_LIMIT
                 )
 
+            turn_of, t_turn0 = batch[0] if kind == "prefill" else None, time.perf_counter()
+            turn_is_short = turn_of is not None and turn_of.is_one_chunk
+            decode_s = [0.0]  # of steps for other users within this turn
+
+            def took_turn() -> None:
+                with self._sched_cond:
+                    waiting = [r for r in self._sched.active.values() if r.is_prefilling and not r.cancelled and not r.is_preparing]
+                self._sched.prefill_turns.took(turn_of, turn_is_short, time.perf_counter() - t_turn0 - decode_s[0], waiting)
+
             if kind == "prefill" and _is_short_cobatch(batch[0]):
                 with self._sched_cond:
-                    long_pf = [
+                    kind = "decode"
+                    batch = [
                         r for r in self._sched.active.values()
-                        if r.is_prefilling and not r.cancelled and not r.finished and not r.is_preparing and len(r.prompt_ids) >= ONE_ROW_PROMPT_LIMIT
+                        if not r.cancelled and not r.finished and not r.is_preparing and (not r.is_prefilling or _is_short_cobatch(r))
                     ]
-                    if long_pf:
-                        batch = [long_pf[0]]
-                    else:
-                        kind = "decode"
-                        batch = [
-                            r for r in self._sched.active.values()
-                            if not r.cancelled and not r.finished and not r.is_preparing and (not r.is_prefilling or _is_short_cobatch(r))
-                        ]
             elif kind == "decode":
                 with self._sched_cond:
                     short_pf = [
@@ -847,6 +873,7 @@ class InProcessEngine(_Engine):
             if len(group) > 1:
                 self._hand_out()
                 self._prefill_together(group)
+                took_turn()
             elif kind == "prefill":
                 self._hand_out()
                 req = batch[0]
@@ -859,7 +886,7 @@ class InProcessEngine(_Engine):
                 chunk = req.prompt_ids[req.prefill_pos : req.prefill_pos + self._sched.chunk_size_for(req)]
                 is_final = req.prefill_pos + len(chunk) == len(req.prompt_ids)
 
-                yield_dec_s = [0.0]
+                yield_dec_s = decode_s
                 last_yield_end_t = [time.perf_counter()]
 
                 eff_share = (
@@ -915,7 +942,8 @@ class InProcessEngine(_Engine):
 
                 with self._sched_cond:
                     has_other_decoders = any(
-                        r.slot != req.slot and not r.cancelled and not r.finished and not r.is_prefilling
+                        r.slot != req.slot and not r.cancelled and not r.finished and not r.is_preparing
+                        and (not r.is_prefilling or _is_short_cobatch(r))
                         for r in self._sched.active.values()
                     )
                 # No mid-chunk yield on short chunks (C <= 256, ~120ms): lets simultaneous short
@@ -949,11 +977,14 @@ class InProcessEngine(_Engine):
                 else:
                     req.prefill_pos += len(chunk)
                     self.prefill_tokens_total += len(chunk)
+                took_turn()
             elif kind == "decode":
                 live = [r for r in batch if not r.cancelled and not r.finished and not r.is_preparing]
                 if not live:
                     continue
                 self._execute_batched_decode_turn(live, force_untraced=False)
+                if turn_of is not None:
+                    took_turn()
             # Step B-2: Interleave at most ONE bounded wipe or restore slice (~12 ms) per active turn
             if wip_req is not None and wip_req.is_preparing:
                 self._hand_out()

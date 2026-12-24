@@ -16,9 +16,11 @@ import time
 from contextlib import contextmanager
 from types import MethodType, SimpleNamespace
 from typing import Any, Dict, Iterator, List, Sequence, Tuple
+from unittest.mock import patch
 
 from ttmx.tests import test_dangling_solo_trace_fix as _stub  # noqa: F401  (installs the ttnn stub)
 
+from ttmx.api import server as server_module
 from ttmx.api.server import InProcessEngine, TTMXHTTPServer
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
@@ -92,6 +94,14 @@ class ChunksMatter(Model):
         tok, info = super().prefill_chunk(slot, token_ids, start_pos, *args, **kw)
         odd = kw.get("is_final", True) and not kw.get("use_solo_spec") and len(kw["full_prompt_ids"]) > 64
         return tok + (1 if odd else 0), info
+
+
+class OneAfterTheOther(Model):
+    """A prompt that runs alone holds everybody up until it is complete, and a chunk takes its time."""
+
+    def prefill_chunk(self, slot, token_ids, *args, **kw):
+        time.sleep(len(token_ids) / 4096 * 0.3)
+        return super().prefill_chunk(slot, token_ids, *args, **kw)
 
 
 class HighBlocksMatter(Model):
@@ -170,6 +180,9 @@ def test_the_gate_passes_and_notices() -> None:
     assert failing(MatesMatter(), "burst") == failing(NeverGroups(), "burst") == ["burst"]
     assert failing(ChunksMatter(), "short_arrival", "join") == ["join"]
     assert failing(TierByPosition(), "scan_tiers") == ["scan_tiers"]
+    with patch.object(server_module, "PREFILL_BLOCK", 1 << 30):
+        assert failing(OneAfterTheOther(), "behind_long") == ["behind_long"]
+    assert failing(OneAfterTheOther(), "behind_long") == []
     assert failing(HighBlocksMatter(), "two_users", "fragmented_pool") == ["fragmented_pool"]
     assert failing(Model(), "two_users", "fragmented_pool", reuse=True) == []
     assert failing(ResumingMatters(), "two_users") == []
@@ -209,6 +222,7 @@ def test_engine_error_reaches_the_client() -> None:
 
 
 def main() -> int:
+    gate.LONG_PROMPT, gate.FIRST_TOKEN_S = 40_000, 1.5  # the fake's steps take long with a long history
     for test in (test_engine_error_reaches_the_client, test_the_gate_passes_and_notices):
         test()
         print(f"PASS {test.__name__}", flush=True)

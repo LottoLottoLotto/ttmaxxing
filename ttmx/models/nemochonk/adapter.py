@@ -13,7 +13,7 @@ import signal
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 import ttnn
@@ -81,6 +81,15 @@ class _SlotDecodeState:
     mtp_rows: bool = False  # whether the single-user draft head has a row for every token of the prompt
     drafter: SuffixLookupDrafter = field(default_factory=SuffixLookupDrafter)
     draft_stats: DraftStats = field(default_factory=DraftStats)
+
+
+class _SoloPart(NamedTuple):
+    """How far a lone user's prompt has come."""
+
+    end: int  # tokens in the states of the lone runner
+    tokens: int  # of the whole prompt
+    blocks: Tuple[int, ...]
+    draft_rows: bool  # whether the draft head has a row for each token so far
 
 
 def _detect_loaded_ttnn_pin() -> Tuple[str, str]:
@@ -628,6 +637,32 @@ class NemoChonkAdapter(TTModelAdapter):
                 st.conv_tail3_rm = None
                 st._tail3_borrowed = False
 
+    def _new_prefill_states(self, slot: int, block_table: Sequence[int]) -> Dict[int, object]:
+        """Empty states for a prompt of a batch, until its last chunk. The first such prompt gets those that always exist, the
+        others new ones: DRAM for eight prompts at once is kept free from the start (PREFILL_NEEDS_MIB)."""
+        in_use = {id(st) for states in self._slot_prefill_states.values() for st in states.values()}
+        reuse_pool = bool(self._pf_gdp_pool) and not any(id(st) in in_use for st in self._pf_gdp_pool.values())
+        if reuse_pool:
+            self._zero_pf_gdp_pool()
+        live_traces = self.supports_traced_yield and bool(self._batched._trace_names)
+        states: Dict[int, object] = {}
+        extra_live: List[Tuple[str, Any]] = []
+        for blk in self.model.blocks:
+            mi = blk.mixer_idx
+            if blk.mixer_type != "M":  # the KV rows go to the user's blocks of the pool at once
+                states[mi] = self._batched.dsa_states[slot][mi]
+                states[mi].block_table = tuple(int(x) for x in block_table) if block_table else None
+            elif reuse_pool:
+                states[mi] = self._pf_gdp_pool[mi]
+            else:
+                with (corruptible_allocation_scope(self.model.md, ttnn) if live_traces else contextlib.nullcontext()):
+                    states[mi] = self.model.mixers[mi].init_state(include_legacy_conv=False)
+                extra_live += [(f"non_pool_gdp[{mi}].S", states[mi].S), (f"non_pool_gdp[{mi}].conv_packed", states[mi].conv_packed)]
+        self._slot_prefill_states[slot] = states
+        if extra_live:
+            self._slot_extra_live[slot] = extra_live
+        return states
+
     def _free_gdp_only_states(self, st_pf: Dict[int, object]) -> None:
         for blk in self.model.blocks:
             if blk.mixer_type == "M":
@@ -677,15 +712,35 @@ class NemoChonkAdapter(TTModelAdapter):
         """Whether batched steps can write a drafted token's KV row after the current one."""
         return self._batched is not None and self._batched.drafts is not None
 
+    _solo_part: Optional[_SoloPart] = None  # of a lone user's prompt that is not complete yet
+
     def is_solo_spec_active(self) -> bool:
         return self._solo_active
 
     def demote_solo_spec_to_batched(self) -> None:
-        """Hand off an active lone request on slot 0 from NemoChonkSpecRunner to NemoChonkBatchedRunner (~0.4 ms)."""
+        """Hand off an active lone request on slot 0 from NemoChonkSpecRunner to NemoChonkBatchedRunner (~0.4 ms).
+
+        In the middle of its prompt, it goes on like any other prompt of a batch, with states of its own: short prompts that
+        prefill from traces use those of the lone runner."""
         if not self._solo_active or self._batched is None or self.runner is None:
             return
         self._release_solo_traces_only()
         self.runner.drop_deferred_traces()
+        part, self._solo_part = self._solo_part, None
+        if part is not None:
+            states = self._new_prefill_states(0, part.blocks)
+            for mi in self.runner.gdp_ids:
+                src, dst = self.runner.states[mi], states[mi]
+                ttnn.copy(src.S, dst.S)
+                ttnn.copy(src.conv_packed, dst.conv_packed)
+                dst.conv_tail3_rm, dst._tail3_borrowed = src.conv_tail3_rm, getattr(src, "_tail3_borrowed", False)
+                src.conv_tail3_rm, src._tail3_borrowed, dst.pos = None, False, src.pos
+            drafts = self._batched.drafts
+            if drafts is not None and part.draft_rows and part.tokens < self._draft_policy.mtp_disable_pos:
+                drafts.take_over(part.blocks, part.end + 1)
+                drafts.follow(0)
+            self._solo_active = False
+            return
         self._batched.load_slot_from_states(0, self.runner.states, copy_dsa=False)
         st = self._slot_state.get(0)
         if self._batched.drafts is not None and st is not None and st.mtp_rows:
@@ -714,7 +769,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 self._solo_h = None
             if slot == 0 and self._solo_active and self.runner is not None:
                 self.runner.reset_states()
-                self._solo_active = False
+                self._solo_active, self._solo_part = False, None
                 self._slot_state[slot] = _SlotDecodeState()
                 return
             self._batched.zero_slot(slot)
@@ -770,6 +825,7 @@ class NemoChonkAdapter(TTModelAdapter):
             if self.runner is not None and (self._batched is None or self._solo_active):
                 self.runner.drop_deferred_traces()
                 self.runner.reset_states()
+                self._solo_part = None
             self._check_after_prefill()  # programs compiled before the error are accounted for as well
             raise
 
@@ -855,27 +911,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 self._slot_prefill_states.pop(slot, None)
                 self._slot_extra_live.pop(slot, None)
                 self._batched.zero_slot(slot)
-                # Reuse pre-allocated GDP pool + slot's persistent DSA KV cache directly in-place!
-                reuse_pool = (len(self._slot_prefill_states) == 0 and bool(self._pf_gdp_pool))
-                if reuse_pool:
-                    self._zero_pf_gdp_pool()
-                st_new: Dict[int, object] = {}
-                extra_live: List[Tuple[str, Any]] = []
-                for blk in self.model.blocks:
-                    mi = blk.mixer_idx
-                    if blk.mixer_type == "M":
-                        if reuse_pool:
-                            st_new[mi] = self._pf_gdp_pool[mi]
-                        else:
-                            with (corruptible_allocation_scope(self.model.md, ttnn) if keep_live_traces else contextlib.nullcontext()):
-                                st_m = self.model.mixers[mi].init_state(include_legacy_conv=False)
-                            st_new[mi] = st_m
-                            extra_live.append((f"non_pool_gdp[{mi}].S", st_m.S))
-                            extra_live.append((f"non_pool_gdp[{mi}].conv_packed", st_m.conv_packed))
-                    else:
-                        dsa_st = self._batched.dsa_states[slot][mi]
-                        dsa_st.block_table = tuple(int(x) for x in block_table) if block_table else None
-                        st_new[mi] = dsa_st
+                st_new = self._new_prefill_states(slot, block_table)
                 if prefix_state is not None:
                     self._prefix_io.resume(st_new, start_pos, prefix_state)
                 if self._batched.drafts is not None and sampling.spec_k != 0 and full_len < self._draft_policy.mtp_disable_pos:
@@ -884,9 +920,6 @@ class NemoChonkAdapter(TTModelAdapter):
                     elif self._prefix_io.has_draft_rows(prefix_state):
                         self._prefix_io.resume_draft_rows(start_pos, prefix_state, block_table)
                         self._batched.drafts.follow(slot)
-                self._slot_prefill_states[slot] = st_new
-                if extra_live:
-                    self._slot_extra_live[slot] = extra_live
             st_pf = self._slot_prefill_states[slot]
             if block_table:
                 bt_tup = tuple(int(x) for x in block_table)
@@ -965,7 +998,10 @@ class NemoChonkAdapter(TTModelAdapter):
             raise NotImplementedError("Single-slot NemoChonkAdapter supports slot 0 only")
 
         prompt_ids = list(full_prompt_ids) if full_prompt_ids is not None else list(token_ids)
-        reused = int(start_pos)
+        reused, end = int(start_pos), int(start_pos) + len(token_ids)
+        part, self._solo_part = self._solo_part, None  # what an earlier call has done of this prompt
+        if part is not None and part.end != reused:
+            raise ValueError(f"the prompt goes on at {reused}, but its states are at {part.end}")
         sampled = sampling.temperature > 0.0
         is_auto = (sampling.spec_k < 0)
         adaptive_k = is_auto and (self._default_mtp_policy == "adaptive")
@@ -1000,6 +1036,9 @@ class NemoChonkAdapter(TTModelAdapter):
                 need_mtp, st.mtp_ready = False, False
             elif need_mtp:
                 self._prefix_io.resume_drafts(reused, prefix_state, prompt_ids[reused])
+        elif part is not None and not part.draft_rows:
+            st.mtp_ready = st.mtp_ready and not need_mtp
+            need_mtp = False
         st.mtp_rows = need_mtp
         lookup_on = verify_allowed and is_auto and self._draft_policy.enable_lookup
         if not need_mtp and not lookup_on:
@@ -1036,12 +1075,12 @@ class NemoChonkAdapter(TTModelAdapter):
                 shape = ("solo_post_prefill", len(prompt_ids) >= PREPARED_CHUNK_LADDER[0])
                 verify_arena = lambda: self._verify_post_prefill_arena(shape_key=shape)
 
-            def prefill(start: int, end: int, verify=verify_arena, **kw):
+            def prefill(start: int, stop: int, verify=verify_arena, compute_logits=True, **kw):
                 return self.runner.prefill_chunked_suffix(
-                    prompt_ids[start:end],
-                    mtp_next_tokens=prompt_ids[start + 1 : end + 1] if need_mtp else None,
+                    prompt_ids[start:stop],
+                    mtp_next_tokens=prompt_ids[start + 1 : stop + 1] if need_mtp else None,
                     return_last_h_norm=True,
-                    compute_logits=True,
+                    compute_logits=compute_logits,
                     aligned_wy_split=True,
                     pad_to_prepared_ladder=True,
                     capture_spec=(need_mtp or bool(req_verify_widths)),
@@ -1062,6 +1101,12 @@ class NemoChonkAdapter(TTModelAdapter):
                 last_lg, last_h_pt, _ = prefill(pos, cut, snapshot_gdp=True, skip_recapture=more, verify=None if more else verify_arena)
                 on_saved(cut, self._prefix_io.state_reads(cut, last_h_pt if need_mtp else None))
                 pos = cut
+            if end < len(prompt_ids):  # the conv histories stay on the device for the next chunk
+                if pos < end:
+                    prefill(pos, end, skip_recapture=True, verify=None, compute_logits=False)
+                self._solo_part = _SoloPart(end, len(prompt_ids), tuple(int(b) for b in block_table or ()), need_mtp)
+                ms = (time.perf_counter() - t_pre0) * 1000.0
+                return -1, {"prefill_path": "chunked", "prefill_ms": ms, "chunked_prefill_ms": ms, "trace_recapture_ms": 0.0}
             if pos < len(prompt_ids):
                 last_lg, last_h_pt, _ = prefill(pos, len(prompt_ids), logit_rows=logit_rows)
             cur_tok, before = _first_token(last_lg, sampling, len(prompt_ids))
