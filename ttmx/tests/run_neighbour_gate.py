@@ -16,8 +16,10 @@ A reference is one greedy request without drafts on an otherwise empty server, s
   join             other users join while a lone answer with drafts is running
   sampled          several sampled users with different settings, against each one alone
   fragmented_pool  a lone user of 3,000 and of 9,000 tokens whose blocks are scattered, and mostly high in the pool
+  expensive        users with the settings that cost the host most, next to a greedy one
   behind_long      short prompts, and a second long one, arrive while a prompt of 100,000 tokens is being prefilled, which was
                    alone before or had a neighbour: also their first tokens must come within FIRST_TOKEN_S
+                   In the last two a user who decodes all the time must get its tokens in time: half of the gaps below GAP_MS
   resume           prompts that start from saved prefixes: saved and resumed alone, next to others, and one after the other
 
 References never use saved prefixes, and by default only `resume` does. With `--reuse` all compared requests save and use
@@ -30,6 +32,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import statistics
 import sys
 import threading
 import time
@@ -41,10 +44,12 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from ttmx.core.stop import MAX_STOP_LENGTH, MAX_STOPS  # noqa: E402
 from ttmx.tests.arena_health import assert_arena_guard_active  # noqa: E402
 
 TOKENS = 128
 LONG_PROMPT, FIRST_TOKEN_S = 100_000, 4.0  # a chunk takes up to two seconds next to users who decode
+GAP_MS = 100.0  # next to a prompt in prefill it was 21 to 46 ms on 2026-12-24, by the number of users
 Answer = Dict[str, Any]
 
 
@@ -58,6 +63,7 @@ class Request(threading.Thread):
             "prefix_reuse": gate.reuse, "stream": True, **options,
         }
         self.text: List[str] = []
+        self.times: List[float] = []
         self.error: Optional[str] = None
         self.finished = False
         self.started, self.first_s = time.monotonic(), None  # seconds to the first piece of text
@@ -85,6 +91,7 @@ class Request(threading.Thread):
                 if choice.get("text"):
                     self.first_s = self.first_s or time.monotonic() - self.started
                     self.text.append(choice["text"])
+                    self.times.append(time.monotonic())
                     self.tokens.release()
                 self.finished = self.finished or choice.get("finish_reason") is not None
             if not self.finished:
@@ -160,6 +167,19 @@ def prompt(n: int, seed: int) -> List[int]:
 def neighbour(gate: Gate, seed: int = 900) -> Request:
     """A short prompt with a long answer that is decoding when this returns; cancel it afterwards."""
     return Request(gate, prompt(24, seed), 20_000, spec_k=0).wait_for(3)
+
+
+def check_gaps(gate: Gate, what: str, user: Request, since: float) -> None:
+    """Whether a user who decodes got its tokens in time from `since` on."""
+    times = [t for t in list(user.times) if t >= since]
+    gaps = sorted((b - a) * 1e3 for a, b in zip(times, times[1:]))
+    if len(gaps) < 20:
+        gate.failures.append({"what": f"{what}: the neighbour got only {len(times)} tokens"})
+        return
+    median, high = statistics.median(gaps), gaps[int(len(gaps) * 0.99)]
+    print(f"[neighbour-gate] {what}: gaps of the neighbour: median {median:.0f}, 99% {high:.0f}, longest {gaps[-1]:.0f} ms", flush=True)
+    if median > GAP_MS:
+        gate.failures.append({"what": f"{what}: half of the neighbour's gaps are longer than {median:.0f} ms, limit {GAP_MS:.0f}"})
 
 
 def next_to_a_neighbour(gate: Gate, prompts: Sequence[List[int]], at_once: int, max_tokens: int = TOKENS) -> None:
@@ -266,6 +286,25 @@ def sampled(gate: Gate) -> None:
         gate.compare(f"sampled {o}", r.answer(), e)
 
 
+def expensive(gate: Gate) -> None:
+    """Whatever a request may ask for: for the draws every token of the vocabulary is a candidate or must be ranked, and as many
+    and as long stop strings as are allowed, all of which begin like the answer to come."""
+    settings = (dict(temperature=2.0, min_p=0.0), dict(temperature=2.0, min_p=0.0, top_p=0.95), dict(temperature=1.0, min_p=0.0, top_p=0.999999),
+                dict(temperature=2.0, min_p=1e-9, top_k=262_143, top_p=0.9999), dict(temperature=1.0, min_p=0.0, top_k=200_000), dict(temperature=0.0))
+    users = [(prompt(30 + 11 * i, 40 + i), {**o, "seed": 200 + i}) for i, o in enumerate(settings)]
+    begins = gate.reference(users[-1][0])["text"][:MAX_STOP_LENGTH - 10]
+    users[-1][1]["stop"] = [f"{begins}#{i}" for i in range(MAX_STOPS)]
+    expected = [gate.reference(p, **o) for p, o in users]
+    gate.wait_free()
+    other = neighbour(gate)
+    since = time.monotonic()
+    requests = [Request(gate, p, **o) for p, o in users]
+    for (p, o), r, e in zip(users, requests, expected):
+        gate.compare(f"expensive {str(o)[:120]}", r.answer(), e)
+    check_gaps(gate, "next to the most expensive settings", other, since)
+    other.cancel()
+
+
 def fragmented_pool(gate: Gate) -> None:
     """Fill the pool with holders, free two small ones at its start, and leave the rest just before the lone prefill."""
     total, hole, end_run = gate.health()["kv_blocks_total"], 20, 1200
@@ -307,7 +346,7 @@ def behind_long(gate: Gate) -> None:
         gate.wait_free()
         others = [neighbour(gate) for _ in range(neighbours)]
         what = f"behind {LONG_PROMPT} tokens, {neighbours} neighbours"
-        first = Request(gate, long, 32)
+        since, first = time.monotonic(), Request(gate, long, 32)
         time.sleep(1.0)
         requests = [Request(gate, p, 32) for p in shorts]
         time.sleep(1.0)
@@ -319,6 +358,7 @@ def behind_long(gate: Gate) -> None:
                 gate.failures.append({"what": f"{n} tokens {what}: first token after {r.first_s} s, limit {FIRST_TOKEN_S}"})
         print(f"[neighbour-gate] {what}: first tokens after {[round(r.first_s or -1, 2) for r in (first, *requests)]} s", flush=True)
         for other in others:
+            check_gaps(gate, what, other, since)
             if other.error or other.finished:
                 gate.failures.append({"what": "the neighbour ended before the others", "error": other.error})
             other.cancel()
@@ -399,7 +439,7 @@ def scan_tiers(gate: Gate) -> None:
 
 SCENARIOS: Dict[str, Callable[[Gate], None]] = {
     f.__name__: f for f in (
-        arrival, short_arrival, burst, crossing, long_neighbour, two_users, join, sampled, fragmented_pool, scan_tiers, behind_long, resume,
+        arrival, short_arrival, burst, crossing, long_neighbour, two_users, join, sampled, expensive, fragmented_pool, scan_tiers, behind_long, resume,
     )
 }
 

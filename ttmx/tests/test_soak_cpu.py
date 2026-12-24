@@ -197,6 +197,11 @@ def test_counters_and_times() -> None:
     expect("slower: ms_per_token", run(Ages(), seconds=12.0, round_seconds=1.0, max_drift=0.5), also="slower: first_ms")
 
 
+def test_slow_answers() -> None:
+    with patch.object(soak, "MANY_GAPS", 20):
+        expect("half of the gaps", run(Model(), max_gap_ms=-1.0))
+
+
 def test_behind_a_long_prompt() -> None:
     """The soak meets a long prompt that is alone only now and then, so its rule is tried on one here."""
     for block, waits in ((server_module.PREFILL_BLOCK, False), (1 << 30, True)):  # by chunks, and in one call as before
@@ -216,7 +221,7 @@ def test_behind_a_long_prompt() -> None:
 
 def main() -> int:
     for test in (test_a_healthy_server_passes, test_wrong_answers, test_leaks, test_a_stuck_request, test_errors_and_refusals, test_counters_and_times,
-                 test_behind_a_long_prompt):
+                 test_slow_answers, test_behind_a_long_prompt):
         t0 = time.monotonic()
         with open(os.devnull, "w") as null, patch.object(sys, "stdout", null), patch.object(sys, "stderr", null):
             test()

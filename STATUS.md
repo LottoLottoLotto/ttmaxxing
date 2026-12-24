@@ -1866,3 +1866,8 @@
 - **Found by the soak test:** with `min_p` 0 and `top_p` 1 all 262,144 tokens are candidates, and the host drew the noise for each in a Python loop: 0.25 s per user and step, for which everybody in the batch waited. Several such users made a step take 1.4 s. The draws are now computed all at once, in about 4 ms per user.
 - **`top_p` below 1 ranks only the likeliest tokens** instead of the whole vocabulary: 2 instead of 18 to 81 ms per user and step for most answers, up to 20 ms where nearly all tokens are equally likely.
 - The tokens are the same as before. The default (`min_p` 0.005) was not affected.
+
+## 2026-12-24 — `gap-gates`: no setting of a request can slow the other users unnoticed (CPU tests only)
+- **Draws from the whole vocabulary have a bound now:** at most about 17 ms per user and step on one CPU for any temperature, `top_p` and `min_p`, and 35 ms with a `top_k` of nearly the whole vocabulary. For `top_p` only the tokens near the cut are ranked.
+- **Stop strings cost the same for every character,** however many and long they are: 0.03 ms per token instead of 3.7 ms for 64 of 1,024 characters. A request may have at most 64 of at most 1,024 characters; more get 400. Before there was no limit, and 10,000 short ones took 37 ms per token.
+- **The gates judge the gaps between the tokens of users who decode:** in `run_neighbour_gate.py` next to a long prompt and, new, next to the most expensive settings (`expensive`), in `run_b7_s4_server_gate.py`, and in the soak test (`--max-gap-ms`).

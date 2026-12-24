@@ -16,6 +16,7 @@ after the other, chosen by the seed:
   invalid   a request that must be refused with 400 or 404
 
 A prompt of up to 2,048 tokens must get its first token within `--max-first-s` if a slot was free, whatever else is in prefill.
+Half of the gaps between two tokens must stay below `--max-gap-ms`.
 
 Greedy and sampled, streamed or not, with and without drafts and saved prefixes, max_tokens from 1 up. After each round the
 server must be idle again: all KV blocks free, no slot lost, no program compiled, no step without its trace. Then two fixed
@@ -280,15 +281,18 @@ def percentile(values: Sequence[float], q: float) -> Optional[float]:
     return round(values[min(len(values) - 1, int(q * len(values)))], 1) if values else None
 
 
+MANY_GAPS = 500  # so many make a median that counts
+
+
 class Soak:
     def __init__(self, base_url: str, seed: int, seconds: float, out: Path, *, round_seconds: float = 240.0, shortest: int = 2, longest: int = 60_000, most_tokens: int = 800,
                  huge: int = 3, huge_tokens: int = 200_000, patience: float = 120.0, pause: float = 3.0, repeat: int = 80, max_growth_mib: float = 300.0,
-                 max_drift: float = 0.10, max_first_s: float = 5.0, memory: Optional[Callable[[], Dict[str, float]]] = None) -> None:
+                 max_drift: float = 0.10, max_first_s: float = 5.0, max_gap_ms: float = 100.0, memory: Optional[Callable[[], Dict[str, float]]] = None) -> None:
         host, port = base_url.split("//")[-1].rstrip("/").split(":")
         self.address, self.seed, self.seconds, self.out, self.shortest = (host, int(port)), seed, seconds, out, shortest
         self.round_seconds, self.longest, self.most_tokens, self.huge, self.huge_tokens = min(round_seconds, seconds), longest, most_tokens, huge, huge_tokens
         self.patience, self.pause, self.repeat = patience, pause, repeat
-        self.max_growth_mib, self.max_drift, self.max_first_s, self.memory = max_growth_mib, max_drift, max_first_s, memory
+        self.max_growth_mib, self.max_drift, self.max_first_s, self.max_gap_ms, self.memory = max_growth_mib, max_drift, max_first_s, max_gap_ms, memory
         self.calls: List[Call] = []
         self.failures: List[Dict[str, Any]] = []
         self.idle: List[Dict[str, Any]] = []  # one entry per round
@@ -699,6 +703,10 @@ class Soak:
             res["coverage"] = self.coverage()
         except OSError as exc:
             self.fail(f"the server is gone: {type(exc).__name__}: {exc}", [c for c in self.calls if c.t1 == 0.0 or c.t1 > time.monotonic() - 5])
+        for row in self.quarters():
+            gaps = row.get("gaps")
+            if gaps and gaps["n"] >= MANY_GAPS and gaps["p50"] > self.max_gap_ms:
+                self.fail(f"slow: half of the gaps between tokens from minute {row['from_minute']} on are longer than {gaps['p50']} ms, limit {self.max_gap_ms}")
         missing = [k for k in ("left before the first token", "left in the answer", *(["prefilled together"] if (self.first_health.get("flags") or {}).get("group_prefill") else []),
                                *(["started from a saved prefix"] if (self.first_health.get("prefix_cache") or {}).get("budget_gb") else []))
                    if not res.get("coverage", {}).get(k)]
@@ -726,11 +734,12 @@ def main() -> int:
     ap.add_argument("--max-growth-mib", type=float, default=300.0)
     ap.add_argument("--max-drift", type=float, default=0.10)
     ap.add_argument("--max-first-s", type=float, default=5.0, help="for prompts of up to 2,048 tokens when a slot is free")
+    ap.add_argument("--max-gap-ms", type=float, default=100.0, help="for the median gap between two tokens in every quarter of an hour; 22 to 33 with seed 1")
     ap.add_argument("--out", required=True, help="a directory")
     args = ap.parse_args()
     pid = args.pid if args.pid is not None else find_server(int(args.base_url.rstrip("/").rsplit(":", 1)[1]))
     soak = Soak(args.base_url, args.seed, args.minutes * 60, Path(args.out), huge=args.huge, repeat=args.repeat, max_growth_mib=args.max_growth_mib,
-                max_drift=args.max_drift, max_first_s=args.max_first_s, memory=(lambda: memory_of(pid)) if pid else None)
+                max_drift=args.max_drift, max_first_s=args.max_first_s, max_gap_ms=args.max_gap_ms, memory=(lambda: memory_of(pid)) if pid else None)
     slots = soak.get("/health")["total_slots"]
     if slots < 2:
         raise SystemExit(f"this needs a server with several slots, it has {slots}")

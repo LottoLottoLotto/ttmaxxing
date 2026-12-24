@@ -104,6 +104,14 @@ class OneAfterTheOther(Model):
         return super().prefill_chunk(slot, token_ids, *args, **kw)
 
 
+class SlowDraws(Model):
+    """The host draws from the whole vocabulary in a loop, and the whole batch waits."""
+
+    def answer(self, cmd, result):
+        time.sleep(0.15 * any(s.temperature > 0 and s.min_p == 0 and s.top_p == 1 for s in cmd.sampling))
+        return result
+
+
 class HighBlocksMatter(Model):
     """A lone user loses context when its blocks lie above the first 8,192 rows."""
 
@@ -183,6 +191,7 @@ def test_the_gate_passes_and_notices() -> None:
     with patch.object(server_module, "PREFILL_BLOCK", 1 << 30):
         assert failing(OneAfterTheOther(), "behind_long") == ["behind_long"]
     assert failing(OneAfterTheOther(), "behind_long") == []
+    assert failing(SlowDraws(), "expensive") == ["expensive"]
     assert failing(HighBlocksMatter(), "two_users", "fragmented_pool") == ["fragmented_pool"]
     assert failing(Model(), "two_users", "fragmented_pool", reuse=True) == []
     assert failing(ResumingMatters(), "two_users") == []

@@ -33,6 +33,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ttmx.tests.arena_health import assert_arena_guard_active  # noqa: E402
 
 
+# Median and 99% of the gaps between the tokens of users who decode next to a prompt in prefill. On 2026-12-24 the medians were
+# 21, 32 to 36 and 46 ms, and 99% of the gaps at most 252 ms.
+GAP_LIMITS_MS = {"4dec_8192": (40.0, 400.0), "7dec_8192": (60.0, 400.0), "4dec_32768": (75.0, 400.0), "4dec_239000": (100.0, 600.0)}
+
+
 def _host_load_snapshot() -> Dict[str, Any]:
     load1 = os.getloadavg()[0]
     busiest = ""
@@ -256,6 +261,9 @@ def run_exactness(base_url: str, out_path: Path, skip_239k: bool = False) -> int
             "kv_total": h1.get("kv_blocks_total"),
             "passed": (not dec_errors) and all(dec_exact) and pf_exact and (h1.get("kv_blocks_free") == h1.get("kv_blocks_total")),
         }
+        median, high = GAP_LIMITS_MS[name]
+        row["gaps_in_time"] = row["dec_itl_p50_ms"] <= median and row["dec_itl_p99_ms"] <= high
+        row["passed"] = row["passed"] and row["gaps_in_time"]
         print(f"[S4-exact] {json.dumps(row)}", flush=True)
         return row
 

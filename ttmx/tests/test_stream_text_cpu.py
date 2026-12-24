@@ -24,7 +24,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import ttmx.api.server as server
-from ttmx.core.stop import StopMatcher
+from ttmx.core.stop import MAX_STOP_LENGTH, MAX_STOPS, StopMatcher, normalize_stop_strings
 from ttmx.core.stream_text import AnswerText
 from ttmx.models.nemochonk.tekken_fast import FastTekkenV15
 
@@ -183,6 +183,49 @@ def test_nothing_of_a_stop_string_is_sent(tok: FastTekkenV15) -> None:
     assert stopped > 2000, stopped
 
 
+def by_definition(stops: List[str], text: str) -> Tuple[Optional[Tuple[int, str]], int]:
+    """The first stop string in a text, of several at one place the longest, and else how much of its end must wait."""
+    found = [(text.find(s), -len(s), s) for s in stops if s in text]
+    if found:
+        at, _, stop = min(found)
+        return (at, stop), 0
+    begun = lambda t: max((k for s in stops for k in range(1, len(s)) if t.endswith(s[:k])), default=0)
+    unfinished = len(text) - len(text.rstrip("\ufffd"))
+    return None, max(unfinished, begun(text), 1 + begun(text[:-1]) if unfinished else 0)
+
+
+def test_stop_strings_against_their_definition(tok: FastTekkenV15) -> None:
+    rng, stopped = random.Random(6), 0
+    for case in range(4000):
+        letters = "aab" if case % 3 == 0 else "ab\ufffd"
+        word = lambda n: "".join(rng.choice(letters) for _ in range(n))
+        stops = [word(rng.randint(1, 6)) for _ in range(rng.randint(0, 4))]
+        matcher, text, sent = StopMatcher(stops), "", 0
+        for _ in range(10):
+            if text.endswith("\ufffd") and rng.random() < 0.5:
+                text = text.rstrip("\ufffd") + rng.choice("ab")  # the character is complete
+            text += word(rng.randint(0, 4))
+            (found, hold), (delta, hit) = by_definition(stops, text), matcher.feed(text)
+            sent += len(delta)
+            assert hit == (found is not None), (stops, text)
+            if hit:
+                assert (len(matcher.trimmed_text), matcher.matched_stop) == found, (stops, text)
+                stopped += 1
+                break
+            assert sent >= len(text) - hold and matcher.emitted_len == sent, (stops, text)
+    assert stopped > 1000, stopped
+
+
+def test_too_many_stop_strings(tok: FastTekkenV15) -> None:
+    normalize_stop_strings([f"{i}" * 2 for i in range(MAX_STOPS)] + ["00", ""])
+    for bad in ([str(i) for i in range(MAX_STOPS + 1)], ["x" * (MAX_STOP_LENGTH + 1)], "x" * (MAX_STOP_LENGTH + 1)):
+        try:
+            normalize_stop_strings(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"{len(bad)} accepted")
+
+
 def test_every_http_answer(tok: FastTekkenV15) -> None:
     answers = list(random_answers(tok, 70, seed=3))
     got = answers_over_http(tok, answers)
@@ -205,7 +248,8 @@ def main() -> int:
         return 0
     with tempfile.TemporaryDirectory() as folder:
         tok = small_tokenizer(folder)
-        for test in (test_every_prefix, test_nothing_of_a_stop_string_is_sent, test_every_http_answer):
+        for test in (test_every_prefix, test_nothing_of_a_stop_string_is_sent, test_stop_strings_against_their_definition, test_too_many_stop_strings,
+                     test_every_http_answer):
             test(tok)
             print(f"PASS: {test.__name__}")
     return 0

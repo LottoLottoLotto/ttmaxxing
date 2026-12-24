@@ -175,10 +175,37 @@ def verify_draft_position_keyed_sparse(
 
 def _best_k(logits: torch.Tensor, k: int) -> torch.Tensor:
     """Ascending indices of the k largest logits; of equal ones the lower indices."""
-    cut = torch.topk(logits, k).values[-1]
+    cut = torch.kthvalue(logits, logits.numel() - k + 1).values
     above = (logits > cut).nonzero().squeeze(-1)
     tied = (logits == cut).nonzero().squeeze(-1)[: k - above.numel()]
     return torch.cat([above, tied]).sort().values
+
+
+def _most_likely(probs: torch.Tensor, top_p: float) -> torch.Tensor:
+    """Which tokens top_p keeps: in the order of their probabilities, of equal ones the lower index first, all those before which
+    the sum is not above `top_p`. A ranking of 262,144 tokens takes 20 ms, so only those near the cut are ranked."""
+    ranked = torch.arange(probs.numel())
+    keep, before = torch.zeros(probs.numel(), dtype=torch.bool), 0.0
+    if probs.numel() > 4 * 4096:
+        head = torch.topk(probs, 4096).values
+        if float(head.sum(dtype=torch.float64)) > top_p + 1e-3:  # the usual case
+            ranked = (probs >= head[-1]).nonzero().squeeze(-1)
+        else:
+            # Classes of nearly equal probabilities, from the bits of the numbers. Sum up the classes from the top.
+            classes = probs.view(torch.int32) >> 11
+            above = torch.bincount(classes, weights=probs.to(torch.float64), minlength=(0x3F800000 >> 11) + 1).flip(0).cumsum(0)
+            first, last = (int(torch.searchsorted(above, top_p + d, right=True)) for d in (-3e-7, 3e-7))  # FP32 rounds the sums
+            top = above.numel() - 1
+            keep = classes > top - first
+            before = float(above[first - 1]) if first > 0 else 0.0
+            ranked = ((classes <= top - first) & (classes >= top - last)).nonzero().squeeze(-1)
+    values, order = torch.sort(probs[ranked], descending=True, stable=True)
+    sums = (torch.cumsum(values, dim=-1, dtype=torch.float64) + before).to(probs.dtype)
+    kept = ~((sums - values) > top_p)
+    if before == 0.0:
+        kept[:1] = True
+    keep[ranked[order[kept]]] = True
+    return keep
 
 
 def filter_logits_to_probs(
@@ -215,21 +242,7 @@ def filter_logits_to_probs(
         probs = torch.where(probs >= thresh, probs, torch.zeros_like(probs))
 
     if 0.0 < top_p < 1.0:
-        for count in (4096, 65536, probs.numel()):  # nearly always the first are enough, and to sort all takes 20 ms
-            if count < probs.numel():
-                first = (probs >= torch.topk(probs, count).values[-1]).nonzero().squeeze(-1)
-                sorted_probs, order = torch.sort(probs[first], descending=True, stable=True)
-                sorted_idx = first[order]
-            else:
-                sorted_probs, sorted_idx = torch.sort(probs, descending=True, stable=True)
-            cum = torch.cumsum(sorted_probs, dim=-1)
-            if float(cum[-1]) > float(top_p) + 1e-3:  # so everything behind them is cut
-                break
-        remove = (cum - sorted_probs) > float(top_p)
-        remove[0] = False
-        sorted_probs = torch.where(remove, torch.zeros_like(sorted_probs), sorted_probs)
-        probs = torch.zeros_like(probs)
-        probs.scatter_(-1, sorted_idx, sorted_probs)
+        probs = torch.where(_most_likely(probs, float(top_p)), probs, torch.zeros_like(probs))
 
     total = probs.sum()
     if total.item() <= 0.0:
@@ -316,8 +329,9 @@ def filter_sparse_to_probs(
     if temperature <= 0.0:
         b = int(vals_t.argmax().item())
         return ids_t[b : b + 1], torch.tensor([1.0], dtype=torch.float32)
-    order = torch.argsort(ids_t)
-    ids_t, vals_t = ids_t[order], vals_t[order]
+    if not bool((ids_t[1:] > ids_t[:-1]).all()):
+        order = torch.argsort(ids_t)
+        ids_t, vals_t = ids_t[order], vals_t[order]
     if 0 < top_k < ids_t.numel():
         kept = _best_k(vals_t, int(top_k))
         ids_t, vals_t = ids_t[kept], vals_t[kept]
@@ -328,10 +342,7 @@ def filter_sparse_to_probs(
     if min_p > 0.0:
         keep &= probs >= probs.max() * float(min_p)
     if 0.0 < top_p < 1.0:
-        sp, si = torch.sort(probs / probs.sum(), descending=True, stable=True)
-        remove = (torch.cumsum(sp, dim=-1) - sp) > float(top_p)
-        remove[0] = False
-        keep[si[remove]] = False
+        keep &= _most_likely(probs / probs.sum(), float(top_p))
     ids_t, probs = ids_t[keep], probs[keep]
     return ids_t, probs / probs.sum()
 
