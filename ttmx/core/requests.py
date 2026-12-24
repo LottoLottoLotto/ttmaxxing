@@ -8,6 +8,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .interfaces import SamplingConfig
 from .stop import normalize_stop_strings
 
 
@@ -145,10 +146,10 @@ class Options:
 COLDEST = 1e-4
 
 
-def options(req: Dict[str, Any], length_keys: Sequence[str], stop_key: str, max_draft_k: int) -> Options:
-    """`length_keys`: the names of max_tokens in this API; the first one that is there counts."""
+def options(req: Dict[str, Any], length_keys: Sequence[str], stop_key: str, max_draft_k: int, defaults: SamplingConfig) -> Options:
+    """`length_keys`: the names of max_tokens in this API; the first one that is there counts. `defaults`: the model's."""
     key = next((k for k in length_keys if k in req), length_keys[0])
-    temperature = number(req, "temperature", 0.0, 0.0, 2.0)
+    temperature = number(req, "temperature", defaults.temperature, 0.0, 2.0)
     try:
         stops = normalize_stop_strings(req.get(stop_key))
     except ValueError as exc:
@@ -163,9 +164,9 @@ def options(req: Dict[str, Any], length_keys: Sequence[str], stop_key: str, max_
         stops=stops,
         sampling={
             "temperature": temperature if temperature >= COLDEST else 0.0,
-            "top_k": max(0, integer(req, "top_k", 0, -1, 1 << 31)),  # -1 turns it off as 0 does
-            "top_p": number(req, "top_p", 1.0, 0.0, 1.0),
-            "min_p": number(req, "min_p", 0.005, 0.0, 1.0),
+            "top_k": max(0, integer(req, "top_k", defaults.top_k, -1, 1 << 31)),  # -1 turns it off as 0 does
+            "top_p": number(req, "top_p", defaults.top_p, 0.0, 1.0),
+            "min_p": number(req, "min_p", defaults.min_p, 0.0, 1.0),
             "seed": seed,
             "spec_k": integer(req, "spec_k", -1, -1, max_draft_k),
             "prefix_reuse": flag(req, "prefix_reuse", True),

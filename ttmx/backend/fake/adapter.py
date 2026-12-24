@@ -58,6 +58,9 @@ class FakeTokenizer:
 
     EOS_ID = 2
     THINK_START = THINK_END = None  # every token belongs to the final answer
+    reasoning_efforts = ("low", "high", "max", "none", "medium")
+    default_reasoning_effort = "high"
+    reasoning_effort_aliases = {"minimal": "low", "xhigh": "max"}
 
     def __init__(self, *_args: Any, **_kwargs: Any) -> None:
         pass

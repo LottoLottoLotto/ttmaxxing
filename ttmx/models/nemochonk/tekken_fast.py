@@ -28,6 +28,10 @@ class FastTekkenV15:
     MODEL_SETTINGS_END = 33
     THINK_START = 34
     THINK_END = 35
+    # What the model was trained with, and what clients have been sending before: these go into the prompt as they are.
+    reasoning_efforts = ("low", "high", "max", "none", "medium")
+    default_reasoning_effort = "high"  # the model card's
+    reasoning_effort_aliases = {"minimal": "low", "xhigh": "max"}
     THINKING_EFFORTS = frozenset({"low", "medium", "high", "max"})
 
     def __init__(self, tekken_path: Path | str):

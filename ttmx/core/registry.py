@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Type
 
-from .interfaces import INTERFACE_VERSION, TTModelAdapter
+from .interfaces import INTERFACE_VERSION, SamplingConfig, TTModelAdapter
 
 
 @dataclass(frozen=True)
@@ -59,6 +59,7 @@ class ModelManifest:
     max_ctx: int
     kv_block_size: int
     weights_gib_total: float
+    default_sampling: SamplingConfig  # for requests that say nothing
     default_model_dir: str = ""
     manifest_path: str = ""
     raw: Dict[str, Any] = field(default_factory=dict)
@@ -89,6 +90,7 @@ class ModelManifest:
             max_ctx=int(cap["max_ctx"]),
             kv_block_size=int(cap.get("kv_block_size", 64)),
             weights_gib_total=float(mem.get("weights_gib_total", 0.0)),
+            default_sampling=SamplingConfig(**data["default_sampling"]),
             default_model_dir=str(m.get("default_model_dir", "")),
             manifest_path=str(path),
             raw=data,

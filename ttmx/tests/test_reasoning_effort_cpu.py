@@ -79,7 +79,7 @@ def test_every_dialect() -> None:
                     assert f"reasoning_effort {sent} -> {effort}\n" in log.getvalue(), log.getvalue()
                 for wrong in ("ultra", "HIGH", "", 3, True, ["high"]):
                     status, efforts, text = call(f"v1/{path}", {**body, "reasoning_effort": wrong})
-                    assert status == 400 and not efforts and "low, high or max" in text, (path, wrong, status, text)
+                    assert status == 400 and not efforts and "low, high, max, none, medium" in text, (path, wrong, status, text)
 
 
 def test_what_the_model_reads() -> None:

@@ -31,7 +31,6 @@ import torch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from ttmx.api.server import REASONING_EFFORTS  # noqa: E402
 from ttmx.blocks import sampling  # noqa: E402
 from ttmx.core.fast_prefill import enable_fast_prefill  # noqa: E402
 from ttmx.core.interfaces import SamplingConfig  # noqa: E402
@@ -71,7 +70,7 @@ def main() -> int:
     marker = tok.THINK_START
     texts = [*SHORT, *(item["prompt"] for load in (load_ifeval, load_gsm8k, load_humaneval) for item in load(args.tasks)[0])]
     cases = [(effort, shape, tok.format_chat(messages(text), reasoning_effort=effort))
-             for effort in REASONING_EFFORTS for shape, messages in SHAPES.items() for text in texts]
+             for effort in tok.reasoning_efforts for shape, messages in SHAPES.items() for text in texts]
     cases += [("raw", "raw", [tok.BOS_ID, *tok.encode_text(text)]) for text in texts if len(tok.encode_text(text)) > 1]
 
     rows: List[Dict[str, Any]] = []
@@ -102,7 +101,7 @@ def main() -> int:
             adapter.close()
 
     summary: Dict[str, Any] = {}
-    for effort in (*REASONING_EFFORTS, "raw"):
+    for effort in (*tok.reasoning_efforts, "raw"):
         for shape in (*SHAPES, "raw"):
             mine = [r for r in rows if (r["effort"], r["shape"]) == (effort, shape)]
             if mine:

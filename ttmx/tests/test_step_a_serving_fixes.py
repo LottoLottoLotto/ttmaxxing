@@ -38,7 +38,7 @@ from ttmx.api.server import (
     _SUPPORTED_RESPONSES_KEYS,
     _resolve_seed,
 )
-from ttmx.backend.fake.adapter import FakeModelAdapter
+from ttmx.backend.fake.adapter import FakeModelAdapter, FakeTokenizer
 from ttmx.core.interfaces import SamplingConfig, StepCmd, StepResult
 from ttmx.core.stop import StopMatcher
 from ttmx.core.stream_text import RedecodedText
@@ -71,6 +71,8 @@ class _ScriptedTokenizer:
         41: "<utf8_lo>",
     }
     THINK_START, THINK_END = 30, 32
+    reasoning_efforts, default_reasoning_effort = FakeTokenizer.reasoning_efforts, "high"
+    reasoning_effort_aliases = FakeTokenizer.reasoning_effort_aliases
 
     def format_chat(self, messages: List[Dict[str, Any]], reasoning_effort: str) -> List[int]:
         # Encode message length into prompt tokens so distinct prompts get distinct token IDs

@@ -22,6 +22,7 @@ from unittest.mock import patch
 from ttmx.api import server as server_module
 from ttmx.api.server import EngineClient, InProcessEngine, TTMXHTTPServer
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
+from ttmx.core.interfaces import SamplingConfig
 
 COMPLETIONS, CHAT, MESSAGES, RESPONSES = PATHS = ("/v1/completions", "/v1/chat/completions", "/v1/messages", "/v1/responses")
 HELLO = [{"role": "user", "content": "hello"}]
@@ -70,8 +71,8 @@ class Thinks(FakeTokenizer):
 
 
 @contextlib.contextmanager
-def serve(engine: Any, tok: Any = None) -> Iterator[Tuple[str, int]]:
-    srv = TTMXHTTPServer(("127.0.0.1", 0), engine, tok or FakeTokenizer(), model_name="fake")
+def serve(engine: Any, tok: Any = None, **options: Any) -> Iterator[Tuple[str, int]]:
+    srv = TTMXHTTPServer(("127.0.0.1", 0), engine, tok or FakeTokenizer(), model_name="fake", **options)
     srv.RequestHandlerClass.log_message = lambda *a: None
     threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
     try:
@@ -236,6 +237,25 @@ def test_a_body_that_does_not_come() -> None:
             sock.sendall(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{")
             assert sock.recv(100).startswith(b"HTTP/1.1 400 ")
         works(at)
+
+
+def test_the_models_defaults() -> None:
+    """A request that says nothing about sampling gets the model's defaults, and one that does keeps what it says."""
+    used: List[Tuple[Any, ...]] = []
+
+    class Sampled(Model):
+        def prefill_chunk(self, slot, token_ids, start_pos, block_table, sampling, **kw):
+            used.append((sampling.temperature, sampling.top_p, sampling.top_k, sampling.min_p))
+            return super().prefill_chunk(slot, token_ids, start_pos, block_table, sampling, **kw)
+
+    defaults = SamplingConfig(temperature=1.0, top_p=0.95, top_k=64, min_p=0.0)
+    for options, want in (({}, (0.0, 1.0, 0, 0.005)), ({"default_sampling": defaults}, (1.0, 0.95, 64, 0.0))):
+        with serve(InProcessEngine(Sampled(), total_slots=1), **options) as at:
+            for path in PATHS:
+                for body, expected in (({}, want), ({"temperature": 0.5, "top_k": 3}, (0.5, want[1], 3, want[3]))):
+                    used.clear()
+                    assert ask(at, path, {**VALID[path], **body})[0] == 200
+                    assert set(used) == {expected}, (path, body, used)
 
 
 def test_a_kept_connection_is_as_fast() -> None:

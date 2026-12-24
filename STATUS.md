@@ -1876,3 +1876,8 @@
 - **With `TTMX_ROW_POOL=1` the pool keeps each K and V row as one page of DRAM** instead of 16 pieces in 8 tiles. A step above 2,048 tokens then reads a selected row at once. On one card the gather for 8 users at 30,016 tokens took 124 instead of 662 us, with the same bits: about 4.3 ms less per step. Up to 2,048 tokens a step can take up to 0.17 ms longer.
 - The pool keeps its size, and saved prefixes their format. The index keys and the draft head's own rows stay tiles.
 - Checks on cards: `stage_row_kv_gather_1chip.py`, `stage_row_pool_writes_4chip.py` (prefill time and bits) and `stage_row_pool_4chip.py` (two runs of the server, compared). `/health` shows `row_pool` in the flags.
+
+## 2026-12-24 — `model-interface`: what the server assumed about NemoChonk is now part of the model (CPU tests only)
+- **Nothing changes for NemoChonk's answers or speed.** Only the 400 for an unknown `reasoning_effort` has another text: it lists the values.
+- **Model plugins need `interface_version = 3`.** A model now says itself where prompts are cut into chunks and how fast it prefills (`ModelInfo`), its sampling defaults (`[default_sampling]` in `model.toml`), and which values of `reasoning_effort` it knows (its tokenizer).
+- `TTModelAdapter` declares everything that the server calls, with defaults for what a model does not have. See `docs/ADDING_A_MODEL.md`.

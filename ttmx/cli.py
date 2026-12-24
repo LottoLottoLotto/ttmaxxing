@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
 from ttmx import __version__
-from ttmx.api.server import DEFAULT_REASONING_EFFORT, REASONING_EFFORTS, serve_in_process, serve_subprocess
+from ttmx.api.server import serve_in_process, serve_subprocess
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.core.fast_prefill import SERVE_DECODE, SERVE_PREFILL, set_server_flags
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB
@@ -149,9 +149,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     sp.add_argument(
         "--reasoning-effort",
-        choices=REASONING_EFFORTS,
-        default=os.environ.get("TTMX_REASONING_EFFORT", DEFAULT_REASONING_EFFORT),
-        help="reasoning_effort of requests that leave it out (default: high, as in the model card)",
+        default=os.environ.get("TTMX_REASONING_EFFORT"),
+        help="reasoning_effort of requests that leave it out (default: the model's own; for nemochonk high, as in the model card)",
     )
 
     cp = sub.add_parser("check-model", help="Run reusable conformance harness for a registered model")
@@ -166,9 +165,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     pm.add_argument("--no-require-commit", action="store_true", help="Allow artifacts without git_commit field (default: require commit)")
 
     args = p.parse_args(argv)
-    if args.cmd == "serve" and args.reasoning_effort not in REASONING_EFFORTS:  # argparse does not check a default
-        p.error(f"TTMX_REASONING_EFFORT={args.reasoning_effort!r}: expected one of {', '.join(REASONING_EFFORTS)}")
     reg = default_registry()
+
+    def reasoning_effort(tok) -> str:
+        """The default effort of the server, checked before the model is loaded."""
+        effort = tok.default_reasoning_effort if args.reasoning_effort is None else args.reasoning_effort
+        if effort not in tok.reasoning_efforts:
+            p.error(f"--reasoning-effort (TTMX_REASONING_EFFORT) {effort!r}: expected one of {', '.join(tok.reasoning_efforts)}")
+        return effort
 
     def _run_cpu_suites(root: Path) -> Tuple[int, int]:
         import subprocess
@@ -365,7 +369,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 queue_timeout_s=args.queue_timeout_s,
                 concurrent_decode_share=args.concurrent_decode_share,
                 prefix_cache_gb=args.prefix_cache_gb,
-                default_reasoning_effort=args.reasoning_effort,
+                default_reasoning_effort=reasoning_effort(tok),
             )
 
         # Resolve registered model plugin (or infer 'nemochonk' when a model dir is passed by emx)
@@ -380,6 +384,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         tok_cls = reg.load_tokenizer_cls(manifest.name)
         tok = tok_cls(model_dir)
+        default_effort = reasoning_effort(tok)
 
         eff_max_seq_len = int(args.max_seq_len) if args.max_seq_len is not None else 262144
         exp_max_ctx = int(args.max_seq_len) if args.max_seq_len is not None else None
@@ -411,7 +416,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 queue_timeout_s=args.queue_timeout_s,
                 concurrent_decode_share=args.concurrent_decode_share,
                 prefix_cache_gb=args.prefix_cache_gb,
-                default_reasoning_effort=args.reasoning_effort,
+                default_reasoning_effort=default_effort,
+                default_sampling=manifest.default_sampling,
             )
 
         if args.max_num_seqs > 1:
@@ -441,7 +447,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             expected_slots=args.max_num_seqs,
             expected_max_ctx=exp_max_ctx,
             expected_pin=args.tt_metal_pin,
-            default_reasoning_effort=args.reasoning_effort,
+            default_reasoning_effort=default_effort,
+            default_sampling=manifest.default_sampling,
         )
     return 0
 

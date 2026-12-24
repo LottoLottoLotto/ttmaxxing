@@ -107,7 +107,7 @@ ttmx/
 ├── tiers/                  # Hybrid execution tiers (M4): cpu_experts/, nvme_engram/
 ├── models/                 # Self-contained model plugins (no duplicate model code elsewhere!)
 │   └── nemochonk/
-│       ├── model.toml      #   Capabilities manifest (arch, interface_version=2, chips, formats, memory_plan)
+│       ├── model.toml      #   Capabilities manifest (arch, interface_version=3, chips, formats, memory_plan)
 │       ├── loader.py       #   WeightStore + Tekken v15 tokenizer
 │       └── adapter.py      #   NemoChonkAdapter(TTModelAdapter) composing ttmx.blocks.*
 ├── check_model.py          # `ttmx check-model <name>`: reusable conformance harness
@@ -120,7 +120,7 @@ docs/ADDING_A_MODEL.md      # Written in M1 (NemoChonk walkthrough + Qwen3.8-Fla
 
 **Enforcement & Hygiene Rules:**
 1. **One-way import lint (`ttmx/tests/test_import_lint.py`):** AST-scans every `.py` file under `ttmx/` and fails CI if: `ttmx.core` imports `ttnn`, `torch`, `ttmx.models`, `ttmx.blocks`, or `ttmx.backend`; `ttmx.api` imports `ttmx.models`, `ttmx.blocks`, or `ttmx.backend`; `ttmx.blocks` imports `ttmx.models` or `ttmx.api`; or one `ttmx.models.<A>` imports `ttmx.models.<B>`.
-2. **Versioned interfaces (`INTERFACE_VERSION = 2`):** Every `models/<name>/model.toml` declares `interface_version = 2`. `ModelRegistry` refuses any model whose `interface_version != INTERFACE_VERSION`.
+2. **Versioned interfaces (`INTERFACE_VERSION = 3`):** Every `models/<name>/model.toml` declares `interface_version = 3`. `ModelRegistry` refuses any model whose `interface_version != INTERFACE_VERSION`.
 3. **Single manifest, no env-var soup:** Runtime config (model dir, cache paths, `max_seq_len`, `spec_k`, `chunk_size`, `quant_mode`, `lock_mode`) loads from `model.toml` + explicit CLI flags; `backend/ttnn/pin.py` is the single owner of the pinned container image digest and `tt-metal` commit.
 4. **No second copy of model code:** NemoChonk's layer/kernel implementation moves into `ttmx/blocks/` + `ttmx/models/nemochonk/` + `ttmx/backend/ttnn/`; existing `nemochonk_tt/` modules become thin compatibility re-exports so `server/app.py` keeps working with zero code duplication.
 5. **Reusable conformance harness (`ttmx check-model <name>`):** Runs our standing gates uniformly for any registered model plugin: CPU-reference parity, `verify == plain` + rollback exactness, two-pass 276-length sweep, 8K drift (K10), 8K needle over HTTP, zero-allocation trace audit, and clean `SIGTERM` shutdown.

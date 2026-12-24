@@ -34,6 +34,7 @@ def test_registry_and_version_check() -> None:
     assert m.supported_chips == (4,)
     assert "safetensors" in m.formats
     assert m.recurrent_state and m.spec_decode and not m.vision
+    assert m.default_sampling == SamplingConfig(temperature=0.0, top_p=1.0, top_k=0, min_p=0.005)
 
     # Interface version mismatch must be refused loudly
     with tempfile.TemporaryDirectory() as td:

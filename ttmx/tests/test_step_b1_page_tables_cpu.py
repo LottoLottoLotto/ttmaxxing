@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from ttmx.api.server import InProcessEngine
-from ttmx.backend.fake.adapter import FakeModelAdapter
+from ttmx.backend.fake.adapter import FakeModelAdapter, FakeTokenizer
 from ttmx.core.interfaces import StepCmd, StepResult
 from ttmx.core.kv_pool import KVBlockPool, coalesce_block_runs
 
@@ -368,7 +368,7 @@ def test_loaded_runtime_info_and_flag_mismatch_fails_startup() -> None:
 
     ad = _LoadedAdapter(max_seq_len=33024)
     eng = InProcessEngine(ad, total_slots=4)
-    srv = TTMXHTTPServer(("127.0.0.1", 0), eng, None, model_name="fake-model")  # type: ignore[arg-type]
+    srv = TTMXHTTPServer(("127.0.0.1", 0), eng, FakeTokenizer(), model_name="fake-model")
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     base = f"http://127.0.0.1:{srv.server_address[1]}"

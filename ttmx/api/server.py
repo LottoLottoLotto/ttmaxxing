@@ -64,11 +64,6 @@ _VISION_PART_TYPES = frozenset({
 })
 
 
-# The efforts the model was trained with, and what clients have been sending before: these go into the prompt as they are.
-REASONING_EFFORTS = ("low", "high", "max", "none", "medium")
-DEFAULT_REASONING_EFFORT = "high"  # the model card's
-REASONING_EFFORT_ALIASES = {"minimal": "low", "xhigh": "max"}  # other names that clients send
-
 # The longest prompt as token ids takes about 2 MB of JSON, and as text less than this in any language.
 MAX_BODY_BYTES = 32 << 20
 BODY_TIMEOUT_S = 60.0  # without a byte of a body that was announced
@@ -87,7 +82,7 @@ def _never() -> bool:
     return False
 
 
-def _validate_request_params(req: Dict[str, Any], allowed: frozenset[str]) -> Optional[str]:
+def _validate_request_params(req: Dict[str, Any], allowed: frozenset[str], efforts: Sequence[str]) -> Optional[str]:
     """Strict 400 validation: reject unknown or unsupported request parameters."""
     unknown = sorted(k for k in req.keys() if k not in allowed)
     if unknown:
@@ -99,8 +94,8 @@ def _validate_request_params(req: Dict[str, Any], allowed: frozenset[str]) -> Op
     if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < -1):
         return f"invalid parameter: top_k must be an integer >= -1 (0 and -1 turn it off), got {top_k!r}"
     effort = req.get("reasoning_effort")
-    if effort is not None and effort not in (*REASONING_EFFORTS, *REASONING_EFFORT_ALIASES):
-        return f"invalid parameter: reasoning_effort must be low, high or max (none, minimal, medium and xhigh also work), got {effort!r}"
+    if effort is not None and effort not in efforts:
+        return f"invalid parameter: reasoning_effort must be one of {', '.join(efforts)}, got {effort!r}"
     if "stream_options" in req and req["stream_options"] is not None:
         so = req["stream_options"]
         if not isinstance(so, dict):
@@ -153,6 +148,9 @@ def _check_multimodal_parts(req: Dict[str, Any], has_vision: bool) -> Optional[s
 class TokenizerLike(Protocol):
     THINK_START: Optional[int]
     THINK_END: Optional[int]
+    reasoning_efforts: Tuple[str, ...]  # what `format_chat` takes
+    default_reasoning_effort: str
+    reasoning_effort_aliases: Dict[str, str]  # other names that clients send
 
     def format_chat(self, messages: List[Dict[str, Any]], reasoning_effort: str) -> List[int]: ...
     def likely_first(self, prompt_ids: List[int], reasoning_effort: str) -> Optional[int]: ...
@@ -1639,11 +1637,16 @@ class TTMXHTTPServer(ThreadingHTTPServer):
         tok: TokenizerLike,
         model_name: str,
         api_key: str = "",
-        default_reasoning_effort: str = DEFAULT_REASONING_EFFORT,
+        default_reasoning_effort: Optional[str] = None,
+        default_sampling: SamplingConfig = SamplingConfig(),
     ) -> None:
-        if default_reasoning_effort not in REASONING_EFFORTS:
-            raise ValueError(f"default_reasoning_effort={default_reasoning_effort!r}: expected one of {', '.join(REASONING_EFFORTS)}")
+        """`default_reasoning_effort`, None for the model's own, and `default_sampling` are for requests that say nothing."""
+        if default_reasoning_effort is None:
+            default_reasoning_effort = tok.default_reasoning_effort
+        if default_reasoning_effort not in tok.reasoning_efforts:
+            raise ValueError(f"default_reasoning_effort={default_reasoning_effort!r}: expected one of {', '.join(tok.reasoning_efforts)}")
         self.default_reasoning_effort = default_reasoning_effort
+        self.default_sampling = default_sampling
         self.engine = engine
         self.tok = tok
         self.model_name = model_name
@@ -1655,10 +1658,11 @@ class TTMXHTTPServer(ThreadingHTTPServer):
         effort = req.get("reasoning_effort")
         if effort is None:
             return self.default_reasoning_effort
-        if effort in REASONING_EFFORT_ALIASES:
-            sys.stderr.write(f"[ttmx.http] reasoning_effort {effort} -> {REASONING_EFFORT_ALIASES[effort]}\n")
-            return REASONING_EFFORT_ALIASES[effort]
-        return effort
+        known = self.tok.reasoning_effort_aliases.get(effort)
+        if known is None:
+            return effort
+        sys.stderr.write(f"[ttmx.http] reasoning_effort {effort} -> {known}\n")
+        return known
 
     def format_prompt(self, messages: List[Dict[str, Any]], req: Dict[str, Any]) -> Tuple[List[int], Optional[int]]:
         """The prompt of a chat, and the token its answer very likely begins with (see `InProcessEngine.generate`)."""
@@ -1969,7 +1973,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         req = requests.parse_body(body)
         allowed = {"/v1/messages": _SUPPORTED_MESSAGES_KEYS, "/v1/responses": _SUPPORTED_RESPONSES_KEYS, "/v1/completions": _SUPPORTED_COMPLETIONS_KEYS}
-        err = _validate_request_params(req, allowed.get(path, _SUPPORTED_CHAT_KEYS)) or _check_multimodal_parts(req, srv.engine.has_vision)
+        efforts = (*srv.tok.reasoning_efforts, *srv.tok.reasoning_effort_aliases)
+        err = _validate_request_params(req, allowed.get(path, _SUPPORTED_CHAT_KEYS), efforts) or _check_multimodal_parts(req, srv.engine.has_vision)
         if err:
             raise InvalidRequest(err)
         tenant_id = self.headers.get("X-EMX-Tenant", "default").strip() or "default"
@@ -1983,7 +1988,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         t_req0 = time.perf_counter()
-        opts = requests.options(req, ("max_completion_tokens", "max_tokens"), "stop", srv.engine.max_draft_k)
+        opts = requests.options(req, ("max_completion_tokens", "max_tokens"), "stop", srv.engine.max_draft_k, srv.default_sampling)
         guess: Optional[int] = None  # texts without the chat format may continue with anything
         if "prompt_token_ids" in req:
             prompt_ids = requests.token_ids(req["prompt_token_ids"])
@@ -2272,7 +2277,7 @@ class _Handler(BaseHTTPRequestHandler):
             gen_iter.close()
 
     def _handle_anthropic_messages(self, srv: TTMXHTTPServer, req: Dict[str, Any], tenant_id: str) -> None:
-        opts = requests.options(req, ("max_tokens",), "stop_sequences", srv.engine.max_draft_k)
+        opts = requests.options(req, ("max_tokens",), "stop_sequences", srv.engine.max_draft_k, srv.default_sampling)
         max_tokens, stops = opts.max_tokens, opts.stops
         msgs = requests.messages(req.get("messages"))
         system = req.get("system")
@@ -2425,7 +2430,7 @@ class _Handler(BaseHTTPRequestHandler):
         })
 
     def _handle_openai_responses(self, srv: TTMXHTTPServer, req: Dict[str, Any], tenant_id: str) -> None:
-        opts = requests.options(req, ("max_output_tokens", "max_tokens"), "stop", srv.engine.max_draft_k)
+        opts = requests.options(req, ("max_output_tokens", "max_tokens"), "stop", srv.engine.max_draft_k, srv.default_sampling)
         if opts.stream:
             raise InvalidRequest("stream=true is not supported on /v1/responses")
         max_tokens, stops = opts.max_tokens, opts.stops
@@ -2546,7 +2551,8 @@ def serve_in_process(
     queue_timeout_s: Optional[float] = None,
     concurrent_decode_share: Optional[float] = None,
     prefix_cache_gb: float = DEFAULT_BUDGET_GB,
-    default_reasoning_effort: str = DEFAULT_REASONING_EFFORT,
+    default_reasoning_effort: Optional[str] = None,
+    default_sampling: SamplingConfig = SamplingConfig(),
 ) -> int:
     engine = InProcessEngine(
         adapter,
@@ -2567,7 +2573,10 @@ def serve_in_process(
     except Exception:
         engine.close()
         raise
-    httpd = TTMXHTTPServer((host, port), engine, tok, model_name=model_name, api_key=api_key, default_reasoning_effort=default_reasoning_effort)
+    httpd = TTMXHTTPServer(
+        (host, port), engine, tok, model_name=model_name, api_key=api_key,
+        default_reasoning_effort=default_reasoning_effort, default_sampling=default_sampling,
+    )
     return _run_http(httpd, engine, host, port, model_name)
 
 
@@ -2583,7 +2592,8 @@ def serve_subprocess(
     expected_slots: Optional[int] = None,
     expected_max_ctx: Optional[int] = None,
     expected_pin: Optional[str] = None,
-    default_reasoning_effort: str = DEFAULT_REASONING_EFFORT,
+    default_reasoning_effort: Optional[str] = None,
+    default_sampling: SamplingConfig = SamplingConfig(),
 ) -> int:
     engine = EngineClient(engine_cmd, env=env)
     try:
@@ -2597,5 +2607,8 @@ def serve_subprocess(
     except Exception:
         engine.close()
         raise
-    httpd = TTMXHTTPServer((host, port), engine, tok, model_name=model_name, api_key=api_key, default_reasoning_effort=default_reasoning_effort)
+    httpd = TTMXHTTPServer(
+        (host, port), engine, tok, model_name=model_name, api_key=api_key,
+        default_reasoning_effort=default_reasoning_effort, default_sampling=default_sampling,
+    )
     return _run_http(httpd, engine, host, port, model_name)
