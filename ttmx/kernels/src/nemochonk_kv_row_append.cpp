@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Appends one row per user, or several of one user, to a paged BF16 cache. BRISC only; each core serves one cache.
-// Row b of the source tile row goes to position pos[b] of the cache, through block page_table[b][pos[b] / 64].
+// Row b of the source tile row goes to position pos[b] of the cache, through block page_table[b][pos[b] / 64]. The cache holds
+// tiles, or rows of numbers in which every row is one page.
 //
-// Only the 32-byte face rows that change are written. Nothing is read back, so rows that share a tile, or are written by
+// Only the 32-byte pieces that change are written. Nothing is read back, so rows that share a tile, or are written by
 // other cores at the same time, cannot overwrite each other. 32-byte writes at 32-byte offsets meet Blackhole's 16-byte
 // DRAM write alignment. Rows with pos < 0 and blocks outside first_block..num_blocks-1 are skipped: in a
 // shared pool block 0 is the padding block, in the cache of a server with one slot it holds the first rows.
@@ -30,15 +31,15 @@ void kernel_main() {
     const uint32_t table_width = get_arg_val<uint32_t>(6);  // blocks per user
     const uint32_t num_blocks = get_arg_val<uint32_t>(7);
     const uint32_t first_block = get_arg_val<uint32_t>(8);
+    const bool to_rows = get_arg_val<uint32_t>(9) != 0;
     const uint32_t width = raw_width <= kMaxWidth ? raw_width : kMaxWidth;
     const uint32_t rows = raw_rows <= kMaxRows ? raw_rows : kMaxRows;
 
     constexpr auto src_args = TensorAccessorArgs<0>();
-    constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
-    constexpr auto pos_args = TensorAccessorArgs<dst_args.next_compile_time_args_offset()>();
+    constexpr auto pos_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
     constexpr auto table_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
     const auto src = TensorAccessor(src_args, src_addr, kTile);
-    const auto dst = TensorAccessor(dst_args, dst_addr, kTile);
+    const auto dst = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), dst_addr, to_rows ? raw_width * 2 * kFaceRow : kTile);
     const auto pos_page = TensorAccessor(pos_args, pos_addr, raw_rows * 4);
     const auto table = TensorAccessor(table_args, table_addr, table_width * 4);
 
@@ -65,10 +66,19 @@ void kernel_main() {
         const uint32_t block =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1 + kBlocksAt + b * kChunk)[(p >> 6) & 15u];
         if (block < first_block || block >= num_blocks) continue;
+        if (to_rows) {
+            const uint64_t out = get_noc_addr(block * 64 + (p & 63u), dst);
+            for (uint32_t w = 0; w < width; ++w) {
+                const uint32_t left = l1 + kTilesAt + row_offset(b) + w * kTile;
+                noc_async_write(left, out + w * 2 * kFaceRow, kFaceRow);
+                noc_async_write(left + kNextFace, out + (w * 2 + 1) * kFaceRow, kFaceRow);
+            }
+            continue;
+        }
         const uint32_t tile = (block * 2 + ((p >> 5) & 1u)) * width;  // a block is two tile rows
         const uint32_t from = l1 + kTilesAt + row_offset(b), to = row_offset(p & 31u);
         for (uint32_t w = 0; w < width; ++w) {
-            const uint64_t out = dst.get_noc_addr(tile + w) + to;
+            const uint64_t out = get_noc_addr(tile + w, dst) + to;
             noc_async_write(from + w * kTile, out, kFaceRow);
             noc_async_write(from + w * kTile + kNextFace, out + kNextFace, kFaceRow);
         }

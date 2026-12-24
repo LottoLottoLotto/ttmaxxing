@@ -37,7 +37,8 @@ from ttmx.blocks import gdp  # noqa: E402
 from ttmx.core.fast_prefill import SERVE_DECODE, SERVE_PREFILL  # noqa: E402
 from ttmx.core.interfaces import SamplingConfig  # noqa: E402
 from ttmx.core.kv_pool import coalesce_block_runs  # noqa: E402
-from ttmx.kernels import kv_block_copy, kv_tile_copy  # noqa: E402
+from ttmx.kernels import kv_tile_copy  # noqa: E402
+from ttmx.models.nemochonk import prefill  # noqa: E402
 from ttmx.models.nemochonk.adapter import NemoChonkAdapter  # noqa: E402
 from ttmx.tests.stage_lone_append_4chip import Lone, chips, same  # noqa: E402
 
@@ -83,7 +84,7 @@ def way(before: bool) -> Iterator[None]:
         yield
         return
     with patch.object(gdp.GDPLayerTT, "_rows_at", lambda self, t, row, rows, width: ttnn.slice(t, [0, 0, row, 0], [1, 1, row + rows, width])), \
-            patch.object(kv_tile_copy, "copy_rows_of_tiles", copy_as_before), patch.object(kv_block_copy, "copy_blocks_of", scattered_as_before):
+            patch.object(kv_tile_copy, "copy_rows_of_tiles", copy_as_before), patch.object(prefill, "copy_blocks_of", scattered_as_before):
         yield
 
 

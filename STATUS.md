@@ -1871,3 +1871,8 @@
 - **Draws from the whole vocabulary have a bound now:** at most about 17 ms per user and step on one CPU for any temperature, `top_p` and `min_p`, and 35 ms with a `top_k` of nearly the whole vocabulary. For `top_p` only the tokens near the cut are ranked.
 - **Stop strings cost the same for every character,** however many and long they are: 0.03 ms per token instead of 3.7 ms for 64 of 1,024 characters. A request may have at most 64 of at most 1,024 characters; more get 400. Before there was no limit, and 10,000 short ones took 37 ms per token.
 - **The gates judge the gaps between the tokens of users who decode:** in `run_neighbour_gate.py` next to a long prompt and, new, next to the most expensive settings (`expensive`), in `run_b7_s4_server_gate.py`, and in the soak test (`--max-gap-ms`).
+
+## 2026-12-24 — `row-pool`: K and V rows in one piece (off by default; the gather is measured on a card, the rest runs on the mock device only)
+- **With `TTMX_ROW_POOL=1` the pool keeps each K and V row as one page of DRAM** instead of 16 pieces in 8 tiles. A step above 2,048 tokens then reads a selected row at once. On one card the gather for 8 users at 30,016 tokens took 124 instead of 662 us, with the same bits: about 4.3 ms less per step. Up to 2,048 tokens a step can take up to 0.17 ms longer.
+- The pool keeps its size, and saved prefixes their format. The index keys and the draft head's own rows stay tiles.
+- Checks on cards: `stage_row_kv_gather_1chip.py`, `stage_row_pool_writes_4chip.py` (prefill time and bits) and `stage_row_pool_4chip.py` (two runs of the server, compared). `/health` shows `row_pool` in the flags.

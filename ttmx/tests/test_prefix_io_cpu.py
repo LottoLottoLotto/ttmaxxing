@@ -43,12 +43,16 @@ class Tensor:
     def device(self):
         return SimpleNamespace(compute_with_storage_grid_size=lambda: GRID)
 
+    def memory_config(self):
+        return SimpleNamespace(buffer_type="dram")
+
     def deallocate(self, force: bool = True) -> None:
         raise AssertionError("the buffers live as long as the server")
 
 
 class FakeTTNN(SimpleNamespace):
     bfloat16, TILE_LAYOUT, ROW_MAJOR_LAYOUT, DRAM_MEMORY_CONFIG = "bf16", "tile", "rm", "dram"
+    BufferType = SimpleNamespace(DRAM="dram")
 
     def __init__(self) -> None:
         super().__init__()
@@ -122,9 +126,10 @@ class FakeTTNN(SimpleNamespace):
             self.programs.add((mesh, tuple(kernel.compile_time_args), {len(a) for _, a in kernel.runtime_args}.pop()))
             for _, a in kernel.runtime_args:
                 assert a[:2] == [src.buffer_address(), dst.buffer_address()]
-                width, src_width, src_col, dst_width, dst_col, pairs = a[2:8]
+                width, src_width, src_col, dst_width, dst_col, layouts, height, pairs = a[2:10]
+                assert layouts == 0 and height == 2, "every tensor here holds tiles"
                 for i in range(pairs):
-                    s, d = a[8 + 2 * i], a[9 + 2 * i]
+                    s, d = a[10 + 2 * i], a[11 + 2 * i]
                     for r in range(2):
                         for w in range(width):
                             page = src.pages[chip, (2 * s + r) * src_width + src_col + w]

@@ -517,7 +517,7 @@ class NemoChonkAdapter(TTModelAdapter):
         prompts = [(tokens, draft_rows, None) for tokens, draft_rows in self.WARM_PROMPTS]
         usual = self.runner._last_block_table
         if usual is not None:  # a shared pool can give a prompt scattered blocks
-            prompts.append((200, True, (1, 3, 2, 4)))
+            prompts += [(200, True, (1, 3, 2, 4)), (600, False, (1, 3, 2, *range(4, 11)))]  # copied by few cores, and by all
         for tokens, draft_rows, blocks in prompts:
             if tokens <= self.runner.max_seq_len - 4:
                 if usual is not None:
@@ -569,6 +569,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 "group_prefill": bool(self._group_prefill is not None and self._group_prefill.live),
                 "traced_prefill": bool(self._traced_prefill is not None and self._traced_prefill.live),
                 "fused_ffn_act": env_flag("TTMX_FUSED_FFN_ACT"),
+                "row_pool": env_flag("TTMX_ROW_POOL"),
                 "l1_scores": self.l1_scores["rows"] > 0,
                 "lone_fused_append": bool(self.runner is not None and self.runner.use_fused_append),
                 "coupled_drafts": bool(self.runner is not None and self.runner.coupled_drafts),

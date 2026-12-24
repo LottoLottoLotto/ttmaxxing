@@ -34,6 +34,8 @@ def copy_rows_of_tiles(src: ttnn.Tensor, dst: ttnn.Tensor, *, rows: int, src_row
     src_width, width = int(src.shape[-1]), int(dst.shape[-1])
     if any(n % 32 for n in (rows, src_row, dst_row, src_width, width)) or rows <= 0 or width > src_width or src.dtype != dst.dtype:
         raise ValueError(f"copy_rows_of_tiles: rows {src_row}+{rows} of {src.dtype} {tuple(src.shape)} -> row {dst_row} of {dst.dtype} {tuple(dst.shape)}")
+    if (src.layout, dst.layout) != (ttnn.TILE_LAYOUT, ttnn.TILE_LAYOUT):
+        raise ValueError(f"copy_rows_of_tiles: {src.layout} -> {dst.layout}, use copy_blocks")
     src_width, width = src_width // 32, width // 32
     tiles, tile_bytes = rows // 32 * width, 4096 if src.dtype == ttnn.float32 else 2048
     grid = src.device().compute_with_storage_grid_size()

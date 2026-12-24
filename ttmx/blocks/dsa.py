@@ -32,7 +32,9 @@ from ttmx.kernels.dsa_topk_indices import (
     topk_l1_bytes,
     workers_per_lane_for_B,
 )
+from ttmx.kernels.kv_block_copy import holds_rows
 from ttmx.kernels.kv_row_append import append_kv_rows
+from ttmx.kernels.row_kv_gather import gather_rows
 from ttmx.kernels.sparse_kv_gather import run_sparse_kv_gather
 
 
@@ -111,6 +113,16 @@ def alloc_lc1_scratch_bufs(mesh_device, B: int, K: int = 2048, layer_keys=None) 
     }
 
 
+def alloc_first_rows(mesh_device, rows: int) -> dict:
+    """Buffers to gather a user's first `rows` rows of K and V, whatever its position is: `last` is the last of them."""
+    make = lambda t, dtype, layout: ttnn.from_torch(t, device=mesh_device, dtype=dtype, layout=layout, mesh_mapper=rep_mapper(mesh_device))
+    return {
+        "last": make(torch.tensor([rows - 1], dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT),
+        **{name: make(torch.zeros((1, 1, rows, 256), dtype=torch.bfloat16), ttnn.bfloat16, ttnn.TILE_LAYOUT) for name in ("k", "v")},
+        "mask": make(torch.zeros((1, 1, 1, rows), dtype=torch.float32), ttnn.float32, ttnn.TILE_LAYOUT),
+    }
+
+
 def _pad_cols_rep(w_2d: torch.Tensor, pad_to: int = 32) -> torch.Tensor:
     out_dim, in_dim = w_2d.shape
     if out_dim >= pad_to:
@@ -122,8 +134,8 @@ def _pad_cols_rep(w_2d: torch.Tensor, pad_to: int = 32) -> torch.Tensor:
 @dataclass
 class DSAStateTT:
     # Paged BF16 KV cache for paged_update_cache + LC1 sparse gather
-    k_cache_paged: object     # [num_blocks, 1, block_size, 256] BF16 TILE
-    v_cache_paged: object     # [num_blocks, 1, block_size, 256] BF16 TILE
+    k_cache_paged: object     # [num_blocks, 1, block_size, 256] BF16 TILE, or ROW_MAJOR with TTMX_ROW_POOL
+    v_cache_paged: object     # as k_cache_paged
     page_table: object        # [1, num_blocks] int32 ROW_MAJOR
     idx_k_cache_paged: Optional[object] = None  # [num_blocks, 1, block_size, 64] BF16 TILE (LC1 on-device indexer K)
     # Flat host-mirrored or device caches for indexer & >2048 gather
@@ -221,21 +233,23 @@ class DSALayerTT:
             mesh_device, _pad_cols_rep(store.get(f"{ip}.weights_proj.weight"), 32), shard="rep", dtype=dt_dsa
         )
 
-    def init_state(self, max_seq_len: int = 4096, block_size: int = 64) -> DSAStateTT:
+    def init_state(self, max_seq_len: int = 4096, block_size: int = 64, in_rows: bool = False) -> DSAStateTT:
+        """An empty state. With `in_rows` the K and V caches are row-major, a page for every row (see `gather_rows`)."""
         rep = rep_mapper(self.md)
+        kv_layout = ttnn.ROW_MAJOR_LAYOUT if in_rows else ttnn.TILE_LAYOUT
         num_blocks = (max_seq_len + block_size - 1) // block_size
         k_paged = ttnn.from_torch(
             torch.zeros((num_blocks, 1, block_size, self.head_dim), dtype=torch.bfloat16),
             device=self.md,
             dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
+            layout=kv_layout,
             mesh_mapper=rep,
         )
         v_paged = ttnn.from_torch(
             torch.zeros((num_blocks, 1, block_size, self.head_dim), dtype=torch.bfloat16),
             device=self.md,
             dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
+            layout=kv_layout,
             mesh_mapper=rep,
         )
         idx_k_paged = ttnn.from_torch(
@@ -779,7 +793,10 @@ class DSALayerTT:
         - 0.0 bit-identical across B=1, verify M=2/4, and B=2/4/8!
         - `fused_append` writes the new K, V and indexer rows of all lanes in one launch instead of 9 per lane.
           `first_block`: see `append_kv_rows`.
+        - The K and V pools hold tiles or rows. Rows need `fused_append`.
         """
+        in_rows = holds_rows(k_pool)
+        gather = gather_rows if in_rows else run_sparse_kv_gather
         cfg = self.cfgs["hifi4_fp32"]
         q_flat = ttnn.linear(
             x_bf16, self.wq, dtype=ttnn.float32,
@@ -798,6 +815,8 @@ class DSALayerTT:
         if fused_append:
             append_kv_rows([(k_tok, k_pool), (v_tok, v_pool), (ik_tok, idx_k_pool)], pos_B_buf, pt_B_buf, rows=B, first_block=first_block)
             k_tok.deallocate(True); v_tok.deallocate(True); ik_tok.deallocate(True)
+        elif in_rows:
+            raise ValueError("a KV pool of rows needs the fused append")
         else:
             self._append_per_lane(k_tok, v_tok, ik_tok, k_pool, v_pool, idx_k_pool, B, pos_bufs, pt_rows)
 
@@ -845,24 +864,31 @@ class DSALayerTT:
                 skip_sparse_stages=False,
             )
             tot_sc.deallocate(True)
-            run_sparse_kv_gather(
+            gather(
                 k_pool, v_pool, lc1_bufs["out_idx"], lc1_bufs["out_len"], pt_B_buf,
                 lc1_bufs["k_sel"], lc1_bufs["v_sel"], lc1_bufs["mask_sel"],
                 B=B, K=self.topk, direct_pos=False,
             )
         else:
             if direct_mask_buf is not None:
+                own_kv = False
+            if direct_mask_buf is not None and in_rows:  # the rows of a verify step are one user's: they share K and V
+                first = lc1_bufs["first_rows"]
+                gather_rows(k_pool, v_pool, first["last"], first["last"], pt_B_buf, first["k"], first["v"], first["mask"], B=1, K=int(kv_len_limit), direct_pos=True)
+                k_use, v_use = first["k"], first["v"]
+            elif direct_mask_buf is not None:
                 # Zero-copy <= 2048 fast path for contiguous single-stream page tables (skips gather kernel!)
                 k2 = ttnn.reshape(k_pool, (1, 1, pool_len, self.head_dim))
                 v2 = ttnn.reshape(v_pool, (1, 1, pool_len, self.head_dim))
                 r0 = int(direct_row_offset)
                 if r0 == 0 and kv_len_limit >= pool_len:
-                    k_use, v_use, own_kv = k2, v2, False
+                    k_use, v_use = k2, v2
                 else:
                     k_use = ttnn.slice(k2, [0, 0, r0, 0], [1, 1, r0 + kv_len_limit, self.head_dim])
                     v_use = ttnn.slice(v2, [0, 0, r0, 0], [1, 1, r0 + kv_len_limit, self.head_dim])
                     own_kv = True
                 k2.deallocate(False); v2.deallocate(False)
+            if direct_mask_buf is not None:
                 q_4h = ttnn.reshape(q_flat, (1, B, self.n_heads, self.head_dim))
                 q_flat.deallocate(True)
                 kt = ttnn.transpose(k_use, -2, -1)
@@ -885,7 +911,7 @@ class DSALayerTT:
                 )
                 o_flat.deallocate(True)
                 return all_reduce_tp(y_partial, num_links=1, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
-            run_sparse_kv_gather(
+            gather(
                 k_pool, v_pool, lc1_bufs["out_idx"], pos_B_buf, pt_B_buf,
                 lc1_bufs["k_sel"], lc1_bufs["v_sel"], lc1_bufs["mask_sel"],
                 B=B, K=self.topk, direct_pos=True,

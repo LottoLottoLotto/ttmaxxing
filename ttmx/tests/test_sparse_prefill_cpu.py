@@ -33,6 +33,7 @@ from ttmx.tests.test_wide_rows_prefill_cpu import CHIPS, TORCH_DTYPE, FakeMeshTT
 import ttmx.blocks.ops as ops  # noqa: E402
 import ttmx.blocks.sparse_prefill as sp  # noqa: E402
 import ttmx.kernels.kv_block_copy as bc  # noqa: E402
+import ttmx.kernels.kv_tile_copy as tile_copy  # noqa: E402
 import ttmx.models.nemochonk.prefill as pf  # noqa: E402
 from ttmx.core.chunk_plan import prefill_chunks  # noqa: E402
 
@@ -48,6 +49,9 @@ class Program(SimpleNamespace):
 class Tensor(MeshTensor):
     layout = "tile"
 
+    def memory_config(self):
+        return SimpleNamespace(buffer_type="dram")
+
     def buffer_address(self) -> int:
         return id(self)
 
@@ -59,6 +63,7 @@ class FakeTTNN(FakeMeshTTNN):
     """Adds the ops of the sparse path. Logs what tt-metal hashes: names, shapes, and offsets of slices."""
 
     MathFidelity = SimpleNamespace(HiFi4="hifi4", HiFi2="hifi2")
+    BufferType = SimpleNamespace(DRAM="dram")
 
     def __init__(self) -> None:
         super().__init__()
@@ -67,7 +72,8 @@ class FakeTTNN(FakeMeshTTNN):
         self.log: List[Any] = []
         self.experimental = SimpleNamespace(
             slice_write=self.slice_write, indexer_score_dsa=self.indexer_score_dsa, topk_large_indices=self.topk_large_indices)
-        self.transformer = SimpleNamespace(sparse_sdpa=self.sparse_sdpa, SparseKVFormat=SimpleNamespace(BFLOAT16="bf16"))
+        self.transformer = SimpleNamespace(
+            sparse_sdpa=self.sparse_sdpa, scaled_dot_product_attention=self.causal_sdpa, SparseKVFormat=SimpleNamespace(BFLOAT16="bf16"))
 
     def new(self, shards, dtype) -> MeshTensor:
         t = Tensor([s.to(TORCH_DTYPE[dtype]) for s in shards], dtype)
@@ -80,9 +86,24 @@ class FakeTTNN(FakeMeshTTNN):
     def WormholeComputeKernelConfig(self, **k):
         return k
 
+    SDPAProgramConfig = WormholeComputeKernelConfig
+
+    def tilize(self, t):
+        return self.each(lambda x: x.clone(), t)
+
+    def causal_sdpa(self, q, k, v, *, is_causal, scale, program_config, compute_kernel_config, attn_mask=None):
+        def attend(q, k, v, *mask):
+            q, k, v = q.float(), k.float(), v.float()
+            seen = mask[0].eq(0) if mask else torch.ones(q.shape[-2], k.shape[-2], dtype=torch.bool).tril()
+            return (q @ k.mT * scale).masked_fill(~seen, float("-inf")).softmax(-1) @ v
+        assert is_causal == (attn_mask is None)
+        return self.each(attend, q, k, v, *([] if is_causal else [attn_mask]), dtype="bfloat16")
+
     def empty(self, shape, *, dtype, layout, device, memory_config):
         old = torch.full(shape, 7e3, dtype=TORCH_DTYPE[dtype])  # left over from another prompt
-        return self.new([old.clone() for _ in range(CHIPS)], dtype)
+        out = self.new([old.clone() for _ in range(CHIPS)], dtype)
+        out.layout = layout
+        return out
 
     def linear(self, x, w, *, dtype, compute_kernel_config):
         self.log.append(("linear", x.shape))
@@ -181,18 +202,18 @@ class FakeTTNN(FakeMeshTTNN):
     CBDescriptor = KernelDescriptor = ProgramDescriptor = Program
 
     def generic_op(self, tensors, program) -> None:
-        src, dst = tensors
-        kernel = program.kernels[0]
+        known, kernel = {t.buffer_address(): t for t in tensors}, program.kernels[0]
         lengths = {len(a) for _, a in kernel.runtime_args}
-        assert len(kernel.runtime_args) == GRID.x * GRID.y and len(lengths) == 1
-        self.log.append(("copy", tuple(kernel.compile_time_args), lengths.pop()))
-        for a, b in zip(src.shards, dst.shards):
-            a, b = a.reshape(-1, 64, a.shape[-1]), b.view(-1, 64, b.shape[-1])
-            for _, args in kernel.runtime_args:
-                assert args[:2] == [src.buffer_address(), dst.buffer_address()] and args[4] == 0
-                col, width = args[6] * 32, args[2] * 32
-                for i in range(args[7]):
-                    b[args[9 + 2 * i], :, col : col + width] = a[args[8 + 2 * i]]
+        assert len(kernel.runtime_args) in (2 * GRID.x, GRID.x * GRID.y) and len(lengths) == 1
+        self.log.append(("copy", tuple(kernel.compile_time_args), lengths.pop(), len(kernel.runtime_args)))
+        for _, args in kernel.runtime_args:
+            src, dst = known[args[0]], known[args[1]]
+            rows, col, width = args[8] * 32, args[6] * 32, args[2] * 32
+            assert args[4] == 0 and args[7] == (src.layout == self.ROW_MAJOR_LAYOUT) + 2 * (dst.layout == self.ROW_MAJOR_LAYOUT)
+            for a, b in zip(src.shards, dst.shards):
+                a, b = a.reshape(-1, rows, a.shape[-1]), b.view(-1, rows, b.shape[-1])
+                for i in range(args[9]):
+                    b[args[11 + 2 * i], :, col : col + width] = a[args[10 + 2 * i]]
 
 
 def patched(tt):
@@ -209,14 +230,14 @@ def patched(tt):
 
 
 class Setup:
-    def __init__(self, tt, pool_blocks: int = 400) -> None:
+    def __init__(self, tt, pool_blocks: int = 400, rows: bool = False) -> None:
         g = torch.Generator().manual_seed(0)
         w = lambda n: torch.randn((DIM, n), generator=g) / DIM ** 0.5
         same = lambda t, dtype="bfloat16": tt.new([t] * CHIPS, dtype)
         self.q, self.wo = w(4096), torch.randn((4096, DIM), generator=g) / 64
         self.k, self.v, self.ik, self.iq, self.iw = w(256), w(256), w(128), w(4 * 128), w(32).abs()
         self.layer = SimpleNamespace(
-            md="md", cfgs={"hifi4_fp32": None, "hifi2_fp32": None}, topk=TOPK, scale=1.0, idx_head_dim=128, idx_norm_eps=1e-6,
+            md=SimpleNamespace(compute_with_storage_grid_size=lambda: GRID), cfgs={"hifi4_fp32": None, "hifi2_fp32": None}, topk=TOPK, scale=1.0, idx_head_dim=128, idx_norm_eps=1e-6,
             wq=tt.new(self.q.chunk(CHIPS, 1), "float32"), wk=same(self.k), wv=same(self.v),
             wo=tt.new(self.wo.chunk(CHIPS, 0), "float32"),
             idx_w_proj=same(self.iw), idx_wq_b=same(self.iq), idx_q_norm_w=None, idx_q_norm_b=None,
@@ -225,6 +246,8 @@ class Setup:
         self.layer.compute_indexer_k = lambda x: tt.linear(x, w_ik, dtype="float32", compute_kernel_config=None)
         cache = lambda d: tt.new([torch.zeros((pool_blocks, 1, 64, d)) for _ in range(CHIPS)], "bfloat16")
         self.caches = dict(k_cache_paged=cache(256), v_cache_paged=cache(256), idx_k_cache_paged=cache(128))
+        if rows:
+            self.caches["k_cache_paged"].layout = self.caches["v_cache_paged"].layout = tt.ROW_MAJOR_LAYOUT
         self.workspace = sp.SparsePrefillWorkspace("md")
 
     def state(self, table):
@@ -304,6 +327,40 @@ def check_values(tt, lengths) -> None:
 def test_values(lengths=(4096 + 33, 4096 + 130)) -> None:
     """Chunks of 4,096 tokens, then one of 64 (padded to 128 for the split over the chips) or 256."""
     on_fake_device(lambda tt: check_values(tt, lengths))
+
+
+def test_a_pool_of_rows() -> None:
+    """The same outputs and the same K, V and index keys as with a pool of tiles, for whole prompts of all kinds of chunks."""
+    def copy_rows_of_tiles(src, dst, *, rows, dst_row):
+        for a, b in zip(src.shards, dst.shards):
+            b.view(-1, b.shape[-1])[dst_row : dst_row + rows] = a[0, 0, :rows]
+
+    def body(tt):
+        tiles, rows = Setup(tt), Setup(tt, rows=True)
+        for n in (30, 300, 1900, 4096 + 33, 4096 + 130):
+            for table in (list(range(1, 80)), shuffled(79, 2)):
+                x = prompt(n)
+                for t in (t for cache in (*tiles.caches.values(), *rows.caches.values()) for t in cache.shards):
+                    t.zero_()  # as `prepare_blocks` does
+                a, b = run(tt, tiles, x, table), run(tt, rows, x, table)
+                assert all(torch.equal(a[c], b[c]) for c in a), (n, table[:3])
+                for name, cache in tiles.caches.items():
+                    assert torch.equal(cache.shards[0], rows.caches[name].shards[0]), (n, table[:3], name)
+        for table in (list(range(1, 80)), shuffled(79, 2)):  # a second chunk that ends below 2,048 tokens reads the first one back
+            for used in (256, 100):
+                got = []
+                for s in (tiles, rows):
+                    state = s.state(table)
+                    for size, stop in ((512, 512), (256, 512 + used)):
+                        x_tt = tt.new([torch.nn.functional.pad(prompt(1024)[state.cur_len : stop], (0, 0, 0, size - stop + state.cur_len))[None, None]] * CHIPS, "bfloat16")
+                        before, valid = tt.allocated(), stop - state.cur_len
+                        y = pf._dsa_chunk_prefill(s.layer, x_tt, state, size, "replicate", valid_len=valid, sparse=s.workspace)
+                    got.append(y.shards[0][0, 0, :used].clone())
+                    y.deallocate()
+                    assert not tt.allocated() - before, "a tensor of the chunk is still allocated"
+                assert torch.equal(*got), (table[:3], used)
+    with patch.object(sys.modules[__name__], "TOPK", 2048), patch.object(tile_copy, "copy_rows_of_tiles", copy_rows_of_tiles):
+        on_fake_device(body)
 
 
 def test_no_new_shapes_after_the_warmup() -> None:
@@ -394,15 +451,25 @@ int main(int argc, char** argv) {{
     return exe
 
 
+def stored(t: torch.Tensor, rows: bool) -> bytes:
+    """The bytes of INT16 [rows, width] in DRAM."""
+    r, c = t.shape
+    faces = t if rows else t.reshape(r // 32, 2, 16, c // 32, 2, 16).permute(0, 3, 1, 4, 2, 5)
+    return faces.contiguous().numpy().tobytes()
+
+
 def kernel_matches(source: str) -> bool:
-    """The kernel, fed by the real wrapper, against the copy written in tiles."""
+    """The kernel, fed by the real wrapper, against the copy written in numbers."""
     def body(tt):
         g = torch.Generator().manual_seed(3)
         with tempfile.TemporaryDirectory() as tmp:
             exes = {room: compile_kernel(Path(tmp), room, source) for room in bc.PAIRS_PER_CORE}
-            for src_width, src_col, dst_width, col, n, raw_side in (
-                (256, 0, 512, 256, 64, ""), (256, 0, 512, 0, 1, ""), (128, 0, 128, 0, 500, ""), (256, 0, 256, 0, 110, ""),
-                (256, 0, 640, 256, 32, "dst"), (640, 512, 128, 0, 128, "src"),
+            for src_width, src_col, dst_width, col, n, raw_side, src_rows, dst_rows, height in (
+                (256, 0, 512, 256, 64, "", 0, 0, 64), (256, 0, 512, 0, 1, "", 0, 0, 64), (128, 0, 128, 0, 500, "", 0, 0, 64), (256, 0, 256, 0, 110, "", 0, 0, 64),
+                (256, 0, 640, 256, 32, "dst", 0, 0, 64), (640, 512, 128, 0, 128, "src", 0, 0, 64),
+                (256, 0, 256, 0, 64, "", 0, 1, 64), (256, 0, 512, 256, 130, "", 1, 1, 64), (256, 0, 512, 0, 9, "", 1, 1, 64), (128, 0, 128, 0, 30, "", 1, 0, 64),
+                (256, 0, 640, 256, 32, "dst", 1, 0, 64), (640, 256, 256, 0, 32, "src", 0, 1, 64),
+                (256, 0, 256, 0, 21, "", 0, 1, 32), (128, 0, 128, 0, 5, "", 0, 0, 32), (256, 0, 256, 0, 5, "", 0, 1, 64),
             ):
                 width = min(src_width, dst_width)
                 blocks, targets = 600, max(n, 64)
@@ -413,27 +480,30 @@ def kernel_matches(source: str) -> bool:
                     given = {f"{raw_side}_width": src_width if raw_side == "src" else dst_width}
                 a, b = (tt.new([t] * CHIPS, "bfloat16") for t in (src, dst))
                 if raw_side:
-                    (a if raw_side == "src" else b).layout = "rm"
+                    (a if raw_side == "src" else b).layout = tt.ROW_MAJOR_LAYOUT
+                for t, rows in ((a, src_rows), (b, dst_rows)):
+                    if rows:
+                        t.layout = tt.ROW_MAJOR_LAYOUT
                 pairs = list(zip(torch.randperm(blocks, generator=g)[:n].tolist(), torch.randperm(targets, generator=g)[:n].tolist()))
                 programs = []
                 with patch.object(tt, "generic_op", lambda tensors, program: programs.append(program), create=True):
-                    bc.copy_blocks(a, b, pairs, src_col=src_col, dst_col=col, **given)
+                    if height == 32 or n == 5:
+                        bc.copy_blocks_of([(a, b, pairs[:3]), (a, b, pairs[3:])], rows=height)
+                    else:
+                        bc.copy_blocks(a, b, pairs, src_col=src_col, dst_col=col, **given)
                 kernel = programs[0].kernels[0]
-                raw = lambda rows, w: torch.randint(0, 256, (rows // 32 * (w // 32), 2048), dtype=torch.uint8, generator=g)
-                s_raw, d_raw = raw(blocks * 64, src_width), raw(targets * 64, dst_width)
-                want, W, S, D = d_raw.clone(), width // 32, src_width // 32, dst_width // 32
+                numbers = lambda rows, w: torch.randint(-32768, 32768, (rows, w), dtype=torch.int16, generator=g)
+                s_raw, d_raw = numbers(blocks * 64, src_width), numbers(targets * 64, dst_width)
+                want = d_raw.clone()
                 for s, d in pairs:
-                    for r in range(2):
-                        at = (2 * d + r) * D + col // 32
-                        start = (2 * s + r) * S + src_col // 32
-                        want[at : at + W] = s_raw[start : start + W]
-                stdin = s_raw.numpy().tobytes() + d_raw.numpy().tobytes()
+                    want[d * height : (d + 1) * height, col : col + width] = s_raw[s * height : (s + 1) * height, src_col : src_col + width]
+                stdin = stored(s_raw, src_rows) + stored(d_raw, dst_rows)
                 for _, args in kernel.runtime_args:
                     args = [0, 1, *args[2:]]  # the simulator addresses tensors by number
                     stdin += torch.tensor([len(args), *args], dtype=torch.int32).numpy().tobytes()
-                done = subprocess.run([str(exes[kernel.compile_time_args[0]]), str(s_raw.numel()), str(d_raw.numel())],
+                done = subprocess.run([str(exes[kernel.compile_time_args[0]]), str(2 * s_raw.numel()), str(2 * d_raw.numel())],
                                       input=stdin, capture_output=True, timeout=60)
-                if done.returncode or done.stdout != want.numpy().tobytes():
+                if done.returncode or done.stdout != stored(want, dst_rows):
                     return False
         return True
     return on_fake_device(body)
@@ -442,14 +512,15 @@ def kernel_matches(source: str) -> bool:
 def test_kernel() -> None:
     source = bc._KERNEL.read_text()
     assert kernel_matches(source)
-    for old, new in (("dst_col + w)", "w)"), ("(to + r) * dst_width", "(to + r) * width"),
-                     ("(from + r) * src_width", "(from + r) * width"), ("src_col + w)", "w)"), ("* 2;  // first", ";  // first")):
+    for old, new in (("* side.width + side.col + t", "* side.width + t"), ("t / width) * side.width", "t / width) * width"),
+                     ("+ side.col * kRow", ""), ("(piece * height + t", "(piece * 2 + t"), ("piece * height * 32 + r", "piece * 64 + r"), ("side.width * kRow : kTile", "width * kRow : kTile"),
+                     ("(half & 1u) * 512", "(half & 1u) * 1024"), ("(r & 16u) * 64", "(r & 16u) * 32"), ("height, width, dst.rows)", "height, width, true)")):
         assert source.count(old) == 1, old
         assert not kernel_matches(source.replace(old, new)), f"not noticed: {old} -> {new}"
 
 
 def main() -> int:
-    for test in (test_values, test_no_new_shapes_after_the_warmup, test_mutations, test_bad_blocks_are_rejected, test_kernel):
+    for test in (test_values, test_a_pool_of_rows, test_no_new_shapes_after_the_warmup, test_mutations, test_bad_blocks_are_rejected, test_kernel):
         test()
         print(f"PASS {test.__name__}", flush=True)
     print("ALL PASSED")

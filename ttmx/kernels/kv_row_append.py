@@ -20,7 +20,9 @@ def append_kv_rows(
     caches: Sequence[Tuple[ttnn.Tensor, ttnn.Tensor]], positions: ttnn.Tensor, page_table: ttnn.Tensor, *, rows: int,
     first_block: int = 1,
 ) -> None:
-    """For each (new rows [1, 1, rows, D], cache [blocks, 1, 64, D]), both BF16 tiles, write row b to `positions[b]`.
+    """For each (new rows [1, 1, rows, D] in tiles, cache [blocks, 1, 64, D] in DRAM), both BF16, write row b to `positions[b]`.
+
+    A cache is tiles, or rows of numbers with a page for every row; one launch can fill both kinds.
 
     `positions` is INT32 [rows] (-1: skip the row), `page_table` INT32 [rows, blocks per user], both row-major. Rows that
     would go to a block before `first_block` are skipped: 1 for a shared pool, 0 for a cache of one user.
@@ -28,9 +30,9 @@ def append_kv_rows(
     pos_page, table_width = int(positions.shape[-1]), int(page_table.shape[-1])
     if not 1 <= rows <= 32 or pos_page != rows or int(page_table.shape[0]) != rows:
         raise ValueError(f"append_kv_rows: rows={rows}, positions {pos_page}, page table {tuple(page_table.shape)}")
-    layouts = {tuple(_accessor_args(src) + _accessor_args(dst)) for src, dst in caches}
-    if len(layouts) != 1:
-        raise ValueError("append_kv_rows: all sources, and all caches, must be stored the same way")
+    layouts = {tuple(_accessor_args(src)) for src, _ in caches}
+    if len(layouts) != 1 or any(dst.memory_config().buffer_type != ttnn.BufferType.DRAM for _, dst in caches):
+        raise ValueError("append_kv_rows: all sources must be stored the same way, and all caches in DRAM")
     cores = [ttnn.CoreCoord(i, 0) for i in range(len(caches))]
     core_set = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
     runtime = []
@@ -43,6 +45,7 @@ def append_kv_rows(
         runtime.append((core, [
             src.buffer_address(), dst.buffer_address(), positions.buffer_address(), page_table.buffer_address(),
             width // 32, rows, table_width, int(dst.shape[0]), first_block,
+            int(dst.layout == ttnn.ROW_MAJOR_LAYOUT),
         ]))
     kernel = ttnn.KernelDescriptor(
         kernel_source=str(_KERNEL),

@@ -72,7 +72,7 @@ class ManyTensors(blocks.FakeTTNN):
         known, (kernel,) = {t.buffer_address(): t for t in tensors}, program.kernels
         self.launches = getattr(self, "launches", 0) + 1
         for core, args in kernel.runtime_args:
-            if args[7]:
+            if args[9]:
                 one = SimpleNamespace(kernels=[SimpleNamespace(compile_time_args=kernel.compile_time_args, runtime_args=[(core, args)])])
                 super().generic_op([known[args[0]], known[args[1]]], one)
 

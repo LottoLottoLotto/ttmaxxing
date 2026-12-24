@@ -32,7 +32,8 @@ from ttmx.kernels.d3_ops import (
     decode_minp_rows,
 )
 from ttmx.kernels.k1_moe import NemoChonkFusedRouter
-from ttmx.blocks.dsa import alloc_lc1_scratch_bufs
+from ttmx.kernels.kv_block_copy import holds_rows
+from ttmx.blocks.dsa import alloc_first_rows, alloc_lc1_scratch_bufs
 from ttmx.backend.ttnn.lifecycle import TraceAllocationAuditor
 from ttmx.backend.ttnn.trace_arena import corruptible_allocation_scope
 from ttmx.models.nemochonk.model import NemoChonkModelTT
@@ -92,7 +93,7 @@ class NemoChonkSpecRunner:
         else:
             self.states = {
                 blk.mixer_idx: model.mixers[blk.mixer_idx].init_state(include_legacy_conv=False) if blk.mixer_type == "M"
-                else model.mixers[blk.mixer_idx].init_state(max_seq_len=max_seq_len, block_size=64) for blk in model.blocks}
+                else model.mixers[blk.mixer_idx].init_state(max_seq_len=max_seq_len, block_size=64, in_rows=env_flag("TTMX_ROW_POOL")) for blk in model.blocks}
         self.gdp_ids = [blk.mixer_idx for blk in model.blocks if blk.mixer_type == "M"]
         self.dsa_ids = [blk.mixer_idx for blk in model.blocks if blk.mixer_type == "*"]
 
@@ -110,6 +111,13 @@ class NemoChonkSpecRunner:
             {M: alloc_lc1_scratch_bufs(self.md, M, K=2048, layer_keys=self.dsa_ids) for M in (1, *self.verify_widths)}
             if self.use_lc1_sparse else {}
         )
+        if holds_rows(self.states[self.dsa_ids[0]].k_cache_paged):
+            if not self.use_fused_append:
+                raise ValueError("TTMX_ROW_POOL needs TTMX_LONE_FUSED_APPEND, and no dense attention")
+            if self._short_kv_len is not None:
+                first_rows = alloc_first_rows(self.md, self._short_kv_len)
+                for bufs in self.lc1_bufs.values():
+                    bufs["first_rows"] = first_rows
         self.tok_m1 = ttnn.from_torch(torch.zeros((1, 1), dtype=torch.int32), device=self.md, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.pos_m1 = ttnn.from_torch(torch.zeros((1,), dtype=torch.int32), device=self.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
         self.pos_f_m1 = ttnn.from_torch(torch.zeros((1, 1, 1, 1), dtype=torch.float32), device=self.md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.rep)

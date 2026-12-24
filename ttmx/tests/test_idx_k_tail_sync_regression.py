@@ -25,6 +25,8 @@ sys.path.insert(0, str(ROOT))
 
 
 class _FakeTTTensor:
+    layout = "tile"
+
     def __init__(self, data: torch.Tensor) -> None:
         self.data = data
         self.shape = tuple(data.shape)

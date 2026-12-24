@@ -4,7 +4,7 @@
 // Runs nemochonk_kv_row_append.cpp on the host for one cache. Tensors are byte arrays; every NoC transfer is checked
 // for its tensor's bounds, for L1 bounds and for Blackhole's alignment rules (DRAM reads: L1 and DRAM address equal
 // modulo 64; writes: modulo 16).
-// usage: sim <width in tiles> <rows> <table width> <num blocks> <L1 bytes>
+// usage: sim <width in tiles> <rows> <table width> <num blocks> <L1 bytes> <first block> <1 if the cache holds rows of numbers>
 //   stdin: source tiles, positions, page table (rows padded to 64 bytes), cache; stdout: the cache afterwards
 #include <sys/mman.h>
 
@@ -32,11 +32,13 @@ uint32_t get_write_ptr(uint32_t) { return sim::l1; }
 template <int N> struct TensorAccessorArgs {
     static constexpr int next_compile_time_args_offset() { return N + 1; }
 };
+namespace tensor_accessor { template <bool> int make_interleaved_dspec() { return 0; } }
 struct TensorAccessor {
     uint32_t tag, page;
     template <class A> TensorAccessor(A, uint32_t address, uint32_t bytes) : tag(address), page((bytes + 63) & ~63u) {}
     uint64_t get_noc_addr(uint32_t id) const { return uint64_t(tag) << 48 | uint64_t(id) * page; }
 };
+uint64_t get_noc_addr(uint32_t id, const TensorAccessor& t) { return t.get_noc_addr(id); }
 uint8_t* access(uint64_t noc, uint32_t l1, uint32_t bytes, uint32_t align) {
     auto& t = sim::tensors[noc >> 48];
     const uint64_t at = noc & 0xFFFFFFFFFFFF;
@@ -73,7 +75,8 @@ int main(int, char** argv) {
     for (auto t : {sim::SRC, sim::POS, sim::TABLE, sim::DST})
         if (std::fread(sim::tensors[t].data(), 1, sim::tensors[t].size(), stdin) != sim::tensors[t].size())
             sim::fail("short input", t);
-    sim::args = {sim::SRC, sim::DST, sim::POS, sim::TABLE, width, rows, table, blocks, uint32_t(std::atoi(argv[6]))};
+    sim::args = {sim::SRC, sim::DST, sim::POS, sim::TABLE, width, rows, table, blocks, uint32_t(std::atoi(argv[6])),
+                 uint32_t(std::atoi(argv[7]))};
     kernel_main();
     std::fwrite(sim::tensors[sim::DST].data(), 1, sim::tensors[sim::DST].size(), stdout);
 }

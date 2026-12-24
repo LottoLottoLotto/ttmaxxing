@@ -16,7 +16,7 @@ from typing import List, Sequence
 import ttnn
 
 from ttmx.blocks.ops import all_gather_tp, exact_layernorm, safe_reshape_tile
-from ttmx.kernels.kv_block_copy import BLOCK_ROWS, copy_blocks
+from ttmx.kernels.kv_block_copy import BLOCK_ROWS, copy_blocks, holds_rows
 
 MAX_TOKENS = 262144
 QUERY_STEP = 1024  # queries scored at once: the score rows of 1,024 queries take 128 MiB per chip
@@ -49,6 +49,11 @@ class SparsePrefillWorkspace:
         if len(blocks) * BLOCK_ROWS > MAX_TOKENS:
             raise ValueError(f"{len(blocks)} blocks do not fit in the {MAX_TOKENS} rows of the sparse prefill workspace")
         copy_blocks(state.idx_k_cache_paged, self.index_keys, [(b, i) for i, b in enumerate(blocks)])
+        if holds_rows(state.k_cache_paged):
+            pairs = [(b, i) for i, b in enumerate(blocks)]
+            copy_blocks(state.v_cache_paged, self.values_keys, pairs)
+            copy_blocks(state.k_cache_paged, self.values_keys, pairs, dst_col=256)
+            return
         per_slab = _SLAB // BLOCK_ROWS
         for first in range(0, len(blocks), per_slab):
             pairs = [(b, i) for i, b in enumerate(blocks[first : first + per_slab])]

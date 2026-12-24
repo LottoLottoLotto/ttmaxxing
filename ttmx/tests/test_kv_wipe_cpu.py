@@ -17,6 +17,7 @@ from ttmx.tests import test_dangling_solo_trace_fix as _stub  # noqa: F401  (ins
 
 import torch
 
+import ttmx.kernels.kv_block_copy as block_copy
 import ttmx.kernels.kv_tile_copy as tile_copy
 from ttmx.models.nemochonk import batched_runner
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
@@ -30,8 +31,8 @@ class Tiles:
 
     dtype = "bf16"
 
-    def __init__(self, shape: Sequence[int], fill: float) -> None:
-        self.shape = tuple(shape)
+    def __init__(self, shape: Sequence[int], fill: float, layout: str = "tile") -> None:
+        self.shape, self.layout = tuple(shape), layout
         rows = shape[0] * shape[1] * shape[2]
         self.tiles = torch.full((rows // 32 * (shape[3] // 32),), fill)
 
@@ -41,6 +42,9 @@ class Tiles:
     def device(self):
         return SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10))
 
+    def memory_config(self):
+        return SimpleNamespace(buffer_type="dram")
+
     def zeroed_blocks(self) -> List[int]:
         per_block = self.tiles.view(self.shape[0], -1)
         assert ((per_block == 0).all(1) == (per_block == 0).any(1)).all(), "a block is wiped in part"
@@ -48,12 +52,22 @@ class Tiles:
 
 
 def fake_ttnn() -> MagicMock:
-    tt = MagicMock(float32="fp32", bfloat16="bf16")
+    tt = MagicMock(float32="fp32", bfloat16="bf16", ROW_MAJOR_LAYOUT="rm", TILE_LAYOUT="tile")
+    tt.BufferType.DRAM = "dram"
     tt.CoreCoord.side_effect = lambda x, y: (x, y)
     tt.KernelDescriptor.side_effect = lambda **k: SimpleNamespace(**k)
     tt.ProgramDescriptor.side_effect = lambda **k: SimpleNamespace(**k)
 
     def generic_op(tensors, program) -> None:
+        if program.kernels[0].kernel_source == str(block_copy._KERNEL):
+            known = {t.buffer_address(): t for t in tensors}
+            for _, (source, target, width, _, _, _, _, layouts, height, pairs, *numbers) in program.kernels[0].runtime_args:
+                assert (width, layouts, height) == (8, 3, 2)
+                src, dst = known[source], known[target]
+                n = dst.tiles.numel() // dst.shape[0]
+                for s, d in zip(numbers[: 2 * pairs : 2], numbers[1 : 2 * pairs : 2]):
+                    dst.tiles[d * n : (d + 1) * n] = src.tiles[s * n : (s + 1) * n]
+            return
         src, dst = tensors
         for _, (_, _, begin, end, offset, _, first, src_width, width) in program.kernels[0].runtime_args:
             assert (first, src_width) == (0, width), "a wipe copies whole rows"
@@ -63,26 +77,28 @@ def fake_ttnn() -> MagicMock:
     return tt
 
 
-def wiped(blocks: Sequence[int], idx_head_dim: int = WIDTHS["idx_k"]) -> Dict[str, List[int]]:
+def wiped(blocks: Sequence[int], idx_head_dim: int = WIDTHS["idx_k"], layout: str = "tile") -> Dict[str, List[int]]:
     """The physical blocks that are zero in each pool after `prepare_blocks(blocks)`."""
-    pools = {name: Tiles((BLOCKS, 1, 64, w), 1.0) for name, w in WIDTHS.items()}
+    pools = {name: Tiles((BLOCKS, 1, 64, w), 1.0, layout if name != "idx_k" else "tile") for name, w in WIDTHS.items()}
     r = object.__new__(NemoChonkBatchedRunner)
     vars(r).update(
         md=None, _use_shared_dsa_pool=True, _zero_chunk_rows=2048, dsa_ids=[LAYER], _idx_head_dim=idx_head_dim,
         dsa_k_pool={LAYER: pools["k"]}, dsa_v_pool={LAYER: pools["v"]}, dsa_idx_k_pool={LAYER: pools["idx_k"]},
         _zero_kv_chunk=Tiles((1, 1, 2048, 256), 0.0), _zero_ik_chunk=Tiles((1, 1, 2048, idx_head_dim), 0.0),
+        _zero_block=Tiles((1, 1, 64, 256), 0.0, "rm"), mtp_k_pool=None,
     )
     tt = fake_ttnn()
-    with patch.object(tile_copy, "ttnn", tt), patch.object(batched_runner, "ttnn", tt):
+    with patch.object(tile_copy, "ttnn", tt), patch.object(batched_runner, "ttnn", tt), patch.object(block_copy, "ttnn", tt):
         r.prepare_blocks(blocks)
     return {name: pool.zeroed_blocks() for name, pool in pools.items()}
 
 
 def test_only_the_given_blocks_are_wiped() -> None:
     # The second user of the failing card run (2,600 tokens after one of 2,500), one block, and scattered ones.
-    for blocks in (list(range(43, 86)), [7], [3, 4, 9, 120, 121, 122, 199]):
-        for pool, got in wiped(blocks).items():
-            assert got == sorted(blocks), f"{pool}: wiped {got}, asked for {blocks}"
+    for layout in ("tile", "rm"):
+        for blocks in (list(range(43, 86)), [7], [3, 4, 9, 120, 121, 122, 199], list(range(5, 180))):
+            for pool, got in wiped(blocks, layout=layout).items():
+                assert got == sorted(blocks), f"{pool}, {layout}: wiped {got}, asked for {blocks}"
 
 
 def test_a_wrong_width_is_rejected() -> None:

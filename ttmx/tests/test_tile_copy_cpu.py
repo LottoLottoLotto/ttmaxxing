@@ -23,7 +23,7 @@ SOURCE = Path(tile_copy.KERNEL_PATH).read_text()
 
 def launch(src_shape: Tuple[int, ...], dst_shape: Tuple[int, ...], **window: int) -> Tuple[Any, List[List[int]]]:
     """(what tt-metal's program cache tells programs apart by, the runtime arguments of every core)."""
-    fake, programs = MagicMock(bfloat16="bf16"), []
+    fake, programs = MagicMock(bfloat16="bf16", TILE_LAYOUT="tile"), []
     fake.CoreCoord.side_effect = lambda x, y: (x, y)
     for name in ("KernelDescriptor", "ProgramDescriptor", "CBDescriptor"):
         getattr(fake, name).side_effect = lambda **k: SimpleNamespace(**k)
@@ -32,7 +32,7 @@ def launch(src_shape: Tuple[int, ...], dst_shape: Tuple[int, ...], **window: int
     fake.TensorAccessorArgs.return_value.get_compile_time_args.return_value = [2]
     fake.generic_op.side_effect = lambda tensors, program: programs.append(program)
     grid = SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10))
-    tensor = lambda shape, tag: SimpleNamespace(shape=shape, dtype="bf16", buffer_address=lambda: tag, device=lambda: grid)
+    tensor = lambda shape, tag: SimpleNamespace(shape=shape, dtype="bf16", layout="tile", buffer_address=lambda: tag, device=lambda: grid)
     with patch.object(tile_copy, "ttnn", fake):
         tile_copy.copy_rows_of_tiles(tensor(src_shape, 0), tensor(dst_shape, 1), **window)
     (program,) = programs

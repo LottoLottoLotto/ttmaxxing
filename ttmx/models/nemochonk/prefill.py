@@ -14,7 +14,7 @@ Key design (applying P150 lessons #6, #13, #14):
 from __future__ import annotations
 
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -24,6 +24,8 @@ from nemochonk_ref import sigmoid_bias_topk
 from ttmx.core.chunk_plan import prefill_chunks
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.blocks.sparse_prefill import SparsePrefillWorkspace, sparse_attention, write_chunk
+from ttmx.kernels.kv_block_copy import copy_blocks, copy_blocks_of, holds_rows
+from ttmx.kernels.kv_row_append import append_kv_rows
 from ttmx.blocks.ops import (
     PrefillWide,
     all_gather_tp,
@@ -178,6 +180,17 @@ def _gdp_chunk_prefill(
     return out_tt
 
 
+def _rows_in_order(cache, blocks: Sequence[int], rows: int):
+    """The first `rows` rows of a K or V cache of rows, in the order of the given blocks, as tiles [1, 1, rows, 256]."""
+    whole = ttnn.empty([1, 1, len(blocks) * 64, 256], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=cache.device(), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    copy_blocks(cache, whole, [(int(b), i) for i, b in enumerate(blocks)])
+    if rows == len(blocks) * 64:
+        return whole
+    out = ttnn.slice(whole, [0, 0, 0, 0], [1, 1, rows, 256])
+    whole.deallocate(True)
+    return out
+
+
 def sync_paged_kv_to_host_for_tail(
     state_tt,
     idx_head_dim: int,
@@ -203,8 +216,14 @@ def sync_paged_kv_to_host_for_tail(
         sync_runs = coalesce_block_runs([int(bt[i]) for i in range(n_blk)])
     else:
         sync_runs = [(0, n_blk)]
-    k_flat = _ttnn.reshape(state_tt.k_cache_paged, (1, 1, cap, 256))
-    v_flat = _ttnn.reshape(state_tt.v_cache_paged, (1, 1, cap, 256))
+    in_rows = holds_rows(state_tt.k_cache_paged)
+    if in_rows:
+        blocks = [start + i for start, n in sync_runs for i in range(n)]
+        for cache, host in ((state_tt.k_cache_paged, state_tt.k_flat_host), (state_tt.v_cache_paged, state_tt.v_flat_host)):
+            rows = _rows_in_order(cache, blocks, len(blocks) * bs)
+            host[:pos0] = _ttnn.to_torch(_ttnn.get_device_tensors(rows)[0])[0, 0, :pos0, :].to(torch.bfloat16)
+            rows.deallocate(True)
+    k_flat, v_flat = (None, None) if in_rows else (_ttnn.reshape(c, (1, 1, cap, 256)) for c in (state_tt.k_cache_paged, state_tt.v_cache_paged))
     ik_flat = _ttnn.reshape(state_tt.idx_k_cache_paged, (1, 1, cap, idx_head_dim)) if has_ik else None
     l_off = 0
     for p_start, n_b in sync_runs:
@@ -212,17 +231,19 @@ def sync_paged_kv_to_host_for_tail(
         r_rows = min(pos0 - l_off, n_b * bs)
         # Align slice end up to 32 (tile height) for fast on-device slice, then trim to r_rows on host
         r_aligned = min(cap - r0, ((r_rows + 31) // 32) * 32)
-        ks = _ttnn.slice(k_flat, [0, 0, r0, 0], [1, 1, r0 + r_aligned, 256])
-        vs = _ttnn.slice(v_flat, [0, 0, r0, 0], [1, 1, r0 + r_aligned, 256])
-        state_tt.k_flat_host[l_off : l_off + r_rows] = _ttnn.to_torch(_ttnn.get_device_tensors(ks)[0])[0, 0, :r_rows, :].to(torch.bfloat16)
-        state_tt.v_flat_host[l_off : l_off + r_rows] = _ttnn.to_torch(_ttnn.get_device_tensors(vs)[0])[0, 0, :r_rows, :].to(torch.bfloat16)
-        ks.deallocate(True); vs.deallocate(True)
+        if not in_rows:
+            ks = _ttnn.slice(k_flat, [0, 0, r0, 0], [1, 1, r0 + r_aligned, 256])
+            vs = _ttnn.slice(v_flat, [0, 0, r0, 0], [1, 1, r0 + r_aligned, 256])
+            state_tt.k_flat_host[l_off : l_off + r_rows] = _ttnn.to_torch(_ttnn.get_device_tensors(ks)[0])[0, 0, :r_rows, :].to(torch.bfloat16)
+            state_tt.v_flat_host[l_off : l_off + r_rows] = _ttnn.to_torch(_ttnn.get_device_tensors(vs)[0])[0, 0, :r_rows, :].to(torch.bfloat16)
+            ks.deallocate(True); vs.deallocate(True)
         if ik_flat is not None:
             iks = _ttnn.slice(ik_flat, [0, 0, r0, 0], [1, 1, r0 + r_aligned, idx_head_dim])
             state_tt.idx_k_cache[l_off : l_off + r_rows] = _ttnn.to_torch(_ttnn.get_device_tensors(iks)[0])[0, 0, :r_rows, :].float()
             iks.deallocate(True)
         l_off += r_rows
-    k_flat.deallocate(False); v_flat.deallocate(False)
+    if not in_rows:
+        k_flat.deallocate(False); v_flat.deallocate(False)
     if ik_flat is not None:
         ik_flat.deallocate(False)
     state_tt._host_synced_len = pos0
@@ -289,7 +310,6 @@ def _dsa_chunk_prefill(
 
     if use_dev_dsa:
         from ttmx.core.kv_pool import coalesce_block_runs
-        from ttmx.kernels.kv_block_copy import copy_blocks_of
         from ttmx.kernels.kv_tile_copy import copy_rows_of_tiles
         cap = state_tt.k_cache_paged.shape[0] * bs
         ik_bf16 = ttnn.typecast(ik_tt, ttnn.bfloat16) if (ik_tt is not None and getattr(state_tt, "idx_k_cache_paged", None) is not None) else None
@@ -342,7 +362,11 @@ def _dsa_chunk_prefill(
             caches.append((ik_bf16, state_tt.idx_k_cache_paged))
         first, last = pos0 // bs, (pos1_write - 1) // bs
         runs = [(first, last + 1 - first)] if bt is None else coalesce_block_runs(bt[first : last + 1])
-        if len(runs) == 1:
+        if len(runs) == 1 and holds_rows(state_tt.k_cache_paged):
+            unit = bs if C % bs == 0 and pos0 % bs == 0 else 32
+            to = (runs[0][0] * bs + pos0 % bs) // unit
+            copy_blocks_of([(rows, cache, [(i, to + i) for i in range(-(-v_tiles_rows // unit))]) for rows, cache in caches], rows=unit)
+        elif len(runs) == 1:
             for rows, cache in caches:
                 copy_rows_of_tiles(rows, cache, rows=v_tiles_rows, dst_row=runs[0][0] * bs + pos0 % bs)
         elif pos0 % bs or C % bs:
@@ -355,6 +379,16 @@ def _dsa_chunk_prefill(
         if pos0 == 0:
             k_all = k_tt
             v_all = v_tt
+            own_kv = True
+        elif holds_rows(state_tt.k_cache_paged):
+            upto = pos0 if is_padded else pos1  # a padded chunk is longer than what is in the blocks
+            blocks = [int(b) for b in bt] if bt is not None else list(range(cap // bs))
+            k_all, v_all = (_rows_in_order(cache, blocks[: -(-upto // bs)], upto) for cache in (state_tt.k_cache_paged, state_tt.v_cache_paged))
+            if is_padded:
+                before, (k_all, v_all) = (k_all, v_all), (ttnn.concat([a, b], dim=2) for a, b in ((k_all, k_tt), (v_all, v_tt)))
+                for t in before:
+                    t.deallocate(True)
+            k_tt.deallocate(True); v_tt.deallocate(True)
             own_kv = True
         elif is_padded:
             # Padded chunk with pos0 > 0: read [0..pos0) from paged KV and concat with current chunk k_tt/v_tt
@@ -522,7 +556,16 @@ def _dsa_chunk_prefill(
         else:
             active_pt = state_tt.page_table
         ik_bf16_tail = ttnn.typecast(ik_tt, ttnn.bfloat16) if (ik_tt is not None and getattr(state_tt, "idx_k_cache_paged", None) is not None) else None
-        for r_i in range(vlen):
+        in_rows = holds_rows(state_tt.k_cache_paged)
+        if in_rows:
+            make = lambda t: ttnn.from_torch(t, device=dsa_layer.md, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
+            table = list(range(cap // bs)) if bt is None else [int(b) for b in bt]
+            where = [pos0 + i if i < vlen else -1 for i in range(C)]
+            positions, tables = make(torch.tensor(where, dtype=torch.int32)), make(torch.tensor([table] * C, dtype=torch.int32))
+            caches = [(k_tt, state_tt.k_cache_paged), (v_tt, state_tt.v_cache_paged)]
+            append_kv_rows(caches + ([] if ik_bf16_tail is None else [(ik_bf16_tail, state_tt.idx_k_cache_paged)]), positions, tables, rows=C, first_block=0)
+            positions.deallocate(True); tables.deallocate(True)
+        for r_i in () if in_rows else range(vlen):
             k_row = ttnn.slice(k_tt, [0, 0, r_i, 0], [1, 1, r_i + 1, 256])
             v_row = ttnn.slice(v_tt, [0, 0, r_i, 0], [1, 1, r_i + 1, 256])
             k_sh = ttnn.to_memory_config(k_row, dsa_layer.kv_sh_mem)
