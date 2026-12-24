@@ -1856,3 +1856,8 @@
 
 ## 2026-12-24 — `listen-queue`: clients that connect at the same moment no longer wait a second (CPU test only)
 - **One of eight clients got its first token 0.8 s after the others** in 5 of 15 sparkDash runs. The server's listen queue held 5 connections; the kernel dropped one more that came before the server had accepted the others, and the client tried again after a second. The queue now holds 1,024.
+
+## 2026-12-24 — `lone-chunks`: a long prompt no longer pauses between its chunks (CPU tests only)
+- **A lone long prompt had become 3 to 4% slower with `prefill-turns`:** 128K tokens 30.9 -> 31.8 s, 256K 63.6 -> 66.2 s. After every chunk the host read a hidden state that only the last chunk needs, so the cards ran dry. It is now read at the end only.
+- **Every chunk of 4,096 tokens also uploaded 72 MiB of zeros to each chip** that no chunk of 64 tokens or more uses. This applied to the prompts of a batch as well, and before to a lone prompt once.
+- The bits do not change. Times on cards are not measured yet.

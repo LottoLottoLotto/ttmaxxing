@@ -1083,12 +1083,12 @@ class NemoChonkAdapter(TTModelAdapter):
                 shape = ("solo_post_prefill", len(prompt_ids) >= PREPARED_CHUNK_LADDER[0])
                 verify_arena = lambda: self._verify_post_prefill_arena(shape_key=shape)
 
-            def prefill(start: int, stop: int, verify=verify_arena, compute_logits=True, **kw):
+            def prefill(start: int, stop: int, verify=verify_arena, more=False, **kw):
                 return self.runner.prefill_chunked_suffix(
                     prompt_ids[start:stop],
                     mtp_next_tokens=prompt_ids[start + 1 : stop + 1] if need_mtp else None,
-                    return_last_h_norm=True,
-                    compute_logits=compute_logits,
+                    return_last_h_norm=not more,  # nobody needs them in the middle of a prompt, and to read them is to wait
+                    compute_logits=not more,
                     aligned_wy_split=True,
                     pad_to_prepared_ladder=True,
                     capture_spec=(need_mtp or bool(req_verify_widths)),
@@ -1111,7 +1111,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 pos = cut
             if end < len(prompt_ids):  # the conv histories stay on the device for the next chunk
                 if pos < end:
-                    prefill(pos, end, skip_recapture=True, verify=None, compute_logits=False)
+                    prefill(pos, end, skip_recapture=True, verify=None, more=True)
                 self._solo_part = _SoloPart(end, len(prompt_ids), tuple(int(b) for b in block_table or ()), need_mtp)
                 ms = (time.perf_counter() - t_pre0) * 1000.0
                 return -1, {"prefill_path": "chunked", "prefill_ms": ms, "chunked_prefill_ms": ms, "trace_recapture_ms": 0.0}

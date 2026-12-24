@@ -901,6 +901,22 @@ def _moe_chunk_prefill(
     return out
 
 
+class _K3Buffers(dict):
+    """The buffers of the row-by-row GDP kernels for C rows, each made when it is first asked for. Chunks from 64 rows on do
+    not use them, and for 4,096 rows they are 72 MiB of zeros per chip to upload."""
+
+    SHAPES = {"q_c": (1, 128), "k_c": (3, 128), "v_c": (3, 64), "k2_out": (1, 64)}  # rows per token, width
+
+    def __init__(self, md, rep, C: int) -> None:
+        super().__init__()
+        self._make = lambda rows, width: ttnn.from_torch(
+            torch.zeros((1, 6, C * rows, width), dtype=torch.float32), device=md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
+
+    def __missing__(self, name: str):
+        self[name] = self._make(*self.SHAPES[name])
+        return self[name]
+
+
 def _collect_yield_live_tensors(
     streams: Sequence[object],
     k3_bufs_cache: Dict[int, dict],
@@ -1046,15 +1062,6 @@ def prefill_chunked(
 
     sparse = model.sparse_prefill_workspace()
     k3_bufs_cache: Dict[int, dict] = {}
-    def _get_k3_bufs(C_cur: int) -> dict:
-        if C_cur not in k3_bufs_cache:
-            k3_bufs_cache[C_cur] = {
-                "q_c": ttnn.from_torch(torch.zeros((1, 6, C_cur, 128), dtype=torch.float32), device=md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
-                "k_c": ttnn.from_torch(torch.zeros((1, 6, C_cur * 3, 128), dtype=torch.float32), device=md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
-                "v_c": ttnn.from_torch(torch.zeros((1, 6, C_cur * 3, 64), dtype=torch.float32), device=md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
-                "k2_out": ttnn.from_torch(torch.zeros((1, 6, C_cur, 64), dtype=torch.float32), device=md, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
-            }
-        return k3_bufs_cache[C_cur]
 
     k1_prefill_bufs = None
     if getattr(model, "use_k1", False) and (not pad_to_prepared_ladder) and (T < 64 or (T % 32 != 0)):
@@ -1126,7 +1133,7 @@ def prefill_chunked(
             if blk.mixer_type == "M":
                 if use_k3:
                     mixer_out = model.mixers[mi].forward_k2_k3_inplace(
-                        attn_in, states[mi], C, _get_k3_bufs(C), save_snaps=False,
+                        attn_in, states[mi], C, k3_bufs_cache.setdefault(C, _K3Buffers(md, rep, C)), save_snaps=False,
                         gdp_wo_hook=hessian_hook,
                         debug_hook=(lambda k, t: layer_hook(k, t, vlen)) if (layer_hook is not None and mi == 0) else None,
                         valid_len=vlen if is_padded else None,

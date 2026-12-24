@@ -67,7 +67,7 @@ def host_array(role: Tuple[str, Tuple[int, ...]], C: int, tokens: List[int]) -> 
     where, shape = role
     n = len(tokens)
     valid = (torch.arange(C) < n).float()
-    if where == "_get_k3_bufs" or shape == (1, 1, 1, 3072):
+    if shape == (1, 1, 1, 3072):
         return None
     if shape == (1, C):  # the tokens, and for the draft head the token after each
         text = tokens if where == "prefill_chunked" else tokens[1:]

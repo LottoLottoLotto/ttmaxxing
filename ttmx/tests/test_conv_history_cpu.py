@@ -24,6 +24,7 @@ from ttmx.core.interfaces import SamplingConfig
 from ttmx.models.nemochonk import adapter as adapter_mod
 from ttmx.models.nemochonk.adapter import NemoChonkAdapter
 from ttmx.models.nemochonk.prefill import prefill_chunked
+from ttmx.models.nemochonk.spec_runner import NemoChonkSpecRunner
 
 Kernels = List[Tuple[int, str]]  # (chunk size, conv kernel)
 
@@ -127,6 +128,21 @@ def test_two_prompts_in_turns_and_a_cancelled_one() -> None:
     assert len(Tensor.live) == 2
 
 
+def test_the_middle_of_a_lone_prompt_waits_for_nothing() -> None:
+    """A read lets the device run dry between two chunks. Nor may a chunk upload buffers that only the row-by-row kernels use."""
+    a, gdp = make()
+    runner = SimpleNamespace(model=a.model, md=MagicMock(), sess=MagicMock(_captured_traces={}), states={0: gdp.init_state()}, mtp=None, gdp_ids=[0], can_verify=lambda n: False,
+                             _release_own_traces=lambda: None, drop_deferred_traces=lambda: None, reset_states=lambda: None)
+    runner.prefill_chunked_suffix = lambda *args, **kw: NemoChonkSpecRunner.prefill_chunked_suffix(runner, *args, **kw)
+    a.runner, a._batched, ids, uploads, reads = runner, None, list(range(12000)), [], []
+    with patch.object(adapter_mod.ttnn, "from_torch", lambda t, **k: uploads.append(t.numel()) or MagicMock(), create=True), \
+            patch.object(adapter_mod.ttnn, "to_torch", lambda *args, **k: reads.append(args), create=True):
+        for start in (0, 4096):
+            a.prefill_chunk(0, ids[start : start + 4096], start, (), SamplingConfig(temperature=0.0, spec_k=0), is_final=False, full_prompt_ids=ids)
+    assert gdp.kernels == [(4096, "parallel")] * 2 and not reads, (gdp.kernels, len(reads))
+    assert uploads == [4096] * 2, uploads  # the tokens
+
+
 def test_arena_check_sees_every_history() -> None:
     """While a prompt yields to the live traces, the arena check needs the histories of the other prompts too."""
     a, _ = make()
@@ -177,7 +193,7 @@ def test_mutation_history_freed_after_each_call() -> None:
 def main() -> int:
     for test in (
         test_chunk_by_chunk_equals_one_call, test_two_prompts_in_turns_and_a_cancelled_one,
-        test_mutation_history_freed_after_each_call, test_arena_check_sees_every_history, test_mutation_history_not_listed,
+        test_the_middle_of_a_lone_prompt_waits_for_nothing, test_mutation_history_freed_after_each_call, test_arena_check_sees_every_history, test_mutation_history_not_listed,
     ):
         on_fake_device(test)
     print("ALL PASSED")
