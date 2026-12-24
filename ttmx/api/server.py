@@ -1654,6 +1654,9 @@ class EngineClient(_Engine):
 class TTMXHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    # Python's default is 5: of eight clients that connect at once, the kernel drops the one that finds the queue full, and it
+    # tries again after a whole second.
+    request_queue_size = 1024
 
     def __init__(
         self,

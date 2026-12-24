@@ -248,6 +248,20 @@ def test_a_kept_connection_is_as_fast() -> None:
         assert sorted(ms)[10] < 20.0, ms  # 41 when the body waits for the header to be acknowledged
 
 
+def test_many_connect_at_once() -> None:
+    """All get through although the server, busy with something else, accepts nobody for a while."""
+    srv = TTMXHTTPServer(("127.0.0.1", 0), InProcessEngine(Model(), total_slots=1), FakeTokenizer(), model_name="fake")
+    clients = []
+    try:
+        for _ in range(100):
+            clients.append(socket.create_connection(srv.server_address, timeout=0.5))
+    finally:
+        for client in clients:
+            client.close()
+        srv.server_close()
+        srv.engine.close()
+
+
 def test_engine_errors() -> None:
     for engine in engines():
         with serve(engine) as at, contextlib.redirect_stderr(io.StringIO()):
@@ -421,7 +435,7 @@ def main() -> int:
     engine = InProcessEngine(FakeModelAdapter(max_seq_len=4096), total_slots=1)
     works.want = [v for k, v in engine.generate(IDS["prompt_token_ids"], IDS["max_tokens"]) if k == "tok"]
     engine.close()
-    for test in (test_token_ids, test_the_line_protocol_checks_by_itself, test_wrong_values, test_a_body_that_does_not_come, test_a_kept_connection_is_as_fast, test_engine_errors, test_health,
+    for test in (test_token_ids, test_the_line_protocol_checks_by_itself, test_wrong_values, test_a_body_that_does_not_come, test_a_kept_connection_is_as_fast, test_many_connect_at_once, test_engine_errors, test_health,
                  test_clients_that_leave, test_fuzz):
         t0 = time.monotonic()
         with contextlib.redirect_stderr(io.StringIO()):

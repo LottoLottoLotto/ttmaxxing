@@ -1853,3 +1853,6 @@
 - **At every chunk, prompts of one chunk (up to 2,048 tokens, or exactly 4,096) go first.** For that a longer one gets at least half of the prefill time, however many short ones come: its prefill takes at most twice as long as without them. Of several long ones, every second chunk goes to the one with the least left, the others to the one that has waited longest.
 - The KV blocks of new short prompts are wiped before the next chunk starts, and prompts below 17 tokens also join the steps between the layers of a chunk when nobody else decodes.
 - Checks: `behind_long` in `run_neighbour_gate.py`, and in the soak test a limit for the first token of prompts up to 2,048 tokens when a slot is free (`--max-first-s`, 5 s).
+
+## 2026-12-24 — `listen-queue`: clients that connect at the same moment no longer wait a second (CPU test only)
+- **One of eight clients got its first token 0.8 s after the others** in 5 of 15 sparkDash runs. The server's listen queue held 5 connections; the kernel dropped one more that came before the server had accepted the others, and the client tried again after a second. The queue now holds 1,024.
