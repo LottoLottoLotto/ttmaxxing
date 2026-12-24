@@ -1861,3 +1861,8 @@
 - **A lone long prompt had become 3 to 4% slower with `prefill-turns`:** 128K tokens 30.9 -> 31.8 s, 256K 63.6 -> 66.2 s. After every chunk the host read a hidden state that only the last chunk needs, so the cards ran dry. It is now read at the end only.
 - **Every chunk of 4,096 tokens also uploaded 72 MiB of zeros to each chip** that no chunk of 64 tokens or more uses. This applied to the prompts of a batch as well, and before to a lone prompt once.
 - The bits do not change. Times on cards are not measured yet.
+
+## 2026-12-24 — `fast-draws`: sampling without `min_p` no longer slows the whole batch (CPU tests only)
+- **Found by the soak test:** with `min_p` 0 and `top_p` 1 all 262,144 tokens are candidates, and the host drew the noise for each in a Python loop: 0.25 s per user and step, for which everybody in the batch waited. Several such users made a step take 1.4 s. The draws are now computed all at once, in about 4 ms per user.
+- **`top_p` below 1 ranks only the likeliest tokens** instead of the whole vocabulary: 2 instead of 18 to 81 ms per user and step for most answers, up to 20 ms where nearly all tokens are equally likely.
+- The tokens are the same as before. The default (`min_p` 0.005) was not affected.

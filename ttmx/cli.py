@@ -208,6 +208,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("fused_ffn_act", [sys.executable, str(root / "ttmx/tests/test_fused_ffn_act_cpu.py")]),
             ("lookup_drafter", [sys.executable, str(root / "ttmx/tests/test_lookup_drafter.py")]),
             ("wide_norm", [sys.executable, str(root / "ttmx/tests/test_wide_norm_cpu.py")]),
+            ("draws", [sys.executable, str(root / "ttmx/tests/test_draws_cpu.py")]),
             ("batched_minp", [sys.executable, str(root / "ttmx/tests/test_batched_minp_cpu.py")]),
             ("lane_packing", [sys.executable, str(root / "ttmx/tests/test_lane_packing_cpu.py")]),
             ("kv_row_append", [sys.executable, str(root / "ttmx/tests/test_kv_row_append_cpu.py")]),

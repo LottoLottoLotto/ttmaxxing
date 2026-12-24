@@ -48,6 +48,30 @@ def position_keyed_gumbel(seed: int, abs_pos: int, token_id: int) -> float:
     return -math.log(-math.log(u))
 
 
+def _mix(x: torch.Tensor) -> torch.Tensor:
+    """`splitmix64_u64` for INT64 that hold the bits of unsigned numbers: sums and products wrap in the same way."""
+    signed = lambda c: c - (1 << 64) if c >> 63 else c
+    shifted = lambda z, n: (z >> n) & ((1 << (64 - n)) - 1)
+    z = x + signed(0x9E3779B97F4A7C15)
+    z = (z ^ shifted(z, 30)) * signed(0xBF58476D1CE4E5B9)
+    z = (z ^ shifted(z, 27)) * signed(0x94D049BB133111EB)
+    return z ^ shifted(z, 31)
+
+
+def _possible_draws(ids: torch.Tensor, probs: torch.Tensor, seed: int, abs_pos: int) -> torch.Tensor:
+    """Which of many tokens can have the largest score: a few places, the right one among them.
+
+    log p + G is largest where p / -log(u) is. That is computed for all tokens at once, but torch's log may round otherwise than
+    Python's. So all tokens within 1e-9 of the best stay, and the caller compares their scores.
+    """
+    h = splitmix64_u64(int(seed) & _MASK64) ^ ((int(abs_pos) & _MASK64) * 0xD6E8FEB86659FD93 & _MASK64)
+    h = splitmix64_u64(h)
+    keyed = _mix((h - (1 << 64) if h >> 63 else h) ^ (ids.to(torch.int64) * (0xA0761D6478BD642F - (1 << 64))))
+    u = (((keyed >> 11) & ((1 << 53) - 1)).to(torch.float64) + 0.5) * _INV_2P53
+    odds = probs.to(torch.float64) / -torch.log(u)
+    return (odds >= odds.max() * (1.0 - 1e-9)).nonzero().squeeze(-1)
+
+
 def sample_position_keyed_sparse(
     ids_t: torch.Tensor,
     probs_t: torch.Tensor,
@@ -64,6 +88,9 @@ def sample_position_keyed_sparse(
         return 0
     if n == 1:
         return int(ids_t[0].item())
+    if n > 64:
+        kept = _possible_draws(ids_t, probs_t, seed, abs_pos)
+        ids_t, probs_t = ids_t[kept], probs_t[kept]
     best_id = -1
     best_score = float("-inf")
     ids_list = ids_t.tolist()
@@ -188,8 +215,16 @@ def filter_logits_to_probs(
         probs = torch.where(probs >= thresh, probs, torch.zeros_like(probs))
 
     if 0.0 < top_p < 1.0:
-        sorted_probs, sorted_idx = torch.sort(probs, descending=True, stable=True)
-        cum = torch.cumsum(sorted_probs, dim=-1)
+        for count in (4096, 65536, probs.numel()):  # nearly always the first are enough, and to sort all takes 20 ms
+            if count < probs.numel():
+                first = (probs >= torch.topk(probs, count).values[-1]).nonzero().squeeze(-1)
+                sorted_probs, order = torch.sort(probs[first], descending=True, stable=True)
+                sorted_idx = first[order]
+            else:
+                sorted_probs, sorted_idx = torch.sort(probs, descending=True, stable=True)
+            cum = torch.cumsum(sorted_probs, dim=-1)
+            if float(cum[-1]) > float(top_p) + 1e-3:  # so everything behind them is cut
+                break
         remove = (cum - sorted_probs) > float(top_p)
         remove[0] = False
         sorted_probs = torch.where(remove, torch.zeros_like(sorted_probs), sorted_probs)
