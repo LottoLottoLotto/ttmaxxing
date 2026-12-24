@@ -40,16 +40,13 @@ from ttmx.kernels.d3_ops import (
 from ttmx.kernels.k1_moe import NemoChonkFusedRouter
 from ttmx.blocks.spec_sample import candidates_suffice, draw_token
 from ttmx.core.interfaces import SamplingConfig
-from ttmx.core.kv_pool import coalesce_block_runs, size_kv_pool_from_free_dram
-from ttmx.kernels.kv_block_copy import copy_blocks, copy_blocks_of, holds_rows
-from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
+from ttmx.core.kv_pool import size_kv_pool_from_free_dram
+from ttmx.kernels.kv_block_copy import copy_blocks, copy_lists_of, holds_rows
 from ttmx.kernels.pool_slot_op import copy_pool_slots, run_pool_slot_op
 from ttmx.models.nemochonk.batched_drafts import DRAFT_SIZES, BatchedDrafts, draft_bytes_per_block
 from ttmx.models.nemochonk.model import NemoChonkModelTT
 from ttmx.models.nemochonk.prefill import prefill_chunked
 
-CLEAR_AT_ONCE = 4096  # blocks of a pool of rows in one launch
-CLEAR_TOGETHER = 6  # up to this many blocks are cleared in all K and V pools with one launch: 16 pools, a core for each block
 
 
 class NemoChonkBatchedRunner:
@@ -148,23 +145,13 @@ class NemoChonkBatchedRunner:
         self.kv_pool_sizing_info: Dict[str, Any] = {}
         self.usable_pool_blocks = self._pool_blocks_arg if self._pool_blocks_arg is not None else (self.max_slots * self._blocks_per_slot)
         self._total_pool_blocks = self.usable_pool_blocks + 1
-        self._zero_chunk_rows = min(2048, self._aligned_slot_len)
-        self._zero_kv_chunk = ttnn.from_torch(
-            torch.zeros((1, 1, self._zero_chunk_rows, 256), dtype=torch.bfloat16),
-            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
-            mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        self._zero_block = ttnn.from_torch(  # of a pool of rows
-            torch.zeros((1, 1, 64, 256), dtype=torch.bfloat16),
-            dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md,
-            mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
         self._idx_head_dim = int(model.mixers[self.dsa_ids[0]].idx_head_dim)
-        self._zero_ik_chunk = ttnn.from_torch(
-            torch.zeros((1, 1, self._zero_chunk_rows, self._idx_head_dim), dtype=torch.bfloat16),
-            dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.md,
-            mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        zeros = lambda width, layout: ttnn.from_torch(
+            torch.zeros((1, 1, 64, width), dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=layout, device=self.md,
+            mesh_mapper=self.rep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        self._empty_blocks = {  # by width and layout of a pool
+            (256, ttnn.TILE_LAYOUT): zeros(256, ttnn.TILE_LAYOUT), (256, ttnn.ROW_MAJOR_LAYOUT): zeros(256, ttnn.ROW_MAJOR_LAYOUT),
+            (self._idx_head_dim, ttnn.TILE_LAYOUT): zeros(self._idx_head_dim, ttnn.TILE_LAYOUT)}
         # Pre-allocated reusable page-table buffer for unaligned-tail prefill (0 device allocs!)
         self._pt_tail_buf = ttnn.from_torch(
             torch.zeros((1, self._blocks_per_slot), dtype=torch.int32),
@@ -482,21 +469,8 @@ class NemoChonkBatchedRunner:
         first_dsa = next(b.mixer_idx for b in model.blocks if b.mixer_type != "M")
         first_gdp = next(b.mixer_idx for b in model.blocks if b.mixer_type == "M")
         if self._use_shared_dsa_pool:
-            # Warm all power-of-2 block counts up to _zero_chunk_rows so prepare_blocks
-            # NEVER triggers a JIT compile or allocation under live traces!
-            warm_cs = [c for c in (64, 128, 256, 512, 1024, 2048) if c <= self._zero_chunk_rows]
-            if self._zero_chunk_rows not in warm_cs:
-                warm_cs.append(self._zero_chunk_rows)
-            rem_tail = self._aligned_slot_len % self._zero_chunk_rows
-            if rem_tail > 0 and rem_tail not in warm_cs:
-                warm_cs.append(rem_tail)
-            for blocks in (1, CLEAR_TOGETHER, 32, 200) if in_rows else ():  # one launch or one per pool, on few cores or all
+            for blocks in (1, 160):  # on a few cores, and on all: prepare_blocks may not compile anything under live traces
                 self.prepare_blocks(range(1, min(blocks, self.usable_pool_blocks) + 1))
-            for wc in warm_cs:
-                if not in_rows:
-                    copy_tiles_to_paged_kv(self._zero_kv_chunk, self.dsa_k_pool[first_dsa], pos0=0, C=wc, head_dim=256)
-                if first_dsa in self.dsa_idx_k_pool:
-                    copy_tiles_to_paged_kv(self._zero_ik_chunk, self.dsa_idx_k_pool[first_dsa], pos0=0, C=wc, head_dim=self._idx_head_dim)
         else:
             ttnn.mul(self.dsa_states[0][first_dsa].k_cache_paged, 0.0, output_tensor=self.dsa_states[0][first_dsa].k_cache_paged)
             if getattr(self.dsa_states[0][first_dsa], "idx_k_cache_paged", None) is not None:
@@ -875,56 +849,27 @@ class NemoChonkBatchedRunner:
             copies += [(S, place * 48, self.gdp_S_pool[mi], slot * 48, 48), (conv, 0, self.gdp_conv_pool[mi], slot * 18, 18)]
         copy_pool_slots(copies)
 
-    def _clear_rows(self, pools: Sequence[ttnn.Tensor], blocks: Sequence[int]) -> None:
-        """Zero these blocks of K or V pools that hold rows."""
-        if len(blocks) <= CLEAR_TOGETHER:
-            copy_blocks_of([(self._zero_block, pool, [(0, int(b)) for b in blocks]) for pool in pools])
-            return
-        for pool in pools:
-            for at in range(0, len(blocks), CLEAR_AT_ONCE):
-                copy_blocks(self._zero_block, pool, [(0, int(b)) for b in blocks[at : at + CLEAR_AT_ONCE]])
+    def _clear(self, pools: Sequence[ttnn.Tensor], blocks: Sequence[int]) -> None:
+        """Zero these blocks of all pools, on the device and without allocating anything."""
+        pairs = [(0, int(b)) for b in blocks]
+        copy_lists_of([(self._empty_blocks[int(pool.shape[-1]), pool.layout], pool, pairs) for pool in pools])
 
     def row_pool(self) -> ttnn.Tensor:
         """An empty K or V pool in which every row of 256 numbers is a page of its own, as large as one of tiles."""
         pool = ttnn.empty([self._total_pool_blocks, 1, 64, 256], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.md,
                           memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        self._clear_rows([pool], range(self._total_pool_blocks))
+        self._clear([pool], range(self._total_pool_blocks))
         return pool
 
     def prepare_blocks(self, block_ids: Sequence[int]) -> None:
-        """Allocation-free on-device zeroing of physical KV+idx_K blocks safe under live traces.
-
-        Coalesces contiguous runs and decomposes each run into pre-warmed power-of-2 block
-        counts (32, 16, 8, 4, 2, 1 blocks = 2048..64 rows) using pre-allocated zero buffers.
-        Zero device allocations, zero JIT compiles under TT_METAL_TRACE_ALLOC_TRACKING=1.
-        """
+        """Zero these physical blocks in the K, V and indexer key pools of all layers and of the draft head, with one launch for up
+        to 160 blocks. Safe under live traces: allocates nothing and compiles nothing."""
         if not self._use_shared_dsa_pool or not block_ids:
             return
-        runs = coalesce_block_runs(block_ids)
-        if not runs:
-            return
-        max_chunk_blocks = max(1, self._zero_chunk_rows // 64)
-        kv = [pool for mi in self.dsa_ids for pool in (self.dsa_k_pool[mi], self.dsa_v_pool[mi])]
-        in_rows = holds_rows(kv[0])
-        if in_rows:
-            self._clear_rows(kv, block_ids)
-        pools = [] if in_rows else [(self._zero_kv_chunk, pool, 256) for pool in kv]
-        pools += [(self._zero_ik_chunk, pool, self._idx_head_dim) for pool in self.dsa_idx_k_pool.values()]
-        if self.mtp_k_pool is not None:
-            pools += [(self._zero_kv_chunk, pool, 256) for pool in (self.mtp_k_pool, self.mtp_v_pool)]
-        for zeros, pool, width in pools:
-            for p_start, n_blk in runs:
-                cur_b = p_start
-                rem_b = n_blk
-                while rem_b > 0:
-                    # Pick largest power-of-2 <= min(rem_b, max_chunk_blocks) (all pre-warmed!)
-                    cap_b = min(rem_b, max_chunk_blocks)
-                    step_b = 1 << (cap_b.bit_length() - 1)
-                    c_rows = step_b * 64
-                    pos0 = cur_b * 64
-                    copy_tiles_to_paged_kv(zeros, pool, pos0=pos0, C=c_rows, head_dim=width)
-                    cur_b += step_b
-                    rem_b -= step_b
+        if min(block_ids) <= 0:
+            raise ValueError(f"block {min(block_ids)} is not one of a request: block 0 is padding")
+        pools = [pool for mi in self.dsa_ids for pool in (self.dsa_k_pool[mi], self.dsa_v_pool[mi])] + list(self.dsa_idx_k_pool.values())
+        self._clear(pools + ([] if self.mtp_k_pool is None else [self.mtp_k_pool, self.mtp_v_pool]), block_ids)
         ttnn.synchronize_device(self.md)
 
     def prepare_blocks_slice(self, pending_blocks: List[int], max_blocks: int = 128) -> int:

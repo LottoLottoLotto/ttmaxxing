@@ -1994,3 +1994,8 @@ Soak test (b3b5d99, 24 Dec): 61 minutes, 1,895 mixed requests of up to 8 users, 
 - **30 s after the first short prompt that came later has passed it, a long one is next,** before everybody, but at most one every 30 s. Before, a stream of prompts of up to 256 tokens could keep a longer one of the same tenant waiting until the queue's limit of 300 s.
 - `timings` of an answer has `passed_by`: how many short prompts that came later got a slot before this long one. The soak test fails if a long prompt gets a slot too soon or too late by these times, and lists the ones that were passed.
 - What it costs a user with several documents, in simulated time: `python ttmx/tests/test_one_long_slot_cpu.py --costs`.
+
+## 2026-12-24 — `one-wipe`: the KV blocks of a new request are cleared with one launch (mock device only, not yet on cards)
+- **First tokens came 2 to 16 ms later in `release-1`,** by about 2 ms for every request that arrived at the same time (sparkDash: 84 -> 86, 110 -> 114, 149 -> 158, 237 -> 253 ms with 1, 2, 4 and 8 users). With a pool of rows, clearing 7 or more blocks took a launch on all cores for each of the 16 K and V pools: 2.6 ms of host time for 8 blocks, against 0.5 ms with tiles.
+- **Now one launch clears up to 160 blocks in all pools,** those of the indexer keys and of the draft head included: 0.35 ms of host time for 8 blocks, 0.9 instead of 7.3 ms for 128.
+- Check on cards: `stage_wipe_4chip.py` (the right blocks, all of them, nothing else, and the time).

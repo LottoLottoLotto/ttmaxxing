@@ -92,15 +92,7 @@ def copy_blocks_of(copies: Sequence[Tuple[ttnn.Tensor, ttnn.Tensor, Pairs]], *, 
     With `rows=32` the pairs count half blocks."""
     if rows not in (32, BLOCK_ROWS):
         raise ValueError(f"copy_blocks_of: pieces of {rows} rows")
-    tasks: List[Tuple[List[int], Pairs]] = []
-    for src, dst, pairs in copies:
-        width = _columns(src, None)
-        if _columns(dst, None) != width or width > 256:
-            raise ValueError(f"copy_blocks_of: {tuple(src.shape)} does not fit {tuple(dst.shape)}")
-        if any(not 0 <= s < _blocks(src, width, rows) or not 0 <= d < _blocks(dst, width, rows) for s, d in pairs):
-            raise ValueError("copy_blocks_of: a block lies outside the source or the target")
-        head = [src.buffer_address(), dst.buffer_address(), width // 32, width // 32, 0, width // 32, 0, _layouts(src, dst), rows // 32]
-        tasks += [(head, [pair]) for pair in pairs]
+    tasks = [(_head(src, dst, pairs, rows), [pair]) for src, dst, pairs in copies for pair in pairs]
     device = copies[0][0]
     few = _FEW_ROWS * device.device().compute_with_storage_grid_size().x
     cores = few if len(tasks) <= few else _cores(device)
@@ -108,6 +100,32 @@ def copy_blocks_of(copies: Sequence[Tuple[ttnn.Tensor, ttnn.Tensor, Pairs]], *, 
         raise ValueError(f"copy_blocks_of: {len(tasks)} blocks are more than {cores} cores can take")
     tasks += [(tasks[0][0], [])] * (cores - len(tasks))
     ttnn.generic_op([src for src, _, _ in copies] + [dst for _, dst, _ in copies], _launch(device, tasks, 1))
+
+
+def copy_lists_of(copies: Sequence[Tuple[ttnn.Tensor, ttnn.Tensor, Pairs]]) -> None:
+    """`copy_blocks_of` for lists of any length, in as few launches as possible: every entry has some cores, which share its list."""
+    device, room = copies[0][0], PAIRS_PER_CORE[-1]
+    across = device.device().compute_with_storage_grid_size().x
+    whole_rows = -(-len(copies) // across) * across
+    heads = [_head(src, dst, pairs) for src, dst, pairs in copies]
+    for at in range(0, max(len(pairs) for _, _, pairs in copies), _cores(device) // len(copies) * room):
+        lists = [pairs[at : at + _cores(device) // len(copies) * room] for _, _, pairs in copies]
+        cores = whole_rows if max(map(len, lists)) <= whole_rows // len(copies) * room else _cores(device)
+        each = cores // len(copies)
+        tasks: List[Tuple[List[int], Pairs]] = [(head, mine[i::each]) for head, mine in zip(heads, lists) for i in range(each)]
+        tasks += [(heads[0], [])] * (cores - len(tasks))
+        ttnn.generic_op([src for src, _, _ in copies] + [dst for _, dst, _ in copies], _launch(device, tasks, room))
+
+
+def _head(src: ttnn.Tensor, dst: ttnn.Tensor, pairs: Pairs, rows: int = BLOCK_ROWS) -> List[int]:
+    """The first runtime arguments of a core that copies pieces of `rows` rows between two equally wide tensors."""
+    width = _columns(src, None)
+    if _columns(dst, None) != width or width > 256:
+        raise ValueError(f"copy_blocks: {tuple(src.shape)} does not fit {tuple(dst.shape)}")
+    sources, targets = _blocks(src, width, rows), _blocks(dst, width, rows)
+    if any(not 0 <= s < sources or not 0 <= d < targets for s, d in pairs):
+        raise ValueError("copy_blocks: a block lies outside the source or the target")
+    return [src.buffer_address(), dst.buffer_address(), width // 32, width // 32, 0, width // 32, 0, _layouts(src, dst), rows // 32]
 
 
 def _blocks(t: ttnn.Tensor, width: int, rows: int = BLOCK_ROWS) -> int:
