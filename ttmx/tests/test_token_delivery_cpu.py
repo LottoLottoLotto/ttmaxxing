@@ -32,7 +32,7 @@ from ttmx.backend.fake.adapter import FakeModelAdapter
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 
 LONG = 2100  # tokens of a prompt that is prefilled in chunks, not row by row
-WAIT_S = 5.0
+WAIT_S = 60.0
 
 
 class Model(FakeModelAdapter):
@@ -145,7 +145,7 @@ def run(model: Model, go: Callable[[InProcessEngine], None], slots: int = 4) -> 
         if wrong:
             raise wrong[0]
         with engine._sched_cond:
-            engine._sched_cond.wait_for(lambda: not engine._sched.active, 0.5)
+            engine._sched_cond.wait_for(lambda: not engine._sched.active, WAIT_S)
         assert not engine._sched.active and engine._kv_pool.num_free_blocks == free and not engine._holding
     finally:
         engine.close()

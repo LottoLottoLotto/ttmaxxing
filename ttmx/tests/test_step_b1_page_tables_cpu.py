@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT))
 
 from ttmx.api.server import InProcessEngine
 from ttmx.backend.fake.adapter import FakeModelAdapter, FakeTokenizer
+from ttmx.tests.steady import until
 from ttmx.core.interfaces import StepCmd, StepResult
 from ttmx.core.kv_pool import KVBlockPool, coalesce_block_runs
 
@@ -131,11 +132,11 @@ def test_block_indexed_8client_staggered_tails_demotion_and_cancel() -> None:
         for t in threads:
             t.start()
         for t in threads:
-            t.join(timeout=15)
+            t.join(timeout=60.0)
         assert not errs_8, f"8-client staggered errors: {errs_8}"
         for i in range(8):
             assert got_8[i] == refs_8[i], f"Client {i} (len={lens_8[i]}) diverged from solo!"
-        time.sleep(0.05)
+        until(lambda: eng8._kv_pool.num_free_blocks == free0, "blocks are lost")
         assert eng8._kv_pool.num_free_blocks == free0, "KV block leak after 8-client staggered finishes!"
     finally:
         eng8.close()
@@ -169,11 +170,11 @@ def test_block_indexed_8client_staggered_tails_demotion_and_cancel() -> None:
         for t in threads:
             t.start()
         for t in threads:
-            t.join(timeout=15)
+            t.join(timeout=60.0)
         assert not errs_t, f"Unaligned tail errors: {errs_t}"
         for i in range(4):
             assert got_t[i] == tail_refs[i], f"Unaligned tail client {i} (len={len(tail_prompts[i])}) diverged from solo!"
-        time.sleep(0.05)
+        until(lambda: eng_t._kv_pool.num_free_blocks == free_t0, "blocks are lost")
         assert eng_t._kv_pool.num_free_blocks == free_t0, "KV block leak after unaligned tail test!"
     finally:
         eng_t.close()
@@ -202,7 +203,7 @@ def test_block_indexed_8client_staggered_tails_demotion_and_cancel() -> None:
             super().demote_solo_spec_to_batched()
 
         def decode_step(self, cmd: StepCmd) -> StepResult:
-            time.sleep(0.002)
+            time.sleep(0.002 if self.saw_demote else 0.05)  # the other user comes in time
             return super().decode_step(cmd)
 
     ad_d = _SlowSoloAdapter()
@@ -225,7 +226,7 @@ def test_block_indexed_8client_staggered_tails_demotion_and_cancel() -> None:
                 errs_d.append(e)
 
         def _r2():
-            time.sleep(0.01)  # arrive while solo is mid-decode -> triggers demotion!
+            until(lambda: out_solo)  # arrive while solo is mid-decode -> triggers demotion!
             try:
                 for k, v in eng_d.generate(p_join, 32, temperature=0.0, tenant_id="t_join", prefix_reuse=False):
                     if k == "tok":
@@ -236,13 +237,13 @@ def test_block_indexed_8client_staggered_tails_demotion_and_cancel() -> None:
         t1 = threading.Thread(target=_r1)
         t2 = threading.Thread(target=_r2)
         t1.start(); t2.start()
-        t1.join(timeout=15); t2.join(timeout=15)
+        t1.join(timeout=60.0); t2.join(timeout=60.0)
         assert not errs_d, f"Solo->demotion errors: {errs_d}"
         assert ad_d.saw_solo and ad_d.saw_demote, f"Expected solo+demote, got solo={ad_d.saw_solo} demote={ad_d.saw_demote}"
         assert min(ad_d.solo_bt) >= 5, f"Expected solo blocks >= 5 with non-empty pool, got {ad_d.solo_bt}"
         assert out_solo == ref_solo, "Solo client diverged after demotion with non-empty pool!"
         assert out_join == ref_join, "Joining client diverged after demotion!"
-        time.sleep(0.05)
+        until(lambda: eng_d._kv_pool.num_free_blocks == free_d0, "blocks are lost")
         assert eng_d._kv_pool.num_free_blocks == free_d0, "KV block leak after solo->demotion!"
     finally:
         eng_d._kv_pool.release_blocks(pinned_dummy, "cached_snap")
@@ -282,10 +283,10 @@ def test_block_indexed_8client_staggered_tails_demotion_and_cancel() -> None:
         tk = threading.Thread(target=_keep)
         tc = threading.Thread(target=_cancel)
         tk.start(); tc.start()
-        tk.join(timeout=15); tc.join(timeout=15)
+        tk.join(timeout=60.0); tc.join(timeout=60.0)
         assert not errs_c, f"Keep client error on sibling cancel: {errs_c}"
         assert out_keep == ref_keep, "Keep client diverged when sibling cancelled mid-stream!"
-        time.sleep(0.05)
+        until(lambda: eng_c._kv_pool.num_free_blocks == free_c0, "blocks are lost")
         assert eng_c._kv_pool.num_free_blocks == free_c0, "KV block leak after mid-stream cancel!"
     finally:
         eng_c.close()
@@ -373,9 +374,9 @@ def test_loaded_runtime_info_and_flag_mismatch_fails_startup() -> None:
     th.start()
     base = f"http://127.0.0.1:{srv.server_address[1]}"
     try:
-        with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
+        with urllib.request.urlopen(f"{base}/health", timeout=60.0) as r:
             h = json.loads(r.read().decode("utf-8"))
-        with urllib.request.urlopen(f"{base}/props", timeout=5) as r:
+        with urllib.request.urlopen(f"{base}/props", timeout=60.0) as r:
             p = json.loads(r.read().decode("utf-8"))
         for obj in (h, p):
             assert obj["precision"] == "bfp8"

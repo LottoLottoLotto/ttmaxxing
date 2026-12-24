@@ -50,7 +50,7 @@ def server(**options: Any) -> Iterator[Any]:
         url = f"http://127.0.0.1:{srv.server_address[1]}/{path}"
         request = urllib.request.Request(url, json.dumps(body).encode() if body else None, {"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(request, timeout=10) as r:
+            with urllib.request.urlopen(request, timeout=60.0) as r:
                 return r.status, list(tok.efforts), r.read().decode()
         except urllib.error.HTTPError as e:
             return e.code, list(tok.efforts), e.read().decode()

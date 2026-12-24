@@ -148,7 +148,7 @@ def answers_over_http(tok: FastTekkenV15, answers: List[List[int]], server_modul
                     request = urllib.request.Request(
                         f"http://127.0.0.1:{httpd.server_address[1]}/v1/{path}",
                         json.dumps({**body, **({"stream": True} if stream else {})}).encode(), {"Content-Type": "application/json"})
-                    with urllib.request.urlopen(request, timeout=20) as r:
+                    with urllib.request.urlopen(request, timeout=60.0) as r:
                         text = r.read().decode()
                     text = re.sub(r'"(id|created|created_at)": ("[^"]*"|\d+)', r'"\1": 0', text)
                     out.append((n, path, stream, re.sub(r'"timings": \{[^}]*\}', "", text)))

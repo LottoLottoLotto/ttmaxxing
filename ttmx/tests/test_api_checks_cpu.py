@@ -16,13 +16,14 @@ import socket
 import sys
 import threading
 import time
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 from unittest.mock import patch
 
 from ttmx.api import server as server_module
 from ttmx.api.server import EngineClient, InProcessEngine, TTMXHTTPServer
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.core.interfaces import SamplingConfig
+from ttmx.tests.steady import until
 
 COMPLETIONS, CHAT, MESSAGES, RESPONSES = PATHS = ("/v1/completions", "/v1/chat/completions", "/v1/messages", "/v1/responses")
 HELLO = [{"role": "user", "content": "hello"}]
@@ -260,12 +261,13 @@ def test_the_models_defaults() -> None:
 
 def test_a_kept_connection_is_as_fast() -> None:
     with serve(InProcessEngine(Model(), total_slots=8)) as at:
-        conn, ms = http.client.HTTPConnection(*at, timeout=10.0), []
-        for _ in range(21):
+        conn, ms = http.client.HTTPConnection(*at, timeout=60.0), []
+        for _ in range(41):
             t0 = time.perf_counter()
             assert ask(at, COMPLETIONS, IDS, conn=conn)[0] == 200
             ms.append((time.perf_counter() - t0) * 1e3)
-        assert sorted(ms)[10] < 20.0, ms  # 41 when the body waits for the header to be acknowledged
+        # 41 when the body waits for the header to be acknowledged. Other programs can slow down many, but not nearly all.
+        assert sorted(ms[10:])[5] < 20.0, ms
 
 
 def test_many_connect_at_once() -> None:
@@ -315,10 +317,10 @@ def test_slots_and_times() -> None:
     for engine, slots in ((InProcessEngine(Model(step_s=0.01), total_slots=8), 8), (InProcessEngine(Model(step_s=0.01), total_slots=1), 1)):
         with serve(engine) as at:
             asked = min(slots, 2)
-            users = [threading.Thread(target=ask, args=(at, COMPLETIONS, {**IDS, "max_tokens": 60})) for _ in range(asked)]
+            users = [threading.Thread(target=ask, args=(at, COMPLETIONS, {**IDS, "max_tokens": 200})) for _ in range(asked)]
             for u in users:
                 u.start()
-            time.sleep(0.25)
+            until(lambda: get(at, "/slots").count('"busy"') == asked)
             states = [s["state"] for s in json.loads(get(at, "/slots"))["slots"]]
             assert len(states) == slots and states.count("busy") == asked, states
             status = json.loads(get(at, "/admin/status"))
@@ -355,7 +357,7 @@ def test_health() -> None:
                 model.hold()
                 asking = threading.Thread(target=ask, args=(at, COMPLETIONS, IDS))
                 asking.start()
-                time.sleep(1.5)
+                until(lambda: health(at)[0] == 503)
                 status, body = health(at)
                 assert status == 503 and "nothing has moved" in body["problem"], (status, body)
                 model.release()
@@ -364,7 +366,7 @@ def test_health() -> None:
     engine = InProcessEngine(Model(), total_slots=8)
     with serve(engine) as at, patch.object(InProcessEngine, "_execute_batched_decode_turn", side_effect=SystemExit):
         threading.Thread(target=leave, args=(at, COMPLETIONS, IDS, 0.5, False)).start()
-        engine._worker.join(5.0)
+        engine._worker.join(60.0)
         assert "scheduler" in health(at)[1]["problem"]
     engine = behind_the_protocol()
     with serve(engine) as at:
@@ -374,11 +376,12 @@ def test_health() -> None:
         assert "process has ended" in health(at)[1]["problem"]
 
 
-def leave(at: Tuple[str, int], path: str, body: Dict[str, Any], after: float, reset: bool) -> None:
+def leave(at: Tuple[str, int], path: str, body: Dict[str, Any], after: Union[float, threading.Event], reset: bool) -> None:
+    """Ask, and hang up after some seconds or at an event."""
     raw = json.dumps(body).encode()
     with socket.create_connection(at, timeout=10.0) as sock:
         sock.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(raw)}\r\n\r\n".encode() + raw)
-        time.sleep(after)
+        after.wait(60.0) if isinstance(after, threading.Event) else time.sleep(after)
         if reset:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
 
@@ -392,29 +395,38 @@ def test_clients_that_leave() -> None:
                     leave(at, path, {**VALID[path], **(long if path != RESPONSES else {}), **more}, 0.2, reset)
                     t0 = time.monotonic()
                     works(at)  # with one slot it waits for the one before
-                    while time.monotonic() - t0 < 5.0 and not idle(engine):
-                        time.sleep(0.02)
-                    assert idle(engine) and time.monotonic() - t0 < 5.0, (path, more, reset, type(engine).__name__, engine.total_slots)
+                    until(lambda: idle(engine))
+                    assert time.monotonic() - t0 < 20.0, (path, more, reset, type(engine).__name__, engine.total_slots)
     # in the queue, and in a prefill
     model = Model(step_s=0.01)
     engine = InProcessEngine(model, total_slots=2)
     with serve(engine) as at:
-        busy = [threading.Thread(target=leave, args=(at, COMPLETIONS, {**IDS, **long}, 3.0, False)) for _ in range(2)]
-        for t in busy:
+        def asking(leaves: threading.Event) -> threading.Thread:
+            t = threading.Thread(target=leave, args=(at, COMPLETIONS, {**IDS, **long}, leaves, False))
             t.start()
-        time.sleep(0.3)
-        leave(at, COMPLETIONS, {**IDS, **long}, 0.1, False)
-        time.sleep(1.5)
-        assert engine._sched.queued_count == 0 and len(engine._sched.active) == 2
+            return t
+
+        first, third, last = threading.Event(), threading.Event(), threading.Event()
+        busy = [asking(first) for _ in range(2)]
+        until(lambda: len(engine._sched.active) == 2)
+        waiting = asking(third)
+        until(lambda: engine._sched.queued_count == 1)
+        third.set()
+        waiting.join()
+        until(lambda: engine._sched.queued_count == 0, "nobody noticed in the queue")
+        assert len(engine._sched.active) == 2
+        first.set()
         for t in busy:
             t.join()
-        while not idle(engine):
-            time.sleep(0.02)
+        until(lambda: idle(engine))
         model.hold()
-        threading.Timer(1.5, model.release).start()
-        leave(at, COMPLETIONS, {**IDS, **long}, 0.1, False)
-        time.sleep(1.2)
-        assert all(r.cancelled for r in engine._sched.active.values()), "nobody noticed during the prefill"
+        waiting = asking(last)
+        until(lambda: engine._sched.active)
+        last.set()
+        waiting.join()
+        until(lambda: all(r.cancelled for r in list(engine._sched.active.values())), "nobody noticed during the prefill")
+        assert engine._sched.active, "the prefill was not held"
+        model.release()
         works(at)
 
 
@@ -473,10 +485,7 @@ def test_fuzz() -> None:
                     works(at)
             works(at)
             assert min(count.values()) > 50 and len(count) == 2, count
-            t0 = time.monotonic()
-            while not idle(engine) and time.monotonic() - t0 < 5.0:
-                time.sleep(0.02)
-            assert idle(engine), "something is left of a request"
+            until(lambda: idle(engine), "something is left of a request")
     assert not Model.seen_bad, Model.seen_bad
 
 

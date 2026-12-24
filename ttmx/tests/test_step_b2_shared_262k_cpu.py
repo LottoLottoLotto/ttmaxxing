@@ -33,6 +33,7 @@ from ttmx.core.interfaces import SamplingConfig, StepCmd, StepResult
 from ttmx.core.kv_pool import size_kv_pool_from_free_dram
 from ttmx.core.scheduler import HybridScheduler, PrefillTurns, ScheduledRequest
 from ttmx.models.nemochonk.chunks import CHUNKS, PREFILL_TOKENS_PER_S
+from ttmx.tests.steady import until
 
 
 class _SlicedWipeBlockAdapter(FakeModelAdapter):
@@ -182,11 +183,12 @@ def test_sliced_wipe_interleaving_and_isolation() -> None:
 
         tc = threading.Thread(target=_run_c)
         tb = threading.Thread(target=_run_b)
+        adapter.decode_delay_s = 0.02  # tenant C still decodes while B's blocks are wiped
         tc.start()
-        time.sleep(0.01)
+        until(lambda: res_c)
         tb.start()
-        tc.join(timeout=10.0)
-        tb.join(timeout=10.0)
+        tc.join(timeout=60.0)
+        tb.join(timeout=60.0)
         assert not errs, f"Unexpected errors: {errs}"
         assert len(res_c) == 40 and len(res_b) == 8
         assert not adapter.first_write_errors, f"Tenant wipe leak: {adapter.first_write_errors}"
@@ -287,7 +289,7 @@ def test_7_running_plus_big_plus_5_waiting_and_two_big() -> None:
             threads.append(t)
 
         for t in threads:
-            t.join(timeout=15.0)
+            t.join(timeout=60.0)
         assert not errs, f"Errors in 7+1+5 test (expected 0x 429): {errs}"
         assert len(results) == 13, f"Missing completions: {len(results)}/13"
         assert results["big1"] == ref_big1, "big1 tokens did not match solo reference!"
@@ -302,8 +304,8 @@ def test_7_running_plus_big_plus_5_waiting_and_two_big() -> None:
         tb1.start()
         time.sleep(0.005)
         tb2.start()
-        tb1.join(timeout=15.0)
-        tb2.join(timeout=15.0)
+        tb1.join(timeout=60.0)
+        tb2.join(timeout=60.0)
         assert not errs, f"Errors in two-big test: {errs}"
         assert results["two_big1"] == ref_big1 and results["two_big2"] == ref_big2, "Two-big tokens != solo!"
         assert eng._kv_pool.num_free_blocks == 20
@@ -316,7 +318,7 @@ def _http_post_raw(url: str, payload: dict) -> Tuple[int, str, Dict[str, str]]:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
+        with urllib.request.urlopen(req, timeout=60.0) as resp:
             return resp.status, resp.read().decode("utf-8"), dict(resp.headers.items())
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8"), dict(e.headers.items())
@@ -334,7 +336,7 @@ def test_http_429_400_and_sse_timeout() -> None:
     th.start()
     try:
         base = f"http://127.0.0.1:{port}"
-        with urllib.request.urlopen(f"{base}/health", timeout=5.0) as r:
+        with urllib.request.urlopen(f"{base}/health", timeout=60.0) as r:
             h = json.loads(r.read().decode("utf-8"))
         assert h["kv_blocks_total"] == 8 and h["kv_blocks_free"] == 8
 
@@ -351,7 +353,8 @@ def test_http_429_400_and_sse_timeout() -> None:
 
         th_hold = threading.Thread(target=_holder)
         th_hold.start()
-        assert adapter.decode_entered.wait(timeout=3.0)
+        assert adapter.decode_entered.wait(timeout=60.0)
+        adapter.decode_delay_s = 0.1  # it stays until the three below have given up
 
         # Non-streaming timeout -> HTTP 429 + Retry-After: 1
         st_t, b_t, hdr_t = _http_post_raw(f"{base}/v1/completions", {"prompt": "world " * 50, "max_tokens": 50})
@@ -375,9 +378,10 @@ def test_http_429_400_and_sse_timeout() -> None:
             f"Bad Anthropic SSE error event: status={st_ant} body={b_ant!r}"
         )
 
-        th_hold.join(timeout=5.0)
+        adapter.decode_delay_s = 0.0
+        th_hold.join(timeout=60.0)
         assert holder_out and holder_out[0][0] == 200, f"Holder failed: {holder_out}"
-        time.sleep(0.05)
+        until(lambda: eng._kv_pool.num_free_blocks == 8, "blocks are lost")
         assert eng._kv_pool.num_free_blocks == 8
     finally:
         srv.shutdown()

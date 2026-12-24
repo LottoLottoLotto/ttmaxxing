@@ -255,7 +255,7 @@ def test_which_requests() -> None:
                 seen.clear()
                 request = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}/v1/{path}", json.dumps({**body, "max_tokens": 4, "stream": stream}).encode(),
                                                  {"Content-Type": "application/json"})
-                with urllib.request.urlopen(request, timeout=20) as resp:
+                with urllib.request.urlopen(request, timeout=60.0) as resp:
                     assert resp.status == 200 and resp.read()
                 assert seen == [want], (path, stream, seen)
     finally:

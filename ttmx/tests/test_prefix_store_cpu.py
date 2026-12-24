@@ -26,6 +26,7 @@ from ttmx.backend.fake import FakeModelAdapter  # noqa: E402
 from ttmx.core import prefix_store as ps  # noqa: E402
 from ttmx.core.kv_pool import KVBlockPool  # noqa: E402
 from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
+from ttmx.tests.steady import until  # noqa: E402
 
 
 def text(n: int, seed: int) -> List[int]:
@@ -290,8 +291,8 @@ def test_a_cancelled_request_and_the_reuse_of_its_blocks() -> None:
         assert ask(engine, prompt) == (cold(prompt), 4096), "the prefix was saved, and is intact"
         while engine._prefixes.saving:
             time.sleep(0.002)
-        time.sleep(0.05)
-        assert engine._kv_pool.num_free_blocks == total and not engine._prefixes.errors
+        until(lambda: engine._kv_pool.num_free_blocks == total, "blocks are lost")
+        assert not engine._prefixes.errors
         engine._kv_pool.__init__(engine._kv_pool.num_blocks)
 
     with_engine(check)
@@ -373,7 +374,7 @@ def test_the_engine_process() -> None:
     for gb, want in ((1.0, [0, 4096, 0, 0, 4096]), (0.0, [0] * 5)):
         out = io.StringIO()
         with patch("ttmx.api.protocol.signal.signal"):
-            run_protocol_loop(Model(), Slowly(lines), out, prefix_cache_gb=gb)
+            run_protocol_loop(Model(), Slowly(lines, out), out, prefix_cache_gb=gb)
         got = out.getvalue().splitlines()
         assert [int(l.split()[1]) for l in got if l.startswith("REUSED")] == want, got[:5]
         tokens = [int(l.split()[1]) for l in got if l.startswith("T ")]
@@ -383,12 +384,12 @@ def test_the_engine_process() -> None:
 class Slowly:
     """Standard input that stays open until everything has been answered."""
 
-    def __init__(self, lines: str) -> None:
-        self.lines = lines
+    def __init__(self, lines: str, out: io.StringIO) -> None:
+        self.lines, self.out = lines, out
 
     def __iter__(self):
         yield from self.lines.splitlines(keepends=True)
-        time.sleep(1.5)
+        until(lambda: self.out.getvalue().count("\nDONE ") == self.lines.count("GEN "))
         yield "QUIT\n"
 
 

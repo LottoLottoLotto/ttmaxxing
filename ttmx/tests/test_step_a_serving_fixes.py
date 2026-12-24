@@ -42,6 +42,7 @@ from ttmx.backend.fake.adapter import FakeModelAdapter, FakeTokenizer
 from ttmx.core.interfaces import SamplingConfig, StepCmd, StepResult
 from ttmx.core.stop import StopMatcher
 from ttmx.core.stream_text import RedecodedText
+from ttmx.tests.steady import until
 
 
 class _ScriptedTokenizer:
@@ -175,14 +176,14 @@ def _post(url: str, body: dict, headers: Optional[Dict[str, str]] = None) -> Tup
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with urllib.request.urlopen(req, timeout=60.0) as r:
             return r.status, json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read().decode("utf-8"))
 
 
 def _get(url: str) -> Tuple[int, str]:
-    with urllib.request.urlopen(url, timeout=10) as r:
+    with urllib.request.urlopen(url, timeout=60.0) as r:
         return r.status, r.read().decode("utf-8")
 
 
@@ -193,7 +194,7 @@ def _post_sse(url: str, body: dict, headers: Optional[Dict[str, str]] = None) ->
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
     lines = []
-    with urllib.request.urlopen(req, timeout=10) as r:
+    with urllib.request.urlopen(req, timeout=60.0) as r:
         for raw in r:
             s = raw.decode("utf-8").strip()
             if s:
@@ -328,16 +329,19 @@ def test_a1_batched_worker_loop_planted_corruption() -> None:
 
         t1 = threading.Thread(target=_run_clean)
         t2 = threading.Thread(target=_run_bad)
+        ad1.hold()  # until both are there
         t1.start()
         t2.start()
-        t1.join(timeout=10)
-        t2.join(timeout=10)
+        until(lambda: len(eng1._req_meta) == 2)
+        ad1.release()
+        t1.join(timeout=60.0)
+        t2.join(timeout=60.0)
 
         assert err_bad and isinstance(err_bad[0], AssertionError), f"Expected AssertionError on bad client, got {err_bad}"
         assert not err_clean, f"Clean client must not error, got {err_clean}"
         assert res_clean == clean_ref, f"Clean client mismatch: {res_clean} != {clean_ref}"
         assert ad1.bad_decode_calls == 0, f"Adapter decode_step was called with corrupted blocks ({ad1.bad_decode_calls}x)!"
-        time.sleep(0.05)
+        until(lambda: eng1._kv_pool.num_free_blocks == free_before, "blocks are lost")
         assert eng1._kv_pool.num_free_blocks == free_before, (
             f"KV block leak after decode corruption: free={eng1._kv_pool.num_free_blocks} != {free_before}"
         )
@@ -372,7 +376,7 @@ def test_a1_batched_worker_loop_planted_corruption() -> None:
             got_err = e
         assert isinstance(got_err, AssertionError), f"Expected AssertionError on prefill corruption, got {got_err}"
         assert ad2.bad_prefill_calls == 0, "Adapter prefill_chunk was called with corrupted blocks!"
-        time.sleep(0.05)
+        until(lambda: eng2._kv_pool.num_free_blocks == free_before2, "blocks are lost")
         assert eng2._kv_pool.num_free_blocks == free_before2, "KV block leak after prefill corruption!"
     finally:
         eng2.close()
@@ -406,7 +410,7 @@ def test_a1_batched_worker_loop_planted_corruption() -> None:
             f"A1/A2 FAILED: verify row crossing into a foreign block 1 at decode_pos=63 rem_new=1 was NOT caught! got={got_err3}"
         )
         assert ad3.step_count == 0, "Adapter decode_step was called on corrupted verify step!"
-        time.sleep(0.05)
+        until(lambda: eng3._kv_pool.num_free_blocks == free_before3, "blocks are lost")
         assert eng3._kv_pool.num_free_blocks == free_before3, "KV block leak after verify corruption!"
     finally:
         eng3.close()
@@ -725,11 +729,11 @@ def test_a3_a4_a5_a6_a7_http_all_dialects_and_batched() -> None:
         for t in threads:
             t.start()
         for t in threads:
-            t.join(timeout=10)
+            t.join(timeout=60.0)
         assert len(results) == 4
         for rc, txt, fr in results:
             assert rc == 200 and txt == "Hello world! " and fr == "stop", f"A5 FAILED: {results}"
-        time.sleep(0.05)
+        until(lambda: eng_b.requests_served == 4 and not eng_b._sched.active)
         assert eng_b.requests_served == 4, f"A5 FAILED: {eng_b.requests_served} requests counted, not 4"
         assert eng_b._sched is not None and len(eng_b._sched.active) == 0, "A5 FAILED: slot leaked on batched stop!"
         assert eng_b._kv_pool.num_free_blocks == free_b0, "A5 FAILED: KV block leaked on batched stop!"
@@ -764,7 +768,7 @@ def test_loaded_runtime_info_and_flag_mismatch_fails_startup() -> None:
     base = f"http://127.0.0.1:{srv.server_address[1]}"
     try:
         for ep in ("/health", "/props"):
-            with urllib.request.urlopen(f"{base}{ep}", timeout=5) as r:
+            with urllib.request.urlopen(f"{base}{ep}", timeout=60.0) as r:
                 body = json.loads(r.read().decode("utf-8"))
             assert body["precision"] == "bfp8", f"{ep}: {body}"
             assert body["bfp8_classes"] == ["gdn_in_proj", "lm_head"], f"{ep}: {body}"

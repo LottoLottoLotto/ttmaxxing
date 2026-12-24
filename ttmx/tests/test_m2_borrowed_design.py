@@ -119,7 +119,7 @@ def test_fake_oracle_canary_and_gate() -> None:
     time.sleep(0.05)
     assert not done_flag.is_set(), "hold() did not pause worker"
     ad.release()
-    assert done_flag.wait(timeout=2.0), "release() did not unblock worker"
+    assert done_flag.wait(timeout=60.0), "release() did not unblock worker"
     print("  [PASS] fake backend: hash-of-history oracle, KV-slot canary detection, hold/release gate")
 
 
@@ -192,7 +192,7 @@ def test_http_strict_400_and_metrics() -> None:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=5) as r:
+                with urllib.request.urlopen(req, timeout=60.0) as r:
                     return r.status, json.loads(r.read().decode())
             except urllib.error.HTTPError as e:
                 return e.code, json.loads(e.read().decode())
@@ -208,7 +208,7 @@ def test_http_strict_400_and_metrics() -> None:
         # Valid request then check /metrics split queue/prefill/decode
         st_ok, _ = _post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4})
         assert st_ok == 200
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=60.0) as r:
             metrics = r.read().decode()
         for key in (
             "ttmx_health_ready 1",

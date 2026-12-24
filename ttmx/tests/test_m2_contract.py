@@ -43,7 +43,7 @@ def _http_req(
         hdrs.update(headers)
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=60.0) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read().decode("utf-8"))
@@ -60,7 +60,7 @@ def _http_stream(
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=hdrs, method="POST")
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=60.0) as resp:
         return resp.status, resp.read().decode("utf-8")
 
 
@@ -198,7 +198,7 @@ def main() -> int:
 
         # 6. 20 mid-stream client aborts -> 0 leaked KV blocks, 0 leaked slots
         for i in range(20):
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60.0)
             payload = json.dumps({
                 "model": "Fake-M2-Model",
                 "prompt_token_ids": [100 + ((i + j) % 80) for j in range(128)],
@@ -218,7 +218,7 @@ def main() -> int:
             conn.close()
 
         # Give server handler threads a moment to observe BrokenPipe and run finally:
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + 60.0
         adm_end: Dict[str, Any] = {}
         while time.monotonic() < deadline:
             st, adm_end = _http_req(port, "GET", "/admin/status")

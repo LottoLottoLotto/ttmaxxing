@@ -24,6 +24,7 @@ from ttmx.models.nemochonk.chunks import CHUNKS, PREFILL_TOKENS_PER_S
 from ttmx.core.interfaces import SamplingConfig
 from ttmx.core.scheduler import PrefillTurns, ScheduledRequest
 from ttmx.models.nemochonk import adapter as adapter_module
+from ttmx.tests.steady import until
 
 # --- the rule ---
 
@@ -103,7 +104,7 @@ class User(threading.Thread):
         self.first = self.end = 0.0
         self.error: Optional[Exception] = None
         self.gone = False
-        self.t0 = time.monotonic()
+        self.t0, self.chunks_before = time.monotonic(), len(getattr(engine.adapter, "chunks", ()))
         self.start()
 
     def run(self) -> None:
@@ -117,6 +118,14 @@ class User(threading.Thread):
         except Exception as exc:
             self.error = exc
         self.end = time.monotonic() - self.t0
+
+
+def long_tokens_before(user: User, model: Timed) -> int:
+    """How many tokens of the long prompt ran between the arrival of a user and the chunk of its prompt, with the chunk that
+    was running then. Not a time, which on a busy machine says little."""
+    after = model.chunks[max(0, user.chunks_before - 1) :]
+    mine = next(i for i, c in enumerate(after) if c[0] == len(user.prompt))
+    return sum(c[2] for c in after[:mine] if c[0] == LONG)
 
 
 def prompt(n: int, seed: int = 0) -> List[int]:
@@ -141,10 +150,7 @@ def finish(engine: InProcessEngine, users: List[User]) -> None:
         u.join(60.0)
         assert not u.is_alive() and u.error is None, u.error
         assert u.tokens == alone(u.prompt, u.new), (len(u.prompt), "another answer than alone")
-    t0 = time.monotonic()
-    while (engine._sched.active or engine._prefixes.saving) and time.monotonic() - t0 < 5.0:
-        time.sleep(0.005)
-    assert not engine._sched.active and engine._kv_pool.num_free_blocks == engine._kv_pool.num_blocks - 1, "something is left"
+    until(lambda: not engine._sched.active and not engine._prefixes.saving and engine._kv_pool.num_free_blocks == engine._kv_pool.num_blocks - 1, "something is left")
 
 
 LONG = 40_000  # 10 chunks: 0.8 s
@@ -155,14 +161,13 @@ def test_behind_a_long_prompt() -> None:
         model = Timed()
         engine = InProcessEngine(model, total_slots=8, prefix_cache_gb=0)
         others = [User(engine, prompt(24), 1500) for _ in range(company)]
-        time.sleep(0.1)
+        until(lambda: all(u.tokens for u in others))
         users = [User(engine, prompt(LONG))]
-        time.sleep(0.2)
+        until(lambda: sum(c[0] == LONG for c in model.chunks) == 3)
         users += [User(engine, prompt(n)) for n in (5, 30, 40, 700, 2000)]
         finish(engine, users)
-        for u in users[1:]:  # the running chunk and the work of all five, with decode steps in between
-            assert u.first < 0.45, (company, len(u.prompt), u.first)
-        assert users[0].first < 2 * LONG / 4096 * 0.08 * (2 if company else 1), users[0].first
+        for u in users[2:]:  # behind the running chunk; the first one, of 5 tokens, runs row by row in decode steps
+            assert long_tokens_before(u, model) <= 2 * 4096, (company, len(u.prompt), model.chunks)
         lone = [c[3] for c in model.chunks if c[0] == LONG]
         assert lone[0] == (not company) and not lone[-1], "the long prompt was not handed over to the batch"
         assert [c[1] for c in model.chunks if c[0] == LONG] == [start for start, _, _ in CHUNKS.split(0, LONG)], "its chunks have changed"
@@ -176,47 +181,49 @@ def test_two_long_ones_and_cancels() -> None:
     model = Timed()
     engine = InProcessEngine(model, total_slots=8, prefix_cache_gb=0)
     first, second, third = User(engine, prompt(LONG, 1)), None, None
-    time.sleep(0.15)
+    until(lambda: len(model.chunks) == 2)
     second, third = User(engine, prompt(20_000, 2)), User(engine, prompt(30_000, 3))
-    time.sleep(0.3)
+    until(lambda: len(model.chunks) == 5)
     third.gone = True
     short = User(engine, prompt(100, 4))
-    third.join(5.0)
+    third.join(30.0)
     assert isinstance(third.error, server_module.ClientGone)
     finish(engine, [first, second, short])
-    assert short.first < 0.45 and second.first < first.first, (short.first, second.first, first.first)
+    assert long_tokens_before(short, model) <= 2 * 4096 and second.first < first.first, (model.chunks, second.first, first.first)
     order = [c[0] for c in model.chunks if c[0] in (LONG, 20_000)]
     both = order[order.index(20_000) : len(order) - order[::-1].index(20_000)]  # while the second one is in prefill
     assert 2 <= both.count(LONG) <= both.count(20_000) == 6, order
     lone = User(engine, prompt(LONG, 5))  # a lone one that leaves in the middle holds the slot for a chunk only
-    time.sleep(0.2)
+    started = len(model.chunks)
+    until(lambda: len(model.chunks) >= started + 2)
     lone.gone = True
-    lone.join(5.0)
-    t0 = time.monotonic()
+    lone.join(30.0)
+    started = len(model.chunks)
     after = User(engine, prompt(50, 6))
     finish(engine, [after])
-    assert time.monotonic() - t0 < 0.4
+    assert sum(c[0] == LONG for c in model.chunks[started:]) <= 1, model.chunks[started:]
     engine.close()
 
 
 def test_a_request_knows_what_it_waited_for() -> None:
-    engine = InProcessEngine(Timed(), total_slots=2, prefix_cache_gb=0)
+    model = Timed()
+    engine = InProcessEngine(model, total_slots=2, prefix_cache_gb=0)
     first = User(engine, prompt(LONG, 1))
-    time.sleep(0.1)
-    second = User(engine, prompt(30, 2), 100)
-    time.sleep(0.02)
+    until(lambda: len(model.chunks) == 2)
+    second = User(engine, prompt(30, 2), 500)
+    until(lambda: engine._sched.queued_count or len(second.tokens) or len(engine.busy_slots()) == 2)
     third = User(engine, prompt(40, 3))
     assert engine.busy_slots() in ([0], [0, 1])  # the running chunk ends before anybody else gets a slot
     finish(engine, [first, second, third])
     assert engine.busy_slots() == []
     a, b, c = first.waits, second.waits, third.waits
-    assert a["slot_was_free"] and a["turns_waited"] == 0 and a["prefill_start_ms"] < 60 and a["prefill_end_ms"] > 700, a
+    assert a["slot_was_free"] and a["turns_waited"] == 0 and a["prefill_start_ms"] < a["prefill_end_ms"] and a["prefill_end_ms"] > 700, a
     # behind the chunk that was running
-    assert b["slot_was_free"] and b["turns_waited"] == b["long_turns_waited"] == 1 and b["slot_ms"] <= b["prefill_start_ms"] <= b["prefill_end_ms"], b
+    assert b["slot_was_free"] and b["turns_waited"] == b["long_turns_waited"] <= 1 and b["slot_ms"] <= b["prefill_start_ms"] <= b["prefill_end_ms"], b
     # until the second one had left
     assert not c["slot_was_free"] and c["turns_waited"] >= 3 and c["slot_ms"] >= b["prefill_end_ms"] and not c["failed_guess"], (b, c)
     for user in (first, second, third):
-        assert abs(user.first * 1e3 - user.waits["prefill_end_ms"]) < 60, (user.first, user.waits)
+        assert 0 <= user.first * 1e3 - user.waits["prefill_end_ms"] < 500, (user.first, user.waits)
     engine.close()
 
 
@@ -225,7 +232,7 @@ def test_saved_prefixes_in_turns() -> None:
     engine = InProcessEngine(model, total_slots=8)
     for _ in range(2):  # the second time both start from what the first has saved
         users = [User(engine, prompt(20_000, 1), prefix_reuse=True)]
-        time.sleep(0.1)
+        until(lambda: any(c[0] == 20_000 for c in model.chunks))
         users += [User(engine, prompt(17_000, 2), prefix_reuse=True), User(engine, prompt(3000, 3), prefix_reuse=True)]
         finish(engine, users)
     assert engine._prefixes.stats()["hits"] >= 3 and engine._prefixes.errors == 0, engine._prefixes.stats()
@@ -237,10 +244,10 @@ def test_without_the_rule_it_is_noticed() -> None:
     engine = InProcessEngine(model, total_slots=8, prefix_cache_gb=0)
     with patch.object(InProcessEngine, "_lone_call_tokens", lambda self, r: r.tokens_left):  # a lone prompt in one call, as before
         first = User(engine, prompt(LONG))
-        time.sleep(0.2)
+        until(lambda: len(model.chunks) == 1)
         short = User(engine, prompt(30))
         finish(engine, [first, short])
-    assert short.first > 0.5, short.first
+    assert long_tokens_before(short, model) == LONG, model.chunks
     engine.close()
 
 

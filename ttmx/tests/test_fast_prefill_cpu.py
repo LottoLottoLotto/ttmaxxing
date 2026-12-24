@@ -47,7 +47,7 @@ def health(engine) -> Dict[str, Any]:
     srv.RequestHandlerClass.log_message = lambda *a: None
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/health", timeout=20.0) as resp:
+        with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/health", timeout=60.0) as resp:
             return json.loads(resp.read())
     finally:
         srv.shutdown()

@@ -223,13 +223,13 @@ class Groups(FakeModelAdapter):
 
     def prefill_together(self, prompts: Sequence[GroupPrompt]) -> List[Tuple[int, Dict[str, Any]]]:
         assert 1 <= len(prompts) <= 4
-        self._hold_event.wait(timeout=10.0)
+        self._hold_event.wait(timeout=60.0)
         self.taken.append([len(p.tokens) for p in prompts])
         self.during(prompts)
         return [FakeModelAdapter.prefill_chunk(self, p.slot, p.tokens, 0, p.block_table, p.sampling, last_is_guess=p.last_is_guess) for p in prompts]
 
     def prefill_chunk(self, slot, token_ids, start_pos, block_table, sampling, **kw):
-        self._hold_event.wait(timeout=10.0)
+        self._hold_event.wait(timeout=60.0)
         self.taken.append([len(token_ids)])
         return super().prefill_chunk(slot, token_ids, start_pos, block_table, sampling, **kw)
 
@@ -269,15 +269,15 @@ def together(adapter: Groups, lengths: Sequence[int], steps: int = 6, cancel: Op
     for n in lengths:
         threads.append(threading.Thread(target=ask, args=(n,)))
         threads[-1].start()
-        until = time.monotonic() + 5
+        until = time.monotonic() + 60
         while len(engine._req_meta) < len(threads) and time.monotonic() < until:
             time.sleep(0.001)
         time.sleep(0.01)
     adapter.release()
     for t in threads:
-        t.join(timeout=20)
+        t.join(timeout=60.0)
         assert not t.is_alive(), "a request hangs"
-    until = time.monotonic() + 5
+    until = time.monotonic() + 60
     while engine._kv_pool.num_free_blocks != free and not prefix and time.monotonic() < until:
         time.sleep(0.001)
     assert prefix or engine._kv_pool.num_free_blocks == free, "blocks are lost"

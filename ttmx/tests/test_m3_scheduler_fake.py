@@ -197,7 +197,7 @@ def test_inprocess_engine_8_concurrent_clients() -> None:
     for t in threads:
         t.start()
     for t in threads:
-        t.join(timeout=15.0)
+        t.join(timeout=60.0)
     assert not errs, f"Concurrent worker errors: {errs}"
     for i in range(8):
         assert got[i] == solo_refs[i], f"Client {i} diverged: {got[i]} != {solo_refs[i]}"

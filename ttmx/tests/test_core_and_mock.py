@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -100,18 +101,20 @@ def test_kv_pool_and_scheduler() -> None:
 
 
 def test_fake_backend_http_and_emx_contract() -> None:
-    port = 18021
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
     env = os.environ.copy()
-    env["PYTHONPATH"] = "/home/ttuser/work/nemochonk"
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
     env["TTMX_API_KEY"] = "test-secret-key"
     proc = subprocess.Popen(
         [sys.executable, "-m", "ttmx.cli", "serve", "--backend", "fake", "--model", "nemochonk", "--port", str(port), "--max-seq-len", "4096"],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
-        for _ in range(50):
+        for _ in range(600):
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1.0) as r:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=60.0) as r:
                     if r.status == 200:
                         break
             except Exception:
@@ -120,20 +123,20 @@ def test_fake_backend_http_and_emx_contract() -> None:
             raise RuntimeError("fake ttmx server did not become healthy")
 
         # /props discovery (emx slots + vision)
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/props", timeout=2.0) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/props", timeout=60.0) as r:
             props = json.loads(r.read().decode())
             assert props["total_slots"] == 1 and props["modalities"]["vision"] is False
 
         # Auth enforced on /v1/models
         try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2.0)
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=60.0)
             raise RuntimeError("expected 401 without Bearer token")
         except urllib.error.HTTPError as e:
             assert e.code == 401
 
         auth_hdr = {"Authorization": "Bearer test-secret-key", "Content-Type": "application/json"}
         req_m = urllib.request.Request(f"http://127.0.0.1:{port}/v1/models", headers=auth_hdr)
-        with urllib.request.urlopen(req_m, timeout=2.0) as r:
+        with urllib.request.urlopen(req_m, timeout=60.0) as r:
             m = json.loads(r.read().decode())
             assert m["data"][0]["max_model_len"] == 4096
 
@@ -143,7 +146,7 @@ def test_fake_backend_http_and_emx_contract() -> None:
             data=json.dumps({"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 6}).encode(),
             headers=auth_hdr,
         )
-        with urllib.request.urlopen(req_c, timeout=5.0) as r:
+        with urllib.request.urlopen(req_c, timeout=60.0) as r:
             resp = json.loads(r.read().decode())
             assert len(resp["token_ids"]) == 6
             assert "cached_tokens" in resp["usage"]["prompt_tokens_details"]
@@ -153,12 +156,12 @@ def test_fake_backend_http_and_emx_contract() -> None:
             data=json.dumps({"prompt": "Hello world", "max_tokens": 4}).encode(),
             headers=auth_hdr,
         )
-        with urllib.request.urlopen(req_t, timeout=5.0) as r:
+        with urllib.request.urlopen(req_t, timeout=60.0) as r:
             resp2 = json.loads(r.read().decode())
             assert resp2["object"] == "text_completion" and len(resp2["token_ids"]) == 4
     finally:
         proc.terminate()
-        assert proc.wait(timeout=15) == 0
+        assert proc.wait(timeout=60.0) == 0
 
 
 if __name__ == "__main__":

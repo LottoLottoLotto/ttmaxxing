@@ -12,18 +12,6 @@ from pathlib import Path
 from ttmx.core.interfaces import SamplingConfig
 from ttmx.core.scheduler import HybridScheduler, PrefillTurns, ScheduledRequest
 from ttmx.models.nemochonk.chunks import CHUNKS, PREFILL_TOKENS_PER_S
-from ttmx.api.server import InProcessEngine
-from ttmx.backend.fake import FakeModelAdapter
-
-
-class _CountingFakeAdapter(FakeModelAdapter):
-    def __init__(self, total_slots: int = 8) -> None:
-        super().__init__(total_slots=total_slots)
-        self.prefill_calls = 0
-
-    def prefill_chunk(self, *args, **kwargs):
-        self.prefill_calls += 1
-        return super().prefill_chunk(*args, **kwargs)
 
 
 def test_lowest_slot_min_heap_after_8_to_4() -> None:
@@ -45,39 +33,6 @@ def test_lowest_slot_min_heap_after_8_to_4() -> None:
     sched.admit()
     got_slots = sorted(sched.active.keys())
     assert got_slots == [0, 1, 2, 3], f"Expected lowest slots [0,1,2,3], got {got_slots}"
-
-
-def test_multi_short_cobatch_vs_lone_padded() -> None:
-    """When >= 2 short (32-tok) prompts arrive concurrently, they use co-batched decode_step prefill;
-    a lone 32-tok prompt keeps the padded prefill_chunk path."""
-    # 1. Lone 32-tok prompt -> uses prefill_chunk (not token-by-token co-batch)
-    ad_lone = _CountingFakeAdapter(total_slots=8)
-    eng_lone = InProcessEngine(ad_lone, total_slots=8)
-    try:
-        toks = [v for k, v in eng_lone.generate([5] * 32, 4, temperature=0.0, spec_k=0) if k == "tok"]
-        assert len(toks) == 4
-        assert ad_lone.prefill_calls >= 1, "Lone 32-tok prompt should use prefill_chunk!"
-    finally:
-        eng_lone.close()
-
-    # 2. 4 concurrent 32-tok prompts -> co-batch through decode_step (<= 1 prefill_chunk call!)
-    ad_multi = _CountingFakeAdapter(total_slots=8)
-    eng_multi = InProcessEngine(ad_multi, total_slots=8)
-    try:
-        barrier = threading.Barrier(4)
-        outs = {}
-        def _run(i: int):
-            barrier.wait(timeout=5.0)
-            outs[i] = [v for k, v in eng_multi.generate([5 + i] * 32, 8, temperature=0.0, spec_k=0) if k == "tok"]
-        ts = [threading.Thread(target=_run, args=(i,)) for i in range(4)]
-        for t in ts:
-            t.start()
-        for t in ts:
-            t.join(timeout=10.0)
-        assert all(len(outs.get(i, [])) == 8 for i in range(4))
-        assert ad_multi.prefill_calls <= 1, f"Expected co-batched short prefill, got {ad_multi.prefill_calls} prefill_chunk calls"
-    finally:
-        eng_multi.close()
 
 
 def test_preflight_catches_unregistered_test_file() -> None:

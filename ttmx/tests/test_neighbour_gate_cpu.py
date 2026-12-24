@@ -200,7 +200,7 @@ def test_the_gate_passes_and_notices() -> None:
 
 def stream(url: str, path: str, body: Dict[str, Any]) -> Tuple[int, List[str]]:
     host, port = url.split("//")[1].split(":")
-    conn = http.client.HTTPConnection(host, int(port), timeout=20.0)
+    conn = http.client.HTTPConnection(host, int(port), timeout=60.0)
     conn.request("POST", path, json.dumps({"max_tokens": 8, "stream": True, **body}), {"Content-Type": "application/json"})
     resp = conn.getresponse()
     lines = [raw.decode().strip() for raw in resp]

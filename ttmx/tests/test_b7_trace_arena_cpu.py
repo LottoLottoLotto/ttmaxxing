@@ -569,14 +569,14 @@ def test_server_traced_yield_achieved_share_and_fallback() -> None:
                             dec1_decoding.set()
                 results[name] = toks
 
-            t1 = threading.Thread(target=_run, args=("dec1", [1, 2, 3, 4], 40))
+            t1 = threading.Thread(target=_run, args=("dec1", [1, 2, 3, 4], 300))
             t1.start()
-            assert dec1_decoding.wait(timeout=5.0)
+            assert dec1_decoding.wait(timeout=60.0)
             t2 = threading.Thread(target=_run, args=("pf_long", [7] * 512, 8))
             t2.start()
-            t1.join(timeout=10.0)
-            t2.join(timeout=10.0)
-            assert len(results.get("dec1", [])) == 40
+            t1.join(timeout=60.0)
+            t2.join(timeout=60.0)
+            assert len(results.get("dec1", [])) == 300
             assert len(results.get("pf_long", [])) == 8
             assert "plain_yield_traced" in ad.seen_modes
             assert eng.concurrent_decode_time_s > 0.0
