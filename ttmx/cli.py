@@ -226,6 +226,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("decode_tier_cpu", [sys.executable, str(root / "ttmx/tests/test_decode_tier_cpu.py")]),
             ("kv_wipe_cpu", [sys.executable, str(root / "ttmx/tests/test_kv_wipe_cpu.py")]),
             ("neighbour_gate_cpu", [sys.executable, str(root / "ttmx/tests/test_neighbour_gate_cpu.py")]),
+            ("soak_cpu", [sys.executable, str(root / "ttmx/tests/test_soak_cpu.py")]),
             ("solo_traces_cpu", [sys.executable, str(root / "ttmx/tests/test_solo_traces_cpu.py")]),
             ("master_followup_cpu", [sys.executable, str(root / "ttmx/tests/test_master_followup_cpu.py")]),
             ("b7_trace_arena_cpu", [sys.executable, str(root / "ttmx/tests/test_b7_trace_arena_cpu.py")]),
