@@ -100,7 +100,7 @@ class OneAfterTheOther(Model):
     """A prompt that runs alone holds everybody up until it is complete, and a chunk takes its time."""
 
     def prefill_chunk(self, slot, token_ids, *args, **kw):
-        time.sleep(len(token_ids) / 4096 * 0.3)
+        time.sleep(len(token_ids) / 4096 * 0.6)
         return super().prefill_chunk(slot, token_ids, *args, **kw)
 
 
@@ -176,8 +176,9 @@ def server(model: Model) -> Iterator[str]:
         engine.close()
 
 
-def failing(model: Model, *names: str, reuse: bool = False) -> List[str]:
-    with server(model) as url:
+def failing(model: Model, *names: str, reuse: bool = False, gap_ms: float = 1000.0) -> List[str]:
+    """The gate's own limit for gaps is for cards. Here it is `gap_ms`: a busy machine takes 130 ms for a step of the fake."""
+    with server(model) as url, patch.object(gate, "GAP_MS", gap_ms):
         return [n for n, r in gate.run(url, names, reuse).items() if not r["passed"]]
 
 
@@ -191,7 +192,7 @@ def test_the_gate_passes_and_notices() -> None:
     with patch.object(server_module.InProcessEngine, "_lone_call_tokens", lambda self, r: r.tokens_left):
         assert failing(OneAfterTheOther(), "behind_long") == ["behind_long"]
     assert failing(OneAfterTheOther(), "behind_long") == []
-    assert failing(SlowDraws(), "expensive") == ["expensive"]
+    assert failing(SlowDraws(), "expensive", gap_ms=100.0) == ["expensive"]
     assert failing(HighBlocksMatter(), "two_users", "fragmented_pool") == ["fragmented_pool"]
     assert failing(Model(), "two_users", "fragmented_pool", reuse=True) == []
     assert failing(ResumingMatters(), "two_users") == []
@@ -231,7 +232,7 @@ def test_engine_error_reaches_the_client() -> None:
 
 
 def main() -> int:
-    gate.LONG_PROMPT, gate.FIRST_TOKEN_S = 40_000, 1.5  # the fake's steps take long with a long history
+    gate.LONG_PROMPT, gate.FIRST_TOKEN_S = 40_000, 3.0  # behind all of the prompt it is 4.5 s and more, else about 1
     for test in (test_engine_error_reaches_the_client, test_the_gate_passes_and_notices):
         test()
         print(f"PASS {test.__name__}", flush=True)

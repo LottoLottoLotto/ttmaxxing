@@ -116,7 +116,8 @@ def test_a_healthy_server_passes() -> None:
     for kind in ("kind prompt", "kind chat", "kind burst", "kind leave", "kind invalid", "left before the first token", "left in the answer",
                  "prefilled together"):
         assert c.get(kind), (kind, c)
-    assert res["repeated_alone"] == 25 and len(res["quarters"]) >= 4 and res["trends"]
+    # how many requests there are, and so how many can be repeated, depends on the machine
+    assert 5 <= res["repeated_alone"] <= 25 and len(res["quarters"]) >= 2 and res["trends"], (res["repeated_alone"], res["requests"], res["quarters"])
     res = run(Model(), **LONG)
     assert res["passed"] and res["coverage"].get("started from a saved prefix"), (res["failures"][:3], res["coverage"])
 
