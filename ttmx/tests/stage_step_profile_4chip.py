@@ -206,7 +206,7 @@ class Twice:
             (gdp, "all_reduce_tp", reduce("recurrent: all-reduce")), (moe, "all_reduce_tp", reduce("experts: all-reduces")),
             (dsa, "all_reduce_tp", reduce("attention: all-reduce")), (dsa, "append_kv_rows", in_place("attention: append")),
             (dsa.DSALayerTT, "_append_per_lane", append_one), (dsa, "run_dsa_iw_pack", in_place("attention: scoring")),
-            (dsa, "run_dsa_topk_pipeline", in_place("attention: selecting")), (dsa, "run_sparse_kv_gather", in_place("attention: gathering")),
+            (dsa, "run_dsa_topk_pipeline", in_place("attention: selecting")), (dsa, "run_sparse_kv_gather", in_place("attention: gathering")), (dsa, "gather_rows", in_place("attention: gathering")),
             (dsa.DSALayerTT, "forward_sparse_decode_inplace", scoped("attention: itself")), (dsa.DSALayerTT, "index_scores", scoped("attention: scoring")),
             (dsa.DSALayerTT, "compute_indexer_k_decode", scoped("")),
         ]

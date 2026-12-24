@@ -112,7 +112,7 @@ class Server:
                 rows = ttnn.to_torch(ttnn.get_device_tensors(view)[0]).clone()
                 noise = torch.randn(rows[:, :, max(first, 0):].shape, generator=g) * 100 if garbage else torch.zeros(())
                 rows[:, :, max(first, 0):] = noise.to(rows.dtype)
-                ttnn.copy_host_to_device_tensor(ttnn.from_torch(rows, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=self.r.rep), view)
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(rows, dtype=ttnn.bfloat16, layout=cache.layout, mesh_mapper=self.r.rep), view)
                 if not same(ttnn.to_torch(ttnn.get_device_tensors(view)[-1]), rows):
                     raise RuntimeError("the stage could not write a KV block")
 

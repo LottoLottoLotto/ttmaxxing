@@ -50,6 +50,7 @@ from ttmx.blocks.ops import all_gather_tp, all_reduce_tp  # noqa: E402
 from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
 from ttmx.core.fast_prefill import enable_fast_prefill  # noqa: E402
 from ttmx.core.interfaces import SamplingConfig, StepCmd  # noqa: E402
+from ttmx.kernels.kv_block_copy import holds_rows  # noqa: E402
 from ttmx.kernels.k1_moe import NemoChonkBatchedExperts  # noqa: E402
 from ttmx.kernels.k2_gdp import NemoChonkGDPSuper  # noqa: E402
 from ttmx.models.nemochonk.adapter import NemoChonkAdapter  # noqa: E402
@@ -315,7 +316,7 @@ class Parts:
         without = {
             "gdp": {"its kernel": (NemoChonkGDPSuper, "run")},
             "moe": {"experts": (NemoChonkBatchedExperts, "run")},
-            "dsa": {"gather": (dsa_module, "run_sparse_kv_gather"), "append": (dsa_module, "append_kv_rows"),
+            "dsa": {"gather": (dsa_module, "gather_rows" if holds_rows(self.r.dsa_k_pool[self.r.dsa_ids[0]]) else "run_sparse_kv_gather"), "append": (dsa_module, "append_kv_rows"),
                     **({"top-k": (dsa_module, "run_dsa_topk_pipeline")} if self.tier > 2048 else {})},
         }
         parts, inside = {}, {}
