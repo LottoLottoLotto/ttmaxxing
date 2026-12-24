@@ -8,7 +8,7 @@
 The lengths that had programs of their own: last chunks of 129 to 2,048 tokens, padded or not, alone and next to other users'
 slots, with KV blocks in one piece and scattered. Both ways prefill the same prompt in turn. Equal must be, bit for bit on all
 chips: the first token, the KV rows of all layers, and the recurrent states of the first, a middle and the last layer. And the
-median time of the whole prefill of each; the new way fails if it is slower by more than 2% and 0.5 ms.
+median time of the whole prefill of each; the new way fails if it is slower by more than 1% and 1 ms.
 
 Then the new way must not have added a program after its first run: `new_programs` counts them over all lengths.
 """
@@ -36,7 +36,8 @@ import ttnn  # noqa: E402
 from ttmx.blocks import gdp  # noqa: E402
 from ttmx.core.fast_prefill import SERVE_DECODE, SERVE_PREFILL  # noqa: E402
 from ttmx.core.interfaces import SamplingConfig  # noqa: E402
-from ttmx.kernels import kv_tile_copy  # noqa: E402
+from ttmx.core.kv_pool import coalesce_block_runs  # noqa: E402
+from ttmx.kernels import kv_block_copy, kv_tile_copy  # noqa: E402
 from ttmx.models.nemochonk.adapter import NemoChonkAdapter  # noqa: E402
 from ttmx.tests.stage_lone_append_4chip import Lone, chips, same  # noqa: E402
 
@@ -67,13 +68,22 @@ def copy_as_before(src: Any, dst: Any, *, rows: int, src_row: int = 0, dst_row: 
         part.deallocate(True)
 
 
+def scattered_as_before(copies: Any) -> None:
+    """A slice and a copy for every tensor and run of neighbouring blocks."""
+    for rows, cache, pairs in copies:
+        at = 0
+        for start, n in coalesce_block_runs([block for _, block in pairs]):
+            copy_as_before(rows, cache, rows=64 * n, src_row=at, dst_row=64 * start)
+            at += 64 * n
+
+
 @contextlib.contextmanager
 def way(before: bool) -> Iterator[None]:
     if not before:
         yield
         return
     with patch.object(gdp.GDPLayerTT, "_rows_at", lambda self, t, row, rows, width: ttnn.slice(t, [0, 0, row, 0], [1, 1, row + rows, width])), \
-            patch.object(kv_tile_copy, "copy_rows_of_tiles", copy_as_before):
+            patch.object(kv_tile_copy, "copy_rows_of_tiles", copy_as_before), patch.object(kv_block_copy, "copy_blocks_of", scattered_as_before):
         yield
 
 
@@ -116,7 +126,7 @@ class Prefills(Lone):
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--lengths", type=int, nargs="+", default=list(LENGTHS))
-    ap.add_argument("--runs", type=int, default=9)
+    ap.add_argument("--runs", type=int, default=15)
     ap.add_argument("--max-seq-len", type=int, default=262144)
     ap.add_argument("--stock-cache", default=os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache"))
     ap.add_argument("--k1-cache", default=os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache"))
@@ -159,7 +169,7 @@ def main() -> int:
                     was, now = statistics.median(ms[True]), statistics.median(ms[False])
                     key = f"{n} tokens, {'alone' if alone else 'batched'}, {'scattered' if scattered else 'one piece'}"
                     value = {"tokens_equal": token == token2, "different": wrong[:5], "compared": len(old), "ms": {"before": round(was, 2), "now": round(now, 2)},
-                             "not_slower": now <= was * 1.02 + 0.5}
+                             "not_slower": now <= was * 1.01 + 1.0}
                     value["pass"] = value["tokens_equal"] and not wrong and value["not_slower"] and any(x.any() for k, x in old.items() if " block " in k)
                     res["prefills"][key] = value
                     path.write_text(json.dumps(res, indent=1))

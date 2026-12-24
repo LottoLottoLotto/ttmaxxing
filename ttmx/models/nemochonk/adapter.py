@@ -514,8 +514,14 @@ class NemoChonkAdapter(TTModelAdapter):
 
     def _warm_prefill(self) -> None:
         """Compile every program that a prompt can need (test_no_new_programs_mock.py), before any trace is captured."""
-        for tokens, draft_rows in self.WARM_PROMPTS:
+        prompts = [(tokens, draft_rows, None) for tokens, draft_rows in self.WARM_PROMPTS]
+        usual = self.runner._last_block_table
+        if usual is not None:  # a shared pool can give a prompt scattered blocks
+            prompts.append((200, True, (1, 3, 2, 4)))
+        for tokens, draft_rows, blocks in prompts:
             if tokens <= self.runner.max_seq_len - 4:
+                if usual is not None:
+                    self.runner.set_block_table(blocks or usual)
                 self.runner.reset_states()
                 self.runner.prefill_chunked_suffix(
                     [1] * tokens,
@@ -526,6 +532,8 @@ class NemoChonkAdapter(TTModelAdapter):
                     pad_to_prepared_ladder=True,
                     skip_recapture=True,
                 )
+        if usual is not None:
+            self.runner.set_block_table(usual)
         self._warm_sparse_chunk_sizes()
 
     def _warm_sparse_chunk_sizes(self) -> None:

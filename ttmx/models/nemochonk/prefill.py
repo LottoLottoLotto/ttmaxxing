@@ -289,6 +289,7 @@ def _dsa_chunk_prefill(
 
     if use_dev_dsa:
         from ttmx.core.kv_pool import coalesce_block_runs
+        from ttmx.kernels.kv_block_copy import copy_blocks_of
         from ttmx.kernels.kv_tile_copy import copy_rows_of_tiles
         cap = state_tt.k_cache_paged.shape[0] * bs
         ik_bf16 = ttnn.typecast(ik_tt, ttnn.bfloat16) if (ik_tt is not None and getattr(state_tt, "idx_k_cache_paged", None) is not None) else None
@@ -340,12 +341,14 @@ def _dsa_chunk_prefill(
         if ik_bf16 is not None:
             caches.append((ik_bf16, state_tt.idx_k_cache_paged))
         first, last = pos0 // bs, (pos1_write - 1) // bs
-        row = pos0  # one launch for each run of neighbouring blocks, with the same program for every run
-        for start, n in [(first, last + 1 - first)] if bt is None else coalesce_block_runs(bt[first : last + 1]):
-            rows_left = min(pos1_write - row, n * bs - row % bs)
+        runs = [(first, last + 1 - first)] if bt is None else coalesce_block_runs(bt[first : last + 1])
+        if len(runs) == 1:
             for rows, cache in caches:
-                copy_rows_of_tiles(rows, cache, rows=rows_left, src_row=row - pos0, dst_row=start * bs + row % bs)
-            row += rows_left
+                copy_rows_of_tiles(rows, cache, rows=v_tiles_rows, dst_row=runs[0][0] * bs + pos0 % bs)
+        elif pos0 % bs or C % bs:
+            raise ValueError(f"DSA prefill of {C} tokens at {pos0} into scattered blocks needs whole blocks of {bs}")
+        else:  # all in one launch. The rows behind a padded chunk's last one are zero, as they are in the blocks since the wipe
+            copy_blocks_of([(rows, cache, [(i, int(b)) for i, b in enumerate(bt[first : last + 1])]) for rows, cache in caches])
         if ik_bf16 is not None:
             ik_bf16.deallocate(True)
 

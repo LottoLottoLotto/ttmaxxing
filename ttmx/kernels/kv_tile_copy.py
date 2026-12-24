@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Copies of tile rows on the device (`nemochonk_kv_tile_copy.cpp`).
 
-Sizes and places are runtime arguments and the cores are always the whole grid, so no length of a prompt needs a program of
-its own. `ttnn.slice` compiles one for every place, and traces are live when prompts arrive.
+Sizes and places are runtime arguments, and the cores are one row of the grid or all of it, so no length of a prompt needs a
+program of its own. `ttnn.slice` compiles one for every place, and traces are live when prompts arrive.
 """
 from __future__ import annotations
 
@@ -13,6 +13,9 @@ import ttnn
 
 KERNEL_PATH = str(Path(__file__).resolve().parent / "src" / "nemochonk_kv_tile_copy.cpp")
 _BATCH = 8  # tiles in the kernel's buffer
+# Up to this many tiles one row of cores copies: the host takes about 1 us per core to describe a launch, and in a short chunk
+# the device waits for it. 24 tiles take a core about 10 us.
+_FEW_TILES = 264
 
 
 def copy_tiles_to_paged_kv(src: ttnn.Tensor, dst_paged: ttnn.Tensor, pos0: int, C: int, head_dim: int) -> None:
@@ -34,7 +37,7 @@ def copy_rows_of_tiles(src: ttnn.Tensor, dst: ttnn.Tensor, *, rows: int, src_row
     src_width, width = src_width // 32, width // 32
     tiles, tile_bytes = rows // 32 * width, 4096 if src.dtype == ttnn.float32 else 2048
     grid = src.device().compute_with_storage_grid_size()
-    cores = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
+    cores = [ttnn.CoreCoord(x, y) for y in range(1 if tiles <= _FEW_TILES else grid.y) for x in range(grid.x)]
     core_set = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
     base, extra = divmod(tiles, len(cores))
     runtime, at = [], 0

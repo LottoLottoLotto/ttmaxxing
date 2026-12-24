@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
 """nemochonk_kv_tile_copy.cpp on the host, launched by the real `copy_rows_of_tiles`: it moves the rows it is asked to and no
-others, and every window is the same program, since a new one must not be compiled while traces are live."""
+others, and there are two programs for all windows, a small and a large one, since none may be compiled while traces are live."""
 from __future__ import annotations
 
 import sys
@@ -72,10 +72,10 @@ def test_the_window_and_nothing_else() -> None:
         assert not moves_the_window(SOURCE.replace(old, new)), f"not noticed: {old!r} -> {new!r}"
 
 
-def test_one_program() -> None:
+def test_two_programs() -> None:
     keys = [launch((1, 1, src_rows, src_width), (1, 1, 4096, width), **window)[0] for src_rows, src_width, width, window in WINDOWS]
-    keys += [launch((1, 1, 2048, 256), (1, 1, 4096, 256), rows=rows, src_row=row)[0] for rows in range(32, 1025, 32) for row in (0, 32, 1024)]
-    assert all(k == keys[0] for k in keys)
+    keys += [launch((1, 1, 2048, 256), (1, 1, 4096, 256), rows=rows, src_row=row)[0] for rows in range(32, 2049, 32) for row in (0, 32, 1024)]
+    assert len({repr(k) for k in keys}) == 2
 
 
 def test_wrong_windows() -> None:
@@ -89,7 +89,7 @@ def test_wrong_windows() -> None:
 
 
 def main() -> int:
-    for test in (test_the_window_and_nothing_else, test_one_program, test_wrong_windows):
+    for test in (test_the_window_and_nothing_else, test_two_programs, test_wrong_windows):
         test()
         print(f"PASS {test.__name__}", flush=True)
     print("ALL PASSED")
