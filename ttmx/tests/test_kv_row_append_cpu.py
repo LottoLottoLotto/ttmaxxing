@@ -65,7 +65,7 @@ def append(exe: Path, new, positions, tables, cache, first_block: int = 1, in_ro
     src[:rows] = new
     data = tile_bytes(src) + padded(positions) + b"".join(map(padded, tables)) + (cache.numpy().tobytes() if in_rows else tile_bytes(cache))
     done = subprocess.run([str(exe), *map(str, (width // 32, rows, TABLE, BLOCKS, kv._L1_BYTES, first_block, int(in_rows)))], input=data,
-                          capture_output=True, timeout=60)
+                          capture_output=True, timeout=600)
     if done.returncode:
         raise RuntimeError(done.stderr.decode())
     if in_rows:

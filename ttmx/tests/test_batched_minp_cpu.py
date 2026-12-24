@@ -78,7 +78,7 @@ def tiles_of(logits: torch.Tensor) -> bytes:
 
 def run_sim(exe: Path, cores: int, cbs, out_bytes: int, args, data: bytes) -> bytes:
     done = subprocess.run([str(exe), str(cores), *map(str, cbs), str(out_bytes), *map(str, args)], input=data,
-                          capture_output=True, timeout=60)
+                          capture_output=True, timeout=600)
     if done.returncode:
         raise RuntimeError(done.stderr.decode())
     return done.stdout

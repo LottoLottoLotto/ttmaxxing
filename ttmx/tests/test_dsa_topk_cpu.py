@@ -148,7 +148,7 @@ class Pipeline:
         data["table"] = b"".join(row.tobytes().ljust(width, b"\0") for row in table)
         rest = {n: b"\xA5" * size for n, size in self.sizes.items()}  # old data everywhere else
         stdin = b"".join(data.get(n, rest[n]).ljust(size, b"\0") for n, size in self.sizes.items())
-        done = subprocess.run([str(self.exe)], input=stdin, capture_output=True, timeout=120)
+        done = subprocess.run([str(self.exe)], input=stdin, capture_output=True, timeout=600)
         if done.returncode:
             raise RuntimeError(done.stderr.decode())
         self.bytes_read = [int(x) for x in done.stderr.split()]

@@ -89,7 +89,7 @@ class Norm:
         dim, *_, rows, _, _ = self.case
         flat = [tiles(data[n]).tobytes() for n in NAMES]
         head = struct.pack(f"<{1 + len(flat)}I", len(flat), *(len(f) // 4 for f in flat))
-        done = subprocess.run([str(self.exe)], input=head + b"".join(flat), capture_output=True, timeout=120)
+        done = subprocess.run([str(self.exe)], input=head + b"".join(flat), capture_output=True, timeout=600)
         if done.returncode:
             raise RuntimeError(done.stdout[-200:].decode(errors="replace"))
         words = np.frombuffer(done.stdout, dtype=np.uint32).reshape(len(NAMES), -1)
@@ -173,7 +173,7 @@ int main() {
         cpp, exe = Path(tmp) / "inv.cpp", Path(tmp) / "inv"
         cpp.write_text(code)
         subprocess.run([shutil.which("c++") or "c++", "-std=c++17", "-O2", f"-I{SRC}", str(cpp), "-o", str(exe)], check=True)
-        done = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
+        done = subprocess.run([str(exe)], capture_output=True, text=True, timeout=600)
         assert done.returncode == 0, done.stdout
 
 

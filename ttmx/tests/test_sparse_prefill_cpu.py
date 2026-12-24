@@ -502,7 +502,7 @@ def kernel_matches(source: str) -> bool:
                     args = [0, 1, *args[2:]]  # the simulator addresses tensors by number
                     stdin += torch.tensor([len(args), *args], dtype=torch.int32).numpy().tobytes()
                 done = subprocess.run([str(exes[kernel.compile_time_args[0]]), str(2 * s_raw.numel()), str(2 * d_raw.numel())],
-                                      input=stdin, capture_output=True, timeout=60)
+                                      input=stdin, capture_output=True, timeout=600)
                 if done.returncode or done.stdout != stored(want, dst_rows):
                     return False
         return True

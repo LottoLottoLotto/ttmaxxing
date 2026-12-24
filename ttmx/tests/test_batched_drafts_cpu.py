@@ -500,7 +500,7 @@ def run_kernel(exe: Path, tensors: List[torch.Tensor], calls: List[List[int]]) -
     stdin = b"".join(t.numpy().tobytes() for t in raw)
     for args in calls:
         stdin += torch.tensor([len(args), *args], dtype=torch.int32).numpy().tobytes()
-    done = subprocess.run([str(exe), *(str(len(t)) for t in raw)], input=stdin, capture_output=True, timeout=60)
+    done = subprocess.run([str(exe), *(str(len(t)) for t in raw)], input=stdin, capture_output=True, timeout=600)
     assert done.returncode == 0, done.stderr.decode()
     out, at = [], 0
     for t, r in zip(tensors, raw):

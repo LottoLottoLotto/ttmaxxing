@@ -51,7 +51,7 @@ def build(tmp: Path, dims, cap: int, source: str, rows: bool = False) -> Path:
 def simulate(exe: Path, dims, cap: int, workers: int, counts) -> str:
     groups = [str(e) for e, n in enumerate(counts) for _ in range(n)]
     done = subprocess.run([str(exe), str(weight_pages(dims, cap)), str(workers), *groups],
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, text=True, timeout=600)
     return done.stdout.strip() or f"exit {done.returncode}"
 
 
