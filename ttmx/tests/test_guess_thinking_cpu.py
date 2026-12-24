@@ -130,6 +130,8 @@ def check(engine: InProcessEngine, case: Case, right: bool, **kw: Any) -> None:
     want = without_guess(case)
     got, done = answer(engine, case, want[0] if right else 4, **kw)
     assert got == want, (len(case[0]), case[1:], right)
+    guessed = case[1] >= 2 and takes_guess(len(case[0]))
+    assert done["waits"]["failed_guess"] == (guessed and not right), (case[1:], right, done)
     assert (done["generated"], done["prompt_len"], done["finish_reason"]) == (len(want), len(case[0]), "length"), done
 
 

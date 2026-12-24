@@ -283,6 +283,35 @@ def health(at: Tuple[str, int]) -> Tuple[int, Dict[str, Any]]:
     return out
 
 
+def get(at: Tuple[str, int], path: str) -> str:
+    conn = http.client.HTTPConnection(*at, timeout=30.0)
+    conn.request("GET", path)
+    out = conn.getresponse().read().decode()
+    conn.close()
+    return out
+
+
+def test_slots_and_times() -> None:
+    for engine, slots in ((InProcessEngine(Model(step_s=0.01), total_slots=8), 8), (InProcessEngine(Model(step_s=0.01), total_slots=1), 1)):
+        with serve(engine) as at:
+            asked = min(slots, 2)
+            users = [threading.Thread(target=ask, args=(at, COMPLETIONS, {**IDS, "max_tokens": 60})) for _ in range(asked)]
+            for u in users:
+                u.start()
+            time.sleep(0.25)
+            states = [s["state"] for s in json.loads(get(at, "/slots"))["slots"]]
+            assert len(states) == slots and states.count("busy") == asked, states
+            status = json.loads(get(at, "/admin/status"))
+            assert (status["active_slots"], status["free_slots"]) == (asked, slots - asked) and f"ttmx_active_slots {asked}\n" in get(at, "/metrics"), status
+            for u in users:
+                u.join()
+            whole = json.loads(ask(at, COMPLETIONS, IDS)[1])["timings"]
+            last = [json.loads(line[6:]) for line in ask(at, CHAT, {**VALID[CHAT], "stream": True})[1].decode().splitlines() if line.startswith("data: {")][-1]
+            for timings in (whole, last["timings"]):
+                assert timings["slot_was_free"] and 0 <= timings["slot_ms"] <= timings["prefill_start_ms"] <= timings["prefill_end_ms"], timings
+                assert timings["failed_guess"] is False
+
+
 def test_health() -> None:
     poisoned = {"prompt_token_ids": [5, BROKEN, 6], "max_tokens": 3}
     for slots in (8, 1):
@@ -435,7 +464,7 @@ def main() -> int:
     engine = InProcessEngine(FakeModelAdapter(max_seq_len=4096), total_slots=1)
     works.want = [v for k, v in engine.generate(IDS["prompt_token_ids"], IDS["max_tokens"]) if k == "tok"]
     engine.close()
-    for test in (test_token_ids, test_the_line_protocol_checks_by_itself, test_wrong_values, test_a_body_that_does_not_come, test_a_kept_connection_is_as_fast, test_many_connect_at_once, test_engine_errors, test_health,
+    for test in (test_token_ids, test_the_line_protocol_checks_by_itself, test_wrong_values, test_a_body_that_does_not_come, test_a_kept_connection_is_as_fast, test_many_connect_at_once, test_engine_errors, test_slots_and_times, test_health,
                  test_clients_that_leave, test_fuzz):
         t0 = time.monotonic()
         with contextlib.redirect_stderr(io.StringIO()):

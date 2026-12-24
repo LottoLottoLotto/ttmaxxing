@@ -173,6 +173,7 @@ class EngineDriver(Protocol):
     requests_served: int
     lock: threading.Lock
 
+    def busy_slots(self) -> List[int]: ...
     def count_served(self) -> None: ...
     def validate_admission(self, prompt_ids: Sequence[int], max_new: int, *, spec_k: int = -1, guess: Optional[int] = None) -> int: ...
     def count_failed(self, exc: BaseException) -> None: ...
@@ -268,6 +269,10 @@ class _Engine:
     def _stopped(self) -> Optional[str]:
         """Why nothing can run any more, if that shows without a request."""
         return None
+
+    def busy_slots(self) -> List[int]:
+        """The slots of the requests that are being answered."""
+        return [0] if self.lock.locked() else []
 
     def problem(self) -> Optional[str]:
         """Why this engine cannot serve any more, or None.
@@ -526,6 +531,7 @@ class InProcessEngine(_Engine):
                     "reused": req.reused_tokens,
                     "device_decode_ms": meta["dev_dec_ms"],
                     "cycles": meta["cycles"],
+                    "waits": self._waits(meta),
                 },
             ))
             meta["out_q"].put(None)
@@ -580,8 +586,34 @@ class InProcessEngine(_Engine):
             while r.is_preparing and not r.cancelled and time.perf_counter() < until:
                 self._prepare_one_slice(r, self._wipe_slice_concurrent)
 
+    @staticmethod
+    def _waits(meta: Dict[str, Any]) -> Dict[str, Any]:
+        """What a prompt has waited for, for the `timings` of its answer. All ms count from its arrival: until it had a slot and
+        KV blocks, until its first turn, and until its first token was there. The turns are those of other prompts."""
+        since = lambda t: round((t - meta["t_sub"]) * 1e3, 1) if t else None
+        return {
+            "slot_was_free": meta["slot_was_free"], "slot_ms": since(meta["t_slot"]), "prefill_start_ms": since(meta["t_pre0"]),
+            "prefill_end_ms": since(meta["t_dec0"]), "turns_waited": meta["turns"], "long_turns_waited": meta["long_turns"], "failed_guess": meta["failed_guess"],
+        }
+
+    def _others_waited(self, long: bool) -> None:
+        """A prompt has had a turn: every one that has not begun yet, or has to begin again, has waited for it."""
+        with self._sched_cond:
+            for meta in self._req_meta.values():
+                if meta["waiting"]:
+                    meta["turns"] += 1
+                    meta["long_turns"] += long
+
+    def busy_slots(self) -> List[int]:
+        if self._sched is None:
+            return super().busy_slots()
+        with self._sched_cond:
+            return sorted(self._sched.active)
+
     def _mark_started(self, meta: Optional[Dict[str, Any]]) -> None:
         """The request's waiting time ends here."""
+        if meta is not None:
+            meta["waiting"] = False
         if meta is not None and meta["t_pre0"] == 0.0:
             meta["t_pre0"] = time.perf_counter()
             self.queue_wait_s_total += meta["t_pre0"] - meta["t_sub"]
@@ -589,6 +621,8 @@ class InProcessEngine(_Engine):
     def _assign_blocks(self, req: ScheduledRequest, need: int, has_wipe: bool) -> None:
         """Give an admitted request its blocks, and the longest saved prefix of its prompt."""
         req.block_ids = self._kv_pool.alloc_blocks(need, req.tenant_id, req.req_id)
+        if req.req_id in self._req_meta:
+            self._req_meta[req.req_id]["t_slot"] = time.perf_counter()
         if req.prefix_reuse:
             req.restore = self._prefixes.find(req.tenant_id, req.prompt_ids, req.block_ids)
             if req.restore is not None:
@@ -626,6 +660,8 @@ class InProcessEngine(_Engine):
     def _start_over(self, req: ScheduledRequest) -> None:
         """The answer does not begin with the guess: prefill the prompt without it, into the same blocks."""
         self.wrong_guesses += 1
+        if req.req_id in self._req_meta:
+            self._req_meta[req.req_id].update(failed_guess=True, waiting=True)
         self._prefixes.finish_state()
         self.adapter.reset_slot(req.slot)
         req.prompt_ids, req.guess = req.prompt_ids[:-1], None
@@ -824,6 +860,7 @@ class InProcessEngine(_Engine):
                     except Exception as exc:
                         self._fail(req, exc)
                         continue
+                    self._others_waited(not req.is_one_chunk)
                     if is_final:
                         self._end_of_prompt(req, n, first_tok, info)
                     else:
@@ -851,6 +888,8 @@ class InProcessEngine(_Engine):
                 with self._sched_cond:
                     waiting = [r for r in self._sched.active.values() if r.is_prefilling and not r.cancelled and not r.is_preparing]
                 self._sched.prefill_turns.took(turn_of, turn_is_short, time.perf_counter() - t_turn0 - decode_s[0], waiting)
+                if kind == "prefill":
+                    self._others_waited(not turn_is_short)
 
             if kind == "prefill" and _is_short_cobatch(batch[0]):
                 with self._sched_cond:
@@ -1220,7 +1259,13 @@ class InProcessEngine(_Engine):
             self._req_meta[req_id] = {
                 "out_q": out_q,
                 "t_sub": time.perf_counter(),
+                "t_slot": 0.0,
                 "t_pre0": 0.0,
+                "slot_was_free": self._sched.free_slots > self._sched.queued_count,
+                "waiting": True,
+                "turns": 0,
+                "long_turns": 0,
+                "failed_guess": False,
                 "t_dec0": 0.0,
                 "prompt_ms": 0.0,
                 "dev_dec_ms": 0.0,
@@ -1285,8 +1330,9 @@ class InProcessEngine(_Engine):
                 need_blocks=need_blocks, gone=gone,
             )
             return
-        t_q0 = time.perf_counter()
+        t_q0, slot_was_free, failed_guess = time.perf_counter(), not self.lock.locked(), False
         with self._turn(gone):
+            t_slot = time.perf_counter()
             self._progress_at = time.monotonic()
             self.queue_wait_s_total += time.perf_counter() - t_q0
             if self._closed:
@@ -1340,6 +1386,7 @@ class InProcessEngine(_Engine):
                 )
                 if guess is not None and info["before"] != guess:  # start over without it
                     self.wrong_guesses += 1
+                    failed_guess = True
                     self._prefixes.finish_state()
                     self.adapter.reset_slot(0)
                     prompt_ids, guess, reused = prompt_ids[:-1], None, 0
@@ -1430,6 +1477,10 @@ class InProcessEngine(_Engine):
                         "reused": reused,
                         "device_decode_ms": dev_dec_ms,
                         "cycles": cycles,
+                        "waits": {
+                            "slot_was_free": slot_was_free, "slot_ms": round((t_slot - t_q0) * 1e3, 1), "prefill_start_ms": round((t_pre0 - t_q0) * 1e3, 1),
+                            "prefill_end_ms": round((t_pre0 - t_q0) * 1e3 + prompt_ms, 1), "failed_guess": failed_guess,
+                        },
                     },
                 )
             finally:
@@ -1922,10 +1973,11 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         if path == "/slots":
-            self._send_json(200, {"slots": [{"id": 0, "state": "busy" if srv.engine.lock.locked() else "idle"}]})
+            busy = srv.engine.busy_slots()
+            self._send_json(200, {"slots": [{"id": i, "state": "busy" if i in busy else "idle"} for i in range(srv.engine.total_slots)]})
             return
         if path == "/admin/status":
-            busy = int(srv.engine.lock.locked())
+            busy = len(srv.engine.busy_slots())
             kv_free = getattr(getattr(srv.engine, "_kv_pool", None), "num_free_blocks", -1)
             kv_raw = getattr(getattr(srv.engine, "_kv_pool", None), "num_blocks", 0)
             kv_total = max(0, kv_raw - 1) if kv_raw > 0 else -1
@@ -1944,7 +1996,7 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         if path == "/metrics":
-            busy = int(srv.engine.lock.locked())
+            busy = len(srv.engine.busy_slots())
             kv_free = getattr(getattr(srv.engine, "_kv_pool", None), "num_free_blocks", -1)
             q_s = float(getattr(srv.engine, "queue_wait_s_total", 0.0))
             p_s = float(getattr(srv.engine, "prefill_s_total", 0.0))
@@ -2126,6 +2178,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "drafted": int(done_meta.get("drafted", 0)),
                     "decode_tok_s": round(n_dec / (engine_dec_ms / 1000.0), 2) if engine_dec_ms > 0 and n_dec > 0 else 0.0,
                     "wall_decode_tok_s": round(n_dec / (wall_decode_ms / 1000.0), 2) if wall_decode_ms > 0 and n_dec > 0 else 0.0,
+                    **done_meta.get("waits", {}),
                 },
             },
         )
@@ -2272,6 +2325,7 @@ class _Handler(BaseHTTPRequestHandler):
                         "total_tokens": len(prompt_ids) + len(generated),
                         "prompt_tokens_details": {"cached_tokens": reused},
                     },
+                    **({"timings": done_meta["waits"]} if "waits" in done_meta else {}),
                 }
             )
             self.wfile.write(b"data: [DONE]\n\n")

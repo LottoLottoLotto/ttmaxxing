@@ -75,7 +75,6 @@ Soak test (b3b5d99, 24 Dec): 61 minutes, 1,895 mixed requests of up to 8 users, 
 - **Waiting behind long prompts:** in that soak 34 of 782 short prompts waited more than 2 s for their first token, 11 of them because all slots were taken. The longest wait was 13.6 s.
 - **A long prompt next to users who decode** takes up to twice as long as alone: they get half of the time, and 35% while more than 32,768 tokens of it are left.
 - **The thinking on `/v1/messages` is not sent,** so its first visible text comes late.
-- `/slots` always reports one slot. `/admin/status` has the right numbers.
 - **One model, one machine:** four chips are fixed in many places, and the caches' default paths belong to one user.
 - **Row-major KV pool** (`row-pool`, `TTMX_ROW_POOL`) is not merged. On one card it made a step of 8 users in long contexts about 4.3 ms shorter; the whole model has not run with it.
 - The new gate `expensive` and the new limits for gaps between tokens (64a799e) have not run on cards yet.
@@ -1963,3 +1962,8 @@ Soak test (b3b5d99, 24 Dec): 61 minutes, 1,895 mixed requests of up to 8 users, 
 - **Draws from the whole vocabulary have a bound now:** at most about 17 ms per user and step on one CPU for any temperature, `top_p` and `min_p`, and 35 ms with a `top_k` of nearly the whole vocabulary. For `top_p` only the tokens near the cut are ranked.
 - **Stop strings cost the same for every character,** however many and long they are: 0.03 ms per token instead of 3.7 ms for 64 of 1,024 characters. A request may have at most 64 of at most 1,024 characters; more get 400. Before there was no limit, and 10,000 short ones took 37 ms per token.
 - **The gates judge the gaps between the tokens of users who decode:** in `run_neighbour_gate.py` next to a long prompt and, new, next to the most expensive settings (`expensive`), in `run_b7_s4_server_gate.py`, and in the soak test (`--max-gap-ms`).
+
+## 2026-12-24 — `request-times`: an answer says what its prompt has waited for (CPU tests only)
+- **`timings` of `/v1/chat/completions` and `/v1/completions` has new fields,** in a stream in its last event: `slot_was_free` when the request came, `slot_ms` until it had a slot and KV blocks, `prefill_start_ms`, `prefill_end_ms`, how many turns of other prompts passed before its own (`turns_waited`, `long_turns_waited`), and `failed_guess`. All ms count from its arrival.
+- **`run_soak_http.py` keeps them for every request** and names the reason of every wait above 3 s for a first token.
+- **`/slots` shows all slots.** It always reported one. `/admin/status` and `/metrics` counted no busy slot on servers with several; they do now.
