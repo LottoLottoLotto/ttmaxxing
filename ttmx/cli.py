@@ -214,6 +214,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("kv_row_append", [sys.executable, str(root / "ttmx/tests/test_kv_row_append_cpu.py")]),
             ("tile_copy", [sys.executable, str(root / "ttmx/tests/test_tile_copy_cpu.py")]),
             ("no_new_programs", [sys.executable, str(root / "ttmx/tests/test_no_new_programs_mock.py")]),
+            ("row_kv_gather", [sys.executable, str(root / "ttmx/tests/test_row_kv_gather_cpu.py")]),
             ("l1_scores", [sys.executable, str(root / "ttmx/tests/test_l1_scores_cpu.py")]),
             ("coupled_drafts", [sys.executable, str(root / "ttmx/tests/test_coupled_drafts_cpu.py")]),
             ("dsa_topk", [sys.executable, str(root / "ttmx/tests/test_dsa_topk_cpu.py")]),
