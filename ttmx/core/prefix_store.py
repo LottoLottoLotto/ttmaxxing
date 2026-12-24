@@ -90,6 +90,18 @@ class PrefixStore:
             start = end
         return path
 
+    def saved_tokens(self, tenant: str, tokens: Sequence[int]) -> int:
+        """How much of `tokens` `find` would give now. Changes nothing."""
+        best, path = 0, self._path(tenant, tokens) if self._nodes else ()
+        with self._lock:
+            for _, end, key in path:
+                node = self._nodes.get(key)
+                if node is None:
+                    break
+                if node.state is not None and self.chunks.is_cut(end, len(tokens)):
+                    best = end
+        return best
+
     def find(self, tenant: str, tokens: Sequence[int]) -> Optional[Prefix]:
         """The longest prefix of `tokens` that a prefill can resume from."""
         with self._lock:

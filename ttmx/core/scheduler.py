@@ -5,8 +5,9 @@ from __future__ import annotations
 
 from collections import deque
 import heapq
+import time
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Callable, Deque, Dict, List, Literal, Optional, Sequence, Tuple
 
 from .chunk_plan import ChunkPlan
 from .interfaces import SamplingConfig
@@ -190,6 +191,9 @@ class ScheduledRequest:
     block_ids: List[int] = field(default_factory=list)
     pending_wipe_blocks: List[int] = field(default_factory=list)
     prefix_reuse: bool = True
+    saved_tokens: int = 0  # of its prompt that need not be computed: when it came, and once it has a slot, `reused_tokens`
+    passed_by: int = 0  # if it is long: how many short ones came later and got a slot before it, the first of them then:
+    passed_since: Optional[float] = None
     restore: Optional[Restore] = None  # until the first prefill chunk
     save_points: Tuple[int, ...] = ()
     need_blocks: int = 0
@@ -218,6 +222,9 @@ class ScheduledRequest:
         return self.prefill_pos < len(self.prompt_ids)
 
 
+LONG_WAIT_S = 30.0  # about the prefill of 128K tokens alone, and a tenth of what a request may wait at all
+
+
 class HybridScheduler:
     """Strict prefill-or-decode turn scheduler (NATIVE_ENGINE_DESIGN.md §1).
 
@@ -226,6 +233,12 @@ class HybridScheduler:
     - While decode requests are active, interleaves `decode_steps_per_prefill_chunk` (default 128)
       decode turns per prefill chunk so active users never stall behind long prompts.
     - Assigns stable physical slot IDs [0..max_slots-1] with zero row-shifting condensation.
+    - While more requests wait than slots are free, and a long prompt (more than one chunk) is in prefill, the others that are
+      long let all short ones go first, so that not all slots fill with prompts that wait for each other. Nobody loses a slot,
+      and a prompt that decodes does not count. `LONG_WAIT_S` after the first short one that came later has passed it, a long
+      one goes before everybody, but not sooner than `LONG_WAIT_S` after the last long one got a slot. So short ones without
+      end let one long one in at least that often. The time before does not count: when long prompts hold all slots, the short
+      ones wait just as long.
     """
 
     def __init__(
@@ -254,6 +267,7 @@ class HybridScheduler:
         self.prefill_turns = prefill_turns
         self._blocked_head_req_id: Optional[str] = None
         self._head_bypass_count: int = 0
+        self._long_admitted_at = 0.0
 
     @property
     def free_slots(self) -> int:
@@ -309,89 +323,90 @@ class HybridScheduler:
         else:
             self._tenant_long[tid].append(req)
 
-    def _pop_next_waiting(self) -> Optional[ScheduledRequest]:
-        """DRR across tenants: each tenant gets one admission turn before cycling, short before long."""
-        while self._tenant_order:
-            tid = self._tenant_order.popleft()
-            sq = self._tenant_short[tid]
-            lq = self._tenant_long[tid]
-            req = None
-            while sq and req is None:
-                cand = sq.popleft()
-                if not cand.cancelled:
-                    req = cand
-            while lq and req is None:
-                cand = lq.popleft()
-                if not cand.cancelled:
-                    req = cand
-            if sq or lq:
-                self._tenant_order.append(tid)
-            if req is not None:
-                return req
-        return None
+    def _is_long(self, req: ScheduledRequest) -> bool:
+        """Whether a prompt needs more than one chunk, after what is saved of it."""
+        left = len(req.prompt_ids) - req.saved_tokens
+        return self.prefill_turns.chunks.next(req.saved_tokens, len(req.prompt_ids))[0] < left
 
-    def _peek_next_waiting(self) -> Optional[ScheduledRequest]:
-        """Peek the next non-cancelled waiting request in DRR order without popping."""
-        while self._tenant_order:
-            tid = self._tenant_order[0]
-            sq = self._tenant_short[tid]
-            lq = self._tenant_long[tid]
-            while sq and sq[0].cancelled:
-                sq.popleft()
-            if sq:
-                return sq[0]
-            while lq and lq[0].cancelled:
-                lq.popleft()
-            if lq:
-                return lq[0]
-            self._tenant_order.popleft()
-        return None
-
-    def _pop_fitting_waiting(self, free_blocks: int) -> Optional[ScheduledRequest]:
-        """Pop the first waiting request whose `need_blocks <= free_blocks` (bypassing a blocked large head)."""
+    def _drop_cancelled(self) -> None:
         for tid in list(self._tenant_order):
-            for q in (self._tenant_short[tid], self._tenant_long[tid]):
-                for idx, cand in enumerate(q):
-                    if not cand.cancelled and cand.need_blocks <= free_blocks:
-                        del q[idx]
-                        if not self._tenant_short[tid] and not self._tenant_long[tid]:
-                            try:
-                                self._tenant_order.remove(tid)
-                            except ValueError:
-                                pass
-                        return cand
-        return None
+            for queues in (self._tenant_short, self._tenant_long):
+                if any(r.cancelled for r in queues[tid]):
+                    queues[tid] = deque(r for r in queues[tid] if not r.cancelled)
+            if not self._tenant_short[tid] and not self._tenant_long[tid]:
+                self._tenant_order.remove(tid)
 
-    def admit(self, free_blocks: Optional[int] = None, max_bypass: int = 4) -> List[ScheduledRequest]:
+    def _waiting(self) -> List[ScheduledRequest]:
+        """In the order in which they get slots: tenants in turn, and of each one the short prompts before the longer ones."""
+        return [r for tid in self._tenant_order for q in (self._tenant_short[tid], self._tenant_long[tid]) for r in q]
+
+    def _next_waiting(self, may: Callable[[ScheduledRequest], bool]) -> Optional[ScheduledRequest]:
+        return next(filter(may, self._waiting()), None)
+
+    def _take(self, req: ScheduledRequest, next_tenant: bool) -> None:
+        """Out of its queue. With `next_tenant` that was its tenant's turn."""
+        tid = req.tenant_id or "default"
+        for q in (self._tenant_short[tid], self._tenant_long[tid]):
+            for i, r in enumerate(q):
+                if r is req:
+                    del q[i]
+                    break
+        left = bool(self._tenant_short[tid] or self._tenant_long[tid])
+        if next_tenant or not left:
+            self._tenant_order.remove(tid)
+            if left:
+                self._tenant_order.append(tid)
+
+    def _held_back(self, now: float) -> Tuple[List[ScheduledRequest], Optional[ScheduledRequest]]:
+        """(the long prompts that let short ones go first now, one that has waited so long that it is next)"""
+        waiting = self._waiting()
+        if len(waiting) <= len(self._free_slots):
+            return [], None
+        long = [r for r in waiting if self._is_long(r)]
+        if len(long) in (0, len(waiting)):
+            return [], None
+        first = min((r for r in long if r.passed_since is not None), key=lambda r: r.enqueued_at, default=None)
+        if first is not None and now - max(first.passed_since, self._long_admitted_at) >= LONG_WAIT_S:
+            return [], first
+        busy = any(r.is_prefilling and not r.cancelled and (r.prefill_pos > r.saved_tokens or self._is_long(r)) for r in self.active.values())
+        return (long, None) if busy else ([], None)
+
+    def admit(self, free_blocks: Optional[int] = None, max_bypass: int = 4, now: Optional[float] = None) -> List[ScheduledRequest]:
         """Give free slots to waiting requests whose KV blocks fit."""
         admitted: List[ScheduledRequest] = []
         rem_blocks = int(free_blocks) if free_blocks is not None else None
+        now = time.monotonic() if now is None else now
+        self._drop_cancelled()
         while self._free_slots and self._tenant_order:
-            if rem_blocks is None:
-                req = self._pop_next_waiting()
-            else:
-                head = self._peek_next_waiting()
-                if head is None:
-                    break
-                if head.need_blocks <= rem_blocks:
-                    req = self._pop_next_waiting()
-                    if req is not None and req.req_id == self._blocked_head_req_id:
+            held, overdue = self._held_back(now)
+            may = lambda r: not any(r is h for h in held)
+            req = overdue or self._next_waiting(may)
+            next_tenant = True
+            if rem_blocks is not None:
+                if req.need_blocks <= rem_blocks:
+                    if req.req_id == self._blocked_head_req_id:
                         self._blocked_head_req_id = None
                         self._head_bypass_count = 0
                 else:
                     # Head request doesn't fit yet: allow bounded short-request bypass to prevent HOL stall,
                     # then hold new admissions to prevent starving the large (e.g. 250K) request!
-                    if self._blocked_head_req_id != head.req_id:
-                        self._blocked_head_req_id = head.req_id
+                    if self._blocked_head_req_id != req.req_id:
+                        self._blocked_head_req_id = req.req_id
                         self._head_bypass_count = 0
                     if self._head_bypass_count >= max_bypass:
                         break
-                    req = self._pop_fitting_waiting(rem_blocks)
+                    req, next_tenant = self._next_waiting(lambda r: may(r) and r.need_blocks <= rem_blocks), False
                     if req is None:
                         break
                     self._head_bypass_count += 1
-            if req is None:
-                break
+            self._take(req, next_tenant)
+            if self._is_long(req):
+                self._long_admitted_at = now
+            else:
+                for r in self._waiting():
+                    if r.enqueued_at < req.enqueued_at and self._is_long(r):
+                        r.passed_by += 1
+                        r.passed_since = now if r.passed_since is None else r.passed_since
             slot = heapq.heappop(self._free_slots)
             req.slot = slot
             self.active[slot] = req

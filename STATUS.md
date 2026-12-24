@@ -1981,3 +1981,9 @@ Soak test (b3b5d99, 24 Dec): 61 minutes, 1,895 mixed requests of up to 8 users, 
 - **`timings` of `/v1/chat/completions` and `/v1/completions` has new fields,** in a stream in its last event: `slot_was_free` when the request came, `slot_ms` until it had a slot and KV blocks, `prefill_start_ms`, `prefill_end_ms`, how many turns of other prompts passed before its own (`turns_waited`, `long_turns_waited`), and `failed_guess`. All ms count from its arrival.
 - **`run_soak_http.py` keeps them for every request** and names the reason of every wait above 3 s for a first token.
 - **`/slots` shows all slots.** It always reported one. `/admin/status` and `/metrics` counted no busy slot on servers with several; they do now.
+
+## 2026-12-24 — `one-long-slot`: a second long prompt lets short ones have the next slot (simulated and CPU tests only)
+- **When more requests wait than slots are free, and a long prompt (more than one chunk, after what is saved of it) is in prefill, waiting short prompts get the next slots.** Another long one gets a slot when no short one waits. With enough free slots nothing changes, and nobody loses a slot.
+- **30 s after the first short prompt that came later has passed it, a long one is next,** before everybody, but at most one every 30 s. Before, a stream of prompts of up to 256 tokens could keep a longer one of the same tenant waiting until the queue's limit of 300 s.
+- `timings` of an answer has `passed_by`: how many short prompts that came later got a slot before this long one. The soak test fails if a long prompt gets a slot too soon or too late by these times, and lists the ones that were passed.
+- What it costs a user with several documents, in simulated time: `python ttmx/tests/test_one_long_slot_cpu.py --costs`.
