@@ -122,7 +122,7 @@ def test_a_healthy_server_passes() -> None:
 
 
 def test_wrong_answers() -> None:
-    expect("alone it gives another text", run(NeighboursMatter()))
+    expect("alone it gives another text", run(NeighboursMatter(), seconds=8.0, repeat=60))  # it takes a repeated request that had neighbours
     expect("alone it gives another text", run(ResumingMatters(), **LONG))
 
 
