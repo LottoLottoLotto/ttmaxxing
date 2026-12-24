@@ -114,6 +114,7 @@ class Call(threading.Thread):
         self.pieces: List[float] = []  # when each piece of text came
         self.t0, self.t1 = time.monotonic(), 0.0  # t1 is 0 until it is over
         self.completion_tokens = self.cached = 0
+        self.waits: Dict[str, Any] = {}
         self.left = self.late = self.recorded = False
         self.slot_free = False  # when it was sent, a slot was, and KV blocks for it
         self.allowed = 0.0  # seconds to the first piece of text, or to the end if it is not streamed
@@ -212,6 +213,11 @@ class Call(threading.Thread):
         if choice.get("finish_reason"):
             self.finish = choice["finish_reason"]
             self._usage(event["usage"])
+            self._waits(event.get("timings"))
+
+    def _waits(self, timings: Optional[Dict[str, Any]]) -> None:
+        """What the server says about the time before the first token; only the chat and completion answers have it."""
+        self.waits = {k: timings[k] for k in WAITS if k in timings} if timings else {}
 
     def _whole(self, data: Dict[str, Any]) -> None:
         self._usage(data["usage"])
@@ -225,13 +231,14 @@ class Call(threading.Thread):
             message = choice.get("message") or {}
             self.text = {"thinking": message.get("reasoning_content") or "", "answer": message.get("content") or choice.get("text") or ""}
             self.finish = choice["finish_reason"]
+            self._waits(data.get("timings"))
 
     def summary(self, start: float) -> Dict[str, Any]:
         options = {k: v for k, v in self.body.items() if k not in ("prompt_token_ids", "messages", "input", "system", "instructions", "model")}
         return {"name": self.name, "kind": self.kind, "path": self.path, "at": round(self.t0 - start, 3), "seconds": round(self.t1 - self.t0, 3),
                 "prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens, "cached": self.cached, "status": self.status,
                 "finish": self.finish, "left": self.left, "first_ms": round((self.pieces[0] - self.t0) * 1e3, 1) if self.pieces else None,
-                "error": self.error, **options}
+                "error": self.error, **self.waits, **options}
 
 
 def memory_of(pid: int) -> Dict[str, float]:
@@ -281,6 +288,8 @@ def percentile(values: Sequence[float], q: float) -> Optional[float]:
     return round(values[min(len(values) - 1, int(q * len(values)))], 1) if values else None
 
 
+WAITS = ("slot_was_free", "slot_ms", "prefill_start_ms", "prefill_end_ms", "turns_waited", "long_turns_waited", "failed_guess")
+LONG_WAIT_S = 3.0  # of a prompt up to 2,048 tokens: from here on the report names the reason
 MANY_GAPS = 500  # so many make a median that counts
 
 
@@ -381,7 +390,7 @@ class Soak:
             self.fail(f"HTTP {call.status} instead of {call.expected}: {call.error}", [call])
         elif self.waited_too_long(call):
             self.fail(f"{call.prompt_tokens} tokens got their first token after {call.pieces[0] - call.t0:.1f} s, although a slot was free: the limit is "
-                      f"{self.max_first_s:.1f} s", [call], at_the_same_time=self.next_to(call))
+                      f"{self.max_first_s:.1f} s. It waited {self.why(call)}", [call], at_the_same_time=self.next_to(call))
         elif call.status == 200 and not 1 <= call.completion_tokens <= call.max_tokens:
             self.fail(f"{call.completion_tokens} tokens, max_tokens={call.max_tokens}", [call])
 
@@ -390,6 +399,23 @@ class Soak:
         counts: /v1/messages does not send the thinking."""
         return (call.kind in ("prompt", "chat", "burst", "leave") and call.slot_free and call.prompt_tokens <= 2048 and call.path != MESSAGES and
                 bool(call.pieces) and call.pieces[0] - call.t0 > self.max_first_s)
+
+    def why(self, call: Call) -> str:
+        """What a request has waited for until its first token."""
+        w, first = call.waits, (call.pieces[0] - call.t0) * 1e3
+        if not w or w.get("prefill_start_ms") is None or w.get("prefill_end_ms") is None:
+            return "the answer does not say"
+        slot, start, end = w["slot_ms"] or 0.0, w["prefill_start_ms"], w["prefill_end_ms"]
+        parts = {
+            "for the running chunk and its blocks" if w["slot_was_free"] else "for a slot": slot, "for its turn": start - slot,
+            "in prefill" + ", twice because the guessed token was wrong" * w["failed_guess"]: end - start, "after its prefill": first - end}
+        return (", ".join(f"{ms / 1e3:.1f} s {what}" for what, ms in parts.items() if ms >= 100.0)
+                + f"; {w['turns_waited']} turns of other prompts passed, {w['long_turns_waited']} of them long ones")
+
+    def long_waits(self) -> List[Dict[str, Any]]:
+        out = [{"request": c.name, "prompt_tokens": c.prompt_tokens, "first_s": round(c.pieces[0] - c.t0, 1), "why": self.why(c)} for c in self.calls
+               if c.streamed and c.pieces and c.path != MESSAGES and c.prompt_tokens <= 2048 and c.pieces[0] - c.t0 > LONG_WAIT_S]
+        return sorted(out, key=lambda row: -row["first_s"])
 
     def next_to(self, call: Call) -> List[str]:
         with self.lock:
@@ -716,7 +742,7 @@ class Soak:
             c.hang_up()
             c.join(5.0)
             self.record(c)
-        res.update(repeated_alone=repeated, requests=len(self.calls), quarters=self.quarters(), failures=self.failures, passed=not self.failures,
+        res.update(repeated_alone=repeated, requests=len(self.calls), quarters=self.quarters(), long_waits=self.long_waits(), failures=self.failures, passed=not self.failures,
                    idle=[{k: v for k, v in row.items() if k != "health"} for row in self.idle])
         self.log.close()
         (self.out / "soak.json").write_text(json.dumps(res, indent=1) + "\n")
@@ -746,6 +772,8 @@ def main() -> int:
     res = soak.run()
     for row in res["quarters"]:
         print(f"[soak] {json.dumps(row)}", flush=True)
+    for row in res["long_waits"]:
+        print(f"[soak] {row['request']}, {row['prompt_tokens']} tokens, first token after {row['first_s']} s: {row['why']}", flush=True)
     print(f"[soak] {res['requests']} requests, coverage {res.get('coverage')}, trends {res.get('trends')}", flush=True)
     print(f"[soak] passed={res['passed']}, seed {args.seed}, {len(res['failures'])} failures -> {args.out}/soak.json", flush=True)
     return 0 if res["passed"] else 1

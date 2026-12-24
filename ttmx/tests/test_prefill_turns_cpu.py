@@ -99,6 +99,7 @@ class User(threading.Thread):
         super().__init__(daemon=True)
         self.engine, self.prompt, self.new, self.options = engine, prompt, new, {"spec_k": 0, "prefix_reuse": False, **options}
         self.tokens: List[int] = []
+        self.waits: Dict[str, Any] = {}
         self.first = self.end = 0.0
         self.error: Optional[Exception] = None
         self.gone = False
@@ -111,6 +112,8 @@ class User(threading.Thread):
                 if kind == "tok":
                     self.first = self.first or time.monotonic() - self.t0
                     self.tokens.append(v)
+                elif kind == "done":
+                    self.waits = v["waits"]
         except Exception as exc:
             self.error = exc
         self.end = time.monotonic() - self.t0
@@ -196,6 +199,27 @@ def test_two_long_ones_and_cancels() -> None:
     engine.close()
 
 
+def test_a_request_knows_what_it_waited_for() -> None:
+    engine = InProcessEngine(Timed(), total_slots=2, prefix_cache_gb=0)
+    first = User(engine, prompt(LONG, 1))
+    time.sleep(0.1)
+    second = User(engine, prompt(30, 2), 100)
+    time.sleep(0.02)
+    third = User(engine, prompt(40, 3))
+    assert engine.busy_slots() in ([0], [0, 1])  # the running chunk ends before anybody else gets a slot
+    finish(engine, [first, second, third])
+    assert engine.busy_slots() == []
+    a, b, c = first.waits, second.waits, third.waits
+    assert a["slot_was_free"] and a["turns_waited"] == 0 and a["prefill_start_ms"] < 60 and a["prefill_end_ms"] > 700, a
+    # behind the chunk that was running
+    assert b["slot_was_free"] and b["turns_waited"] == b["long_turns_waited"] == 1 and b["slot_ms"] <= b["prefill_start_ms"] <= b["prefill_end_ms"], b
+    # until the second one had left
+    assert not c["slot_was_free"] and c["turns_waited"] >= 3 and c["slot_ms"] >= b["prefill_end_ms"] and not c["failed_guess"], (b, c)
+    for user in (first, second, third):
+        assert abs(user.first * 1e3 - user.waits["prefill_end_ms"]) < 60, (user.first, user.waits)
+    engine.close()
+
+
 def test_saved_prefixes_in_turns() -> None:
     model = Timed()
     engine = InProcessEngine(model, total_slots=8)
@@ -254,7 +278,7 @@ def test_the_batch_takes_over_half_a_prompt() -> None:
 def main() -> int:
     test_the_rule()
     print("PASS test_the_rule", flush=True)
-    for test in (test_behind_a_long_prompt, test_two_long_ones_and_cancels, test_saved_prefixes_in_turns, test_without_the_rule_it_is_noticed):
+    for test in (test_behind_a_long_prompt, test_two_long_ones_and_cancels, test_a_request_knows_what_it_waited_for, test_saved_prefixes_in_turns, test_without_the_rule_it_is_noticed):
         test()
         print(f"PASS {test.__name__}", flush=True)
     device.on_fake_device(test_the_batch_takes_over_half_a_prompt)

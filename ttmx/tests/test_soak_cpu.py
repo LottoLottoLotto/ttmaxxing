@@ -217,6 +217,8 @@ def test_behind_a_long_prompt() -> None:
             for c in calls:
                 s.wait(c)
             assert [f["requests"] for f in s.failures] == [["1.30"], ["1.900"]] * waits, s.failures
+            reasons = [s.why(c) for c in calls[1:]]
+            assert all("for the running chunk" in why and ", 1 of them long ones" in why for why in reasons if waits), reasons
             assert all("although a slot was free" in f["what"] and "1.long" in f["at_the_same_time"] for f in s.failures)
 
 
