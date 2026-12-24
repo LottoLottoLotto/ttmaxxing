@@ -1829,3 +1829,11 @@
 - On by default for the test; `TTMX_LONE_FUSED_APPEND=0` goes back. `/health` shows `lone_fused_append` in the flags.
 - **Above 2,048 tokens the scores of the KV rows now lie in L1 instead of DRAM.** The bits are the same. In the trial on cards a step of eight users got 0.22 ms faster at 2,496 tokens and 2.06 ms at 30,016, one of four users with drafts 0.24 and 0.78 ms.
 - **The start decides which tiers fit,** from the L1 that is free when everything that stays there exists. A tier that does not fit keeps its scores in DRAM as before. `/health` shows the result under `l1_scores`; `TTMX_L1_SCORES=0` goes back. Card check: `stage_scoring_l1_4chip.py`.
+
+## 2026-12-24 — `api-checks`: every request gets an answer, and only valid token ids reach the cards (CPU tests only)
+- **Token ids are checked against the vocabulary,** in the HTTP server's engines and again in the line protocol. An id outside of it gets 400 with its position. Before, it went to the cards as it was.
+- **Wrong requests get 400 in the format of their API,** instead of a closed connection: values of a wrong type, `max_tokens` below 1, NaN and infinity, numbers out of range, a body that is no JSON object, or messages that are no list. `temperature` goes from 0 to 2, `spec_k` from -1 to 3. A parameter that is `null` counts as left out. Bodies above 32 MiB get 413, and requests without a `Content-Length` 411.
+- **Messages of `/v1/chat/completions` may have a list of text parts as content.**
+- **An error of the engine gives 500, or an error event in a stream,** on all four APIs.
+- **A client that leaves frees its slot within a second,** also without a stream, while it waits in the queue, and while the answer is hidden thinking. A prompt in prefill still ends its current chunk.
+- `run_soak_http.py` sends the wrong values as well.

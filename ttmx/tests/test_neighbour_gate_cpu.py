@@ -24,7 +24,7 @@ from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.models.nemochonk.batched_runner import NemoChonkBatchedRunner
 from ttmx.tests import run_neighbour_gate as gate
 
-POISON = 777_777
+POISON = 177_777
 
 
 class Model(FakeModelAdapter):

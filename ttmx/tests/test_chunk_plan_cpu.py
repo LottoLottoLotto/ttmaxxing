@@ -118,11 +118,11 @@ def test_the_server_uses_the_plan() -> None:
         t.start()
         assert started.wait(10.0)
         for n in lengths:
-            assert any(k == "done" for k, _ in eng.generate([1_000_000 + n] * n, 2, temperature=0.0, spec_k=0))
+            assert any(k == "done" for k, _ in eng.generate([200_000 + n] * n, 2, temperature=0.0, spec_k=0))
         stop.set()
         t.join(10.0)
         for n in lengths:
-            rows = ad.rows.get(1_000_000 + n, 0)
+            rows = ad.rows.get(200_000 + n, 0)
             if n < ONE_ROW_PROMPT_LIMIT:
                 assert n not in ad.chunks and rows == n, (n, ad.chunks.get(n), rows)
             else:

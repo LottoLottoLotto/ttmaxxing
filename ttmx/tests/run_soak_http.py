@@ -71,11 +71,8 @@ INVALID: Tuple[Tuple[str, Any, int], ...] = (  # path, body, status
     (RESPONSES, {"input": []}, 400),
     (RESPONSES, {"input": "hello", "stream": True}, 400),
     ("/v1/nothing", SHORT, 404),
-)
-WRONG_TYPES: Tuple[Tuple[str, Any, int], ...] = (  # with --wrong-types
     (COMPLETIONS, [1, 2], 400),
     (COMPLETIONS, {**SHORT, "max_tokens": "x"}, 400),
-    (COMPLETIONS, {**SHORT, "max_tokens": None}, 400),
     (COMPLETIONS, {**SHORT, "max_tokens": 0}, 400),
     (COMPLETIONS, {**SHORT, "temperature": "hot"}, 400),
     (COMPLETIONS, {**SHORT, "top_p": "x"}, 400),
@@ -83,6 +80,8 @@ WRONG_TYPES: Tuple[Tuple[str, Any, int], ...] = (  # with --wrong-types
     (COMPLETIONS, {**SHORT, "prompt_token_ids": 7}, 400),
     (COMPLETIONS, {**SHORT, "prompt_token_ids": ["a", 3]}, 400),
     (CHAT, {"messages": "hello"}, 400),
+    (COMPLETIONS, {**SHORT, "prompt_token_ids": [300, 10**9, 302]}, 400),
+    (COMPLETIONS, {**SHORT, "prompt_token_ids": [300, 301, -1]}, 400),
 )
 
 
@@ -281,11 +280,11 @@ def percentile(values: Sequence[float], q: float) -> Optional[float]:
 class Soak:
     def __init__(self, base_url: str, seed: int, seconds: float, out: Path, *, round_seconds: float = 240.0, shortest: int = 2, longest: int = 60_000, most_tokens: int = 800,
                  huge: int = 3, huge_tokens: int = 200_000, patience: float = 120.0, pause: float = 3.0, repeat: int = 80, max_growth_mib: float = 300.0,
-                 max_drift: float = 0.10, memory: Optional[Callable[[], Dict[str, float]]] = None, invalid: Sequence[Tuple[str, Any, int]] = INVALID) -> None:
+                 max_drift: float = 0.10, memory: Optional[Callable[[], Dict[str, float]]] = None) -> None:
         host, port = base_url.split("//")[-1].rstrip("/").split(":")
         self.address, self.seed, self.seconds, self.out, self.shortest = (host, int(port)), seed, seconds, out, shortest
         self.round_seconds, self.longest, self.most_tokens, self.huge, self.huge_tokens = min(round_seconds, seconds), longest, most_tokens, huge, huge_tokens
-        self.patience, self.pause, self.repeat, self.invalid = patience, pause, repeat, invalid
+        self.patience, self.pause, self.repeat = patience, pause, repeat
         self.max_growth_mib, self.max_drift, self.memory = max_growth_mib, max_drift, memory
         self.calls: List[Call] = []
         self.failures: List[Dict[str, Any]] = []
@@ -327,8 +326,8 @@ class Soak:
 
     def launch(self, calls: Sequence[Call]) -> None:
         """A request may take as long as its own work and that of all requests before it."""
-        with self.lock:  # the server may go on with a request whose client has left; at the end of a round it is done
-            work = sum(c.cost for c in self.calls if c.t1 == 0.0 or c.left and c.name.split(".")[0] == str(self.round))
+        with self.lock:
+            work = sum(c.cost for c in self.calls if c.t1 == 0.0)
             for call in calls:
                 work += call.cost
                 call.allowed = self.patience + work
@@ -447,7 +446,7 @@ class Soak:
         yield self.send(f"{name}.1", "leave", COMPLETIONS, body, n, leave)
 
     def refused(self, name: str, g: random.Random, u: int) -> Iterator[Call]:
-        path, body, status = g.choice(self.invalid)
+        path, body, status = g.choice(INVALID)
         yield self.send(f"{name}.1", "invalid", path, body, status=status)
 
     def user(self, u: int, arrives: float, leaves: float) -> None:
@@ -494,8 +493,8 @@ class Soak:
         return self.calls[first:]
 
     def wait_idle(self, calls: Sequence[Call]) -> Dict[str, Any]:
-        """/health of the idle server. Clients that left may have work there: it notices when it writes to them."""
-        limit = time.monotonic() + self.patience + sum(c.cost for c in calls if c.left)
+        """/health of the idle server. What is left of requests whose clients have gone must not go on for long."""
+        limit = time.monotonic() + self.patience
         while True:
             h = self.get("/health")
             free, total, saving = h["kv_blocks_free"], h["kv_blocks_total"], (h.get("prefix_cache") or {}).get("saving", 0)
@@ -705,12 +704,11 @@ def main() -> int:
     ap.add_argument("--pid", type=int, default=None, help="the server's process on this host; default: search for it, 0: do not measure its memory")
     ap.add_argument("--max-growth-mib", type=float, default=300.0)
     ap.add_argument("--max-drift", type=float, default=0.10)
-    ap.add_argument("--wrong-types", action="store_true", help="also send values of a wrong type, which must be refused with 400")
     ap.add_argument("--out", required=True, help="a directory")
     args = ap.parse_args()
     pid = args.pid if args.pid is not None else find_server(int(args.base_url.rstrip("/").rsplit(":", 1)[1]))
     soak = Soak(args.base_url, args.seed, args.minutes * 60, Path(args.out), huge=args.huge, repeat=args.repeat, max_growth_mib=args.max_growth_mib,
-                max_drift=args.max_drift, memory=(lambda: memory_of(pid)) if pid else None, invalid=INVALID + WRONG_TYPES * args.wrong_types)
+                max_drift=args.max_drift, memory=(lambda: memory_of(pid)) if pid else None)
     slots = soak.get("/health")["total_slots"]
     if slots < 2:
         raise SystemExit(f"this needs a server with several slots, it has {slots}")

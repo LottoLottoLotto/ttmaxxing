@@ -147,7 +147,7 @@ def test_leaks() -> None:
         real(self)
 
     with patch.object(InProcessEngine, "count_served", grow):
-        expect("host memory", run(Model(), seconds=6.0, memory=lambda: soak.memory_of(os.getpid()), max_growth_mib=60.0))
+        expect("host memory", run(Model(), seconds=12.0, round_seconds=1.0, memory=lambda: soak.memory_of(os.getpid()), max_growth_mib=60.0))
 
 
 def test_a_stuck_request() -> None:
@@ -164,10 +164,16 @@ def test_a_stuck_request() -> None:
 
 
 def test_errors_and_refusals() -> None:
-    expect("no such trace", run(Fails()), also="closed the connection")  # /v1/responses and /v1/messages without a stream do not answer then
-    with patch.object(server_module, "_validate_request_params", lambda *a: None):
-        expect("instead of 400", run(Model()))
-    expect("closed the connection", run(Model(), invalid=soak.WRONG_TYPES[1:3]))
+    expect("no such trace", run(Fails()))
+    refuse = server_module._Handler._refuse
+    with patch.object(server_module._Handler, "_refuse", lambda self, status, message: refuse(self, 422, message)):
+        expect("422 instead of 40", run(Model()))
+
+    def hang_up(self: Any, *a: Any) -> None:
+        raise ConnectionResetError
+
+    with patch.object(server_module._Handler, "_refuse", hang_up):
+        expect("closed the connection", run(Model()))
 
 
 def test_counters_and_times() -> None:
@@ -180,7 +186,7 @@ def test_counters_and_times() -> None:
 
     with patch.object(InProcessEngine, "_prefill_together", untraced):
         expect("steps without their trace", run(Model()))
-    expect("slower: ms_per_token", run(Ages(), seconds=6.0, max_drift=0.5), also="slower: first_ms")
+    expect("slower: ms_per_token", run(Ages(), seconds=12.0, round_seconds=1.0, max_drift=0.5), also="slower: first_ms")
 
 
 def main() -> int:

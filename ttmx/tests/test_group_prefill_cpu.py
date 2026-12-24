@@ -235,7 +235,7 @@ class Groups(FakeModelAdapter):
 
 
 def text(n: int) -> List[int]:
-    return [1000 * n + i for i in range(n)]
+    return [500 * n + i for i in range(n)]
 
 
 def alone(n: int, steps: int, **kw: Any) -> List[int]:

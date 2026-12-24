@@ -106,7 +106,7 @@ def random_answers(tok: FastTekkenV15, count: int, seed: int) -> Iterator[List[i
 class ScriptedEngine:
     """Answers every request with the same tokens."""
 
-    ready, has_vision, max_ctx = True, False, 1 << 20
+    ready, has_vision, max_ctx, max_draft_k = True, False, 1 << 20, 3
 
     def __init__(self) -> None:
         self.ids: List[int] = []
@@ -114,6 +114,9 @@ class ScriptedEngine:
 
     def count_served(self) -> None:
         self.requests_served += 1
+
+    def validate_admission(self, prompt_ids: List[int], max_new: int, **_: Any) -> int:
+        return 0
 
     def generate(self, prompt_ids: List[int], max_new: int, **_: Any) -> Iterator[Tuple[str, Any]]:
         yield "reused", 0

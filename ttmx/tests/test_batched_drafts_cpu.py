@@ -436,12 +436,12 @@ class TwoTokens(FakeModelAdapter):
 
 
 def test_the_server_takes_two_tokens() -> None:
-    """Prompts of 1 to 16 tokens are fed row by row, where a second token would be wrong; limits hold for everybody."""
+    """Prompts of 2 to 16 tokens are fed row by row, where a second token would be wrong; limits hold for everybody."""
     def answers(model) -> List[Any]:
         engine, got = InProcessEngine(model, total_slots=4), {}
 
         def ask(u: int) -> None:
-            prompt, n = [7 + u] * (1 + 9 * u % 40), 1 + 23 * u % 80
+            prompt, n = [7 + u] * (2 + 9 * u % 40), 1 + 23 * u % 80
             got[u] = [v for k, v in engine.generate(prompt, n, temperature=0.8 * (u % 2), seed=u, spec_k=-1 if u % 3 else 0) if k == "tok"]
             assert len(got[u]) == n
 

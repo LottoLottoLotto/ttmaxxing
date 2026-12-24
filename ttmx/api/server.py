@@ -15,6 +15,7 @@ import os
 import queue
 import secrets
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -24,6 +25,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
 
+from contextlib import contextmanager
+
 from ttmx import __version__
 from ttmx.core.interfaces import GroupPrompt, SamplingConfig, StepCmd, TTModelAdapter
 from ttmx.core.failures import free_frames
@@ -31,7 +34,9 @@ from ttmx.core.kv_pool import KVBlockPool
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB, PrefixCache, PrefixStore
 from ttmx.core.chunk_plan import ONE_ROW_PROMPT_LIMIT, takes_guess
 from ttmx.core.scheduler import HybridScheduler, ScheduledRequest, compute_yield_policy
-from ttmx.core.stop import StopMatcher, normalize_stop_strings
+from ttmx.core import requests
+from ttmx.core.requests import ClientGone, InvalidRequest, Options
+from ttmx.core.stop import StopMatcher
 from ttmx.core.stream_text import AnswerText, StreamText
 
 
@@ -65,6 +70,15 @@ REASONING_EFFORTS = ("low", "high", "max", "none", "medium")
 DEFAULT_REASONING_EFFORT = "high"  # the model card's
 REASONING_EFFORT_ALIASES = {"minimal": "low", "xhigh": "max"}  # other names that clients send
 
+# The longest prompt as token ids takes about 2 MB of JSON, and as text less than this in any language.
+MAX_BODY_BYTES = 32 << 20
+BODY_TIMEOUT_S = 60.0  # without a byte of a body that was announced
+CLIENT_CHECK_S = 0.5  # how often the engine asks whether a request's client is still there
+
+
+def _never() -> bool:
+    return False
+
 
 def _validate_request_params(req: Dict[str, Any], allowed: frozenset[str]) -> Optional[str]:
     """Strict 400 validation: reject unknown or unsupported request parameters."""
@@ -91,15 +105,10 @@ def _validate_request_params(req: Dict[str, Any], allowed: frozenset[str]) -> Op
 
 
 def _resolve_seed(req: Dict[str, Any], temperature: float) -> int:
-    """Return explicit integer seed if given, else a fresh random 63-bit seed when sampling."""
-    raw = req.get("seed")
-    if raw is not None:
-        if isinstance(raw, bool) or not isinstance(raw, int):
-            raise ValueError(f"seed must be an integer, got {type(raw).__name__}")
-        return int(raw)
-    if temperature > 0.0:
-        return secrets.randbits(63)
-    return 42
+    """The seed of the request, else a random one when sampling."""
+    if req.get("seed") is not None:
+        return int(req["seed"])
+    return secrets.randbits(63) if temperature > 0.0 else 42
 
 
 def _check_multimodal_parts(req: Dict[str, Any], has_vision: bool) -> Optional[str]:
@@ -149,6 +158,7 @@ class TokenizerLike(Protocol):
 class EngineDriver(Protocol):
     ready: bool
     max_ctx: int
+    max_draft_k: int
     total_slots: int
     has_vision: bool
     startup_s: float
@@ -156,6 +166,7 @@ class EngineDriver(Protocol):
     lock: threading.Lock
 
     def count_served(self) -> None: ...
+    def validate_admission(self, prompt_ids: Sequence[int], max_new: int, *, spec_k: int = -1, guess: Optional[int] = None) -> int: ...
     def generate(self, prompt_ids: List[int], max_new: int, **kwargs: Any) -> Iterator[Tuple[str, Any]]: ...
     def loaded_runtime_info(self) -> Dict[str, Any]:
         """Return actual LOADED runtime configuration from the adapter (never CLI flags)."""
@@ -205,20 +216,48 @@ class _Events(queue.SimpleQueue):
         super().put(item)
 
 
-class _ServedRequests:
-    """Counts every answered request once: when its client takes the end of the answer, or by the HTTP handler when a stop
+class _Engine:
+    """What both engines share. Every request passes `validate_admission` before a model sees any of it.
+
+    Counts every answered request once: when its client takes the end of the answer, or by the HTTP handler when a stop
     string ends it before. The engine cannot count by itself: it may reach the end while the handler finds the stop."""
+
+    max_ctx: int
+    vocab_size: int
+    max_draft_k: int
+    lock: threading.Lock
 
     def __init__(self) -> None:
         self.requests_served = 0
         self._served_lock = threading.Lock()
 
+    def validate_admission(self, prompt_ids: Sequence[int], max_new: int, *, spec_k: int = -1, guess: Optional[int] = None) -> int:
+        """Refuse a request that this model cannot take, with 400."""
+        try:
+            requests.check_size(len(prompt_ids), max_new, self.max_ctx)
+            requests.check_tokens(prompt_ids, self.vocab_size)
+            requests.check_tokens([] if guess is None else [guess], self.vocab_size, "the guess")
+        except InvalidRequest as exc:
+            raise AdmissionRejectedError(400, str(exc)) from None
+        return 0
+
     def count_served(self) -> None:
         with self._served_lock:
             self.requests_served += 1
 
+    @contextmanager
+    def _turn(self, gone: Callable[[], bool]) -> Iterator[None]:
+        """The engine for one request alone, unless its client leaves while it waits."""
+        while not self.lock.acquire(timeout=CLIENT_CHECK_S):
+            if gone():
+                raise ClientGone()
+        try:
+            yield
+        finally:
+            self.lock.release()
 
-class InProcessEngine(_ServedRequests):
+
+class InProcessEngine(_Engine):
     """Drives a TTModelAdapter directly in-process (ideal for Docker + emx SIGTERM lifecycle)."""
 
     def __init__(
@@ -236,7 +275,7 @@ class InProcessEngine(_ServedRequests):
         self.adapter = adapter
         info = adapter.describe()
         self.info = info
-        self.max_ctx = info.max_ctx
+        self.max_ctx, self.vocab_size, self.max_draft_k = info.max_ctx, int(info.vocab_size), int(info.max_draft_k)
         self.total_slots = int(total_slots)
         self.has_vision = info.has_vision
         self.startup_s = float(getattr(adapter, "startup_s", 0.0))
@@ -1017,15 +1056,12 @@ class InProcessEngine(_ServedRequests):
                 with self._sched_cond:
                     self._finish_batched_req(r, done_reason or "cancelled")
 
-    def validate_admission(self, prompt_ids: Sequence[int], max_new: int, *, spec_k: int = -1) -> int:
-        """Check context/pool fit (400) and queue depth (429) before starting generation/SSE."""
+    def validate_admission(self, prompt_ids: Sequence[int], max_new: int, *, spec_k: int = -1, guess: Optional[int] = None) -> int:
+        """Check the prompt and context/pool fit (400) and queue depth (429) before starting generation/SSE. Returns the KV
+        blocks that the request needs."""
+        super().validate_admission(prompt_ids, max_new, spec_k=spec_k, guess=guess)
         bs = self.info.kv_block_size
         extra_k = 0 if spec_k == 0 else max(0, int(self.info.max_draft_k))
-        if len(prompt_ids) + max_new > self.max_ctx:
-            raise AdmissionRejectedError(
-                400,
-                f"prompt_tokens ({len(prompt_ids)}) + max_tokens ({max_new}) exceeds max_model_len ({self.max_ctx})",
-            )
         total_pos = min(self.max_ctx, len(prompt_ids) + max_new + extra_k)
         need_blocks = max(1, (total_pos + bs - 1) // bs)
         usable_blocks = max(0, self._kv_pool.num_blocks - 1)
@@ -1058,9 +1094,10 @@ class InProcessEngine(_ServedRequests):
         prefix_reuse: bool,
         tenant_id: str,
         guess: Optional[int],
+        need_blocks: int,
+        gone: Callable[[], bool],
     ) -> Iterator[Tuple[str, Any]]:
         assert self._sched is not None
-        need_blocks = self.validate_admission(prompt_ids, max_new, spec_k=spec_k)
         out_q = _Events()
         with self._sched_cond:
             if self._closed:
@@ -1097,10 +1134,20 @@ class InProcessEngine(_ServedRequests):
             self._sched.submit(req)
             self._sched_cond.notify_all()
         try:
+            next_check = time.monotonic() + CLIENT_CHECK_S
             while True:
-                item = out_q.get()
+                try:
+                    item = out_q.get(timeout=CLIENT_CHECK_S)
+                except queue.Empty:  # it waits, or its prompt is being prefilled
+                    item = ("nothing", None)
+                if time.monotonic() >= next_check:
+                    if gone():
+                        raise ClientGone(req_id)
+                    next_check = time.monotonic() + CLIENT_CHECK_S
                 if item is None:
                     break
+                if item[0] == "nothing":
+                    continue
                 if item[0] == "error":
                     raise item[1]
                 if item[0] == "done":
@@ -1126,9 +1173,13 @@ class InProcessEngine(_ServedRequests):
         prefix_reuse: bool = True,
         tenant_id: str = "default",
         guess: Optional[int] = None,
+        gone: Callable[[], bool] = _never,
     ) -> Iterator[Tuple[str, Any]]:
         """`guess`: the token that the answer very likely begins with. It is prefilled with the prompt, which gives the
-        second token at once, and is only an answer's token if the model really gives it."""
+        second token at once, and is only an answer's token if the model really gives it.
+
+        `gone` tells whether the client has left. Then the request ends with `ClientGone`, also if it had no token to send."""
+        need_blocks = self.validate_admission(prompt_ids, max_new, spec_k=spec_k, guess=guess)
         if guess is not None and not (self.adapter.takes_guesses and max_new >= 2 and takes_guess(len(prompt_ids))):
             guess = None
         if self.total_slots > 1:
@@ -1136,10 +1187,11 @@ class InProcessEngine(_ServedRequests):
                 prompt_ids, max_new,
                 temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
                 seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id, guess=guess,
+                need_blocks=need_blocks, gone=gone,
             )
             return
         t_q0 = time.perf_counter()
-        with self.lock:
+        with self._turn(gone):
             self.queue_wait_s_total += time.perf_counter() - t_q0
             if self._closed:
                 raise RuntimeError("engine is closed")
@@ -1217,7 +1269,12 @@ class InProcessEngine(_ServedRequests):
                 finish = "stop" if cur_tok in self._eos else ("length" if generated >= max_new else "")
 
                 t_dec0 = time.perf_counter()
+                next_check = 0.0  # the prefill may have taken long
                 while not finish:
+                    if time.monotonic() >= next_check:
+                        if gone():
+                            raise ClientGone(req_id)
+                        next_check = time.monotonic() + CLIENT_CHECK_S
                     self._kv_pool.assert_valid_step({req_id: (tenant_id, block_table, len(all_blocks))})
                     use_spec = (spec_k != 0) and (cur_pos + extra_k < self.max_ctx)
                     span = (1 + extra_k) if use_spec else 1
@@ -1322,7 +1379,7 @@ class InProcessEngine(_ServedRequests):
             self.adapter.close()
 
 
-class EngineClient(_ServedRequests):
+class EngineClient(_Engine):
     """Drives a resident ttmx.engine subprocess over Strata's stdin/stdout line protocol."""
 
     def __init__(self, cmd: List[str], env: Optional[Dict[str, str]] = None, ready_timeout_s: float = 300.0) -> None:
@@ -1330,7 +1387,7 @@ class EngineClient(_ServedRequests):
         self.env = env
         self.lock = threading.Lock()
         self.info: Dict[str, str] = {}
-        self.max_ctx: int = 0
+        self.max_ctx = self.vocab_size = self.max_draft_k = 0  # until the engine is ready
         self.total_slots: int = 1
         self.has_vision: bool = False
         self.startup_s: float = 0.0
@@ -1360,6 +1417,7 @@ class EngineClient(_ServedRequests):
                 self.startup_s = float(self.info.get("startup_s", "0.0"))
             elif s.startswith("READY "):
                 self.max_ctx = int(s.split()[1])
+                self.vocab_size, self.max_draft_k = int(self.info["vocab_size"]), int(self.info["spec_max"])
                 if "total_slots" in self.info:
                     self.total_slots = int(self.info["total_slots"])
                 self.ready = True
@@ -1395,9 +1453,11 @@ class EngineClient(_ServedRequests):
         prefix_reuse: bool = True,
         tenant_id: str = "default",
         guess: Optional[int] = None,
+        gone: Callable[[], bool] = _never,
     ) -> Iterator[Tuple[str, Any]]:
+        self.validate_admission(prompt_ids, max_new, spec_k=spec_k, guess=guess)
         assert self.proc.stdin is not None and self.proc.stdout is not None
-        with self.lock:
+        with self._turn(gone):
             if self._closed or self.proc.poll() is not None:
                 raise RuntimeError("ttmx.engine is not running")
             ids_str = ",".join(str(int(t)) for t in prompt_ids)
@@ -1408,36 +1468,57 @@ class EngineClient(_ServedRequests):
                 f"seed={int(seed)} spec_k={int(spec_k)} prefix_reuse={pr_flag} {guess_arg}tenant={tenant_id} {ids_str}\n"
             )
             self.proc.stdin.flush()
-            while True:
-                line = self.proc.stdout.readline()
-                if not line:
-                    raise RuntimeError("ttmx.engine closed stdout mid-request")
-                s = line.strip()
-                if s.startswith("T "):
-                    yield ("tok", int(s[2:]))
-                elif s.startswith("REUSED "):
-                    yield ("reused", int(s[7:]))
-                elif s.startswith("DONE "):
-                    p = s.split()
-                    self.count_served()
-                    yield (
-                        "done",
-                        {
-                            "generated": int(p[1]),
-                            "prompt_len": int(p[2]),
-                            "prompt_ms": float(p[3]),
-                            "decode_ms": float(p[4]),
-                            "finish_reason": p[5],
-                            "accepted": int(p[6]),
-                            "drafted": int(p[7]),
-                            "reused": int(p[8]),
-                            "device_decode_ms": float(p[9]) if len(p) > 9 else float(p[4]),
-                            "cycles": int(p[10]) if len(p) > 10 else max(0, int(p[1]) - 1),
-                        },
-                    )
-                    return
-                elif s.startswith("ERR "):
-                    raise RuntimeError(s[4:])
+            running, next_check = True, 0.0
+            try:
+                while True:
+                    line = self.proc.stdout.readline()
+                    if not line:
+                        running = False
+                        raise RuntimeError("ttmx.engine closed stdout mid-request")
+                    if time.monotonic() >= next_check:
+                        if gone():
+                            raise ClientGone()
+                        next_check = time.monotonic() + CLIENT_CHECK_S
+                    s = line.strip()
+                    if s.startswith("T "):
+                        yield ("tok", int(s[2:]))
+                    elif s.startswith("REUSED "):
+                        yield ("reused", int(s[7:]))
+                    elif s.startswith("DONE "):
+                        running = False
+                        p = s.split()
+                        self.count_served()
+                        yield (
+                            "done",
+                            {
+                                "generated": int(p[1]),
+                                "prompt_len": int(p[2]),
+                                "prompt_ms": float(p[3]),
+                                "decode_ms": float(p[4]),
+                                "finish_reason": p[5],
+                                "accepted": int(p[6]),
+                                "drafted": int(p[7]),
+                                "reused": int(p[8]),
+                                "device_decode_ms": float(p[9]) if len(p) > 9 else float(p[4]),
+                                "cycles": int(p[10]) if len(p) > 10 else max(0, int(p[1]) - 1),
+                            },
+                        )
+                        return
+                    elif s.startswith("ERR "):
+                        running = False
+                        raise RuntimeError(s[4:])
+            finally:
+                if running:  # the next request must not read the rest of this one
+                    self._stop()
+
+    def _stop(self) -> None:
+        """End the running request and read what the engine still says about it."""
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write("STOP\n")
+        self.proc.stdin.flush()
+        for line in self.proc.stdout:
+            if line.startswith(("DONE ", "ERR ")):
+                return
 
     def evict_tenant(self, tenant_id: str) -> Tuple[int, int]:
         assert self.proc.stdin is not None and self.proc.stdout is not None
@@ -1504,12 +1585,103 @@ class TTMXHTTPServer(ThreadingHTTPServer):
     def format_prompt(self, messages: List[Dict[str, Any]], req: Dict[str, Any]) -> Tuple[List[int], Optional[int]]:
         """The prompt of a chat, and the token its answer very likely begins with (see `InProcessEngine.generate`)."""
         effort = self.reasoning_effort_of(req)
-        ids = self.tok.format_chat(messages, reasoning_effort=effort)
+        ids = self.tokens_of(self.tok.format_chat, messages, reasoning_effort=effort)
         return ids, self.tok.likely_first(ids, effort)
+
+    def tokens_of(self, encode: Callable[..., List[int]], *args: Any, **kw: Any) -> List[int]:
+        """Some texts are too much for the tokenizer, for example a million spaces. Its panics are no `Exception`."""
+        try:
+            return encode(*args, **kw)
+        except (KeyboardInterrupt, SystemExit, GeneratorExit):
+            raise
+        except BaseException as exc:
+            raise InvalidRequest(f"the text cannot be split into tokens: {requests.shown(exc)}") from None
+
+    @staticmethod
+    def sampling(opts: Options) -> Dict[str, Any]:
+        """The arguments of `generate`, with a seed if the request has none."""
+        return {**opts.sampling, "seed": _resolve_seed(opts.sampling, opts.sampling["temperature"])}
 
 
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    _answering = False  # a status line is out
+
+    def send_response(self, code: int, message: Optional[str] = None) -> None:
+        self._answering = True
+        super().send_response(code, message)
+
+    def _refuse(self, status: int, message: str) -> None:
+        """An error in the format of the API that was asked."""
+        kinds = {401: "authentication_error", 404: "not_found_error", 413: "request_too_large", 429: "rate_limit_error"}
+        anthropic = self._path() == "/v1/messages"
+        kind = kinds.get(status, "invalid_request_error" if status < 500 else "api_error" if anthropic else "server_error")
+        error = {"message": message, "type": kind}
+        self._send_json(status, {"type": "error", "error": error} if anthropic else {"error": {**error, "code": status}})
+
+    def _path(self) -> str:
+        return self.path.split("?", 1)[0].rstrip("/")
+
+    def _guarded(self, handle: Callable[[], None]) -> None:
+        """Whatever goes wrong, the client gets an answer, unless it has left or its answer has begun."""
+        self._answering = False
+        try:
+            try:
+                handle()
+            except (ClientGone, BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+            except InvalidRequest as exc:
+                self._refuse(400, str(exc))
+            except AdmissionRejectedError as exc:
+                self._send_admission_error(exc)
+            except Exception as exc:
+                traceback.print_exc()
+                if self._answering:  # its rest would be taken for the next answer
+                    self.close_connection = True
+                else:
+                    self._refuse(500, f"{type(exc).__name__}: {exc}")
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    def _client_gone(self) -> bool:
+        try:
+            return self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+
+    def _read_body(self) -> Optional[bytes]:
+        """The body, or None if it was refused. The rest of a refused one is thrown away: if the connection were closed with
+        it unread, the client would not get the answer."""
+        length = (self.headers.get("Content-Length") or "").strip()
+        if self.headers.get("Transfer-Encoding") or not (length.isascii() and length.isdigit()):
+            status, message = 411, "the request needs a Content-Length"
+        elif len(length) > 12 or int(length) > MAX_BODY_BYTES:
+            status, message = 413, f"the body is larger than {MAX_BODY_BYTES} bytes"
+        else:
+            self.connection.settimeout(BODY_TIMEOUT_S)
+            try:
+                body = self.rfile.read(int(length))
+            except TimeoutError:
+                body = b""
+            finally:
+                self.connection.settimeout(None)
+            if len(body) == int(length):
+                return body
+            status, message = 400, f"the body ended before its Content-Length of {length} bytes"
+        self.close_connection = True
+        self._refuse(status, message)
+        self.wfile.flush()
+        self.connection.shutdown(socket.SHUT_WR)
+        self.connection.settimeout(2.0)
+        limit = time.monotonic() + 10.0
+        try:
+            while time.monotonic() < limit and self.rfile.read1(1 << 20):
+                pass
+        except OSError:
+            pass
+        return None
 
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write(f"[ttmx.http] {self.address_string()} - {fmt % args}\n")
@@ -1519,19 +1691,22 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_admission_error(self, exc: AdmissionRejectedError, *, anthropic: bool = False) -> None:
-        hdrs = {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None
-        err_type = "rate_limit_error" if exc.status_code == 429 else "invalid_request_error"
-        if anthropic:
-            self._send_json(exc.status_code, {"type": "error", "error": {"type": err_type, "message": exc.message}}, extra_headers=hdrs)
-        else:
-            self._send_json(exc.status_code, {"error": {"message": exc.message, "type": err_type}}, extra_headers=hdrs)
+    def _send_admission_error(self, exc: AdmissionRejectedError) -> None:
+        if exc.retry_after is None:
+            self._refuse(exc.status_code, exc.message)
+            return
+        error = {"type": "rate_limit_error", "message": exc.message}
+        self._send_json(
+            exc.status_code, {"type": "error", "error": error} if self._path() == "/v1/messages" else {"error": {**error, "code": exc.status_code}},
+            extra_headers={"Retry-After": str(exc.retry_after)})
 
     def _check_auth(self, srv: TTMXHTTPServer) -> bool:
         if not srv.api_key:
@@ -1540,12 +1715,18 @@ class _Handler(BaseHTTPRequestHandler):
         x_api = self.headers.get("x-api-key", "")
         if auth == f"Bearer {srv.api_key}" or x_api == srv.api_key:
             return True
-        self._send_json(401, {"error": {"message": "unauthorized"}})
+        self._refuse(401, "unauthorized")
         return False
 
     def do_GET(self) -> None:
+        self._guarded(self._get)
+
+    def do_POST(self) -> None:
+        self._guarded(self._post)
+
+    def _get(self) -> None:
         srv: TTMXHTTPServer = self.server  # type: ignore[assignment]
-        path = self.path.split("?", 1)[0].rstrip("/")
+        path = self._path()
         if path == "/health":
             if not srv.engine.ready:
                 self._send_json(503, {"status": "starting"})
@@ -1675,105 +1856,58 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(txt)
             return
-        self._send_json(404, {"error": {"message": f"unknown path {path}"}})
+        self._refuse(404, f"unknown path {path}")
 
-    def do_POST(self) -> None:
+    def _post(self) -> None:
         srv: TTMXHTTPServer = self.server  # type: ignore[assignment]
-        path = self.path.split("?", 1)[0].rstrip("/")
-        if path.startswith("/admin/tenants/") and path.endswith("/evict"):
+        path = self._path()
+        evicts = path.startswith("/admin/tenants/") and path.endswith("/evict")
+        body = b"" if evicts and "Content-Length" not in self.headers else self._read_body()  # it needs none
+        if body is None:
+            return
+        if evicts:
             tenant = path.split("/")[3]
             n_s, n_b = srv.engine.evict_tenant(tenant)
             self._send_json(200, {"tenant": tenant, "evicted_snapshots": n_s, "invalidated_blocks": n_b})
             return
         if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
-            self._send_json(404, {"error": {"message": f"unknown path {path}"}})
+            self._refuse(404, f"unknown path {path}")
             return
         if not self._check_auth(srv):
             return
         if not srv.engine.ready:
-            self._send_json(503, {"error": {"message": "engine not ready"}})
+            self._refuse(503, "engine not ready")
             return
-
-        length = int(self.headers.get("Content-Length", "0"))
-        try:
-            req = json.loads(self.rfile.read(length).decode("utf-8"))
-        except Exception as exc:
-            self._send_json(400, {"error": {"message": f"invalid JSON: {exc}"}})
-            return
-
+        req = requests.parse_body(body)
+        allowed = {"/v1/messages": _SUPPORTED_MESSAGES_KEYS, "/v1/responses": _SUPPORTED_RESPONSES_KEYS, "/v1/completions": _SUPPORTED_COMPLETIONS_KEYS}
+        err = _validate_request_params(req, allowed.get(path, _SUPPORTED_CHAT_KEYS)) or _check_multimodal_parts(req, srv.engine.has_vision)
+        if err:
+            raise InvalidRequest(err)
+        tenant_id = self.headers.get("X-EMX-Tenant", "default").strip() or "default"
+        if not tenant_id.isprintable() or " " in tenant_id:  # the line protocol separates its arguments by spaces
+            raise InvalidRequest("X-EMX-Tenant must be one word")
         if path == "/v1/messages":
-            err = _validate_request_params(req, _SUPPORTED_MESSAGES_KEYS)
-            if err:
-                self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": err}})
-                return
-            self._handle_anthropic_messages(srv, req)
+            self._handle_anthropic_messages(srv, req, tenant_id)
             return
         if path == "/v1/responses":
-            err = _validate_request_params(req, _SUPPORTED_RESPONSES_KEYS)
-            if err:
-                self._send_json(400, {"error": {"message": err}})
-                return
-            self._handle_openai_responses(srv, req)
-            return
-
-        allowed_keys = _SUPPORTED_COMPLETIONS_KEYS if path == "/v1/completions" else _SUPPORTED_CHAT_KEYS
-        err = _validate_request_params(req, allowed_keys)
-        if err:
-            self._send_json(400, {"error": {"message": err}})
-            return
-        mm_err = _check_multimodal_parts(req, srv.engine.has_vision)
-        if mm_err:
-            self._send_json(400, {"error": {"message": mm_err}})
-            return
-        try:
-            stops = normalize_stop_strings(req.get("stop"))
-        except ValueError as exc:
-            self._send_json(400, {"error": {"message": str(exc)}})
+            self._handle_openai_responses(srv, req, tenant_id)
             return
 
         t_req0 = time.perf_counter()
+        opts = requests.options(req, ("max_completion_tokens", "max_tokens"), "stop", srv.engine.max_draft_k)
         guess: Optional[int] = None  # texts without the chat format may continue with anything
-        if req.get("prompt_token_ids") is not None:
-            prompt_ids = [int(x) for x in req["prompt_token_ids"]]
+        if "prompt_token_ids" in req:
+            prompt_ids = requests.token_ids(req["prompt_token_ids"])
         elif path == "/v1/completions":
-            p_text = str(req.get("prompt", ""))
-            prompt_ids = [1] + srv.tok.encode_text(p_text)
+            prompt_ids = [1] + srv.tokens_of(srv.tok.encode_text, requests.text(req.get("prompt", ""), "prompt"))
         else:
-            msgs = req.get("messages") or []
-            if not msgs:
-                self._send_json(400, {"error": {"message": "Provide messages or prompt_token_ids"}})
-                return
-            prompt_ids, guess = srv.format_prompt(msgs, req)
+            prompt_ids, guess = srv.format_prompt(requests.messages(req.get("messages")), req)
         t_tok_ms = (time.perf_counter() - t_req0) * 1000.0
-
-        max_tokens = int(req.get("max_completion_tokens", req.get("max_tokens", 512)))
-        if len(prompt_ids) < 2 or len(prompt_ids) + max_tokens > srv.engine.max_ctx:
-            self._send_json(
-                400,
-                {"error": {"message": f"invalid prompt ({len(prompt_ids)}) + max_tokens ({max_tokens}) vs max_ctx={srv.engine.max_ctx}"}},
-            )
-            return
-
-        temperature = float(req.get("temperature", 0.0))
-        top_k = max(0, req.get("top_k") or 0)  # checked by _validate_request_params; -1 is off
-        top_p = float(req.get("top_p", 1.0))
-        min_p = float(req.get("min_p", 0.005))
-        try:
-            seed = _resolve_seed(req, temperature)
-        except ValueError as exc:
-            self._send_json(400, {"error": {"message": str(exc)}})
-            return
-        spec_k = -1 if req.get("spec_k") is None else int(req["spec_k"])
-        prefix_reuse = bool(req.get("prefix_reuse", True))
-        stream = bool(req.get("stream", False))
-        tenant_id = self.headers.get("X-EMX-Tenant", "default").strip() or "default"
+        max_tokens, stops = opts.max_tokens, opts.stops
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
 
-        if stream:
-            self._handle_stream(
-                srv, req_id, prompt_ids, max_tokens, temperature, top_k, top_p, min_p, seed, spec_k, prefix_reuse, tenant_id,
-                stops=stops, is_completions=(path == "/v1/completions"), guess=guess,
-            )
+        if opts.stream:
+            self._handle_stream(srv, req_id, prompt_ids, opts, tenant_id, is_completions=(path == "/v1/completions"), guess=guess)
             return
 
         generated: List[int] = []
@@ -1786,8 +1920,7 @@ class _Handler(BaseHTTPRequestHandler):
         answer = AnswerText(srv.tok, split=not is_completions)
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens,
-            temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id, guess=guess,
+            **srv.sampling(opts), tenant_id=tenant_id, guess=guess, gone=self._client_gone,
         )
         try:
             for kind, val in gen_iter:
@@ -1807,12 +1940,6 @@ class _Handler(BaseHTTPRequestHandler):
                                 break
                 elif kind == "done":
                     done_meta = val
-        except AdmissionRejectedError as exc:
-            self._send_admission_error(exc)
-            return
-        except Exception as exc:
-            self._send_json(500, {"error": {"message": str(exc)}})
-            return
         finally:
             gen_iter.close()
 
@@ -1893,26 +2020,14 @@ class _Handler(BaseHTTPRequestHandler):
         srv: TTMXHTTPServer,
         req_id: str,
         prompt_ids: List[int],
-        max_tokens: int,
-        temperature: float,
-        top_k: int,
-        top_p: float,
-        min_p: float,
-        seed: int,
-        spec_k: int,
-        prefix_reuse: bool,
+        opts: Options,
         tenant_id: str,
         *,
-        stops: Tuple[str, ...] = (),
         is_completions: bool = False,
         guess: Optional[int] = None,
     ) -> None:
-        if hasattr(srv.engine, "validate_admission"):
-            try:
-                srv.engine.validate_admission(prompt_ids, max_tokens, spec_k=spec_k)
-            except AdmissionRejectedError as exc:
-                self._send_admission_error(exc)
-                return
+        max_tokens, stops = opts.max_tokens, opts.stops
+        srv.engine.validate_admission(prompt_ids, max_tokens, spec_k=opts.sampling["spec_k"], guess=guess)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -1933,8 +2048,7 @@ class _Handler(BaseHTTPRequestHandler):
         full_think = ""
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens,
-            temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id, guess=guess,
+            **srv.sampling(opts), tenant_id=tenant_id, guess=guess, gone=self._client_gone,
         )
         try:
             for kind, val in gen_iter:
@@ -2055,7 +2169,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 pass
-        except (BrokenPipeError, ConnectionResetError):
+        except (ClientGone, BrokenPipeError, ConnectionResetError):
             pass
         except Exception as exc:  # status 200 is already sent, so only an event can tell the client
             traceback.print_exc()
@@ -2068,65 +2182,21 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             gen_iter.close()
 
-    def _normalize_anthropic_messages(self, req: Dict[str, Any]) -> List[Dict[str, str]]:
-        msgs: List[Dict[str, str]] = []
-        sys_val = req.get("system")
-        if isinstance(sys_val, str) and sys_val:
-            msgs.append({"role": "system", "content": sys_val})
-        elif isinstance(sys_val, list):
-            txt = "\n".join(b.get("text", "") for b in sys_val if isinstance(b, dict) and b.get("type") == "text")
-            if txt:
-                msgs.append({"role": "system", "content": txt})
-        for m in req.get("messages") or []:
-            role = str(m.get("role", "user"))
-            content = m.get("content", "")
-            if isinstance(content, list):
-                content = "".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
-            msgs.append({"role": role, "content": str(content)})
-        return msgs
-
-    def _handle_anthropic_messages(self, srv: TTMXHTTPServer, req: Dict[str, Any]) -> None:
-        mm_err = _check_multimodal_parts(req, srv.engine.has_vision)
-        if mm_err:
-            self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": mm_err}})
-            return
-        try:
-            stops = normalize_stop_strings(req.get("stop_sequences"))
-        except ValueError as exc:
-            self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}})
-            return
-        msgs = self._normalize_anthropic_messages(req)
-        if not msgs:
-            self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "messages required"}})
-            return
+    def _handle_anthropic_messages(self, srv: TTMXHTTPServer, req: Dict[str, Any], tenant_id: str) -> None:
+        opts = requests.options(req, ("max_tokens",), "stop_sequences", srv.engine.max_draft_k)
+        max_tokens, stops = opts.max_tokens, opts.stops
+        msgs = requests.messages(req.get("messages"))
+        system = req.get("system")
+        if isinstance(system, list):
+            system = "\n".join(requests.content([part], "system") for part in system)
+        if system is not None and requests.text(system, "system"):
+            msgs.insert(0, {"role": "system", "content": requests.text(system, "system")})
         prompt_ids, guess = srv.format_prompt(msgs, req)
-        max_tokens = int(req.get("max_tokens", 512))
-        if len(prompt_ids) < 2 or len(prompt_ids) + max_tokens > srv.engine.max_ctx:
-            self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "context limit exceeded"}})
-            return
-        temperature = float(req.get("temperature", 0.0))
-        top_k = max(0, req.get("top_k") or 0)  # checked by _validate_request_params; -1 is off
-        top_p = float(req.get("top_p", 1.0))
-        min_p = float(req.get("min_p", 0.005))
-        try:
-            seed = _resolve_seed(req, temperature)
-        except ValueError as exc:
-            self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}})
-            return
-        spec_k = -1 if req.get("spec_k") is None else int(req["spec_k"])
-        prefix_reuse = bool(req.get("prefix_reuse", True))
-        stream = bool(req.get("stream", False))
-        tenant_id = self.headers.get("X-EMX-Tenant", "default").strip() or "default"
         msg_id = f"msg_{uuid.uuid4().hex[:16]}"
         matcher = StopMatcher(stops)
 
-        if stream:
-            if hasattr(srv.engine, "validate_admission"):
-                try:
-                    srv.engine.validate_admission(prompt_ids, max_tokens, spec_k=spec_k)
-                except AdmissionRejectedError as exc:
-                    self._send_admission_error(exc, anthropic=True)
-                    return
+        if opts.stream:
+            srv.engine.validate_admission(prompt_ids, max_tokens, spec_k=opts.sampling["spec_k"], guess=guess)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
@@ -2152,8 +2222,7 @@ class _Handler(BaseHTTPRequestHandler):
             answer = AnswerText(srv.tok)
             full_final = ""
             gen_iter = srv.engine.generate(
-                prompt_ids, max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-                seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id, guess=guess,
+                prompt_ids, max_tokens, **srv.sampling(opts), tenant_id=tenant_id, guess=guess, gone=self._client_gone,
             )
             try:
                 for kind, val in gen_iter:
@@ -2201,7 +2270,7 @@ class _Handler(BaseHTTPRequestHandler):
                     _ev("error", {"type": "error", "error": {"type": err_type, "message": exc.message}})
                 except (BrokenPipeError, ConnectionResetError):
                     pass
-            except (BrokenPipeError, ConnectionResetError):
+            except (ClientGone, BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as exc:
                 traceback.print_exc()
@@ -2218,8 +2287,7 @@ class _Handler(BaseHTTPRequestHandler):
         reused_tokens = 0
         answer = AnswerText(srv.tok)
         gen_iter = srv.engine.generate(
-            prompt_ids, max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id, guess=guess,
+            prompt_ids, max_tokens, **srv.sampling(opts), tenant_id=tenant_id, guess=guess, gone=self._client_gone,
         )
         try:
             for kind, val in gen_iter:
@@ -2235,9 +2303,6 @@ class _Handler(BaseHTTPRequestHandler):
                                 break
                 elif kind == "done":
                     done_meta = val
-        except AdmissionRejectedError as exc:
-            self._send_admission_error(exc, anthropic=True)
-            return
         finally:
             gen_iter.close()
         if matcher.stopped and not done_meta:
@@ -2270,53 +2335,18 @@ class _Handler(BaseHTTPRequestHandler):
             },
         })
 
-    def _handle_openai_responses(self, srv: TTMXHTTPServer, req: Dict[str, Any]) -> None:
-        if req.get("stream"):
-            self._send_json(400, {"error": {"message": "stream=true is not supported on /v1/responses"}})
-            return
-        mm_err = _check_multimodal_parts(req, srv.engine.has_vision)
-        if mm_err:
-            self._send_json(400, {"error": {"message": mm_err}})
-            return
-        try:
-            stops = normalize_stop_strings(req.get("stop"))
-        except ValueError as exc:
-            self._send_json(400, {"error": {"message": str(exc)}})
-            return
-        msgs: List[Dict[str, str]] = []
+    def _handle_openai_responses(self, srv: TTMXHTTPServer, req: Dict[str, Any], tenant_id: str) -> None:
+        opts = requests.options(req, ("max_output_tokens", "max_tokens"), "stop", srv.engine.max_draft_k)
+        if opts.stream:
+            raise InvalidRequest("stream=true is not supported on /v1/responses")
+        max_tokens, stops = opts.max_tokens, opts.stops
+        asked = req.get("input")
+        if asked is None or asked == []:
+            raise InvalidRequest("input is required")
+        msgs = requests.messages(asked, "input") if isinstance(asked, list) else [{"role": "user", "content": requests.text(asked, "input")}]
         if req.get("instructions"):
-            msgs.append({"role": "system", "content": str(req["instructions"])})
-        inp = req.get("input", "")
-        if isinstance(inp, str):
-            msgs.append({"role": "user", "content": inp})
-        elif isinstance(inp, list):
-            for item in inp:
-                if isinstance(item, dict):
-                    role = str(item.get("role", "user"))
-                    c = item.get("content", "")
-                    if isinstance(c, list):
-                        c = "".join(b.get("text", "") for b in c if isinstance(b, dict))
-                    msgs.append({"role": role, "content": str(c)})
-        if not msgs:
-            self._send_json(400, {"error": {"message": "input is required"}})
-            return
+            msgs.insert(0, {"role": "system", "content": requests.text(req["instructions"], "instructions")})
         prompt_ids, guess = srv.format_prompt(msgs, req)
-        max_tokens = int(req.get("max_output_tokens", req.get("max_tokens", 512)))
-        if len(prompt_ids) < 2 or len(prompt_ids) + max_tokens > srv.engine.max_ctx:
-            self._send_json(400, {"error": {"message": "context limit exceeded"}})
-            return
-        temperature = float(req.get("temperature", 0.0))
-        top_k = max(0, req.get("top_k") or 0)  # checked by _validate_request_params; -1 is off
-        top_p = float(req.get("top_p", 1.0))
-        min_p = float(req.get("min_p", 0.005))
-        try:
-            seed = _resolve_seed(req, temperature)
-        except ValueError as exc:
-            self._send_json(400, {"error": {"message": str(exc)}})
-            return
-        spec_k = -1 if req.get("spec_k") is None else int(req["spec_k"])
-        prefix_reuse = bool(req.get("prefix_reuse", True))
-        tenant_id = self.headers.get("X-EMX-Tenant", "default").strip() or "default"
         resp_id = f"resp_{uuid.uuid4().hex[:16]}"
         matcher = StopMatcher(stops)
 
@@ -2325,8 +2355,7 @@ class _Handler(BaseHTTPRequestHandler):
         reused_tokens = 0
         answer = AnswerText(srv.tok)
         gen_iter = srv.engine.generate(
-            prompt_ids, max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-            seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id, guess=guess,
+            prompt_ids, max_tokens, **srv.sampling(opts), tenant_id=tenant_id, guess=guess, gone=self._client_gone,
         )
         try:
             for kind, val in gen_iter:
@@ -2342,9 +2371,6 @@ class _Handler(BaseHTTPRequestHandler):
                                 break
                 elif kind == "done":
                     done_meta = val
-        except AdmissionRejectedError as exc:
-            self._send_admission_error(exc)
-            return
         finally:
             gen_iter.close()
         if matcher.stopped and not done_meta:

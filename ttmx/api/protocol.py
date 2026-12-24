@@ -17,6 +17,7 @@ from ttmx.core.chunk_plan import takes_guess
 from ttmx.core.interfaces import SamplingConfig, StepCmd, TTModelAdapter
 from ttmx.core.kv_pool import KVBlockPool
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB, PrefixCache, PrefixStore
+from ttmx.core.requests import check_size, check_tokens, finite
 
 
 def parse_gen_line(line: str) -> Tuple[int, Dict[str, str], List[int]]:
@@ -93,7 +94,7 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out, *, prefix_ca
     rt_pin = str(rt.get("tt_metal_pin", "unknown"))
     _emit(
         f"INFO engine={__version__} model={info.model_id} startup_s={startup_s:.2f} "
-        f"spec_max={info.max_draft_k} precision={rt_prec} bfp8_classes={rt_cls} "
+        f"spec_max={info.max_draft_k} vocab_size={info.vocab_size} precision={rt_prec} bfp8_classes={rt_cls} "
         f"weight_override_sha256={rt_sha} total_slots={rt_slots} "
         f"ttnn_version={rt_ver} tt_metal_pin={rt_pin} "
         f"flags={json.dumps(rt.get('flags', {}), separators=(',', ':'))}"
@@ -123,23 +124,20 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out, *, prefix_ca
         alloc_blocks: List[int] = []
         try:
             max_new, kv, prompt_ids = parse_gen_line(line)
-            if len(prompt_ids) < 2:
-                _emit("ERR prompt must have at least 2 tokens")
-                continue
+            check_size(len(prompt_ids), max_new, max_ctx)
+            check_tokens(prompt_ids, info.vocab_size)
+            check_tokens([int(kv["guess"])] if "guess" in kv else [], info.vocab_size, "the guess")
             if int(kv.get("top_k", "0")) < 0:
                 _emit("ERR top_k must be >= 0 (0 turns it off)")
-                continue
-            if len(prompt_ids) + max_new > max_ctx:
-                _emit(f"ERR prompt ({len(prompt_ids)}) + max_new ({max_new}) > max_ctx ({max_ctx})")
                 continue
 
             tenant_id = kv.get("tenant", "default")
             prefix_reuse = kv.get("prefix_reuse", "1") != "0"
             sampling = SamplingConfig(
-                temperature=float(kv.get("temp", kv.get("temperature", "0.0"))),
-                top_p=float(kv.get("top_p", "1.0")),
+                temperature=finite(kv.get("temp", kv.get("temperature", "0.0")), "temperature"),
+                top_p=finite(kv.get("top_p", "1.0"), "top_p"),
                 top_k=int(kv.get("top_k", "0")),
-                min_p=float(kv.get("min_p", "0.005")),
+                min_p=finite(kv.get("min_p", "0.005"), "min_p"),
                 seed=int(kv.get("seed", "42")),
                 spec_k=int(kv.get("spec_k", "-1")),
             )
@@ -251,7 +249,7 @@ def run_protocol_loop(adapter: TTModelAdapter, proto_in, proto_out, *, prefix_ca
             )
         except Exception as exc:
             print(f"[ttmx.protocol] error on {req_id}: {exc}", file=sys.stderr, flush=True)
-            _emit(f"ERR {exc}")
+            _emit("ERR " + " ".join(str(exc).split()))  # one line: the client takes the next ones for another answer
         finally:
             if alloc_blocks:
                 kv_pool.release_blocks(alloc_blocks, req_id)

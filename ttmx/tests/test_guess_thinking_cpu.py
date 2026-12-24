@@ -167,7 +167,7 @@ def test_together() -> None:
     adapter = group.Groups()
     engine = InProcessEngine(adapter, total_slots=8, prefix_cache_gb=0)
     free = engine._kv_pool.num_free_blocks
-    users = [([1000 * n + i for i in range(n)], 6, 0.8 * (n % 2), n) for n in (30, 20, 63, 21, 16, 64, 22, 300)]
+    users = [([500 * n + i for i in range(n)], 6, 0.8 * (n % 2), n) for n in (30, 20, 63, 21, 16, 64, 22, 300)]
     want = [without_guess(c) for c in users]
     for rights in ([True] * 8, [False] * 8, [i % 2 == 0 for i in range(8)]):
         got: Dict[int, Any] = {}
