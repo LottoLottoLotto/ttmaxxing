@@ -119,6 +119,12 @@ class _FakeTTNN:
 
         self.graph = _Graph(self)
         self.device = _Device(self)
+        self.buffers: List[Any] = []  # (address, bytes per bank), next to the arena's placeholder
+        self._ttnn = SimpleNamespace(reports=SimpleNamespace(get_buffers=self._get_buffers))
+
+    def _get_buffers(self, devices: Sequence[Any]) -> List[Any]:
+        return [SimpleNamespace(address=a, max_size_per_bank=n, buffer_type=self.BufferType.DRAM)
+                for a, n in [(self._arena_addrs[0], 16384 // 8 * 2048), *self.buffers]]
 
     def from_torch(self, tensor: torch.Tensor, **kwargs: Any) -> _FakeMultiChipTensor:
         self._from_torch_calls += 1
@@ -761,7 +767,25 @@ def test_option1_arena_only_prog_refresh_and_mutations() -> None:
 
     # Second yield on SAME verified shape_key WITH prog_cache_grew=True and +12,288 B/bank persistent table DRAM
     fake_ttnn.dram_bytes_per_bank = 10_000_000 + 2048 + 12288
-    arena.assert_yield_accounting("m3a_batched_B2_K2048", live_ok, shape_key=(4096, 4096), prog_cache_grew=True)
+    LIVE, PROGRAM = (0x700000, 2048), (0x900000, 12288)
+    fake_ttnn.buffers = [LIVE, (0x210000 + 4096, 12288)]
+    try:
+        arena.assert_yield_accounting("m3a_batched_B2_K2048", live_ok, shape_key=(4096, 4096), prog_cache_grew=1)
+        raise AssertionError("a program in the scratch of the traces was not noticed")
+    except RuntimeError as e:
+        assert "in the scratch of the traces" in str(e), e
+    leaky, leaky_ttnn = _make_clean_arena()
+    leaky.capture_batch_into_shared_arena([("m3a_batched_B2_K2048", lambda: None, None)])
+    leaky_ttnn.dram_bytes_per_bank, leaky_ttnn.buffers = 10_000_000 + 2048 + 12288, [LIVE, (0x900000, 8192), (0xA00000, 4096)]
+    try:  # a tensor that nobody freed, next to a new program
+        leaky.assert_yield_accounting("m3a_batched_B2_K2048", live_ok, prog_cache_grew=1)
+        raise AssertionError("a leak next to a new program was not noticed")
+    except ta.PrefillMemoryError as e:
+        assert "2 unlisted DRAM buffers" in str(e), e
+    leaky.assert_yield_accounting("m3a_batched_B2_K2048", live_ok)  # the next request does not pay for it
+    calls_before = arena.stats()["mem_view_calls"]
+    fake_ttnn.buffers = [LIVE, PROGRAM]
+    arena.assert_yield_accounting("m3a_batched_B2_K2048", live_ok, shape_key=(4096, 4096), prog_cache_grew=1)
     st = arena.stats()
     assert st["mem_view_calls"] == calls_before + 1, "prog_cache_grew=True did NOT force get_memory_view!"
     assert st["prog_cache_persistent_dram_bytes_per_chip"] == 12288 * 8
@@ -802,14 +826,23 @@ def test_option1_arena_only_prog_refresh_and_mutations() -> None:
         raised_inside = "overlaps recorded trace scratch" in str(e)
     assert raised_inside, "Option 1 Rule 4 violated: persistent buffer inside arena range did NOT raise!"
 
-    # --- Test 4: Exceeding persistent DRAM bound -> MUST RAISE ---
+    # --- Test 4: Exceeding persistent DRAM bound -> the request that compiled fails, the next one does not ---
     fake_ttnn.dram_bytes_per_bank = 10_000_000 + 2048 + arena._prog_cache_dram_bound_per_bank + 4096
-    raised_bound = False
-    try:
-        arena.assert_yield_accounting("m3a_batched_B2_K2048", live_ok, shape_key=(4096, 4096), prog_cache_grew=True)
-    except RuntimeError as e:
-        raised_bound = "exceeded bound" in str(e)
-    assert raised_bound, "Option 1 Rule 2 violated: persistent prog-cache DRAM above bound did NOT raise!"
+    fake_ttnn.buffers = [LIVE, PROGRAM, (0xB00000, 50_000)]
+    md.entries += 1
+    check = lambda new: arena.assert_yield_accounting("m3a_batched_B2_K2048", live_ok, shape_key=(4096, 4096), prog_cache_grew=new, force_mem_view=True)
+    for more in range(2):  # and so again for the next program
+        try:
+            arena.account_for_programs(sess, check)
+            raise AssertionError("persistent prog-cache DRAM above bound did NOT raise!")
+        except ta.PrefillMemoryError as e:
+            assert "exceeded bound" in str(e), e
+        for _ in range(2):
+            sess._check_prog_cache_guard("execute_trace")  # the traces run again
+            arena.account_for_programs(sess, check)
+        fake_ttnn.dram_bytes_per_bank += 4096
+        fake_ttnn.buffers.append((0xC00000 + 0x10000 * more, 4096))
+        md.entries += 1
     print("  [option1] Rules 1-4 + 3 mutations PASSED (solo-live, L1-growth, inside-arena, bound)", flush=True)
 
 

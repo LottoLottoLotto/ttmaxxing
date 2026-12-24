@@ -39,6 +39,7 @@ class Model(FakeModelAdapter):
     """Fails like a device for a token id without an embedding, and slowly enough to leave during an answer."""
 
     seen_bad: List[int] = []
+    broken = False  # every request fails from now on, as when a guard finds the device's memory in another state
 
     def __init__(self, step_s: float = 0.0, **kw: Any) -> None:
         super().__init__(max_seq_len=4096, **kw)
@@ -46,7 +47,7 @@ class Model(FakeModelAdapter):
 
     def look(self, ids: Any) -> None:
         self.seen_bad += [t for t in ids if not 0 <= t < VOCABULARY]
-        if BROKEN in ids:
+        if BROKEN in ids or self.broken:
             raise RuntimeError("no such\ntrace")  # two lines, as tt-metal's errors have
 
     def prefill_chunk(self, slot, token_ids, *a, **kw):
@@ -259,6 +260,57 @@ def test_engine_errors() -> None:
                 works(at)
 
 
+def health(at: Tuple[str, int]) -> Tuple[int, Dict[str, Any]]:
+    conn = http.client.HTTPConnection(*at, timeout=30.0)
+    conn.request("GET", "/health")
+    resp = conn.getresponse()
+    out = resp.status, json.loads(resp.read())
+    conn.close()
+    return out
+
+
+def test_health() -> None:
+    poisoned = {"prompt_token_ids": [5, BROKEN, 6], "max_tokens": 3}
+    for slots in (8, 1):
+        model = Model()
+        engine = InProcessEngine(model, total_slots=slots)
+        with serve(engine) as at, patch.object(server_module, "PROBE_AGAIN_S", 0.0):
+            for _ in range(5):  # one client's prompt that always fails is no reason to start the server again
+                assert ask(at, COMPLETIONS, poisoned)[0] == 500
+            assert health(at)[0] == 200
+            works(at)
+            model.broken = True
+            for i in range(3):
+                assert health(at)[0] == 200, "it has not tried often enough to know"
+                assert ask(at, COMPLETIONS, {**IDS, "stream": i == 1})[0] == (200 if i == 1 else 500)
+            status, body = health(at)
+            assert status == 503 and body["status"] == "failing" and "no such" in body["problem"], (status, body)
+            model.broken = False
+            assert health(at)[0] == 200, "it serves again, but does not say so"
+            works(at)
+            with patch.object(server_module, "STUCK_S", 0.5), patch.object(server_module, "STUCK_LONE_S", 0.5):
+                model.hold()
+                asking = threading.Thread(target=ask, args=(at, COMPLETIONS, IDS))
+                asking.start()
+                time.sleep(1.5)
+                status, body = health(at)
+                assert status == 503 and "nothing has moved" in body["problem"], (status, body)
+                model.release()
+                asking.join()
+                assert health(at)[0] == 200
+    engine = InProcessEngine(Model(), total_slots=8)
+    with serve(engine) as at, patch.object(InProcessEngine, "_execute_batched_decode_turn", side_effect=SystemExit):
+        threading.Thread(target=leave, args=(at, COMPLETIONS, IDS, 0.5, False)).start()
+        engine._worker.join(5.0)
+        assert "scheduler" in health(at)[1]["problem"]
+    engine = behind_the_protocol()
+    with serve(engine) as at:
+        assert health(at)[0] == 200
+        engine.proc.kill()
+        engine.proc.wait()
+        assert "process has ended" in health(at)[1]["problem"]
+
+
 def leave(at: Tuple[str, int], path: str, body: Dict[str, Any], after: float, reset: bool) -> None:
     raw = json.dumps(body).encode()
     with socket.create_connection(at, timeout=10.0) as sock:
@@ -369,7 +421,7 @@ def main() -> int:
     engine = InProcessEngine(FakeModelAdapter(max_seq_len=4096), total_slots=1)
     works.want = [v for k, v in engine.generate(IDS["prompt_token_ids"], IDS["max_tokens"]) if k == "tok"]
     engine.close()
-    for test in (test_token_ids, test_the_line_protocol_checks_by_itself, test_wrong_values, test_a_body_that_does_not_come, test_a_kept_connection_is_as_fast, test_engine_errors,
+    for test in (test_token_ids, test_the_line_protocol_checks_by_itself, test_wrong_values, test_a_body_that_does_not_come, test_a_kept_connection_is_as_fast, test_engine_errors, test_health,
                  test_clients_that_leave, test_fuzz):
         t0 = time.monotonic()
         with contextlib.redirect_stderr(io.StringIO()):

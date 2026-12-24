@@ -75,6 +75,12 @@ MAX_BODY_BYTES = 32 << 20
 BODY_TIMEOUT_S = 60.0  # without a byte of a body that was announced
 CLIENT_CHECK_S = 0.5  # how often the engine asks whether a request's client is still there
 
+# When /health answers 503, so that a supervisor starts the server again:
+FAILURES_BEFORE_PROBE = 3  # requests in a row that the engine could not answer; then it has to answer one of its own
+PROBE_S, PROBE_AGAIN_S = 5.0, 30.0
+STUCK_S = 180.0  # with several slots: without a step or a chunk of a prompt although there is work
+STUCK_LONE_S = 1800.0  # with one slot, whose prompts run in one call
+
 
 def _never() -> bool:
     return False
@@ -167,6 +173,8 @@ class EngineDriver(Protocol):
 
     def count_served(self) -> None: ...
     def validate_admission(self, prompt_ids: Sequence[int], max_new: int, *, spec_k: int = -1, guess: Optional[int] = None) -> int: ...
+    def count_failed(self, exc: BaseException) -> None: ...
+    def problem(self) -> Optional[str]: ...
     def generate(self, prompt_ids: List[int], max_new: int, **kwargs: Any) -> Iterator[Tuple[str, Any]]: ...
     def loaded_runtime_info(self) -> Dict[str, Any]:
         """Return actual LOADED runtime configuration from the adapter (never CLI flags)."""
@@ -230,6 +238,9 @@ class _Engine:
     def __init__(self) -> None:
         self.requests_served = 0
         self._served_lock = threading.Lock()
+        self._failed_in_a_row, self._last_failure = 0, ""
+        self._progress_at = time.monotonic()
+        self._probe_lock, self._probed_at, self._probe_result = threading.Lock(), float("-inf"), ""
 
     def validate_admission(self, prompt_ids: Sequence[int], max_new: int, *, spec_k: int = -1, guess: Optional[int] = None) -> int:
         """Refuse a request that this model cannot take, with 400."""
@@ -244,6 +255,46 @@ class _Engine:
     def count_served(self) -> None:
         with self._served_lock:
             self.requests_served += 1
+            self._failed_in_a_row = 0
+
+    def count_failed(self, exc: BaseException) -> None:
+        """An error of the engine ended a request."""
+        with self._served_lock:
+            self._failed_in_a_row += 1
+            self._last_failure = f"{type(exc).__name__}: {exc}"
+
+    def _stopped(self) -> Optional[str]:
+        """Why nothing can run any more, if that shows without a request."""
+        return None
+
+    def problem(self) -> Optional[str]:
+        """Why this engine cannot serve any more, or None.
+
+        One client can send a prompt that always fails, so failures alone prove nothing: after some in a row the engine must
+        answer a prompt of its own. It gets the same chance again later, in case it has recovered."""
+        stopped = self._stopped()
+        if stopped or self._failed_in_a_row < FAILURES_BEFORE_PROBE:
+            return stopped
+        if self._probe_lock.acquire(blocking=False):
+            try:
+                if time.monotonic() - self._probed_at > PROBE_AGAIN_S:
+                    self._probe_result = self._probe()
+                    self._probed_at = time.monotonic()
+            finally:
+                self._probe_lock.release()
+        return self._probe_result or None
+
+    def _probe(self) -> str:
+        until = time.monotonic() + PROBE_S
+        answer = self.generate(list(range(300, 320)), 2, spec_k=0, prefix_reuse=False, gone=lambda: time.monotonic() > until)
+        try:
+            for _ in answer:
+                pass
+        except (ClientGone, AdmissionRejectedError):  # it is busy, and `_stopped` sees whether anything moves
+            return ""
+        except Exception as exc:
+            return f"{self._failed_in_a_row} requests in a row failed, the last with {self._last_failure}; its own test request: {type(exc).__name__}: {exc}"
+        return ""
 
     @contextmanager
     def _turn(self, gone: Callable[[], bool]) -> Iterator[None]:
@@ -364,6 +415,18 @@ class InProcessEngine(_Engine):
             )
             self._worker = threading.Thread(target=self._batched_worker_loop, name="ttmx-batched-sched", daemon=True)
             self._worker.start()
+
+    def _stopped(self) -> Optional[str]:
+        if self._closed:
+            return "the engine is closed"
+        if self._worker is None:
+            idle, limit = not self.lock.locked(), STUCK_LONE_S
+        else:
+            if not self._worker.is_alive():
+                return "the scheduler has stopped"
+            idle, limit = not self._sched.active and not self._sched.queued_count, STUCK_S
+        waited = time.monotonic() - self._progress_at
+        return None if idle or waited < limit else f"there is work, but nothing has moved for {waited:.0f} s"
 
     def _assert_batched_prefill_blocks(self, req: ScheduledRequest, start_pos: int, n_tokens: int) -> None:
         assert self._sched is not None
@@ -637,6 +700,7 @@ class InProcessEngine(_Engine):
             or getattr(self.adapter, "prepare_blocks", None) is not None
         )
         while True:
+            self._progress_at = time.monotonic()
             wip_req: Optional[ScheduledRequest] = None
             with self._sched_cond:
                 while not (self._closed or self._sched.active or self._sched._tenant_order or self._prefixes.saving):
@@ -1192,6 +1256,7 @@ class InProcessEngine(_Engine):
             return
         t_q0 = time.perf_counter()
         with self._turn(gone):
+            self._progress_at = time.monotonic()
             self.queue_wait_s_total += time.perf_counter() - t_q0
             if self._closed:
                 raise RuntimeError("engine is closed")
@@ -1274,7 +1339,8 @@ class InProcessEngine(_Engine):
                     if time.monotonic() >= next_check:
                         if gone():
                             raise ClientGone(req_id)
-                        next_check = time.monotonic() + CLIENT_CHECK_S
+                        next_check = self._progress_at = time.monotonic()
+                        next_check += CLIENT_CHECK_S
                     self._kv_pool.assert_valid_step({req_id: (tenant_id, block_table, len(all_blocks))})
                     use_spec = (spec_k != 0) and (cur_pos + extra_k < self.max_ctx)
                     span = (1 + extra_k) if use_spec else 1
@@ -1400,6 +1466,10 @@ class EngineClient(_Engine):
         )
         assert self.proc.stdin is not None and self.proc.stdout is not None
         self._wait_ready(ready_timeout_s)
+
+    def _stopped(self) -> Optional[str]:
+        code = self.proc.poll()
+        return "the engine is closed" if self._closed else None if code is None else f"the engine process has ended with {code}"
 
     def _wait_ready(self, timeout_s: float) -> None:
         deadline = time.monotonic() + timeout_s
@@ -1638,13 +1708,17 @@ class _Handler(BaseHTTPRequestHandler):
             except AdmissionRejectedError as exc:
                 self._send_admission_error(exc)
             except Exception as exc:
-                traceback.print_exc()
+                self._failed(exc)
                 if self._answering:  # its rest would be taken for the next answer
                     self.close_connection = True
                 else:
                     self._refuse(500, f"{type(exc).__name__}: {exc}")
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
+
+    def _failed(self, exc: Exception) -> None:
+        traceback.print_exc()
+        self.server.engine.count_failed(exc)  # type: ignore[attr-defined]
 
     def _client_gone(self) -> bool:
         try:
@@ -1733,6 +1807,10 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/health":
             if not srv.engine.ready:
                 self._send_json(503, {"status": "starting"})
+                return
+            problem = srv.engine.problem()
+            if problem:
+                self._send_json(503, {"status": "failing", "problem": problem})
                 return
             rt = srv.engine.loaded_runtime_info()
             c_dec = float(getattr(srv.engine, "concurrent_decode_time_s", 0.0))
@@ -2175,7 +2253,7 @@ class _Handler(BaseHTTPRequestHandler):
         except (ClientGone, BrokenPipeError, ConnectionResetError):
             pass
         except Exception as exc:  # status 200 is already sent, so only an event can tell the client
-            traceback.print_exc()
+            self._failed(exc)
             try:
                 _sse({"error": {"message": f"{type(exc).__name__}: {exc}", "type": "server_error", "code": 500}})
                 self.wfile.write(b"data: [DONE]\n\n")
@@ -2276,7 +2354,7 @@ class _Handler(BaseHTTPRequestHandler):
             except (ClientGone, BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as exc:
-                traceback.print_exc()
+                self._failed(exc)
                 try:
                     _ev("error", {"type": "error", "error": {"type": "api_error", "message": f"{type(exc).__name__}: {exc}"}})
                 except (BrokenPipeError, ConnectionResetError):

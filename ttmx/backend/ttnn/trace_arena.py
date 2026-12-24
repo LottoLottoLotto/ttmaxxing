@@ -52,6 +52,7 @@ class CapturedArenaEntry:
     placeholder: Any                              # Held device tensor covering arena
     capture_dram_per_bank: int = 0                # DRAM bytes/bank allocated at END of capture (incl. placeholder)
     capture_l1_per_bank: int = 0                  # L1 bytes/bank allocated at END of capture
+    capture_buffers: int = 0                      # DRAM buffers on a chip at END of capture, without the arena's own
 
 
 # `buffer_type` in graph nodes (tt::tt_metal::BufferType). Trace command buffers are also reported as type "DRAM".
@@ -96,6 +97,18 @@ def get_l1_allocated_per_bank(mesh_device: Any, *, ttnn_mod: Any = None) -> int:
         ttnn_mod = _ttnn
     mv_l1 = ttnn_mod.device.get_memory_view(mesh_device, ttnn_mod.BufferType.L1)
     return int(mv_l1.total_bytes_allocated_per_bank)
+
+
+def dram_buffers(mesh_device: Any, *, ttnn_mod: Any) -> List[Tuple[int, int]]:
+    """[(address, bytes per bank), ...] of every DRAM buffer that the allocator of the mesh holds, at the same place on each
+    chip and whoever owns it: tensors, and the binaries of the programs in the program cache, which no tensor shows. 20 ms."""
+    return [(int(b.address), int(b.max_size_per_bank)) for b in ttnn_mod._ttnn.reports.get_buffers([mesh_device])
+            if b.buffer_type == ttnn_mod.BufferType.DRAM]
+
+
+class PrefillMemoryError(RuntimeError):
+    """The programs compiled for this request took more DRAM than is set aside for them, or it left more behind than they
+    explain. It is accounted for, so that the requests after it go on."""
 
 
 def tensor_dram_ranges_per_chip(t: Any, *, num_dram_banks: int = 8, ttnn_mod: Any = None) -> List[Tuple[int, int]]:
@@ -157,6 +170,7 @@ class TraceScratchArena:
         # binaries / cached tables) outside the held arena, with a hard bound per chip.
         self._prog_cache_persistent_dram_per_bank: int = 0
         self._prog_cache_dram_bound_per_bank: int = int(32 * 1024 * 1024) // max(1, int(self.num_dram_banks))
+        self._prog_cache_buffers: int = 0
         self._prog_cache_dram_events: int = 0
         self._prog_cache_max_single_delta_per_bank: int = 0
 
@@ -175,6 +189,41 @@ class TraceScratchArena:
                 seen_ph_ids.add(id(e.placeholder))
                 total += int(e.arena_ranges_per_chip[0][1])
         return total
+
+    def _count_buffers(self) -> int:
+        """DRAM buffers on the first chip, without the arena's own."""
+        own = len(self._hole_plugs) + len({id(e.placeholder) for e in self.entries.values() if e.placeholder is not None} |
+                                          ({id(self._shared_placeholder)} if self._shared_placeholder is not None else set()))
+        return len(dram_buffers(self.md, ttnn_mod=self._ttnn)) - own
+
+    def _check_new_programs(self, trace_name: str, entry: CapturedArenaEntry, new_programs: int, listed: int) -> str:
+        """What new programs hold in DRAM must lie where no trace writes. Returns what is wrong with its amount, or "".
+
+        tt-metal tells neither how much an entry of the program cache holds nor whom a buffer belongs to. But an entry has
+        at most one buffer, for its binaries, so if there are more new buffers than that, something was not freed.
+        """
+        scratch = [r for e in self.entries.values() for r in e.dram_scratch_ranges]
+        low, high = min(a for a, _ in scratch), max(a + n for a, n in scratch)
+        for address, size in dram_buffers(self.md, ttnn_mod=self._ttnn):
+            if (address, size) not in entry.arena_ranges_per_chip and ranges_overlap(address, size, low, high - low):
+                raise RuntimeError(
+                    f"HARD GUARD ({trace_name}): a DRAM buffer [{address:#x}, {address + size:#x}) lies in the scratch of the traces "
+                    f"[{low:#x}, {high:#x})!")
+        total = self._count_buffers() - entry.capture_buffers - listed
+        extra, self._prog_cache_buffers = total - self._prog_cache_buffers, total
+        return "" if extra <= new_programs else f"{extra} unlisted DRAM buffers since the last check, but only {new_programs} new programs, with one each"
+
+    def account_for_programs(self, session: Any, check: Callable[[int], None]) -> None:
+        """Run `check(number of new programs)`, one of the asserts below, and then let the traces go on with these programs:
+        also if they took too much memory, which only the request that needed them has to pay for."""
+        new = session.prog_cache_grew()
+        try:
+            check(new)
+        except PrefillMemoryError:
+            session.acknowledge_verified_prefill_programs(arena_protected_traces=self.arena_protected_trace_names())
+            raise
+        if new:
+            session.acknowledge_verified_prefill_programs(arena_protected_traces=self.arena_protected_trace_names())
 
     def seal_dram_holes(self, *, rep_mapper: Any = None, max_plugs: int = 2048) -> Tuple[int, int]:
         """Plug pre-existing DRAM fragmentation holes below the arena frontier before trace capture.
@@ -353,6 +402,7 @@ class TraceScratchArena:
             "placeholder_ms": round(ph_ms, 2),
             "total_ms": round((time.perf_counter() - t_all0) * 1000.0, 2),
         }
+        entry.capture_buffers = self._count_buffers()
         # Store baseline excluding arena-owned placeholders & hole plugs so capturing/releasing
         # a sibling trace bucket (e.g. B=8 alongside B=4) never skews DRAM accounting.
         entry.capture_dram_per_bank = cap_dram - self._arena_owned_dram_per_bank()
@@ -416,6 +466,7 @@ class TraceScratchArena:
         cap_dram = get_dram_allocated_per_bank(self.md, ttnn_mod=self._ttnn)
         cap_l1 = get_l1_allocated_per_bank(self.md, ttnn_mod=self._ttnn)
         cap_dram_excl = cap_dram - self._arena_owned_dram_per_bank()
+        cap_buffers = self._count_buffers()
 
         out_entries: List[CapturedArenaEntry] = []
         for idx, (trace_name, dram_ranges, l1_ranges, cap_ms) in enumerate(captured_meta):
@@ -427,6 +478,7 @@ class TraceScratchArena:
                 placeholder=shared_ph,
                 capture_dram_per_bank=cap_dram_excl,
                 capture_l1_per_bank=cap_l1,
+                capture_buffers=cap_buffers,
             )
             self.entries[trace_name] = entry
             self._verified_shapes[trace_name] = set()
@@ -488,7 +540,7 @@ class TraceScratchArena:
         *,
         shape_key: Optional[Any] = None,
         force_mem_view: bool = False,
-        prog_cache_grew: bool = False,
+        prog_cache_grew: int = 0,
         extra_dram_ranges: Sequence[Tuple[int, int]] = (),
     ) -> None:
         """Complete live-list accounting + disjointness + capture-time L1 baseline guard.
@@ -503,8 +555,9 @@ class TraceScratchArena:
              - `shape_key` has not yet been verified since the last capture/recapture of `trace_name`.
         3. L1 growth is ALWAYS a hard error (even when `prog_cache_grew=True`).
         4. Unlisted DRAM growth is a hard error unless `prog_cache_grew=True`, the arena
-           placeholder is held (so no new DRAM buffer can land in the arena), and cumulative
-           persistent program-cache DRAM stays within `_prog_cache_dram_bound_per_bank`.
+           placeholder is held (so no new DRAM buffer can land in the arena, which is checked), there are no
+           more new buffers than new programs, and cumulative persistent program-cache DRAM stays
+           within `_prog_cache_dram_bound_per_bank`. `prog_cache_grew` is the number of new programs.
         """
         entry = self.entries.get(trace_name)
         if entry is None:
@@ -568,17 +621,17 @@ class TraceScratchArena:
                         f"HARD GUARD ({trace_name}): persistent program-cache DRAM delta (+{unexplained} B/bank) "
                         f"with NO arena placeholder held!"
                     )
+                wrong = self._check_new_programs(trace_name, entry, int(prog_cache_grew), len(seen_addrs_c0))
                 new_total = self._prog_cache_persistent_dram_per_bank + unexplained
-                if new_total > self._prog_cache_dram_bound_per_bank:
-                    raise RuntimeError(
-                        f"HARD GUARD ({trace_name}): persistent program-cache DRAM exceeded bound! "
-                        f"total={new_total * self.num_dram_banks / (1024**2):.3f} MiB/chip "
-                        f"(delta=+{unexplained} B/bank) > bound={self._prog_cache_dram_bound_per_bank * self.num_dram_banks / (1024**2):.2f} MiB/chip"
-                    )
                 self._prog_cache_persistent_dram_per_bank = new_total
                 self._prog_cache_dram_events += 1
                 if unexplained > self._prog_cache_max_single_delta_per_bank:
                     self._prog_cache_max_single_delta_per_bank = unexplained
+                if new_total > self._prog_cache_dram_bound_per_bank:
+                    wrong = (f"persistent program-cache DRAM exceeded bound! total={new_total * self.num_dram_banks / 1024**2:.3f} MiB/chip "
+                             f"(delta=+{unexplained} B/bank) > bound={self._prog_cache_dram_bound_per_bank * self.num_dram_banks / 1024**2:.2f} MiB/chip")
+                if wrong:
+                    raise PrefillMemoryError(f"HARD GUARD ({trace_name}): {wrong}")
             else:
                 raise RuntimeError(
                     f"HARD GUARD ({trace_name}): DRAM live-at-yield accounting mismatch! "
@@ -595,7 +648,7 @@ class TraceScratchArena:
         self,
         *,
         extra_live_tensors: Sequence[Tuple[str, Any]] = (),
-        prog_cache_grew: bool = False,
+        prog_cache_grew: int = 0,
         shape_key: Optional[Any] = None,
     ) -> None:
         """Mechanically verify 0 unlisted DRAM bytes (or bounded outside-arena prog-cache DRAM

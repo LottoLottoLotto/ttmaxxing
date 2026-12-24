@@ -115,6 +115,9 @@ class ScriptedEngine:
     def count_served(self) -> None:
         self.requests_served += 1
 
+    def problem(self) -> None:
+        return None
+
     def validate_admission(self, prompt_ids: List[int], max_new: int, **_: Any) -> int:
         return 0
 

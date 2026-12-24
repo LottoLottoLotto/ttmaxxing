@@ -77,7 +77,7 @@ def test_a_failed_chunk_leaves_nothing() -> None:
             try:
                 if stop == 4111:
                     device.run(a, 2, 4111, 0, 4096)
-                a.sess.acknowledge_verified_prefill_programs.reset_mock()
+                a._batched._trace_arena.account_for_programs.reset_mock()
                 device.run(a, 2, 4111, 0 if stop == 4096 else 4096, stop)
             except OutOfMemory as exc:
                 caught.append(exc)  # as the server keeps it for the client
@@ -85,7 +85,7 @@ def test_a_failed_chunk_leaves_nothing() -> None:
             assert caught and Scratch.in_use == 0, "the error still holds device tensors"
             assert set(map(id, device.Tensor.live)) == kept, (stop, len(device.Tensor.live), len(kept))
             assert set(a._slot_prefill_states) == {1} and set(a._slot_extra_live) <= {1}
-            assert bool(traces) == bool(a.sess.acknowledge_verified_prefill_programs.call_count), "programs compiled before the error"
+            assert bool(traces) == bool(a._batched._trace_arena.account_for_programs.call_count), "programs compiled before the error"
         gdp.kernels.clear()
         for start, stop in ((0, 4096), (4096, 4111)):
             device.run(a, 2, 4111, start, stop)

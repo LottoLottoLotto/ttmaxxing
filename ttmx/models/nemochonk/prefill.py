@@ -289,7 +289,7 @@ def _dsa_chunk_prefill(
 
     if use_dev_dsa:
         from ttmx.core.kv_pool import coalesce_block_runs
-        from ttmx.kernels.kv_tile_copy import copy_tiles_to_paged_kv
+        from ttmx.kernels.kv_tile_copy import copy_rows_of_tiles
         cap = state_tt.k_cache_paged.shape[0] * bs
         ik_bf16 = ttnn.typecast(ik_tt, ttnn.bfloat16) if (ik_tt is not None and getattr(state_tt, "idx_k_cache_paged", None) is not None) else None
         if is_padded:
@@ -334,47 +334,18 @@ def _dsa_chunk_prefill(
             state_tt.cur_len = pos1_valid
             return _dsa_output(dsa_layer, o_tt, C, cfg_pf)
 
-        if bt is not None:
-            b0_w = pos0 // bs
-            b1_w = (pos1_write - 1) // bs
-            write_blocks = [int(bt[i]) for i in range(b0_w, b1_w + 1)]
-            write_runs = coalesce_block_runs(write_blocks)
-            if len(write_runs) == 1:
-                p_pos0 = write_runs[0][0] * bs + (pos0 % bs)
-                copy_tiles_to_paged_kv(k_tt, state_tt.k_cache_paged, pos0=p_pos0, C=v_tiles_rows, head_dim=256)
-                copy_tiles_to_paged_kv(v_tt, state_tt.v_cache_paged, pos0=p_pos0, C=v_tiles_rows, head_dim=256)
-                if ik_bf16 is not None:
-                    copy_tiles_to_paged_kv(ik_bf16, state_tt.idx_k_cache_paged, pos0=p_pos0, C=v_tiles_rows, head_dim=dsa_layer.idx_head_dim)
-            else:
-                # Fragmented physical blocks: copy per coalesced physical run (exact tile-aligned slices)
-                l_cur = pos0
-                for p_start, n_blk in write_runs:
-                    in_blk_off = l_cur % bs
-                    run_cap = n_blk * bs - in_blk_off
-                    run_rows = min(pos1_write - l_cur, run_cap)
-                    src_off = l_cur - pos0
-                    p_pos0 = p_start * bs + in_blk_off
-                    k_sub = ttnn.slice(k_tt, [0, 0, src_off, 0], [1, 1, src_off + run_rows, 256])
-                    v_sub = ttnn.slice(v_tt, [0, 0, src_off, 0], [1, 1, src_off + run_rows, 256])
-                    copy_tiles_to_paged_kv(k_sub, state_tt.k_cache_paged, pos0=p_pos0, C=run_rows, head_dim=256)
-                    copy_tiles_to_paged_kv(v_sub, state_tt.v_cache_paged, pos0=p_pos0, C=run_rows, head_dim=256)
-                    k_sub.deallocate(True); v_sub.deallocate(True)
-                    if ik_bf16 is not None:
-                        ik_sub = ttnn.slice(ik_bf16, [0, 0, src_off, 0], [1, 1, src_off + run_rows, dsa_layer.idx_head_dim])
-                        copy_tiles_to_paged_kv(ik_sub, state_tt.idx_k_cache_paged, pos0=p_pos0, C=run_rows, head_dim=dsa_layer.idx_head_dim)
-                        ik_sub.deallocate(True)
-                    l_cur += run_rows
-        else:
-            if pos1_write > cap:
-                raise ValueError(
-                    f"DSA prefill pos1={pos1_write} exceeds paged KV cache capacity {cap}; "
-                    f"initialize model/runner with max_seq_len >= {pos1_write}."
-                )
-            # Standalone single-slot unpooled prefill (logical 0..pos1_write)
-            copy_tiles_to_paged_kv(k_tt, state_tt.k_cache_paged, pos0=pos0, C=v_tiles_rows, head_dim=256)
-            copy_tiles_to_paged_kv(v_tt, state_tt.v_cache_paged, pos0=pos0, C=v_tiles_rows, head_dim=256)
-            if ik_bf16 is not None:
-                copy_tiles_to_paged_kv(ik_bf16, state_tt.idx_k_cache_paged, pos0=pos0, C=v_tiles_rows, head_dim=dsa_layer.idx_head_dim)
+        if pos1_write > cap:
+            raise ValueError(f"DSA prefill up to row {pos1_write} exceeds the paged KV cache of {cap} rows: initialize the model with a larger max_seq_len")
+        caches = [(k_tt, state_tt.k_cache_paged), (v_tt, state_tt.v_cache_paged)]
+        if ik_bf16 is not None:
+            caches.append((ik_bf16, state_tt.idx_k_cache_paged))
+        first, last = pos0 // bs, (pos1_write - 1) // bs
+        row = pos0  # one launch for each run of neighbouring blocks, with the same program for every run
+        for start, n in [(first, last + 1 - first)] if bt is None else coalesce_block_runs(bt[first : last + 1]):
+            rows_left = min(pos1_write - row, n * bs - row % bs)
+            for rows, cache in caches:
+                copy_rows_of_tiles(rows, cache, rows=rows_left, src_row=row - pos0, dst_row=start * bs + row % bs)
+            row += rows_left
         if ik_bf16 is not None:
             ik_bf16.deallocate(True)
 

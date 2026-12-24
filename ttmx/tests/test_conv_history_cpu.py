@@ -74,6 +74,7 @@ def make() -> Tuple[NemoChonkAdapter, Gdp]:
         _pf_gdp_pool={0: gdp.init_state()}, _pf_z0_S=None, _pf_z0_cp=None,
         _batched=MagicMock(batch_buckets=(2, 4), dsa_ids=[], dsa_states=[{} for _ in range(4)], _trace_names={}, drafts=None, _trace_arena=MagicMock(unsafe=True)),
     )
+    a._batched._trace_arena.account_for_programs.side_effect = lambda session, check: check(0)
     return a, gdp
 
 

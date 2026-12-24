@@ -55,7 +55,8 @@ def fake_ttnn() -> MagicMock:
 
     def generic_op(tensors, program) -> None:
         src, dst = tensors
-        for _, (_, _, begin, end, offset, _) in program.kernels[0].runtime_args:
+        for _, (_, _, begin, end, offset, _, first, src_width, width) in program.kernels[0].runtime_args:
+            assert (first, src_width) == (0, width), "a wipe copies whole rows"
             dst.tiles[offset + begin : offset + end] = src.tiles[begin:end]
 
     tt.generic_op.side_effect = generic_op

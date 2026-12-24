@@ -17,6 +17,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import ttnn
 
+from ttmx.kernels.kv_tile_copy import copy_rows_of_tiles
 from ttmx.kernels.k2_gdp import (
     NemoChonkGDPConv,
     NemoChonkGDPConvL2,
@@ -778,6 +779,12 @@ class GDPLayerTT:
         normed_all.deallocate(True)
         return all_reduce_tp(yp, memory_config=ttnn.L1_MEMORY_CONFIG, consume_input=True)
 
+    def _rows_at(self, t, row: int, rows: int, width: int):
+        """`ttnn.slice` of whole tile rows, but with one program for every `row`, which follows from the prompt's length."""
+        out = ttnn.empty((1, 1, rows, width), dtype=t.dtype, layout=ttnn.TILE_LAYOUT, device=self.md)
+        copy_rows_of_tiles(t, out, rows=rows, src_row=row)
+        return out
+
     def forward_k2_k3_inplace(
         self,
         x_bf16,
@@ -849,8 +856,8 @@ class GDPLayerTT:
                 new_tail3_rm = ttnn.slice(qkvg, [0, 0, M - 32, 0], [1, 1, M, 4224])
                 qkvg_tail32_b = ttnn.slice(qkvg, [0, 0, M - 32, 0], [1, 1, M, 4608])
             elif vlen >= 32 and (vlen % 32 == 0):
-                new_tail3_rm = ttnn.slice(qkvg, [0, 0, vlen - 32, 0], [1, 1, vlen, 4224])
-                qkvg_tail32_b = ttnn.slice(qkvg, [0, 0, vlen - 32, 0], [1, 1, vlen, 4608])
+                new_tail3_rm = self._rows_at(qkvg, vlen - 32, 32, 4224)
+                qkvg_tail32_b = self._rows_at(qkvg, vlen - 32, 32, 4608)
             elif valid_masks is not None and "history_sel" in valid_masks:
                 # Traced prefill: one selection over all M rows serves every valid_len from 3 on. A one-hot row copies the
                 # bits. (`tail_sel` below counts from another row, depending on valid_len, and can be as wide.)
@@ -869,7 +876,7 @@ class GDPLayerTT:
                     t0 = ((vlen - 3) // 32) * 32
                     if t0 + 64 > M:
                         t0 = M - 64
-                    win64 = ttnn.slice(qkvg, [0, 0, t0, 0], [1, 1, t0 + 64, 4224])
+                    win64 = self._rows_at(qkvg, t0, 64, 4224)
                 own_sel = False
                 if valid_masks is not None and valid_masks.get("tail_sel") is not None:
                     tail_sel = valid_masks["tail_sel"]

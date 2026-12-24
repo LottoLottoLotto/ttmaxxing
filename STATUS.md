@@ -1838,3 +1838,10 @@
 - **A client that leaves frees its slot within a second,** also without a stream, while it waits in the queue, and while the answer is hidden thinking. A prompt in prefill still ends its current chunk.
 - `run_soak_http.py` sends the wrong values as well.
 - **On a kept connection every answer without a stream came 40 ms late** (0.8 -> 42 ms with the fake model), because its header and its body were sent separately and TCP held the second back. Now it takes less than 1 ms.
+
+## 2026-12-24 — `fixed-programs`: no prompt compiles a program after the start (checked on tt-metal's mock device, not on cards yet)
+- **Found by the soak test:** in an hour, prompts whose last chunk had up to 2,048 tokens added 113 programs. Each kept some DRAM for good. Slices whose place depended on the prompt's length caused this, as did copies on as many cores as there were tiles, and scattered KV blocks.
+- **Now one copy with runtime arguments does all of these.** The bits should not change; `stage_fixed_programs_4chip.py` compares them and the prefill times with those of before. The start also runs the few chunk sizes that were missing.
+- **`test_no_new_programs_mock.py` is a CPU test that starts the real server on tt-metal's mock device** and gives it prompts of every number of tile rows, scattered blocks, chats, drafts and saved prefixes, alone and next to others. It needs docker, tt-metal's image and the model; without them it says that it checked nothing.
+- **If programs do take more DRAM than is set aside, one request fails, not all after it.** Before, no trace could run again until a restart. The same holds for a request that leaves more buffers behind than its new programs explain. A buffer in the scratch of the traces still stops everything.
+- **`/health` answers 503 with the `problem` when the engine cannot serve any more:** its scheduler or process has ended, nothing has moved for 3 minutes although there is work, or 3 requests in a row failed and a test request of its own fails, too. A prompt that always fails does not count as such.

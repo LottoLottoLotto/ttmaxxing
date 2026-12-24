@@ -764,22 +764,12 @@ class NemoChonkBatchedRunner:
         """`assert_yield_safe` for traces by name."""
         if self._trace_arena is None:
             raise RuntimeError("HARD GUARD: traced yield requested without active TraceScratchArena")
-        grew = bool(hasattr(self.session, "prog_cache_grew") and self.session.prog_cache_grew() > 0)
-        for tname in tnames:
-            self._trace_arena.assert_yield_accounting(
-                tname,
-                live_tensors_named,
-                shape_key=shape_key,
-                force_mem_view=force_mem_view,
-                prog_cache_grew=grew,
-            )
-        # Option 1 Rules 1-2: ONLY after mechanical DRAM+L1 accounting proves 0 L1 growth and
-        # bounded outside-arena persistent DRAM, and ONLY when every live trace is arena-protected,
-        # advance the program-cache baseline so decode execute_trace stays guarded.
-        if grew and hasattr(self.session, "acknowledge_verified_prefill_programs"):
-            self.session.acknowledge_verified_prefill_programs(
-                arena_protected_traces=self._trace_arena.arena_protected_trace_names()
-            )
+        def check(new: int) -> None:
+            for tname in tnames:
+                self._trace_arena.assert_yield_accounting(
+                    tname, live_tensors_named, shape_key=shape_key, force_mem_view=force_mem_view, prog_cache_grew=new)
+
+        self._trace_arena.account_for_programs(self.session, check)
 
     def tier_for_step(
         self, slot_ids: Sequence[int], positions: Sequence[int], block_tables: Optional[Sequence[Sequence[int]]]

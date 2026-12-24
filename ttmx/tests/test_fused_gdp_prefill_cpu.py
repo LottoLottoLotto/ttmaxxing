@@ -241,6 +241,11 @@ def make_layer(tt: FakeTTNN):
     return layer
 
 
+def fake_copy(src: FakeTensor, dst: FakeTensor, *, rows: int, src_row: int = 0, dst_row: int = 0) -> None:
+    assert src.buffer.live and src.dtype == dst.dtype and not (rows | src_row | dst_row) % 32
+    dst.data[:, :, dst_row : dst_row + rows] = src.data[:, :, src_row : src_row + rows, : dst.shape[-1]]
+
+
 @contextlib.contextmanager
 def on_stub(tt: FakeTTNN, fused: bool = True):
     """Run the layer's real code on `tt`."""
@@ -248,6 +253,7 @@ def on_stub(tt: FakeTTNN, fused: bool = True):
     with patch.object(ops, "ttnn", tt), patch.object(gdp, "ttnn", tt), patch.object(wy, "ttnn", tt), \
             patch.object(gdp, "all_reduce_tp", lambda t, **k: t), \
             patch.object(conv_split, "run_gdp_conv_silu_split", fake_conv_split), \
+            patch.object(gdp, "copy_rows_of_tiles", fake_copy), \
             patch.object(wy_tinv, "run_wy_tinv_fused", fake_tinv), \
             patch.object(wy_scan, "run_wy_scan_fused", fake_scan), \
             patch.dict("os.environ", {"TTMX_FUSED_GDP_PREFILL": "1" if fused else "0"}):

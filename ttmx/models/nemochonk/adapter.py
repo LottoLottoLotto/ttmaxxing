@@ -316,46 +316,7 @@ class NemoChonkAdapter(TTModelAdapter):
                 # Set block_table BEFORE prefill warmup so pooled copy_tiles_to_paged_kv
                 # (head_dim=256 and head_dim=128) warms before persistent batched traces go live!
                 self.runner.set_block_table(list(range(1, min(135, self._batched._blocks_per_slot + 1))))
-                # Minimal prepared-ladder warmup:
-                # 8292 = 4096 + 4096 + 100->128 (padded);
-                # (2048, 1024, 512, 256) warm intermediate ladder shapes;
-                # 64, 63, and 32 warm unpadded + padded short C=64 with logits/MTP.
-                for warm_L, do_lg in ((2048, True), (1024, True), (512, True), (256, True), (64, True), (63, True), (32, True)):
-                    if warm_L <= slot_ctx - 4:
-                        self.runner.reset_states()
-                        self.runner.prefill_chunked_suffix(
-                            [1] * warm_L,
-                            mtp_next_tokens=([1] * (warm_L - 1) if do_lg else None),
-                            return_last_h_norm=do_lg,
-                            compute_logits=do_lg,
-                            aligned_wy_split=True,
-                            pad_to_prepared_ladder=True,
-                            skip_recapture=True,
-                        )
-                for warm_L in (4095, 8191):  # a rest of more than 2,048 tokens: two chunks of 2,048, the second padded
-                    if warm_L <= slot_ctx - 4:
-                        self.runner.reset_states()
-                        self.runner.prefill_chunked_suffix(
-                            [1] * warm_L,
-                            mtp_next_tokens=None,
-                            return_last_h_norm=False,
-                            compute_logits=False,
-                            aligned_wy_split=True,
-                            pad_to_prepared_ladder=True,
-                            skip_recapture=True,
-                        )
-                if 8292 <= slot_ctx - 4:
-                    self.runner.reset_states()
-                    self.runner.prefill_chunked_suffix(
-                        [1] * 8292,
-                        mtp_next_tokens=[1] * 8291,
-                        return_last_h_norm=True,
-                        compute_logits=True,
-                        aligned_wy_split=True,
-                        pad_to_prepared_ladder=True,
-                        skip_recapture=True,
-                    )
-                self._warm_sparse_chunk_sizes()
+                self._warm_prefill()
             if warmup and env_flag("TTMX_TRACED_PREFILL"):
                 self._traced_prefill = TracedPrefill(self.runner)
                 if env_flag("TTMX_GROUP_PREFILL"):
@@ -430,31 +391,7 @@ class NemoChonkAdapter(TTModelAdapter):
         self.last_recapture_ms: float = 0.0
 
         if warmup and self._batched is None:
-            for warm_L, do_lg in ((2048, False), (1024, False), (512, False), (256, False), (64, True), (63, True)):
-                if warm_L <= self.max_seq_len - 4:
-                    self.runner.reset_states()
-                    self.runner.prefill_chunked_suffix(
-                        [1] * warm_L,
-                        mtp_next_tokens=([1] * (warm_L - 1) if do_lg else None),
-                        return_last_h_norm=do_lg,
-                        compute_logits=do_lg,
-                        aligned_wy_split=True,
-                        pad_to_prepared_ladder=True,
-                        skip_recapture=True,
-                    )
-            if 4196 <= self.max_seq_len - 4:
-                # Warm C=4096 (short+sparse), C=128 (padded+sparse), logits/MTP
-                self.runner.reset_states()
-                self.runner.prefill_chunked_suffix(
-                    [1] * 4196,
-                    mtp_next_tokens=[1] * 4195,
-                    return_last_h_norm=True,
-                    compute_logits=True,
-                    aligned_wy_split=True,
-                    pad_to_prepared_ladder=True,
-                    skip_recapture=True,
-                )
-            self._warm_sparse_chunk_sizes()
+            self._warm_prefill()
             if env_flag("TTMX_TRACED_PREFILL"):
                 self._traced_prefill = TracedPrefill(self.runner)
             self._place_scores()
@@ -560,6 +497,27 @@ class NemoChonkAdapter(TTModelAdapter):
             rep_mapper=self.runner.rep)
         self.runner.persistent = frozenset(n for n, _ in traces)
         self._traced_prefill.live = True
+
+    # (tokens, with logits and draft rows). Every size of a last chunk, full and padded. 4,095 and 8,191 end with two chunks of
+    # 2,048, the second one padded. A last chunk below 32 tokens takes its history from the chunk before, too.
+    WARM_PROMPTS = ((2048, True), (1024, True), (512, True), (256, True), (600, True), (300, True), (200, True), (64, True), (63, True), (32, True),
+                    (20, True), (4095, False), (8191, False), (8292, True))
+
+    def _warm_prefill(self) -> None:
+        """Compile every program that a prompt can need (test_no_new_programs_mock.py), before any trace is captured."""
+        for tokens, draft_rows in self.WARM_PROMPTS:
+            if tokens <= self.runner.max_seq_len - 4:
+                self.runner.reset_states()
+                self.runner.prefill_chunked_suffix(
+                    [1] * tokens,
+                    mtp_next_tokens=[1] * (tokens - 1) if draft_rows else None,
+                    return_last_h_norm=draft_rows,
+                    compute_logits=draft_rows,
+                    aligned_wy_split=True,
+                    pad_to_prepared_ladder=True,
+                    skip_recapture=True,
+                )
+        self._warm_sparse_chunk_sizes()
 
     def _warm_sparse_chunk_sizes(self) -> None:
         """Compile sparse prefill for the chunk sizes that the other warmups reach only below 2,048 tokens."""
@@ -946,6 +904,7 @@ class NemoChonkAdapter(TTModelAdapter):
                     self._yield_live_tensors = list(live_tensors_named) + extra_all
                     self._yield_shape_key = cur_shape_key
                     try:
+                        self._account_for_prefill_programs()
                         block_yield_cb(self._yield_live_tensors)
                     finally:
                         self._yield_live_tensors = None
@@ -1357,6 +1316,12 @@ class NemoChonkAdapter(TTModelAdapter):
             device_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
+    def _account_for_prefill_programs(self) -> None:
+        """Before other users' steps run between the layers of a prefill: if its programs are too much, it fails, not they."""
+        if self.sess.prog_cache_grew():
+            arena, live = self._batched._trace_arena, self._yield_live_tensors
+            arena.account_for_programs(self.sess, lambda new: arena.assert_yield_accounting(next(iter(arena.entries)), live, prog_cache_grew=new))
+
     def _check_after_prefill(self) -> None:
         """With batched traces live: a prefill has left no L1 behind, and in DRAM only what other prompts hold and the
         programs it has compiled, which are acknowledged."""
@@ -1364,19 +1329,13 @@ class NemoChonkAdapter(TTModelAdapter):
         if arena is None:
             return
         live = [named for ex in self._slot_extra_live.values() for named in ex] + self._conv_histories()
-        grew = self.sess.prog_cache_grew() > 0
-        arena.assert_post_prefill_zero_leak(extra_live_tensors=live, prog_cache_grew=grew)
-        if grew:
-            self.sess.acknowledge_verified_prefill_programs(arena_protected_traces=arena.arena_protected_trace_names())
+        arena.account_for_programs(self.sess, lambda new: arena.assert_post_prefill_zero_leak(extra_live_tensors=live, prog_cache_grew=new))
 
     def _verify_post_prefill_arena(self, *, shape_key: Optional[Any] = None) -> None:
         arena = self._live_arena()
         if arena is None:
             return
-        grew = self.sess.prog_cache_grew() > 0
-        arena.assert_post_prefill_zero_leak(prog_cache_grew=grew, shape_key=shape_key)
-        if grew:
-            self.sess.acknowledge_verified_prefill_programs(arena_protected_traces=arena.arena_protected_trace_names())
+        arena.account_for_programs(self.sess, lambda new: arena.assert_post_prefill_zero_leak(prog_cache_grew=new, shape_key=shape_key))
 
     def slot_draft_stats(self, slot: int = 0) -> Dict[str, Any]:
         st = self._slot_state.get(slot)
