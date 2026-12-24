@@ -193,7 +193,9 @@ def _nothing() -> None:
 class StepCmd:
     """5. Fixed-size per-step command wire struct (host -> device)."""
 
-    mode: Literal["plain", "mtp_verify", "batched_decode"]
+    # plain: one token per slot. spec, mtp_verify: with drafts, for one slot. The other two are plain steps within the
+    # prefill of another user: plain_yield_traced from a trace, if the adapter `supports_traced_yield`, else plain_untraced.
+    mode: Literal["plain", "spec", "mtp_verify", "plain_yield_traced", "plain_untraced"]
     slot_ids: Tuple[int, ...]
     token_ids: Tuple[int, ...]            # current committed token per active slot
     logical_pos: Tuple[int, ...]          # position to write next per active slot
@@ -232,9 +234,16 @@ class DraftOut:
 class TTModelAdapter(ABC):
     """Narrow model-port interface shared across NemoChonk, DeepSeek, and Glimmer."""
 
+    startup_s = 0.0  # what loading took
+    kv_pool_blocks: Optional[int] = None  # usable blocks of the KV pool; None: enough for every slot at `max_ctx`
+
     @abstractmethod
     def describe(self) -> ModelInfo:
         ...
+
+    def loaded_runtime_info(self) -> Dict[str, Any]:
+        """What was really loaded, for /health and the checks at the start: precision, total_slots, max_ctx, tt_metal_pin..."""
+        return {}
 
     @abstractmethod
     def plan_memory(self, device_group: DeviceGroup, max_seqs: int, max_ctx: int) -> MemoryPlan:
@@ -255,6 +264,9 @@ class TTModelAdapter(ABC):
         save_at: Sequence[int] = (),
         on_saved: Optional[Callable[[int, List[Callable[[], Any]]], None]] = None,
         last_is_guess: bool = False,
+        use_solo_spec: bool = False,
+        block_yield_cb: Optional[Callable[..., None]] = None,
+        block_yield_budget_s: float = 0.045,
     ) -> Tuple[int, Dict[str, Any]]:
         """Prefill the prompt's tokens from `start_pos` on, `token_ids`, into slot.
 
@@ -265,9 +277,24 @@ class TTModelAdapter(ABC):
         `last_is_guess`: the last token is not the client's but the expected first one of the answer. `before` in the result
         is then the token that the model gives in its place. If it is another one, the caller starts over without the guess.
 
+        `use_solo_spec`: the request is alone, in slot 0; see `supports_solo_spec`.
+
+        `block_yield_cb` runs decode steps of other users. A model whose chunks take long calls it between two parts of the
+        chunk whenever `block_yield_budget_s` have passed since the last call.
+
         Returns (first_generated_token_id_or_-1_if_not_final, timing_metadata_dict).
         """
         ...
+
+    # A path of its own for a user who is alone, with drafts. `prefill_chunk` enters it with `use_solo_spec`, and before
+    # somebody else gets a turn the engine calls `demote_solo_spec_to_batched`, also in the middle of a prompt.
+    supports_solo_spec = False
+
+    def is_solo_spec_active(self) -> bool:
+        return False
+
+    def demote_solo_spec_to_batched(self) -> None:
+        pass
 
     takes_guesses = False  # whether `prefill_chunk` and `prefill_together` know `last_is_guess`
 
@@ -281,6 +308,21 @@ class TTModelAdapter(ABC):
     def prefill_together(self, prompts: Sequence["GroupPrompt"]) -> List[Tuple[int, Dict[str, Any]]]:
         """Prefill up to `prefill_group` whole prompts; returns what `prefill_chunk` returns for each."""
         raise NotImplementedError
+
+    # New blocks of a request, before anything is written to them.
+    def prepare_blocks(self, block_ids: Sequence[int]) -> None:
+        pass
+
+    def prepare_blocks_slice(self, pending_blocks: List[int], max_blocks: int = 128) -> int:
+        """Prepare up to `max_blocks` of `pending_blocks` and take them off the list. Returns how many."""
+        blocks = pending_blocks[:max_blocks]
+        self.prepare_blocks(blocks)
+        del pending_blocks[: len(blocks)]
+        return len(blocks)
+
+    batches_draft = False  # whether plain steps may also write the KV row after the current one, for a drafted token
+    supports_traced_yield = False  # whether decode steps within the prefill of another user can run from a trace
+    last_step_traced = True  # whether the last "plain_yield_traced" step did
 
     @abstractmethod
     def decode_step(self, cmd: StepCmd) -> StepResult:

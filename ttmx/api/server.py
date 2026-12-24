@@ -178,18 +178,7 @@ class EngineDriver(Protocol):
     def count_failed(self, exc: BaseException) -> None: ...
     def problem(self) -> Optional[str]: ...
     def generate(self, prompt_ids: List[int], max_new: int, **kwargs: Any) -> Iterator[Tuple[str, Any]]: ...
-    def loaded_runtime_info(self) -> Dict[str, Any]:
-        """Return actual LOADED runtime configuration from the adapter (never CLI flags)."""
-        rt_fn = getattr(self.adapter, "loaded_runtime_info", None)
-        rt = dict(rt_fn()) if callable(rt_fn) else {}
-        rt.setdefault("precision", str(getattr(self.adapter, "precision", "fake")))
-        rt.setdefault("bfp8_classes", [])
-        rt.setdefault("weight_override_sha256", None)
-        rt.setdefault("total_slots", int(self.total_slots))
-        rt.setdefault("max_ctx", int(self.max_ctx))
-        rt.setdefault("ttnn_version", "fake")
-        rt.setdefault("tt_metal_pin", "fake")
-        return rt
+    def loaded_runtime_info(self) -> Dict[str, Any]: ...
 
     def evict_tenant(self, tenant_id: str) -> Tuple[int, int]: ...
     def close(self) -> None: ...
@@ -331,7 +320,7 @@ class InProcessEngine(_Engine):
         self.max_ctx, self.vocab_size, self.max_draft_k = info.max_ctx, int(info.vocab_size), int(info.max_draft_k)
         self.total_slots = int(total_slots)
         self.has_vision = info.has_vision
-        self.startup_s = float(getattr(adapter, "startup_s", 0.0))
+        self.startup_s = float(adapter.startup_s)
         self.ready = True
         self.health_state = "ready"
         super().__init__()
@@ -363,9 +352,8 @@ class InProcessEngine(_Engine):
         self.lock = threading.Lock()
         self._eos = set(info.eos_token_ids)
         blocks_per_slot = (info.max_ctx + info.kv_block_size - 1) // info.kv_block_size
-        adapter_pool_blocks = getattr(adapter, "kv_pool_blocks", None)
-        if adapter_pool_blocks is not None and int(adapter_pool_blocks) > 0:
-            pool_num_blocks = int(adapter_pool_blocks) + 1  # +1 for reserved sentinel block 0
+        if adapter.kv_pool_blocks:
+            pool_num_blocks = int(adapter.kv_pool_blocks) + 1  # +1 for reserved sentinel block 0
         else:
             pool_num_blocks = max(64, self.total_slots * blocks_per_slot + self.total_slots + 4)
         self._kv_pool = KVBlockPool(
@@ -390,7 +378,7 @@ class InProcessEngine(_Engine):
             int(wipe_slice_idle) if wipe_slice_idle is not None else int(os.environ.get("TTMX_WIPE_SLICE_IDLE_BLOCKS", "512")),
         )
         budget = prefix_cache_gb * 1e9 if adapter.supports_prefix_cache else 0
-        self._batches_draft = bool(getattr(adapter, "batches_draft", False))
+        self._batches_draft = bool(adapter.batches_draft)
         self._prefixes = PrefixCache(PrefixStore(int(budget)), adapter, self._kv_pool)
         self._req_n = 0
         self.lone_requests_off_first_blocks = 0  # lone users whose KV blocks are not 1..n (see run_neighbour_gate.py)
@@ -536,18 +524,7 @@ class InProcessEngine(_Engine):
         """Wipe up to `max_blocks` from `req.pending_wipe_blocks` in-place."""
         if req.cancelled or req.finished or not req.pending_wipe_blocks:
             return 0
-        prep_slice = getattr(self.adapter, "prepare_blocks_slice", None)
-        if prep_slice is not None:
-            return int(prep_slice(req.pending_wipe_blocks, max_blocks=max_blocks))
-        prep = getattr(self.adapter, "prepare_blocks", None)
-        if prep is not None:
-            n = min(int(max_blocks), len(req.pending_wipe_blocks))
-            chunk = req.pending_wipe_blocks[:n]
-            prep(chunk)
-            del req.pending_wipe_blocks[:n]
-            return n
-        req.pending_wipe_blocks.clear()
-        return 0
+        return self.adapter.prepare_blocks_slice(req.pending_wipe_blocks, max_blocks=max_blocks)
 
     def _prepare_one_slice(self, req: ScheduledRequest, max_wipe_blocks: int) -> None:
         """One bounded step towards a request's first prefill: rows of a saved prefix, then the wipe of the other blocks."""
@@ -586,7 +563,7 @@ class InProcessEngine(_Engine):
             meta["t_pre0"] = time.perf_counter()
             self.queue_wait_s_total += meta["t_pre0"] - meta["t_sub"]
 
-    def _assign_blocks(self, req: ScheduledRequest, need: int, has_wipe: bool) -> None:
+    def _assign_blocks(self, req: ScheduledRequest, need: int) -> None:
         """Give an admitted request its blocks, and the longest saved prefix of its prompt."""
         req.block_ids = self._kv_pool.alloc_blocks(need, req.tenant_id, req.req_id)
         if req.prefix_reuse:
@@ -594,8 +571,8 @@ class InProcessEngine(_Engine):
             if req.restore is not None:
                 req.reused_tokens = req.prefill_pos = req.restore.prefix.cut
             req.save_points = self._prefixes.store.save_points(req.tenant_id, req.prompt_ids, req.reused_tokens)
-        if has_wipe:  # the rows of a prefix fill their blocks completely
-            req.pending_wipe_blocks = req.block_ids[req.reused_tokens // self.info.kv_block_size :]
+        # The rows of a prefix fill their blocks completely
+        req.pending_wipe_blocks = req.block_ids[req.reused_tokens // self.info.kv_block_size :]
 
     def _prefix_args(self, req: ScheduledRequest, end: int, whole_prompt: bool) -> Dict[str, Any]:
         """The arguments of `prefill_chunk` that resume from a saved state and save new ones, for tokens up to `end`."""
@@ -659,7 +636,7 @@ class InProcessEngine(_Engine):
     def _prefill_group(self, first: ScheduledRequest) -> List[ScheduledRequest]:
         """`first`, whose turn it is, and the short prompts that can be prefilled with it, in the order they came. Takes
         only requests that are here already. The wipe of their blocks may take one slice in all."""
-        room = int(getattr(self.adapter, "prefill_group", 1))
+        room = self.adapter.prefill_group
 
         def fits(r: ScheduledRequest) -> bool:
             return (r.is_prefilling and r.prefill_pos == 0 and not r.cancelled and not r.finished and bool(r.block_ids)
@@ -714,10 +691,6 @@ class InProcessEngine(_Engine):
     def _batched_worker_loop(self) -> None:
         assert self._sched is not None
         bs = self.info.kv_block_size
-        has_wipe = (
-            getattr(self.adapter, "prepare_blocks_slice", None) is not None
-            or getattr(self.adapter, "prepare_blocks", None) is not None
-        )
         while True:
             self._progress_at = time.monotonic()
             wip_req: Optional[ScheduledRequest] = None
@@ -756,7 +729,7 @@ class InProcessEngine(_Engine):
                         total_pos = min(self.max_ctx, len(r.prompt_ids) - (r.guess is not None) + r.max_new_tokens + extra_k)
                         need = max(1, (total_pos + bs - 1) // bs)
                         try:
-                            self._assign_blocks(r, need, has_wipe)
+                            self._assign_blocks(r, need)
                         except RuntimeError as exc:
                             m_err = self._req_meta.get(r.req_id)
                             if m_err is not None:
@@ -782,7 +755,7 @@ class InProcessEngine(_Engine):
                 continue
 
             # B7-2: If >1 request is now active while solo-spec (slot 0 MTP) was active, demote seamlessly (~0.4 ms)
-            if getattr(self.adapter, "is_solo_spec_active", lambda: False)():
+            if self.adapter.is_solo_spec_active():
                 with self._sched_cond:
                     n_live_all = sum(1 for r in self._sched.active.values() if not r.cancelled and not r.finished)
                     if n_live_all > 1:
@@ -793,7 +766,7 @@ class InProcessEngine(_Engine):
                     self.adapter.demote_solo_spec_to_batched()
 
             # B7-2: Lone request on slot 0 uses NemoChonkSpecRunner directly (100% parity with 1-slot!)
-            if kind == "prefill" and getattr(self.adapter, "supports_solo_spec", False):
+            if kind == "prefill" and self.adapter.supports_solo_spec:
                 with self._sched_cond:
                     is_truly_solo = len(self._sched.active) == 1 and batch[0].slot == 0 and (
                         batch[0].lone or not self._sched._tenant_order and batch[0].prefill_pos == batch[0].reused_tokens)
@@ -907,7 +880,7 @@ class InProcessEngine(_Engine):
                 self._decode_steps_per_yield = cur_steps_per_yield[0]
 
                 def _yield_to_decoders(live_tensors_named: Any = None) -> None:
-                    use_traced_yield = bool(getattr(self.adapter, "supports_traced_yield", False))
+                    use_traced_yield = self.adapter.supports_traced_yield
                     t_yd0 = time.perf_counter()
                     pf_slice_ms = (t_yd0 - last_yield_end_t[0]) * 1000.0
                     if 5.0 <= pf_slice_ms <= 500.0:
@@ -1019,7 +992,7 @@ class InProcessEngine(_Engine):
                 pos_in.append(r.decode_pos)
                 samp_in.append(r.sampling)
                 rem_in.append(r.max_new_tokens - len(r.generated_ids))
-        supports_traced_yield = bool(getattr(self.adapter, "supports_traced_yield", False))
+        supports_traced_yield = self.adapter.supports_traced_yield
         with self._sched_cond:
             has_chunked_pf = force_untraced or (
                 (not supports_traced_yield)
@@ -1032,7 +1005,7 @@ class InProcessEngine(_Engine):
         solo_spec_mode = (
             (not force_untraced)
             and (not yield_traced)
-            and getattr(self.adapter, "is_solo_spec_active", lambda: False)()
+            and self.adapter.is_solo_spec_active()
             and len(live) == 1
             and not live[0].is_prefilling
             and live[0].sampling.spec_k != 0
@@ -1082,7 +1055,7 @@ class InProcessEngine(_Engine):
             step_ms_meas = res.device_ms if res.device_ms > 0.0 else (time.perf_counter() - t_dec_call0) * 1000.0
             if step_ms_meas > 0.0:
                 self._last_decode_step_ms = float(step_ms_meas)
-            if step_mode == "plain_yield_traced" and getattr(self.adapter, "last_step_traced", True) is False:
+            if step_mode == "plain_yield_traced" and not self.adapter.last_step_traced:
                 self.mid_prefill_untraced_fallbacks += 1
         except Exception as exc:
             self._report_error(exc)
@@ -1312,9 +1285,7 @@ class InProcessEngine(_Engine):
                 t_pre0 = time.perf_counter()
                 restore = self._prefixes.find(tenant_id, prompt_ids, all_blocks) if prefix_reuse else None
                 reused = restore.prefix.cut if restore is not None else 0
-                prep = getattr(self.adapter, "prepare_blocks", None)
-                if prep is not None:
-                    prep(all_blocks[reused // bs :])
+                self.adapter.prepare_blocks(all_blocks[reused // bs :])
                 self.adapter.reset_slot(0)
                 while restore is not None and restore.writes:
                     self._prefixes.restore_slice(restore)
@@ -1445,9 +1416,8 @@ class InProcessEngine(_Engine):
 
     def loaded_runtime_info(self) -> Dict[str, Any]:
         """Return actual LOADED runtime configuration from the adapter (never CLI flags)."""
-        rt_fn = getattr(self.adapter, "loaded_runtime_info", None)
-        rt = dict(rt_fn()) if callable(rt_fn) else {}
-        rt.setdefault("precision", str(getattr(self.adapter, "precision", "fake")))
+        rt = dict(self.adapter.loaded_runtime_info())
+        rt.setdefault("precision", "fake")
         rt.setdefault("bfp8_classes", [])
         rt.setdefault("weight_override_sha256", None)
         rt.setdefault("total_slots", int(self.total_slots))
