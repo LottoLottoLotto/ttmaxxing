@@ -564,10 +564,11 @@ class InProcessEngine(_Engine):
     @staticmethod
     def _waits(meta: Dict[str, Any]) -> Dict[str, Any]:
         """What a prompt has waited for, for the `timings` of its answer. All ms count from its arrival: until it had a slot and
-        KV blocks, until its first turn, and until its first token was there. The turns are those of other prompts."""
+        KV blocks, until its first turn, and until its first token was there. The turns are those of other prompts. `passed_by`: of a
+        long prompt, how many short ones came later and got a slot first."""
         since = lambda t: round((t - meta["t_sub"]) * 1e3, 1) if t else None
         return {
-            "slot_was_free": meta["slot_was_free"], "slot_ms": since(meta["t_slot"]), "prefill_start_ms": since(meta["t_pre0"]),
+            "slot_was_free": meta["slot_was_free"], "slot_ms": since(meta["t_slot"]), "passed_by": meta["req"].passed_by, "prefill_start_ms": since(meta["t_pre0"]),
             "prefill_end_ms": since(meta["t_dec0"]), "turns_waited": meta["turns"], "long_turns_waited": meta["long_turns"], "failed_guess": meta["failed_guess"],
         }
 
@@ -603,6 +604,7 @@ class InProcessEngine(_Engine):
             if req.restore is not None:
                 req.reused_tokens = req.prefill_pos = req.restore.prefix.cut
             req.save_points = self._prefixes.store.save_points(req.tenant_id, req.prompt_ids, req.reused_tokens)
+        req.saved_tokens = req.reused_tokens
         # The rows of a prefix fill their blocks completely
         req.pending_wipe_blocks = req.block_ids[req.reused_tokens // self.info.kv_block_size :]
 
@@ -1208,6 +1210,8 @@ class InProcessEngine(_Engine):
     ) -> Iterator[Tuple[str, Any]]:
         assert self._sched is not None
         out_q = _Events()
+        whole = list(prompt_ids) if guess is None else [*prompt_ids, guess]
+        saved = self._prefixes.store.saved_tokens(tenant_id, whole) if prefix_reuse else 0
         with self._sched_cond:
             if self._closed:
                 raise RuntimeError("engine is closed")
@@ -1222,7 +1226,8 @@ class InProcessEngine(_Engine):
             req = ScheduledRequest(
                 req_id=req_id,
                 tenant_id=tenant_id,
-                prompt_ids=list(prompt_ids) if guess is None else [*prompt_ids, guess],
+                prompt_ids=whole,
+                saved_tokens=saved,
                 guess=guess,
                 max_new_tokens=max_new,
                 sampling=SamplingConfig(
@@ -1232,6 +1237,7 @@ class InProcessEngine(_Engine):
                 enqueued_at=time.monotonic(),
             )
             self._req_meta[req_id] = {
+                "req": req,
                 "out_q": out_q,
                 "t_sub": time.perf_counter(),
                 "t_slot": 0.0,
@@ -1451,7 +1457,7 @@ class InProcessEngine(_Engine):
                         "device_decode_ms": dev_dec_ms,
                         "cycles": cycles,
                         "waits": {
-                            "slot_was_free": slot_was_free, "slot_ms": round((t_slot - t_q0) * 1e3, 1), "prefill_start_ms": round((t_pre0 - t_q0) * 1e3, 1),
+                            "slot_was_free": slot_was_free, "slot_ms": round((t_slot - t_q0) * 1e3, 1), "passed_by": 0, "prefill_start_ms": round((t_pre0 - t_q0) * 1e3, 1),
                             "prefill_end_ms": round((t_pre0 - t_q0) * 1e3 + prompt_ms, 1), "failed_guess": failed_guess,
                         },
                     },

@@ -1988,3 +1988,9 @@ Soak test (b3b5d99, 24 Dec): 61 minutes, 1,895 mixed requests of up to 8 users, 
 - Servers with a context above 8,292 tokens and 1, 2, 4 or 8 slots start and run as before, but for one more program run at the start.
 - `ttmx-cand.yaml` passes the same `TTMX_...` variables on as `ttmx.yaml`.
 - `test_no_new_programs_mock.py` also tries three such servers; with `--sizes` it tries 1 to 8 slots with 2,048 to 262,144 tokens.
+
+## 2026-12-24 — `one-long-slot`: a second long prompt lets short ones have the next slot (simulated and CPU tests only)
+- **When more requests wait than slots are free, and a long prompt (more than one chunk, after what is saved of it) is in prefill, waiting short prompts get the next slots.** Another long one gets a slot when no short one waits. With enough free slots nothing changes, and nobody loses a slot.
+- **30 s after the first short prompt that came later has passed it, a long one is next,** before everybody, but at most one every 30 s. Before, a stream of prompts of up to 256 tokens could keep a longer one of the same tenant waiting until the queue's limit of 300 s.
+- `timings` of an answer has `passed_by`: how many short prompts that came later got a slot before this long one. The soak test fails if a long prompt gets a slot too soon or too late by these times, and lists the ones that were passed.
+- What it costs a user with several documents, in simulated time: `python ttmx/tests/test_one_long_slot_cpu.py --costs`.

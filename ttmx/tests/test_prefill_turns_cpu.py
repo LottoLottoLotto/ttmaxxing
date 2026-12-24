@@ -227,6 +227,21 @@ def test_a_request_knows_what_it_waited_for() -> None:
     engine.close()
 
 
+def test_a_second_long_one_lets_short_ones_go_first() -> None:
+    model = Timed()
+    engine = InProcessEngine(model, total_slots=2, prefix_cache_gb=0)
+    users = [User(engine, prompt(20, 1), 60), User(engine, prompt(LONG, 2))]
+    until(lambda: any(c[0] == LONG for c in model.chunks) and len(engine.busy_slots()) == 2)
+    for i, n in enumerate((20_000, 30, 700)):  # all of them wait for the slot of the first user
+        users.append(User(engine, prompt(n, 3)))
+        until(lambda: engine._sched.queued_count == i + 1)
+    finish(engine, users)
+    _, first, second, *short = users
+    assert second.waits["passed_by"] == 2 and not any(u.waits["passed_by"] for u in (first, *short)), [u.waits for u in users]
+    assert max(u.waits["slot_ms"] + (u.t0 - second.t0) * 1e3 for u in short) < second.waits["slot_ms"]
+    engine.close()
+
+
 def test_saved_prefixes_in_turns() -> None:
     model = Timed()
     engine = InProcessEngine(model, total_slots=8)

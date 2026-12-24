@@ -331,7 +331,7 @@ def test_slots_and_times() -> None:
             last = [json.loads(line[6:]) for line in ask(at, CHAT, {**VALID[CHAT], "stream": True})[1].decode().splitlines() if line.startswith("data: {")][-1]
             for timings in (whole, last["timings"]):
                 assert timings["slot_was_free"] and 0 <= timings["slot_ms"] <= timings["prefill_start_ms"] <= timings["prefill_end_ms"], timings
-                assert timings["failed_guess"] is False
+                assert timings["failed_guess"] is False and timings["passed_by"] == 0
 
 
 def test_health() -> None:

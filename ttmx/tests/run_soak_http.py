@@ -47,6 +47,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from ttmx.core.scheduler import LONG_WAIT_S as LONG_PROMPT_BOUND_S  # noqa: E402
+from ttmx.models.nemochonk.chunks import CHUNKS  # noqa: E402
 from ttmx.tests.arena_health import assert_arena_guard_active  # noqa: E402
 
 COMPLETIONS, CHAT, MESSAGES, RESPONSES = "/v1/completions", "/v1/chat/completions", "/v1/messages", "/v1/responses"
@@ -288,9 +290,42 @@ def percentile(values: Sequence[float], q: float) -> Optional[float]:
     return round(values[min(len(values) - 1, int(q * len(values)))], 1) if values else None
 
 
-WAITS = ("slot_was_free", "slot_ms", "prefill_start_ms", "prefill_end_ms", "turns_waited", "long_turns_waited", "failed_guess")
+WAITS = ("slot_was_free", "slot_ms", "passed_by", "prefill_start_ms", "prefill_end_ms", "turns_waited", "long_turns_waited", "failed_guess")
 LONG_WAIT_S = 3.0  # of a prompt up to 2,048 tokens: from here on the report names the reason
 MANY_GAPS = 500  # so many make a median that counts
+
+
+class Slot(NamedTuple):
+    """Seconds: when a prompt came, had a slot, and was prefilled."""
+
+    came: float
+    got: float
+    prefilled: float
+    long: bool
+    call: Any
+
+
+def unfair_slots(calls: Sequence[Any], margin: float = 1.0) -> List[Tuple[str, List[Any]]]:
+    """Slots that long prompts (more than one chunk) got too soon or too late, by what the answers say about their waits:
+    a second long one before short ones that waited, or short ones without end before a long one. `margin`: seconds by which
+    the clocks of client and server, and one turn of the engine, may move things."""
+    slots = []
+    for c in calls:
+        if c.waits.get("slot_ms") is not None and c.waits.get("prefill_end_ms") is not None:
+            slots.append(Slot(c.t0, c.t0 + c.waits["slot_ms"] / 1e3, c.t0 + c.waits["prefill_end_ms"] / 1e3, len(CHUNKS.split(c.cached, c.prompt_tokens)) > 1, c))
+    long, short, faults = [s for s in slots if s.long], [s for s in slots if not s.long], []
+    for one in long:
+        busy = [o for o in long if o is not one and o.got < one.got - margin and o.prefilled > one.got + margin]
+        waited = [s for s in short if s.came < one.got - margin and s.got > one.got + margin]
+        if busy and waited and one.got - one.came < LONG_PROMPT_BOUND_S:
+            faults.append((f"a second long prompt got a slot before {len(waited)} short ones that waited", [one.call, busy[0].call, *(s.call for s in waited)]))
+        passed = [s.got for s in short if one.came + margin < s.came and s.got < one.got - margin]
+        if passed:
+            since = max([min(passed), *(o.got for o in long if o.got < one.got - margin)]) + LONG_PROMPT_BOUND_S + margin
+            late = sum(t > since for t in passed)
+            if late > 4:  # so many may pass a request whose KV blocks do not fit yet
+                faults.append((f"{late} short prompts still passed a long one after its {LONG_PROMPT_BOUND_S:.0f} s", [one.call]))
+    return faults
 
 
 class Soak:
@@ -410,7 +445,8 @@ class Soak:
             "for the running chunk and its blocks" if w["slot_was_free"] else "for a slot": slot, "for its turn": start - slot,
             "in prefill" + ", twice because the guessed token was wrong" * w["failed_guess"]: end - start, "after its prefill": first - end}
         return (", ".join(f"{ms / 1e3:.1f} s {what}" for what, ms in parts.items() if ms >= 100.0)
-                + f"; {w['turns_waited']} turns of other prompts passed, {w['long_turns_waited']} of them long ones")
+                + f"; {w['turns_waited']} turns of other prompts passed, {w['long_turns_waited']} of them long ones"
+                + (f"; {w['passed_by']} short prompts that came later got a slot first" if w.get("passed_by") else ""))
 
     def long_waits(self) -> List[Dict[str, Any]]:
         out = [{"request": c.name, "prompt_tokens": c.prompt_tokens, "first_s": round(c.pieces[0] - c.t0, 1), "why": self.why(c)} for c in self.calls
@@ -733,6 +769,8 @@ class Soak:
             gaps = row.get("gaps")
             if gaps and gaps["n"] >= MANY_GAPS and gaps["p50"] > self.max_gap_ms:
                 self.fail(f"slow: half of the gaps between tokens from minute {row['from_minute']} on are longer than {gaps['p50']} ms, limit {self.max_gap_ms}")
+        for what, some in unfair_slots(self.calls):
+            self.fail(what, some)
         missing = [k for k in ("left before the first token", "left in the answer", *(["prefilled together"] if (self.first_health.get("flags") or {}).get("group_prefill") else []),
                                *(["started from a saved prefix"] if (self.first_health.get("prefix_cache") or {}).get("budget_gb") else []))
                    if not res.get("coverage", {}).get(k)]
@@ -742,7 +780,9 @@ class Soak:
             c.hang_up()
             c.join(5.0)
             self.record(c)
-        res.update(repeated_alone=repeated, requests=len(self.calls), quarters=self.quarters(), long_waits=self.long_waits(), failures=self.failures, passed=not self.failures,
+        res.update(repeated_alone=repeated, requests=len(self.calls), quarters=self.quarters(), long_waits=self.long_waits(),
+                   passed_by=[{"request": c.name, "prompt_tokens": c.prompt_tokens, "slot_s": round(c.waits["slot_ms"] / 1e3, 1), "by": c.waits["passed_by"]}
+                              for c in self.calls if c.waits.get("passed_by")], failures=self.failures, passed=not self.failures,
                    idle=[{k: v for k, v in row.items() if k != "health"} for row in self.idle])
         self.log.close()
         (self.out / "soak.json").write_text(json.dumps(res, indent=1) + "\n")
