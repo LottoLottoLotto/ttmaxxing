@@ -3,6 +3,7 @@
 """ttx.bundle/v1 bundle management for ttmx (pull, list, resolve, remove)."""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -39,6 +40,7 @@ class CatalogEntry:
 
 
 BUILTIN_BUNDLES: Tuple[CatalogEntry, ...] = (
+    # --- 1x Blackhole P150a ---
     CatalogEntry(
         alias="diffusiongemma-26b",
         aliases=("diffusiongemma", "diffusion-26b", "diffusiongemma-26b-a4b-it", "google/diffusiongemma-26B-A4B-it"),
@@ -49,6 +51,106 @@ BUILTIN_BUNDLES: Tuple[CatalogEntry, ...] = (
         max_ctx=262144,
         kind="baremetal",
         mode="diffusion",
+    ),
+    CatalogEntry(
+        alias="qwen4-35b-p150",
+        aliases=("qwen4-35b-a3b-p150", "qwen4-35b-a3b-p150-regen"),
+        repo_id="tt-hous/qwen4-35b-a3b-p150-regen",
+        base_model="Qwen/Qwen4-35B-A3B",
+        hardware="1x Blackhole P150a",
+        quantization="Mixed BFP4/BFP8 (ttq)",
+        max_ctx=131072,
+        kind="baremetal",
+        mode="autoregressive",
+    ),
+    CatalogEntry(
+        alias="dory2-4b-p150",
+        aliases=("dory2.0-4b-p150", "dory2.0-4b-p150-regen", "dory2-4b"),
+        repo_id="moconnor/dory2.0-4b-p150-regen",
+        base_model="nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B",
+        hardware="1x Blackhole P150a",
+        quantization="Mixed BFP4/BFP8 (ttq)",
+        max_ctx=131072,
+        kind="baremetal",
+        mode="autoregressive",
+    ),
+    # --- 4x Blackhole QuietBox 2 (2x P300c) ---
+    CatalogEntry(
+        alias="qwen4-35b-qb2",
+        aliases=("qwen4-35b-a3b-qb2", "qwen4-35b-a3b-qb2-regen"),
+        repo_id="moconnor/qwen4-35b-a3b-qb2-regen",
+        base_model="Qwen/Qwen4-35B-A3B",
+        hardware="4x Blackhole QB2 (2x P300c)",
+        quantization="Mixed BFP4/BFP8 (ttq)",
+        max_ctx=131072,
+        kind="baremetal",
+        mode="autoregressive",
+    ),
+    CatalogEntry(
+        alias="qwen3.8-27b-qb2",
+        aliases=("qwen3.8-27b-qb2-regen",),
+        repo_id="moconnor/qwen3.8-27b-qb2-regen",
+        base_model="Qwen/Qwen3.8-27B",
+        hardware="4x Blackhole QB2 (2x P300c)",
+        quantization="Mixed BFP4/BFP8 (ttq + dflash2)",
+        max_ctx=131072,
+        kind="baremetal",
+        mode="autoregressive",
+    ),
+    CatalogEntry(
+        alias="gemma4-31b-qb2",
+        aliases=("gemma4-31b-qb2-regen", "gemma-4-31b-qb2"),
+        repo_id="moconnor/gemma4-31b-qb2-regen",
+        base_model="google/gemma-4-31B-it",
+        hardware="4x Blackhole QB2 (2x P300c)",
+        quantization="Mixed BFP4/BFP8 (ttq + MTP)",
+        max_ctx=131072,
+        kind="baremetal",
+        mode="autoregressive",
+    ),
+    CatalogEntry(
+        alias="inkling2-mini-qb2",
+        aliases=("inkling2-mini-qb2-regen", "inkling-2-mini-qb2"),
+        repo_id="moconnor/inkling2-mini-qb2-regen",
+        base_model="thinkingmachines/Inkling-2-Mini",
+        hardware="4x Blackhole QB2 (2x P300c)",
+        quantization="Mixed BFP4/BFP8 (ttq + MTP)",
+        max_ctx=131072,
+        kind="baremetal",
+        mode="autoregressive",
+    ),
+    CatalogEntry(
+        alias="glimmer-1.5-30b-qb2",
+        aliases=("muse-glimmer-1.5-30b-qb2-regen", "glimmer-1.5-30b-regen"),
+        repo_id="moconnor/muse-glimmer-1.5-30b-qb2-regen",
+        base_model="meta-llama/Muse-Glimmer-1.5-30B",
+        hardware="4x Blackhole QB2 (2x P300c)",
+        quantization="Mixed BFP4/BFP8 (ttq + dflash2)",
+        max_ctx=131072,
+        kind="baremetal",
+        mode="autoregressive",
+    ),
+    CatalogEntry(
+        alias="nemochonk-95b-qb2",
+        aliases=("nemochonk-nano-95b-a7b-preview-qb2-regen",),
+        repo_id="moconnor/nemochonk-nano-95b-a7b-preview-qb2-regen",
+        base_model="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        hardware="4x Blackhole QB2 (2x P300c)",
+        quantization="Mixed BFP4/BFP8 (regen)",
+        max_ctx=262144,
+        kind="baremetal",
+        mode="autoregressive",
+    ),
+    CatalogEntry(
+        alias="gpt-oss-120b-qb2",
+        aliases=("gpt-oss-120b-qb2-regen",),
+        repo_id="moconnor/gpt-oss-120b-qb2-regen",
+        base_model="openai/gpt-oss-120b",
+        hardware="4x Blackhole QB2 (2x P300c)",
+        quantization="MoE + dflash (regen)",
+        max_ctx=131072,
+        kind="baremetal",
+        mode="autoregressive",
     ),
     CatalogEntry(
         alias="glimmer-1.5-30b",
@@ -83,11 +185,24 @@ def lookup_catalog(name: str) -> Optional[CatalogEntry]:
     return None
 
 
+def is_bundle_dir(path: Path) -> bool:
+    """True if path is a ttx.bundle/v1 dir (tt-bundle.yaml) or a tt-regen bundle (run.sh + PROVENANCE/manifest)."""
+    if not path.is_dir():
+        return False
+    if (path / "tt-bundle.yaml").is_file():
+        return True
+    if (path / "run.sh").is_file() and (
+        (path / "PROVENANCE.json").is_file() or (path / "tt_kernel_manifest.json").is_file()
+    ):
+        return True
+    return False
+
+
 def list_catalog(cache_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     base = (cache_dir or default_bundle_cache()).expanduser()
     out: List[Dict[str, Any]] = []
     for entry in BUILTIN_BUNDLES:
-        installed = (base / repo_id_to_dirname(entry.repo_id) / "tt-bundle.yaml").is_file()
+        installed = is_bundle_dir(base / repo_id_to_dirname(entry.repo_id))
         out.append(entry.to_dict(installed=installed))
     return out
 
@@ -229,34 +344,69 @@ class BundleManifest:
 
 def load_bundle_manifest(bundle_dir: Path) -> BundleManifest:
     manifest_path = bundle_dir / "tt-bundle.yaml"
-    if not manifest_path.is_file():
-        raise FileNotFoundError(f"Missing tt-bundle.yaml in {bundle_dir}")
-    data = _parse_simple_yaml(manifest_path.read_text(encoding="utf-8"))
-    weights = data.get("weights") if isinstance(data.get("weights"), dict) else {}
-    runtime = data.get("runtime") if isinstance(data.get("runtime"), dict) else {}
-    serve = data.get("serve") if isinstance(data.get("serve"), dict) else {}
-    cmd_raw = serve.get("command")
-    serve_cmd = [str(x) for x in cmd_raw] if isinstance(cmd_raw, list) else []
-    return BundleManifest(
-        spec=str(data.get("spec", "ttx.bundle/v1")),
-        name=str(data.get("name", bundle_dir.name)),
-        bundle_dir=bundle_dir.resolve(),
-        description=str(data.get("description", "")),
-        homepage=str(data.get("homepage", "")),
-        kind=str(data.get("kind", "baremetal")),
-        arch=str(data.get("arch", "blackhole")),
-        devices=int(data.get("devices", 1)),
-        topology=str(data.get("topology", "P150")),
-        max_model_len=int(data.get("max_model_len", 32768)),
-        max_num_seqs=int(data.get("max_num_seqs", 1)),
-        weights_repo_id=str(weights.get("repo_id", "")),
-        runtime_binary=str(runtime.get("binary", "")),
-        default_profile=str(data.get("default_profile", "")),
-        serve_command=serve_cmd,
-        health_path=str(serve.get("health_path", "/health")),
-        ctx_flag=str(serve.get("ctx_flag", "--max-ctx")),
-        raw=data,
-    )
+    if manifest_path.is_file():
+        data = _parse_simple_yaml(manifest_path.read_text(encoding="utf-8"))
+        weights = data.get("weights") if isinstance(data.get("weights"), dict) else {}
+        runtime = data.get("runtime") if isinstance(data.get("runtime"), dict) else {}
+        serve = data.get("serve") if isinstance(data.get("serve"), dict) else {}
+        cmd_raw = serve.get("command")
+        serve_cmd = [str(x) for x in cmd_raw] if isinstance(cmd_raw, list) else []
+        return BundleManifest(
+            spec=str(data.get("spec", "ttx.bundle/v1")),
+            name=str(data.get("name", bundle_dir.name)),
+            bundle_dir=bundle_dir.resolve(),
+            description=str(data.get("description", "")),
+            homepage=str(data.get("homepage", "")),
+            kind=str(data.get("kind", "baremetal")),
+            arch=str(data.get("arch", "blackhole")),
+            devices=int(data.get("devices", 1)),
+            topology=str(data.get("topology", "P150")),
+            max_model_len=int(data.get("max_model_len", 32768)),
+            max_num_seqs=int(data.get("max_num_seqs", 1)),
+            weights_repo_id=str(weights.get("repo_id", "")),
+            runtime_binary=str(runtime.get("binary", "")),
+            default_profile=str(data.get("default_profile", "")),
+            serve_command=serve_cmd,
+            health_path=str(serve.get("health_path", "/health")),
+            ctx_flag=str(serve.get("ctx_flag", "--max-ctx")),
+            raw=data,
+        )
+
+    # Support community `tt-regen` bundles (run.sh + PROVENANCE.json / tt_kernel_manifest.json)
+    if (bundle_dir / "run.sh").is_file():
+        prov: Dict[str, Any] = {}
+        prov_p = bundle_dir / "PROVENANCE.json"
+        if prov_p.is_file():
+            try:
+                prov = json.loads(prov_p.read_text(encoding="utf-8"))
+            except Exception:
+                prov = {}
+        hw = str(prov.get("hardware", ""))
+        is_qb2 = "qb2" in bundle_dir.name.lower() or "quietbox" in hw.lower() or "p300" in hw.lower()
+        weights_id = ""
+        if isinstance(prov.get("weights"), dict):
+            weights_id = str(prov["weights"].get("repo_id", ""))
+        elif isinstance(prov.get("model"), str):
+            weights_id = str(prov["model"])
+        return BundleManifest(
+            spec="tt-regen/v1",
+            name=bundle_dir.name,
+            bundle_dir=bundle_dir.resolve(),
+            description=str(prov.get("engine", "Tenstorrent bare-metal regen bundle")),
+            kind="baremetal",
+            arch="blackhole",
+            devices=4 if is_qb2 else 1,
+            topology="P300x2" if is_qb2 else "P150",
+            max_model_len=int(prov.get("max_model_len", 131072)),
+            weights_repo_id=weights_id,
+            runtime_binary="runtime/tt-lab" if (bundle_dir / "runtime" / "tt-lab").is_file() else "bin/tt-lab",
+            serve_command=["{bundle_dir}/run.sh", "--host", "{host}", "--port", "{port}"],
+            health_path="/health",
+            ctx_flag="",
+            raw=prov,
+        )
+
+    raise FileNotFoundError(f"Missing tt-bundle.yaml or run.sh in {bundle_dir}")
 
 
 def pull_bundle(
@@ -317,7 +467,7 @@ def list_bundles(cache_dir: Optional[Path] = None) -> List[BundleManifest]:
         return []
     out: List[BundleManifest] = []
     for child in sorted(base.iterdir()):
-        if child.is_dir() and (child / "tt-bundle.yaml").is_file():
+        if is_bundle_dir(child):
             try:
                 out.append(load_bundle_manifest(child))
             except Exception:
@@ -334,7 +484,7 @@ def resolve_bundle(
 ) -> Optional[BundleManifest]:
     """Resolve a local bundle dir, catalog alias, cached bundle name/repo_id, or pull from HF if auto_pull=True."""
     p = Path(target).expanduser()
-    if p.is_dir() and (p / "tt-bundle.yaml").is_file():
+    if is_bundle_dir(p):
         return load_bundle_manifest(p)
 
     cat = lookup_catalog(target)
@@ -342,7 +492,7 @@ def resolve_bundle(
 
     base = (cache_dir or default_bundle_cache()).expanduser()
     cand = base / repo_id_to_dirname(effective_target)
-    if cand.is_dir() and (cand / "tt-bundle.yaml").is_file():
+    if is_bundle_dir(cand):
         return load_bundle_manifest(cand)
 
     for b in list_bundles(base):

@@ -68,11 +68,20 @@ ttmx serve Lottolabs/DiffusionGemma-26B-A4B-TT-Baremetal-P150 --port 18098 --max
 ttmx serve /path/to/local/bundle --port 18098
 ```
 
-### Built-In Bare-Metal Catalog
+### Built-In Bare-Metal Catalog (`ttx.bundle/v1` & `tt-regen/v1`)
 
 | Alias | HuggingFace Bundle | Hardware | Mode | Max Context |
 |---|---|---|---|---:|
 | `diffusiongemma-26b` | `Lottolabs/DiffusionGemma-26B-A4B-TT-Baremetal-P150` | 1× Blackhole P150a | Diffusion (BFP4/BFP8) | `262,144` |
+| `qwen4-35b-p150` | `tt-hous/qwen4-35b-a3b-p150-regen` | 1× Blackhole P150a | Autoregressive (regen/ttq) | `131,072` |
+| `dory2-4b-p150` | `moconnor/dory2.0-4b-p150-regen` | 1× Blackhole P150a | Autoregressive (regen/ttq) | `131,072` |
+| `qwen4-35b-qb2` | `moconnor/qwen4-35b-a3b-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen/ttq) | `131,072` |
+| `qwen3.8-27b-qb2` | `moconnor/qwen3.8-27b-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen/dflash2) | `131,072` |
+| `gemma4-31b-qb2` | `moconnor/gemma4-31b-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen/MTP) | `131,072` |
+| `inkling2-mini-qb2` | `moconnor/inkling2-mini-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen/MTP) | `131,072` |
+| `glimmer-1.5-30b-qb2` | `moconnor/muse-glimmer-1.5-30b-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen/dflash2) | `131,072` |
+| `nemochonk-95b-qb2` | `moconnor/nemochonk-nano-95b-a7b-preview-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen) | `262,144` |
+| `gpt-oss-120b-qb2` | `moconnor/gpt-oss-120b-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen/dflash) | `131,072` |
 | `glimmer-1.5-30b` | `Lottolabs/Muse-Glimmer-1.5-30B-TT-QB2-Experimental` | 4× Blackhole QB2 | Autoregressive (BFP4/BFP8) | `32,768` |
 | `deepseek-v4.1-flash` | `Lottolabs/DeepSeek-V4.1-Flash-TT-Baremetal-QB2-Experimental` | 4× Blackhole QB2 | Autoregressive (MXFP4/BFP8) | `131,072` |
 

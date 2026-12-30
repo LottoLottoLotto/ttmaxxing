@@ -18,6 +18,7 @@ from ttmx.core.bundles import (
     build_bundle_serve_cmd,
     list_bundles,
     load_bundle_manifest,
+    lookup_catalog,
     remove_bundle,
     repo_id_to_dirname,
     resolve_bundle,
@@ -75,6 +76,19 @@ serve:
 
         assert remove_bundle("diffusiongemma-26b-a4b-it", cache_dir=cache) is True
         assert list_bundles(cache) == []
+
+        # Community tt-regen/v1 bundle (run.sh + PROVENANCE.json, no tt-bundle.yaml)
+        rdir = cache / repo_id_to_dirname("moconnor/dory2.0-4b-p150-regen")
+        rdir.mkdir(parents=True)
+        (rdir / "run.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (rdir / "PROVENANCE.json").write_text(json.dumps({"hardware": "1x Blackhole P150"}), encoding="utf-8")
+        rm = resolve_bundle("dory2-4b-p150", cache_dir=cache)
+        assert rm is not None and rm.spec == "tt-regen/v1" and rm.topology == "P150"
+        assert build_bundle_serve_cmd(rm, host="127.0.0.1", port=20000) == [
+            str(rdir.resolve() / "run.sh"), "--host", "127.0.0.1", "--port", "20000",
+        ]
+        assert lookup_catalog("qwen4-35b-p150") is not None
+        assert lookup_catalog("qwen4-35b-p150").repo_id == "tt-hous/qwen4-35b-a3b-p150-regen"
 
 
 def test_tools_and_reasoning() -> None:
