@@ -39,10 +39,18 @@ from ttmx.core.stop import StopMatcher
 from ttmx.core.stream_text import AnswerText, StreamText
 
 
+from ttmx.api.tools import (
+    parse_assistant_output,
+    prepare_messages_with_tools,
+    validate_tool_choice_param,
+    validate_tools_param,
+)
+
 _SUPPORTED_CHAT_KEYS = frozenset({
     "model", "messages", "prompt_token_ids", "max_tokens", "max_completion_tokens",
     "temperature", "top_k", "top_p", "min_p", "seed", "spec_k", "prefix_reuse", "stream",
     "stream_options", "reasoning_effort", "stop", "n", "user",
+    "tools", "tool_choice", "parallel_tool_calls",
 })
 _SUPPORTED_COMPLETIONS_KEYS = frozenset({
     "model", "prompt", "prompt_token_ids", "max_tokens", "temperature", "top_k", "top_p",
@@ -103,6 +111,14 @@ def _validate_request_params(req: Dict[str, Any], allowed: frozenset[str], effor
         bad_so = sorted(k for k in so.keys() if k not in ("include_usage",))
         if bad_so:
             return f"unsupported stream_options key(s): {', '.join(bad_so)}"
+    if "tools" in req:
+        t_err = validate_tools_param(req.get("tools"))
+        if t_err:
+            return t_err
+    if "tool_choice" in req:
+        tc_err = validate_tool_choice_param(req.get("tool_choice"))
+        if tc_err:
+            return tc_err
     return None
 
 
@@ -2048,18 +2064,33 @@ class _Handler(BaseHTTPRequestHandler):
         t_req0 = time.perf_counter()
         opts = requests.options(req, ("max_completion_tokens", "max_tokens"), "stop", srv.engine.max_draft_k, srv.default_sampling)
         guess: Optional[int] = None  # texts without the chat format may continue with anything
+        req_tools = req.get("tools") if path == "/v1/chat/completions" else None
         if "prompt_token_ids" in req:
             prompt_ids = requests.token_ids(req["prompt_token_ids"])
         elif path == "/v1/completions":
             prompt_ids = [1] + srv.tokens_of(srv.tok.encode_text, requests.text(req.get("prompt", ""), "prompt"))
         else:
-            prompt_ids, guess = srv.format_prompt(requests.messages(req.get("messages")), req)
+            raw_msgs = req.get("messages")
+            has_tool_msgs = isinstance(raw_msgs, list) and any(
+                isinstance(m, dict) and (m.get("role") == "tool" or m.get("tool_calls"))
+                for m in raw_msgs
+            )
+            if req_tools or has_tool_msgs:
+                if not isinstance(raw_msgs, list) or not raw_msgs:
+                    raise InvalidRequest("messages must be a non-empty list")
+                norm_msgs = prepare_messages_with_tools(raw_msgs, tools=req_tools, tool_choice=req.get("tool_choice"))
+                prompt_ids, guess = srv.format_prompt(norm_msgs, req)
+            else:
+                prompt_ids, guess = srv.format_prompt(requests.messages(raw_msgs), req)
         t_tok_ms = (time.perf_counter() - t_req0) * 1000.0
         max_tokens, stops = opts.max_tokens, opts.stops
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
 
         if opts.stream:
-            self._handle_stream(srv, req_id, prompt_ids, opts, tenant_id, is_completions=(path == "/v1/completions"), guess=guess)
+            self._handle_stream(
+                srv, req_id, prompt_ids, opts, tenant_id,
+                is_completions=(path == "/v1/completions"), guess=guess, tools=req_tools,
+            )
             return
 
         generated: List[int] = []
@@ -2121,19 +2152,26 @@ class _Handler(BaseHTTPRequestHandler):
         cycles = int(done_meta.get("cycles", 0))
         reused = int(done_meta.get("reused", reused_tokens))
 
-        choice = (
-            {"index": 0, "text": content_full, "finish_reason": finish_reason}
-            if path == "/v1/completions"
-            else {
+        if path == "/v1/completions":
+            choice = {"index": 0, "text": content_full, "finish_reason": finish_reason}
+        else:
+            visible = final_text if final_ids else content_full
+            msg: Dict[str, Any] = {
+                "role": "assistant",
+                "content": visible,
+                "reasoning_content": reasoning_text,
+            }
+            if req_tools:
+                parsed = parse_assistant_output(visible, tools=req_tools, parse_reasoning=False)
+                if parsed.tool_calls:
+                    msg["content"] = parsed.content
+                    msg["tool_calls"] = parsed.tool_calls
+                    finish_reason = "tool_calls"
+            choice = {
                 "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": final_text if final_ids else content_full,
-                    "reasoning_content": reasoning_text,
-                },
+                "message": msg,
                 "finish_reason": finish_reason,
             }
-        )
         self._send_json(
             200,
             {
@@ -2178,6 +2216,7 @@ class _Handler(BaseHTTPRequestHandler):
         *,
         is_completions: bool = False,
         guess: Optional[int] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         max_tokens, stops = opts.max_tokens, opts.stops
         srv.engine.validate_admission(prompt_ids, max_tokens, spec_k=opts.sampling["spec_k"], guess=guess)
@@ -2297,6 +2336,33 @@ class _Handler(BaseHTTPRequestHandler):
                 srv.engine.count_served()
             reused = int(done_meta.get("reused", reused_tokens))
             finish_reason = "stop" if matcher.stopped else done_meta.get("finish_reason", "length")
+            if tools and not is_completions:
+                _, final_ids_s = srv.tok.split_thinking_and_final(generated)
+                final_txt_s = srv.tok.decode(final_ids_s if final_ids_s else generated, skip_special_tokens=True)
+                parsed_s = parse_assistant_output(final_txt_s, tools=tools, parse_reasoning=False)
+                if parsed_s.tool_calls:
+                    tc_deltas = [
+                        {
+                            "index": idx,
+                            "id": tc["id"],
+                            "type": "function",
+                            "function": {
+                                "name": tc["function"]["name"],
+                                "arguments": tc["function"]["arguments"],
+                            },
+                        }
+                        for idx, tc in enumerate(parsed_s.tool_calls)
+                    ]
+                    _sse(
+                        {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": int(time.time()),
+                            "model": srv.model_name,
+                            "choices": [{"index": 0, "delta": {"tool_calls": tc_deltas}, "finish_reason": None}],
+                        }
+                    )
+                    finish_reason = "tool_calls"
             _sse(
                 {
                     "id": req_id,

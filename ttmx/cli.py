@@ -15,6 +15,13 @@ from typing import List, Optional, Sequence, Tuple
 from ttmx import __version__
 from ttmx.api.server import serve_in_process, serve_subprocess
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
+from ttmx.core.bundles import (
+    build_bundle_serve_cmd,
+    list_bundles,
+    pull_bundle,
+    remove_bundle,
+    resolve_bundle,
+)
 from ttmx.core.fast_prefill import SERVE_DECODE, SERVE_PREFILL, set_server_flags
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB
 from ttmx.core.registry import default_registry
@@ -105,16 +112,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--version", action="version", version=f"ttmx {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp = sub.add_parser("serve", help="Start the ttmx HTTP server")
-    sp.add_argument("--model", default="nemochonk", help="Registered model plugin name or local model dir")
+    sp = sub.add_parser("serve", help="Start the ttmx HTTP server (registered plugin or ttx.bundle/v1 bare-metal bundle)")
+    sp.add_argument("target", nargs="?", default="", help="Optional bundle dir, cached bundle name, or HF repo_id (e.g. Lottolabs/DiffusionGemma-26B-A4B-TT-Baremetal-P150)")
+    sp.add_argument("--model", default="nemochonk", help="Registered model plugin name, local bundle dir, or HF repo_id")
     sp.add_argument("--model-dir", default="")
     sp.add_argument("--served-model-name", default="")
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--port", type=int, default=8010)
-    sp.add_argument("--max-seq-len", type=int, default=None)
+    sp.add_argument("--max-seq-len", "--max-ctx", dest="max_seq_len", type=int, default=None)
     sp.add_argument("--max-num-seqs", type=int, default=1)
     sp.add_argument("--tp", type=int, default=4)
-    sp.add_argument("--backend", choices=("ttnn", "fake"), default="ttnn")
+    sp.add_argument("--backend", choices=("ttnn", "baremetal", "diffusion", "fake"), default="ttnn")
+    sp.add_argument("--baremetal-lib", default="", help="Optional override path to lib*_regen.so")
+    sp.add_argument("--pull", action="store_true", help="Auto-pull HF ttx.bundle/v1 repo if not cached locally")
+    sp.add_argument("--cache-dir", default="", help="Bundle cache directory (default: ~/.cache/ttmx/bundles)")
     sp.add_argument("--in-process", action="store_true", help="Run engine in-process (used inside Docker / emx)")
     sp.add_argument("--lock-mode", choices=("self", "emx", "none"), default=os.environ.get("TTMX_LOCK_MODE", "self"))
     sp.add_argument("--stock-cache", default=os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache"))
@@ -154,6 +165,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=os.environ.get("TTMX_REASONING_EFFORT"),
         help="reasoning_effort of requests that leave it out (default: the model's own; for nemochonk high, as in the model card)",
     )
+
+    pl = sub.add_parser("pull", help="Pull a ttx.bundle/v1 bare-metal model bundle from HuggingFace")
+    pl.add_argument("repo_id", help="HuggingFace repo ID (e.g. Lottolabs/DiffusionGemma-26B-A4B-TT-Baremetal-P150)")
+    pl.add_argument("--revision", default=None, help="Optional git branch/tag/commit")
+    pl.add_argument("--cache-dir", default="", help="Bundle cache directory (default: ~/.cache/ttmx/bundles)")
+
+    lb = sub.add_parser("list-bundles", help="List locally cached ttx.bundle/v1 bare-metal bundles")
+    lb.add_argument("--cache-dir", default="", help="Bundle cache directory (default: ~/.cache/ttmx/bundles)")
+
+    rb = sub.add_parser("remove-bundle", help="Remove a locally cached ttx.bundle/v1 bundle")
+    rb.add_argument("name", help="Bundle name or HF repo ID")
+    rb.add_argument("--cache-dir", default="", help="Bundle cache directory (default: ~/.cache/ttmx/bundles)")
 
     cp = sub.add_parser("check-model", help="Run reusable conformance harness for a registered model")
     cp.add_argument("name", help="Registered model name (e.g. nemochonk)")
@@ -244,6 +267,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("solo_traces_cpu", [sys.executable, str(root / "ttmx/tests/test_solo_traces_cpu.py")]),
             ("master_followup_cpu", [sys.executable, str(root / "ttmx/tests/test_master_followup_cpu.py")]),
             ("b7_trace_arena_cpu", [sys.executable, str(root / "ttmx/tests/test_b7_trace_arena_cpu.py")]),
+            ("bundles_and_tools_cpu", [sys.executable, str(root / "ttmx/tests/test_bundles_and_tools_cpu.py")]),
             ("preflight_check", [sys.executable, str(root / "preflight_check.py")]),
         ]
         for name, cmd in suites:
@@ -337,6 +361,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
 
+    if args.cmd == "pull":
+        cdir = Path(args.cache_dir).expanduser() if args.cache_dir else None
+        manifest = pull_bundle(args.repo_id, cache_dir=cdir, revision=args.revision)
+        print(json.dumps(manifest.to_summary(), indent=2))
+        return 0
+
+    if args.cmd == "list-bundles":
+        cdir = Path(args.cache_dir).expanduser() if args.cache_dir else None
+        print(json.dumps([b.to_summary() for b in list_bundles(cache_dir=cdir)], indent=2))
+        return 0
+
+    if args.cmd == "remove-bundle":
+        cdir = Path(args.cache_dir).expanduser() if args.cache_dir else None
+        ok = remove_bundle(args.name, cache_dir=cdir)
+        if not ok:
+            print(f"Bundle not found in cache: {args.name}", file=sys.stderr)
+            return 1
+        print(f"Removed bundle: {args.name}")
+        return 0
+
     if args.cmd == "list-models":
         out = [
             {
@@ -363,6 +407,39 @@ def main(argv: Optional[List[str]] = None) -> int:
         set_server_flags(SERVE_PREFILL, args.fast_prefill)
         set_server_flags(SERVE_DECODE, args.fast_decode)
         api_key = os.environ.get("TTMX_API_KEY", "")
+
+        # Check if user passed a ttx.bundle/v1 target (local bundle dir, cached bundle, or HF repo_id)
+        bundle_target = args.target or (args.model if args.model != "nemochonk" else "")
+        if bundle_target and args.backend != "fake":
+            cdir = Path(args.cache_dir).expanduser() if args.cache_dir else None
+            auto_pull = bool(args.pull or ("/" in bundle_target and not Path(bundle_target).exists()))
+            manifest_b = resolve_bundle(bundle_target, cache_dir=cdir, auto_pull=auto_pull)
+            if manifest_b is not None:
+                served_name = args.served_model_name or manifest_b.weights_repo_id or manifest_b.name
+                eff_ctx = args.max_seq_len if args.max_seq_len is not None else manifest_b.max_model_len
+                if manifest_b.is_diffusion or args.backend == "diffusion":
+                    from ttmx.backend.diffusion import serve_diffusion_bundle
+
+                    return serve_diffusion_bundle(
+                        manifest_b.bundle_dir,
+                        host=args.host,
+                        port=args.port,
+                        model_id=served_name,
+                        max_ctx=eff_ctx,
+                        api_key=api_key,
+                        so_override=args.baremetal_lib,
+                    )
+                import subprocess
+
+                cmd = build_bundle_serve_cmd(
+                    manifest_b,
+                    host=args.host,
+                    port=args.port,
+                    served_name=served_name,
+                    max_ctx=eff_ctx,
+                )
+                return subprocess.call(cmd)
+
         if args.backend == "fake":
             served_name = args.served_model_name or args.model
             adapter = FakeModelAdapter(max_seq_len=args.max_seq_len, model_id=served_name)

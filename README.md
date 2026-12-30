@@ -11,6 +11,19 @@ pip install --no-build-isolation --no-deps -e .
 ttmx test          # or: make test (runs all 6 CPU suites + import lint + standalone kernel lint + preflight_check)
 ```
 
+## Pulling & Serving Bare-Metal HF Bundles (`ttx.bundle/v1`)
+```bash
+# Pull any Tenstorrent bare-metal bundle from HuggingFace into ~/.cache/ttmx/bundles/
+ttmx pull Lottolabs/DiffusionGemma-26B-A4B-TT-Baremetal-P150
+ttmx list-bundles
+
+# Serve directly (auto-pulls if not cached; supports full 256K context & OpenAI tool calling)
+ttmx serve Lottolabs/DiffusionGemma-26B-A4B-TT-Baremetal-P150 --port 18098 --max-ctx 262144
+```
+
+### OpenAI Tool Calling (`tools`, `tool_choice`, `tool_calls`)
+Both the standard `ttmx` server (`ttmx/api/server.py`) and the native bare-metal diffusion server (`ttmx/backend/diffusion.py`) support OpenAI `tools`, `tool_choice` (`"auto"`, `"none"`, `"required"`, or `{"type": "function", "function": {"name": "..."}}`), multi-turn `role: "tool"` messages, structured `tool_calls` (non-streaming & SSE), and `reasoning_content` separation (`<think>`, `<|thought|>`, Gemma `thought\n`).
+
 ## Serving via `ttmx` / `emx`
 ```bash
 ttmx serve --model nemochonk --port 8010 --max-seq-len 262144
