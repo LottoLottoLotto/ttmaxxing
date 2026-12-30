@@ -6,6 +6,21 @@
 
 ---
 
+## Why `ttmx`? (`ttmx` vs `tt-cli` vs `vllm-tt-plugin`)
+
+| Dimension | `tt-cli` (`tt` / `tt-model-manager`) | `vllm-tt-plugin` (vLLM + TT-NN) | `ttmx` (TTMaxxing) |
+|---|---|---|---|
+| **Role** | Bundle & Docker container launcher (not an inference engine) | Inference backend inside vLLM / TT-Metalium | **All-in-one CLI, bundle manager, and native bare-metal / TT-NN inference engine** |
+| **Runtime Stack** | Launches Docker containers wrapping `vllm-tt-plugin` + TT-Metalium | Python vLLM + PyTorch + TT-NN + TT-Metalium + Docker | **Direct C++20 + 5-RISC Blackhole firmware** over KMD (**zero TT-Metal, zero Docker, zero PyTorch on device** for bare-metal bundles) |
+| **Pull & Serve UX** | `tt serve Lottolabs/<model>-tt-model` (requires Docker + TT-Metal image) | Manual container + vLLM CLI flags + plugin branch | **`ttmx pull diffusiongemma-26b` → `ttmx serve diffusiongemma-26b`** (built-in catalog + `ttx.bundle/v1`) |
+| **Cold Boot Time** | Minutes (Docker + TT-NN compile + trace capture) | Minutes (TT-NN graph compile + trace capture) | **`~1.9 s`** bare-metal cold boot to ready (self-heals even after `kill -9`) |
+| **Block Diffusion LLMs** | Depends on wrapped engine (no native diffusion engine) | Not supported natively (autoregressive scheduler) | **First-class native engine** (`DiffusionGemma-26B-A4B`: `132–135 ms/step`, up to `207.7 tok/s`, **256K** ctx in `18.36 / 32 GiB`) |
+| **Kernel Fusion & Quantization** | Delegated to wrapped container | Coarse TT-NN dtypes, op-by-op host dispatch | **Custom L1 mega-fusions, Dual-NOC multicast, per-op BFP4/BFP8** |
+| **OpenAI API & Tool Calling** | Delegated to vLLM inside container | Full vLLM OpenAI server (tools, guided decoding, continuous batching) | **Built-in OpenAI `/v1/chat/completions`, SSE streaming, `tools`/`tool_calls`, `reasoning_content`, Prometheus `/metrics`** |
+| **Prefix Caching** | Delegated to vLLM | vLLM paged KV prefix cache | **Bit-exact 64-token KV prefix cache + SWA ring snapshotting** (`16k` repeat prefill `9.1 s → 315 ms`, **`28.8×`** faster) |
+
+---
+
 ## Features
 
 - **Built-in Bare-Metal Model Catalog & `ttx.bundle/v1` Manager:** `ttmx list-models`, `ttmx pull <model-or-hf-repo>`, `ttmx list-bundles`, `ttmx remove-bundle`, and 1-command `ttmx serve <model>`.
