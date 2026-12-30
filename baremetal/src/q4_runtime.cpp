@@ -8,7 +8,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <thread>
 #include <unistd.h>
@@ -1007,6 +1009,90 @@ void Qwen4Runtime::read_last_hidden(uint32_t M, float *out_h) {
     }
 }
 
+// RapidTT-inspired 300W TDP AICLK pacer for sustained long-context prefill on Blackhole P150a.
+// Polls /sys/class/tenstorrent/tenstorrent!0/tt_aiclk (~14 us) between prefill chunks and inserts
+// brief rests (<= 0.3 s) before Blackhole's 300W 1-second TDP window latches its sticky 1/3 throttle.
+struct BlackholeTdpPacer {
+    static constexpr double kLeastMhz = 800.0;
+    static constexpr double kNearMhz  = 60.0;
+    static constexpr double kSteep    = 3.0;
+    static constexpr double kHorizonS = 0.8;
+    static constexpr double kLongestS = 0.3;
+    static constexpr double kEveryS   = 0.15;
+    static constexpr double kShortS   = 1.25;
+    static constexpr double kFreshS   = 3.0;
+    static constexpr double kPauseS   = 1.0;
+
+    bool enabled = true;
+    double busy_s = 0.0;
+    uint32_t rows = 0u;
+    bool has_seen = false;
+    double seen_t = 0.0;
+    double seen_mhz = 1350.0;
+    double began_t = 0.0;
+    double until_t = -kPauseS;
+
+    static double now_s() {
+        using clk = std::chrono::steady_clock;
+        return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
+    }
+
+    bool read_aiclk_mhz(double &out_mhz) {
+        std::ifstream f("/sys/class/tenstorrent/tenstorrent!0/tt_aiclk");
+        if (!f.is_open()) {
+            enabled = false;
+            return false;
+        }
+        double val = 0.0;
+        if (!(f >> val) || val <= 0.0) {
+            enabled = false;
+            return false;
+        }
+        out_mhz = val;
+        return true;
+    }
+
+    void record(double chunk_s, uint32_t chunk_rows) {
+        busy_s += chunk_s;
+        rows += chunk_rows;
+        const double now = now_s();
+        if (now - chunk_s > until_t + kPauseS) {
+            began_t = now - chunk_s;
+        }
+        until_t = now;
+    }
+
+    double maybe_rest(uint32_t remaining_rows) {
+        if (!enabled || rows == 0u || busy_s < kEveryS || remaining_rows == 0u) return 0.0;
+        const double busy = busy_s;
+        const uint32_t r = rows;
+        busy_s = 0.0;
+        rows = 0u;
+        if (double(remaining_rows) * busy < kShortS * double(r) && until_t < began_t + kFreshS) {
+            return 0.0;
+        }
+        double mhz = 0.0;
+        if (!read_aiclk_mhz(mhz)) return 0.0;
+        const double now = now_s();
+        const double then = has_seen ? seen_t : 0.0;
+        const double was = has_seen ? seen_mhz : mhz;
+        has_seen = true;
+        seen_t = now;
+        seen_mhz = mhz;
+        const double dt = std::max(now - then, 1e-4);
+        const double drop = std::max(0.0, was - mhz);
+        const double soon = mhz - kHorizonS * drop / dt;
+        const double thresh = kLeastMhz + kNearMhz;
+        if (soon >= thresh) return 0.0;
+        const double rest_s = std::min(kLongestS, busy * kSteep * (thresh - soon) / thresh);
+        if (rest_s > 0.001) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(rest_s));
+            return rest_s;
+        }
+        return 0.0;
+    }
+};
+
 DecodeStepStats Qwen4Runtime::prefill_tokens(uint32_t slot_id, const uint32_t *token_ids, uint32_t num_tokens,
                                              uint32_t start_pos, uint32_t *out_argmax, float *out_argmax_val,
                                              float *out_logits, bool skip_lm_head) {
@@ -1014,12 +1100,17 @@ DecodeStepStats Qwen4Runtime::prefill_tokens(uint32_t slot_id, const uint32_t *t
     const auto t0 = std::chrono::steady_clock::now();
     DecodeStepStats tot{};
     constexpr double kCycToMs = 1.0 / 1350000.0;
+    BlackholeTdpPacer pacer{};
+    if (const char *env = std::getenv("Q4_NO_TDP_PACE"); env && env[0] == '1') {
+        pacer.enabled = false;
+    }
 
     std::vector<float> emb_f32(size_t(Q4_PF_MAX_N) * kDim);
     std::vector<float> ple_f32(size_t(Q4_PF_MAX_N) * kDim);
     std::vector<float> rope_cs(size_t(Q4_PF_MAX_N) * 64u);
 
     for (uint32_t off = 0u; off < num_tokens; off += Q4_PF_MAX_N) {
+        const auto tc0 = std::chrono::steady_clock::now();
         const uint32_t N = (num_tokens - off < Q4_PF_MAX_N) ? (num_tokens - off) : Q4_PF_MAX_N;
         const bool is_last = (off + N == num_tokens);
         const uint32_t pos0 = start_pos + off;
@@ -1084,6 +1175,9 @@ DecodeStepStats Qwen4Runtime::prefill_tokens(uint32_t slot_id, const uint32_t *t
                 sess_.read_dram(0u, 0u, scratch_dram_addr_ + Q4_DSCR_LOGITS, out_logits, size_t(kVocabSize) * 4u);
             }
         }
+        const double chunk_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+        pacer.record(chunk_s, N);
+        pacer.maybe_rest((off + N < num_tokens) ? (num_tokens - (off + N)) : 0u);
     }
     tot.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return tot;
@@ -1097,6 +1191,10 @@ DecodeStepStats Qwen4Runtime::prefill_tokens_with_taps(uint32_t slot_id, const u
     const auto t0 = std::chrono::steady_clock::now();
     DecodeStepStats tot{};
     constexpr double kCycToMs = 1.0 / 1350000.0;
+    BlackholeTdpPacer pacer{};
+    if (const char *env = std::getenv("Q4_NO_TDP_PACE"); env && env[0] == '1') {
+        pacer.enabled = false;
+    }
 
     // Fast single-pass path for ANY prompt length: run full Q4_PF_MAX_N (2048) chunks, capturing the final <=128
     // tokens' DFlash-2 taps in-place on the last chunk (zero extra Q4_CMD_PREFILL call, full 1,620 tok/s prefill!).
@@ -1105,6 +1203,7 @@ DecodeStepStats Qwen4Runtime::prefill_tokens_with_taps(uint32_t slot_id, const u
     std::vector<float> rope_cs(size_t(Q4_PF_MAX_N) * 64u);
 
     for (uint32_t off = 0u; off < num_tokens; off += Q4_PF_MAX_N) {
+        const auto tc0 = std::chrono::steady_clock::now();
         const uint32_t N = (num_tokens - off < Q4_PF_MAX_N) ? (num_tokens - off) : Q4_PF_MAX_N;
         const bool is_last = (off + N == num_tokens);
         const uint32_t pos0 = start_pos + off;
@@ -1181,6 +1280,9 @@ DecodeStepStats Qwen4Runtime::prefill_tokens_with_taps(uint32_t slot_id, const u
                 sess_.read_dram(0u, 0u, scratch_dram_addr_ + Q4_DSCR_LOGITS, out_logits, size_t(kVocabSize) * 4u);
             }
         }
+        const double chunk_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+        pacer.record(chunk_s, N);
+        pacer.maybe_rest((off + N < num_tokens) ? (num_tokens - (off + N)) : 0u);
     }
     tot.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return tot;

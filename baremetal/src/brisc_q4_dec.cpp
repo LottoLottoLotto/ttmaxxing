@@ -229,7 +229,7 @@ static inline void noc0_write_nb(uint32_t dst_coord, uint32_t dst_addr, uint32_t
     PHYS_WR32(base + NOC_RET_ADDR_MID, 0u);
     PHYS_WR32(base + NOC_RET_ADDR_HI, dst_coord);
     PHYS_WR32(base + NOC_PACKET_TAG, 9u << 10);
-    PHYS_WR32(base + NOC_CTRL, 0x02u | 0x10u | 0x80u | (1u << 13));
+    PHYS_WR32(base + NOC_CTRL, 0x02u | 0x10u | 0x80u | (2u << 13));
     PHYS_WR32(base + NOC_AT_LEN_BE, bytes);
     PHYS_WR32(base + NOC_CMD_CTRL, 1u);
 }
@@ -263,7 +263,7 @@ static inline void noc0_wait_writes() {
         PHYS_WR32(base + NOC_RET_ADDR_MID, 0u);
         PHYS_WR32(base + NOC_RET_ADDR_HI, dst_coord);
         PHYS_WR32(base + NOC_PACKET_TAG, 9u << 10);
-        PHYS_WR32(base + NOC_CTRL, 0x02u | 0x10u | 0x80u | (1u << 13));
+        PHYS_WR32(base + NOC_CTRL, 0x02u | 0x10u | 0x80u | (2u << 13));
         PHYS_WR32(base + NOC_AT_LEN_BE, ch);
         PHYS_WR32(base + NOC_CMD_CTRL, 1u);
         while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {}
@@ -317,7 +317,7 @@ static inline void noc1_write_l1_nb(uint32_t dst_noc1, uint32_t dst_addr, uint32
     PHYS_WR32(base + NOC_RET_ADDR_MID, 0u);
     PHYS_WR32(base + NOC_RET_ADDR_HI, dst_noc1);
     PHYS_WR32(base + NOC_PACKET_TAG, 14u << 10);
-    PHYS_WR32(base + NOC_CTRL, 0x02u | 0x10u | 0x80u | (1u << 13));
+    PHYS_WR32(base + NOC_CTRL, 0x02u | 0x10u | 0x80u | (3u << 13));
     PHYS_WR32(base + NOC_AT_LEN_BE, bytes);
     PHYS_WR32(base + NOC_CMD_CTRL, 1u);
     ++wr_issued;
@@ -349,7 +349,7 @@ static inline void noc0_write_posted(uint32_t dst_noc0, uint32_t dst_addr, uint3
     PHYS_WR32(base + NOC_RET_ADDR_MID, 0u);
     PHYS_WR32(base + NOC_RET_ADDR_HI, dst_noc0);
     PHYS_WR32(base + NOC_PACKET_TAG, 0u);
-    PHYS_WR32(base + NOC_CTRL, 0x02u | 0x80u); // posted unicast write (zero ACK round-trip!)
+    PHYS_WR32(base + NOC_CTRL, 0x02u | 0x80u | (2u << 13)); // posted unicast write on VC 2 (zero ACK round-trip!)
     PHYS_WR32(base + NOC_AT_LEN_BE, bytes);
     PHYS_WR32(base + NOC_CMD_CTRL, 1u);
     ++posted;
