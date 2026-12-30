@@ -745,10 +745,11 @@ static void run_mvmul_trisc1() {
         tensix_instruction(TT_OP_REPLAY(h ? 8u : 0u, rep_len, 0u, 1u));
         for (uint32_t p = 0u; p < n_ph; ++p) {
             const bool last = (p + 1u == n_ph);
+            // RapidTT 4-slot phase/sub-tile split accumulation (eliminates FPU Dst RAW stalls on HiFi2 & LoFi)
             tensix_instruction(TT_OP_MVMUL(0u, bc, 2u, d + 0u));
             tensix_instruction(TT_OP_MVMUL(0u, bc, 2u, d + 8u));
-            tensix_instruction(TT_OP_MVMUL(0u, bc, 2u, d + 0u));
-            tensix_instruction(TT_OP_MVMUL(last ? 3u : 0u, bc, last ? 7u : 4u, d + 8u));
+            tensix_instruction(TT_OP_MVMUL(0u, bc, 2u, d + 16u));
+            tensix_instruction(TT_OP_MVMUL(last ? 3u : 0u, bc, last ? 7u : 4u, d + 24u));
         }
     }
     wait_tensix(WAIT_FPU | WAIT_SFPU);
@@ -772,7 +773,12 @@ static void run_mvmul_trisc1() {
         TTI_STALLWAIT(STALL_SFPU, WAIT_FPU);
         for (uint32_t eo = 0u; eo < lim; eo += 2u) {
             tensix_instruction(TT_OP_SFPLOAD(0u, 3u, 0u, db + eo));
-            tensix_instruction(TT_OP_SFPLOAD(2u, 3u, 0u, db + 8u + eo));
+            tensix_instruction(TT_OP_SFPLOAD(1u, 3u, 0u, db + 8u + eo));
+            tensix_instruction(TT_OP_SFPLOAD(2u, 3u, 0u, db + 16u + eo));
+            tensix_instruction(TT_OP_SFPLOAD(3u, 3u, 0u, db + 24u + eo));
+            TTI_SFPADD(10u, 0u, 1u, 0u, 0u);
+            TTI_SFPADD(10u, 2u, 3u, 2u, 0u);
+            TTI_SFPNOP;
             TTI_SFPADD(10u, 0u, 2u, 0u, 0u);
             tensix_instruction(TT_OP_SFPSTORE(0u, 3u, 0u, db + eo));
         }

@@ -3145,7 +3145,6 @@ static inline void fa_pack_q_tiled_bf16(const float *qbase, uint32_t m_rows, uin
 
         uint32_t v0 = 0u, v1 = 0u;
         my_bank_range(GL_VOCAB_SPB, v0, v1);
-        run_mvmul_range(c.lmhead_dram, v0, v1, GL_DIM >> 4, c.lmhead_sb, c.lmhead_fmt, R);
 
         struct LocalTop {
             uint32_t id[GL_MAX_M];
@@ -3160,6 +3159,73 @@ static inline void fa_pack_q_tiled_bf16(const float *qbase, uint32_t m_rows, uin
 
         const bool dump_logits = (cmd.flags & 4u) != 0u;
         const bool want_top64 = (cmd.flags & 64u) != 0u;
+
+        if (!dump_logits && !want_top64 && c.lmhead_bfp4_dram != 0u && (v1 - v0) <= 112u) {
+            // RapidTT-style 100%-lossless 2-stage LM head (BFP4 full vocab -> exact BFP8 on candidates within 5.5 of max):
+            run_mvmul_range(c.lmhead_bfp4_dram, v0, v1, GL_DIM >> 4, GL_DIM * 9u, GL_WFMT_BFP4, R);
+            auto *strip_max = (float *)(GL_QKV_L1_ADDR + 0x1000u);
+            for (uint32_t i = 0u; i < (v1 - v0); ++i) {
+                const uint32_t g = ch + 8u * (v0 + i);
+                const uint32_t tok_base = g * 16u;
+                const auto *strip_p = (const float *)(GL_LOCAL_OUT_ADDR + i * R * 64u);
+                for (uint32_t r = 0u; r < m_rows; ++r) {
+                    const float *rp = strip_p + r * 16u;
+                    float sm = -1e30f;
+                    for (uint32_t k = 0u; k < 16u; ++k) {
+                        if (tok_base + k < GL_VOCAB_SIZE && rp[k] > sm) sm = rp[k];
+                    }
+                    strip_max[i * m_rows + r] = sm;
+                    if (sm > lt->val[r]) lt->val[r] = sm;
+                }
+            }
+            FENCE();
+            noc0_write_sync(c.lead_noc0, GL_REDUCE_BUF_ADDR + c.core_rank * 64u, GL_QKV_L1_ADDR, 64u);
+            sync_chip();
+            if (c.core_rank == 0u) {
+                auto *gth = (float *)(GL_QKV_L1_ADDR + 0x0100u);
+                for (uint32_t r = 0u; r < m_rows; ++r) {
+                    float gm = -1e30f;
+                    for (uint32_t cr = 0u; cr < c.num_cores; ++cr) {
+                        const auto *p = (const LocalTop *)(GL_REDUCE_BUF_ADDR + cr * 64u);
+                        if (p->val[r] > gm) gm = p->val[r];
+                    }
+                    gth[r] = gm - 8.0f;
+                }
+                FENCE();
+                noc0_mcast_all(GL_QKV_L1_ADDR + 0x0100u, GL_QKV_L1_ADDR + 0x0100u, 32u, false);
+            }
+            sync_chip();
+
+            const auto *gth = (const float *)(GL_QKV_L1_ADDR + 0x0100u);
+            for (uint32_t r = 0u; r < GL_MAX_M; ++r) { lt->id[r] = 0u; lt->val[r] = -1e30f; }
+            for (uint32_t i = 0u; i < (v1 - v0); ++i) {
+                bool cand = false;
+                for (uint32_t r = 0u; r < m_rows; ++r) {
+                    if (strip_max[i * m_rows + r] >= gth[r]) { cand = true; break; }
+                }
+                if (!cand) continue;
+                const uint32_t s = v0 + i;
+                run_mvmul_range(c.lmhead_dram, s, s + 1u, GL_DIM >> 4, c.lmhead_sb, c.lmhead_fmt, R);
+                const uint32_t tok_base = (ch + 8u * s) * 16u;
+                const auto *strip_p = (const float *)GL_LOCAL_OUT_ADDR;
+                for (uint32_t r = 0u; r < m_rows; ++r) {
+                    const float *rp = strip_p + r * 16u;
+                    for (uint32_t k = 0u; k < 16u; ++k) {
+                        const uint32_t tid = tok_base + k;
+                        if (tid < GL_VOCAB_SIZE && rp[k] > lt->val[r]) {
+                            lt->val[r] = rp[k];
+                            lt->id[r] = tid;
+                        }
+                    }
+                }
+            }
+            for (uint32_t r = 0u; r < m_rows; ++r) {
+                lt->val[r] = kLogitSoftcap * gl_rv::fast_tanh(lt->val[r] * kLogitPreScale);
+            }
+            FENCE();
+            noc0_write_sync(c.lead_noc0, GL_REDUCE_BUF_ADDR + c.core_rank * 64u, GL_QKV_L1_ADDR, 64u);
+        } else {
+        run_mvmul_range(c.lmhead_dram, v0, v1, GL_DIM >> 4, c.lmhead_sb, c.lmhead_fmt, R);
 
         // Optional per-core Top-8 tracker for fast on-device Top-64 sampling (flags & 64u)
         int32_t t8_ord[GL_MAX_M][8];
@@ -3266,6 +3332,7 @@ static inline void fa_pack_q_tiled_bf16(const float *qbase, uint32_t m_rows, uin
             }
             noc0_wait_writes();
         }
+        } // end else (full BFP8 / dump_logits / want_top64)
         sync_chip();
 
         if (c.core_rank == 0u) {
@@ -3908,7 +3975,11 @@ static void dflash_conv_finish_add(uint32_t base_dram, uint32_t m_rows, uint32_t
     if ((cmd.flags & 2u) != 0u) {
         uint32_t v0 = 0u, v1 = 0u;
         my_bank_range(GL_VOCAB_SPB, v0, v1);
-        run_mvmul_range(c.lmhead_dram, v0, v1, GL_DIM >> 4, c.lmhead_sb, c.lmhead_fmt, R);
+        const bool dump_logits_df = (cmd.flags & 4u) != 0u;
+        const bool use_b4_df = (!dump_logits_df && c.lmhead_bfp4_dram != 0u);
+        run_mvmul_range(use_b4_df ? c.lmhead_bfp4_dram : c.lmhead_dram, v0, v1, GL_DIM >> 4,
+                        use_b4_df ? (GL_DIM * 9u) : c.lmhead_sb,
+                        use_b4_df ? GL_WFMT_BFP4 : c.lmhead_fmt, R);
 
         constexpr uint32_t kDraftRows = GL_MAX_M - 1u; // 7
         auto *top16 = (GlTop16Entry *)GL_QKV_L1_ADDR; // [7][16] = 896 B

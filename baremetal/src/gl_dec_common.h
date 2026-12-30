@@ -289,6 +289,7 @@ struct alignas(64) GlDecCfg {
     uint32_t lmhead_dram;        // per-bank offset
     uint32_t lmhead_fmt;         // GL_WFMT_BFP8 or GL_WFMT_BFP4
     uint32_t lmhead_sb;          // strip bytes
+    uint32_t lmhead_bfp4_dram;   // optional BFP4 copy of lm_head for lossless 2-stage screening & 2x DFlash2 (0=off)
 
     uint32_t all_coords[GL_MAX_CORES]; // NOC0 coords of all active cores
 };

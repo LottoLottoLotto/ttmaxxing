@@ -9,7 +9,9 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -254,6 +256,56 @@ void GlimmerRuntime::load_weights_to_dram() {
     {
         uint32_t fmt = 0u, sb = 0u;
         lmhead_dram_ = upload_striped("lm_head", fmt, sb);
+        lmhead_bfp4_dram_ = 0u;
+        if (fmt == GL_WFMT_BFP8 && !(std::getenv("GL_NO_2STAGE_LMH") && std::getenv("GL_NO_2STAGE_LMH")[0] == '1')) {
+            // Upload compact BFP4 copy of lm_head (94.6 MiB/bank) for lossless 2-stage screening & 2x DFlash2!
+            const GlqEntry &e = reader_->find("lm_head");
+            const uint32_t spb = GL_VOCAB_SPB;
+            constexpr uint32_t kKTiles = GL_DIM >> 4; // 416
+            constexpr uint32_t kExpB = kKTiles * 16u; // 6656
+            constexpr uint32_t kDat8 = kKTiles * 256u;
+            constexpr uint32_t kDat4 = kKTiles * 128u;
+            constexpr uint32_t kSb8 = kExpB + kDat8;
+            constexpr uint32_t kSb4 = kExpB + kDat4;
+            if (e.strip_bytes == kSb8) {
+                const size_t bank_b8 = size_t(spb) * kSb8;
+                const size_t bank_b4 = size_t(spb) * kSb4;
+                bank_buf.resize(bank_b8);
+                std::vector<uint8_t> b4_buf(bank_b4);
+                const uint32_t addr = bank_off;
+                auto cvt_nibble = [](uint8_t v) -> uint8_t {
+                    uint32_t mag = v & 0x7Fu;
+                    uint32_t m4 = (mag + 8u) >> 4;
+                    if (m4 > 7u) m4 = 7u;
+                    return m4 ? uint8_t(((v & 0x80u) >> 4) | m4) : 0u;
+                };
+                for (uint32_t b = 0u; b < kNumBanks; ++b) {
+                    reader_->read_bank(e, b, bank_buf.data(), bank_b8, true);
+                    for (uint32_t s = 0u; s < spb; ++s) {
+                        const uint8_t *src = bank_buf.data() + size_t(s) * kSb8;
+                        uint8_t *dst = b4_buf.data() + size_t(s) * kSb4;
+                        // Glimmer strips are chunked in blocks of up to 128 K-tiles (128, 128, 128, 32 for K=6656)!
+                        for (uint32_t t0 = 0u; t0 < kKTiles; t0 += 128u) {
+                            const uint32_t ct = std::min(128u, kKTiles - t0);
+                            const uint32_t c_exp = ct * 16u;
+                            const uint32_t c_dat8 = ct * 256u;
+                            const uint32_t c_dat4 = ct * 128u;
+                            std::memcpy(dst, src, c_exp);
+                            const uint8_t *sd = src + c_exp;
+                            uint8_t *dd = dst + c_exp;
+                            for (uint32_t j = 0u; j < c_dat4; ++j) {
+                                dd[j] = uint8_t(cvt_nibble(sd[2u * j]) | (cvt_nibble(sd[2u * j + 1u]) << 4));
+                            }
+                            src += c_exp + c_dat8;
+                            dst += c_exp + c_dat4;
+                        }
+                    }
+                    sess_.write_dram(0u, b, addr, b4_buf.data(), bank_b4);
+                }
+                bank_off = align_up32(bank_off + uint32_t(bank_b4), 4096u);
+                lmhead_bfp4_dram_ = addr;
+            }
+        }
     }
 
     for (uint32_t l = 0u; l < num_layers_; ++l) {
@@ -401,6 +453,7 @@ void GlimmerRuntime::boot_decode_firmware() {
         cfg.lmhead_dram = lmhead_dram_;
         cfg.lmhead_fmt = lmh_fmt;
         cfg.lmhead_sb = e_lmh.strip_bytes;
+        cfg.lmhead_bfp4_dram = lmhead_bfp4_dram_;
         for (uint32_t cj = 0u; cj < nc && cj < GL_MAX_CORES; ++cj) {
             cfg.all_coords[cj] = g.coords[cj];
         }
@@ -852,6 +905,58 @@ void GlimmerRuntime::read_last_hidden(float *out_h) {
     }
 }
 
+struct GlBlackholeTdpPacer {
+    static constexpr double kLeastMhz = 800.0;
+    static constexpr double kNearMhz = 60.0;
+    static constexpr double kSteep = 3.0;
+    static constexpr double kHorizonS = 0.8;
+    static constexpr double kLongestS = 0.3;
+    static constexpr double kEveryS = 0.15;
+    static constexpr double kShortS = 1.25;
+    static constexpr double kFreshS = 3.0;
+    static constexpr double kPauseS = 1.0;
+
+    bool enabled = true;
+    double busy_s = 0.0;
+    uint32_t rows = 0u;
+    bool has_seen = false;
+    double seen_t = 0.0;
+    double seen_mhz = 1350.0;
+    double began_t = 0.0;
+    double until_t = -kPauseS;
+
+    static double now_s() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    bool read_aiclk_mhz(double &out_mhz) {
+        std::ifstream f("/sys/class/tenstorrent/tenstorrent!0/tt_aiclk");
+        if (!f.is_open() || !(f >> out_mhz) || out_mhz <= 0.0) { enabled = false; return false; }
+        return true;
+    }
+    void record(double chunk_s, uint32_t chunk_rows) {
+        busy_s += chunk_s; rows += chunk_rows;
+        const double now = now_s();
+        if (now - chunk_s > until_t + kPauseS) began_t = now - chunk_s;
+        until_t = now;
+    }
+    void maybe_rest(uint32_t remaining_rows) {
+        if (!enabled || rows == 0u || busy_s < kEveryS || remaining_rows == 0u) return;
+        const double busy = busy_s; const uint32_t r = rows; busy_s = 0.0; rows = 0u;
+        if (double(remaining_rows) * busy < kShortS * double(r) && until_t < began_t + kFreshS) return;
+        double mhz = 0.0;
+        if (!read_aiclk_mhz(mhz)) return;
+        const double now = now_s();
+        const double then = has_seen ? seen_t : 0.0;
+        const double was = has_seen ? seen_mhz : mhz;
+        has_seen = true; seen_t = now; seen_mhz = mhz;
+        const double soon = mhz - kHorizonS * std::max(0.0, was - mhz) / std::max(now - then, 1e-4);
+        const double thresh = kLeastMhz + kNearMhz;
+        if (soon >= thresh) return;
+        const double rest_s = std::min(kLongestS, busy * kSteep * (thresh - soon) / thresh);
+        if (rest_s > 0.001) std::this_thread::sleep_for(std::chrono::duration<double>(rest_s));
+    }
+};
+
 double GlimmerRuntime::prefill_tokens(const uint32_t *token_ids, uint32_t num_tokens, uint32_t start_pos,
                                       const uint16_t *block_ids, uint32_t num_blocks, uint32_t &out_last_top1,
                                       float *out_last_logits, bool run_final_lm_head, bool capture_dflash_ctx,
@@ -859,6 +964,10 @@ double GlimmerRuntime::prefill_tokens(const uint32_t *token_ids, uint32_t num_to
     if (num_tokens == 0u) {
         return 0.0;
     }
+    if (start_pos == 0u) copy_drafter_.reset();
+    copy_drafter_.add(token_ids, num_tokens);
+    GlBlackholeTdpPacer pacer{};
+    if (const char *env = std::getenv("GL_NO_TDP_PACE"); env && env[0] == '1') pacer.enabled = false;
     const auto t0 = std::chrono::steady_clock::now();
     set_page_table(0u, block_ids, num_blocks);
     const uint32_t total_end = start_pos + num_tokens;
@@ -883,8 +992,11 @@ double GlimmerRuntime::prefill_tokens(const uint32_t *token_ids, uint32_t num_to
             const bool is_last = (done + chunk == num_tokens);
             const bool do_lmh = is_last && run_final_lm_head;
             const bool want_ctx = need_ctx && (start_pos + done + chunk > df_win_start);
+            const auto tc0 = std::chrono::steady_clock::now();
             prefill_chunk_64(token_ids + done, chunk, start_pos + done, out_last_top1,
                              do_lmh ? out_last_logits : nullptr, do_lmh, want_ctx);
+            pacer.record(std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count(), chunk);
+            pacer.maybe_rest((done + chunk < num_tokens) ? (num_tokens - (done + chunk)) : 0u);
             if (want_ctx) {
                 if (dflash_batch_slot >= 0) {
                     for (uint32_t off = 0u; off < chunk; off += GL_MAX_M32) {
@@ -1255,7 +1367,12 @@ void GlimmerRuntime::dflash_spec_step(uint32_t anchor_id, uint32_t anchor_pos, u
                                       uint32_t &out_n_emitted, double &out_draft_ms, double &out_verify_ms,
                                       double &out_ctx_ms) {
     uint32_t drafts[7]{};
-    out_draft_ms = dflash_propose_7(anchor_id, anchor_pos, ctx_len, drafts);
+    const bool allow_copy = !(std::getenv("GL_NO_COPY_DRAFT") && std::getenv("GL_NO_COPY_DRAFT")[0] == '1');
+    if (allow_copy && copy_drafter_.propose(anchor_id, drafts, 7u)) {
+        out_draft_ms = 0.0;
+    } else {
+        out_draft_ms = dflash_propose_7(anchor_id, anchor_pos, ctx_len, drafts);
+    }
 
     uint32_t block[GL_MAX_M]{}, pos[GL_MAX_M]{}, slen[GL_MAX_M]{}, target_top1[GL_MAX_M]{};
     block[0] = anchor_id;
@@ -1276,6 +1393,7 @@ void GlimmerRuntime::dflash_spec_step(uint32_t anchor_id, uint32_t anchor_pos, u
     }
     out_emitted[acc] = target_top1[acc];
     out_n_emitted = acc + 1u;
+    copy_drafter_.add(block, out_n_emitted);
 
     out_ctx_ms = dflash_append_ctx(out_n_emitted, pos);
 }
