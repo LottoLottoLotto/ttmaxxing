@@ -118,6 +118,19 @@ emx engine validate deploy/emx/ttmx.yaml
 
 ---
 
+## Bare-Metal C++20 / RISC-V Source (`baremetal/`)
+
+Full source for all five bare-metal Blackhole inference engines lives in [`baremetal/`](baremetal/README.md) (compiled directly with `g++` + Tenstorrent SFPI `riscv-tt-elf-g++`, zero TT-Metal):
+
+- **DiffusionGemma-26B-A4B-it** (`brisc_dg.cpp`, `worker_dg.cpp`, `dg_runtime.cpp`, `libdg_regen.so`)
+- **Qwen4-35B-A3B** (`brisc_q4_dec.cpp`, `worker_q4_dec.cpp`, `q4_runtime.cpp`, `libqwen4_regen.so`)
+- **Inkling-2-Mini + 3L MTP** (`brisc_ink_dec.cpp`, `worker_ink_dec.cpp`, `ink_runtime.cpp`, `libinkling2_regen.so`)
+- **Muse-Glimmer-1.5-30B** (`brisc_gl_dec.cpp`, `worker_gl_dec.cpp`, `gl_runtime.cpp`, `libglimmer_regen.so`)
+- **NemoChonk-Nano-95B** (`brisc_nc_{dec,pf,vis}.cpp`, `worker_nc_dec.cpp`, `nc_runtime.cpp`)
+- **4-Metric Quantization Evaluator** (`baremetal/tools/quant_quality_eval.py` — TV, CVaR 1%/10%, LDD, Confident Flips)
+
+---
+
 ## CLI Reference
 
 ```bash
