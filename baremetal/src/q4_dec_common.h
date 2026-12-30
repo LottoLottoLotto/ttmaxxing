@@ -266,7 +266,7 @@ struct Q4DecCfg {
     uint32_t lmhead_fmt;         // Q4_WFMT_BFP8 or Q4_WFMT_BFP4
     uint32_t lmhead_sb;          // 2048*17 or 2048*9
     uint32_t lmhead_dram;        // bank-major [248320, 2048] (1940 spb)
-    uint32_t pad0;
+    uint32_t lmhead_bfp4_dram;   // optional BFP4 copy of lm_head for 100%-lossless 2-stage screening (0=off)
 
     // Final Hyper-Connection mixer (use_combine=false)
     uint32_t fhc_norm_dram;

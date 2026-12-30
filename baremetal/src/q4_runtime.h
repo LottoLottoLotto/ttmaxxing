@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "q4_dec_common.h"
@@ -119,6 +120,7 @@ class Qwen4Runtime {
 
     uint32_t scratch_dram_addr_ = 0u;
     uint32_t lmhead_dram_ = 0u;
+    uint32_t lmhead_bfp4_dram_ = 0u;
     uint32_t lmhead_fmt_ = Q4_WFMT_BFP8;
     uint32_t lmhead_sb_ = 0u;
     uint32_t fhc_norm_dram_ = 0u;
@@ -136,10 +138,89 @@ class Qwen4Runtime {
     uint32_t gdn_rb_conv_base_ = 0u;
     uint32_t ple_rb_conv_base_ = 0u;
 
+    // RapidTT-inspired O(1) rolling-hash prompt-copy n-gram drafter (0 ms drafter cost on code/RAG/edits!)
+    struct PromptCopyDrafter {
+        static constexpr uint32_t kLeast = 8u;
+        static constexpr uint32_t kMost  = 32u;
+        static constexpr uint32_t kPlaces = 32u;
+        static constexpr uint64_t kMul   = 0x9E3779B97F4A7C15ULL;
+
+        std::vector<uint32_t> text;
+        std::vector<uint32_t> prev_pos;
+        std::unordered_map<uint64_t, uint32_t> newest;
+        uint64_t hash = 0ULL;
+        uint64_t out_pow = 0ULL;
+
+        PromptCopyDrafter() {
+            uint64_t p = 1ULL;
+            for (uint32_t i = 0u; i < kLeast; ++i) p *= kMul;
+            out_pow = p;
+        }
+
+        void reset() {
+            text.clear();
+            prev_pos.clear();
+            newest.clear();
+            hash = 0ULL;
+        }
+
+        void add(const uint32_t *toks, uint32_t n) {
+            for (uint32_t i = 0u; i < n; ++i) {
+                const uint32_t t = toks[i];
+                const uint64_t sub = (text.size() >= kLeast) ? (uint64_t(text[text.size() - kLeast]) * out_pow) : 0ULL;
+                hash = hash * kMul + uint64_t(t) - sub;
+                text.push_back(t);
+                uint32_t prev = 0u;
+                if (text.size() >= kLeast) {
+                    auto it = newest.find(hash);
+                    if (it != newest.end()) prev = it->second;
+                    newest[hash] = uint32_t(text.size()); // 1-based end index
+                }
+                prev_pos.push_back(prev);
+            }
+        }
+
+        // Propose `limit` draft tokens following `anchor_id` (which is NOT yet appended to `text`).
+        // Returns true if a >= kLeast suffix match with >= 4 continuation tokens was found.
+        bool propose(uint32_t anchor_id, uint32_t *out, uint32_t limit) const {
+            if (text.size() + 1u < kLeast || limit == 0u) return false;
+            const uint64_t sub = (text.size() >= kLeast) ? (uint64_t(text[text.size() - kLeast]) * out_pow) : 0ULL;
+            const uint64_t h = hash * kMul + uint64_t(anchor_id) - sub;
+            auto it = newest.find(h);
+            if (it == newest.end()) return false;
+
+            const uint32_t n_hist = uint32_t(text.size());
+            uint32_t best_len = 0u;
+            uint32_t best_end = 0u;
+            uint32_t cur = it->second;
+            for (uint32_t tries = 0u; cur > 0u && tries < kPlaces; ++tries) {
+                if (cur < n_hist) { // need at least 1 continuation token after `cur`
+                    if (text[cur - 1u] == anchor_id) {
+                        uint32_t m = 1u;
+                        const uint32_t max_m = std::min({cur, n_hist + 1u, kMost});
+                        while (m < max_m && text[cur - 1u - m] == text[n_hist - m]) ++m;
+                        if (m >= kLeast && m > best_len) {
+                            best_len = m;
+                            best_end = cur;
+                            if (best_len >= kMost) break;
+                        }
+                    }
+                }
+                cur = prev_pos[cur - 1u];
+            }
+            if (best_len < kLeast || best_end + 4u > n_hist) return false;
+            for (uint32_t i = 0u; i < limit; ++i) {
+                out[i] = (best_end + i < n_hist) ? text[best_end + i] : text[n_hist - 1u];
+            }
+            return true;
+        }
+    };
+
     Q4LayerDesc layers_[Q4_NUM_LAYERS]{};
     Q4DflashDesc dflash_desc_{};
     std::vector<std::array<uint32_t, 2>> ple_hist_;
     std::vector<uint32_t> df_ctx_start_;
+    std::vector<PromptCopyDrafter> copy_drafters_;
     std::vector<float> inv_freq_;
     std::vector<float> df_inv_freq_;
     std::vector<float> sel_hidden_proj_;

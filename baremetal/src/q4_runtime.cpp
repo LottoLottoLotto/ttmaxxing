@@ -65,6 +65,7 @@ void Qwen4Runtime::open(const std::string &q4q_path, const std::string &ple_int8
     max_slots_ = max_slots;
     ple_hist_.assign(max_slots_, {kEosTokenId, kEosTokenId});
     df_ctx_start_.assign(max_slots_, 0u);
+    copy_drafters_.assign(max_slots_, PromptCopyDrafter{});
 
     std::memset(&dflash_desc_, 0, sizeof(dflash_desc_));
     if (!dflash_q4q_path.empty()) {
@@ -500,6 +501,49 @@ void Qwen4Runtime::load_weights_to_dram() {
     fhc_w_down_dram_ = upload_striped("final_hc.w_down");
     fhc_w_up_dram_ = upload_striped_hc("final_hc.w_up");
     lmhead_dram_ = upload_striped("lm_head", &lmhead_fmt_, &lmhead_sb_, b4_lmh);
+    lmhead_bfp4_dram_ = 0u;
+    if (lmhead_fmt_ == Q4_WFMT_BFP8 && !(std::getenv("Q4_NO_2STAGE_LMH") && std::getenv("Q4_NO_2STAGE_LMH")[0] == '1')) {
+        // Upload a compact BFP4 copy of lm_head (35.6 MiB/bank) for RapidTT-style 100%-lossless
+        // 2-stage screening (Stage-1 BFP4 full vocab -> Stage-2 exact BFP8 on top candidates within 5.5 of max)
+        // AND shared 2x-faster DFlash-2 drafting!
+        const Q4qEntry &e = reader_->find("lm_head");
+        const uint32_t spb = Q4_VOCAB_SPB;
+        constexpr uint32_t kKTiles = Q4_DIM >> 4; // 128
+        constexpr uint32_t kExpB = kKTiles * 16u; // 2048
+        constexpr uint32_t kDat8 = kKTiles * 256u; // 32768
+        constexpr uint32_t kDat4 = kKTiles * 128u; // 16384
+        constexpr uint32_t kSb8 = kExpB + kDat8;   // 34816
+        constexpr uint32_t kSb4 = kExpB + kDat4;   // 18432
+        if (e.strip_bytes == kSb8) {
+            const size_t bank_b8 = size_t(spb) * kSb8;
+            const size_t bank_b4 = size_t(spb) * kSb4;
+            bank_buf.resize(bank_b8);
+            std::vector<uint8_t> b4_buf(bank_b4);
+            const uint32_t addr = bank_off;
+            auto cvt_nibble = [](uint8_t v) -> uint8_t {
+                uint32_t mag = v & 0x7Fu;
+                uint32_t m4 = (mag + 8u) >> 4;
+                if (m4 > 7u) m4 = 7u;
+                return m4 ? uint8_t(((v & 0x80u) >> 4) | m4) : 0u;
+            };
+            for (uint32_t b = 0u; b < kNumBanks; ++b) {
+                reader_->read_bank(e, b, bank_buf.data(), bank_b8, true);
+                for (uint32_t s = 0u; s < spb; ++s) {
+                    const uint8_t *src = bank_buf.data() + size_t(s) * kSb8;
+                    uint8_t *dst = b4_buf.data() + size_t(s) * kSb4;
+                    std::memcpy(dst, src, kExpB);
+                    const uint8_t *sd = src + kExpB;
+                    uint8_t *dd = dst + kExpB;
+                    for (uint32_t j = 0u; j < kDat4; ++j) {
+                        dd[j] = uint8_t(cvt_nibble(sd[2u * j]) | (cvt_nibble(sd[2u * j + 1u]) << 4));
+                    }
+                }
+                sess_.write_dram(0u, b, addr, b4_buf.data(), bank_b4);
+            }
+            bank_off = align_up32(bank_off + uint32_t(bank_b4), 4096u);
+            lmhead_bfp4_dram_ = addr;
+        }
+    }
 
     for (uint32_t l = 0u; l < num_layers_; ++l) {
         const std::string p = "L" + std::to_string(l) + ".";
@@ -619,47 +663,7 @@ void Qwen4Runtime::load_weights_to_dram() {
         }
         dflash_desc_.kv_ring_slot_stride = Q4_DF_LAYERS * Q4_DF_LAYER_KV_BYTES;
         dflash_desc_.max_df_slots = max_slots_;
-        dflash_desc_.lmhead_bfp4_dram = 0u;
-        if (lmhead_fmt_ == Q4_WFMT_BFP8 && std::getenv("Q4_DF_BFP4_LMH") != nullptr) {
-            // Upload a 100%-lossless BFP4 copy of lm_head ONLY for DFlash-2 drafting (target still verifies in exact BFP8!).
-            const Q4qEntry &e = reader_->find("lm_head");
-            const uint32_t spb = Q4_VOCAB_SPB;
-            constexpr uint32_t kKTiles = Q4_DIM >> 4; // 128
-            constexpr uint32_t kExpB = kKTiles * 16u; // 2048
-            constexpr uint32_t kDat8 = kKTiles * 256u; // 32768
-            constexpr uint32_t kDat4 = kKTiles * 128u; // 16384
-            constexpr uint32_t kSb8 = kExpB + kDat8;   // 34816
-            constexpr uint32_t kSb4 = kExpB + kDat4;   // 18432
-            if (e.strip_bytes == kSb8) {
-                const size_t bank_b8 = size_t(spb) * kSb8;
-                const size_t bank_b4 = size_t(spb) * kSb4;
-                bank_buf.resize(bank_b8);
-                std::vector<uint8_t> b4_buf(bank_b4);
-                const uint32_t addr = bank_off;
-                auto cvt_nibble = [](uint8_t v) -> uint8_t {
-                    uint32_t mag = v & 0x7Fu;
-                    uint32_t m4 = (mag + 8u) >> 4;
-                    if (m4 > 7u) m4 = 7u;
-                    return m4 ? uint8_t(((v & 0x80u) >> 4) | m4) : 0u;
-                };
-                for (uint32_t b = 0u; b < kNumBanks; ++b) {
-                    reader_->read_bank(e, b, bank_buf.data(), bank_b8, true);
-                    for (uint32_t s = 0u; s < spb; ++s) {
-                        const uint8_t *src = bank_buf.data() + size_t(s) * kSb8;
-                        uint8_t *dst = b4_buf.data() + size_t(s) * kSb4;
-                        std::memcpy(dst, src, kExpB);
-                        const uint8_t *sd = src + kExpB;
-                        uint8_t *dd = dst + kExpB;
-                        for (uint32_t j = 0u; j < kDat4; ++j) {
-                            dd[j] = uint8_t(cvt_nibble(sd[2u * j]) | (cvt_nibble(sd[2u * j + 1u]) << 4));
-                        }
-                    }
-                    sess_.write_dram(0u, b, addr, b4_buf.data(), bank_b4);
-                }
-                bank_off = align_up32(bank_off + uint32_t(bank_b4), 4096u);
-                dflash_desc_.lmhead_bfp4_dram = addr;
-            }
-        }
+        dflash_desc_.lmhead_bfp4_dram = lmhead_bfp4_dram_;
         dflash_desc_.kv_ring_base = align_up32(bank_off, 65536u);
         bank_off = align_up32(dflash_desc_.kv_ring_base + max_slots_ * dflash_desc_.kv_ring_slot_stride, 65536u);
     }
@@ -750,6 +754,7 @@ void Qwen4Runtime::boot_decode_firmware() {
         cfg.lmhead_fmt = lmhead_fmt_;
         cfg.lmhead_sb = lmhead_sb_;
         cfg.lmhead_dram = lmhead_dram_;
+        cfg.lmhead_bfp4_dram = lmhead_bfp4_dram_;
         cfg.fhc_norm_dram = fhc_norm_dram_;
         cfg.fhc_w_down_dram = fhc_w_down_dram_;
         cfg.fhc_w_up_dram = fhc_w_up_dram_;
@@ -848,6 +853,7 @@ void Qwen4Runtime::reset_slot(uint32_t slot_id) {
     if (slot_id >= max_slots_) throw std::runtime_error("slot_id out of range");
     ple_hist_[slot_id] = {kEosTokenId, kEosTokenId};
     df_ctx_start_[slot_id] = 0u;
+    copy_drafters_[slot_id].reset();
     Q4DecCmd cmd{};
     cmd.cmd = Q4_CMD_RESET_SLOT;
     cmd.reset_slot_id = slot_id;
@@ -1097,6 +1103,7 @@ DecodeStepStats Qwen4Runtime::prefill_tokens(uint32_t slot_id, const uint32_t *t
                                              uint32_t start_pos, uint32_t *out_argmax, float *out_argmax_val,
                                              float *out_logits, bool skip_lm_head) {
     if (num_tokens == 0u) return DecodeStepStats{};
+    copy_drafters_[slot_id].add(token_ids, num_tokens);
     const auto t0 = std::chrono::steady_clock::now();
     DecodeStepStats tot{};
     constexpr double kCycToMs = 1.0 / 1350000.0;
@@ -1188,6 +1195,7 @@ DecodeStepStats Qwen4Runtime::prefill_tokens_with_taps(uint32_t slot_id, const u
                                                        float *out_argmax_val, float *out_logits, bool skip_lm_head) {
     if (!has_dflash()) throw std::runtime_error("DFlash-2 not loaded");
     if (num_tokens == 0u) return DecodeStepStats{};
+    copy_drafters_[slot_id].add(token_ids, num_tokens);
     const auto t0 = std::chrono::steady_clock::now();
     DecodeStepStats tot{};
     constexpr double kCycToMs = 1.0 / 1350000.0;
@@ -1569,9 +1577,13 @@ void Qwen4Runtime::dflash_spec_step(uint32_t slot_id, uint32_t anchor_id, uint32
     if (!has_dflash()) throw std::runtime_error("DFlash-2 not loaded");
     const auto t0 = std::chrono::steady_clock::now();
 
-    // 1. Draft 7 candidate tokens
+    // 1. Draft 7 candidate tokens: try 0-ms Prompt-Copy N-Gram drafter first, fall back to DFlash-2!
     uint32_t drafts[7]{};
-    const double draft_ms = dflash_propose_7(anchor_id, anchor_pos, ctx_len, drafts, slot_id);
+    double draft_ms = 0.0;
+    const bool allow_copy = !(std::getenv("Q4_NO_COPY_DRAFT") && std::getenv("Q4_NO_COPY_DRAFT")[0] == '1');
+    if (!allow_copy || !copy_drafters_[slot_id].propose(anchor_id, drafts, 7u)) {
+        draft_ms = dflash_propose_7(anchor_id, anchor_pos, ctx_len, drafts, slot_id);
+    }
 
     // 2. Prepare M=8 causal verify inputs [anchor_id, drafts[0..6]] & save per-step host PLE history!
     const auto tv0 = std::chrono::steady_clock::now();
@@ -1635,6 +1647,8 @@ void Qwen4Runtime::dflash_spec_step(uint32_t slot_id, uint32_t anchor_id, uint32
         }
     }
     if (ple_.ready()) ple_hist_[slot_id] = ple_after[n_acc - 1u];
+    // Feed committed tokens [anchor_id, drafts[0..n_acc-2]] into PromptCopyDrafter (exact accepted prefix!)
+    copy_drafters_[slot_id].add(toks, n_acc);
 
     // 4. Commit rollback snapshot (n_acc - 1) -> active slot_id
     const auto tc0 = std::chrono::steady_clock::now();

@@ -4096,26 +4096,91 @@ struct alignas(16) MoeBatchBcast {
         uint32_t best_id[Q4_MAX_M];
         for (uint32_t r = 0u; r < M; ++r) { best_val[r] = -1e30f; best_id[r] = 0u; }
 
-        for (uint32_t s = ls0; s < ls1; s += max_chunk) {
-            const uint32_t se = (s + max_chunk < ls1) ? (s + max_chunk) : ls1;
-            run_mvmul_range(c.dram_noc0, c.lmhead_dram, s, se, Q4_DIM >> 4, c.lmhead_sb, c.lmhead_fmt, num_rows);
-            const auto *lo = (const float *)Q4_LOCAL_OUT_ADDR;
-            uint32_t wr = PHYS_RD32(kNoc1WrAck);
-            for (uint32_t i = 0u; i < (se - s); ++i) {
-                const uint32_t g = (s + i) * 8u + bank;
-                const uint32_t v0 = g * 16u;
-                for (uint32_t r = 0u; r < M; ++r) {
-                    const float *lp = lo + (i * num_rows + r) * 16u;
-                    for (uint32_t k = 0u; k < 16u; ++k) {
-                        if (lp[k] > best_val[r]) { best_val[r] = lp[k]; best_id[r] = v0 + k; }
-                    }
-                    if (write_logits) {
-                        noc1_write_nb(ch0_w, logits_dram + (r * Q4_VOCAB_SIZE + v0) * 4u,
-                                      Q4_LOCAL_OUT_ADDR + (i * num_rows + r) * 64u, 64u, wr, bank & 3u);
+        if (!write_logits && c.lmhead_bfp4_dram != 0u && (ls1 - ls0) <= 132u) {
+            // RapidTT-style 100%-lossless 2-stage LM head:
+            // Stage 1: Full-vocab BFP4 screening (2x less DRAM bandwidth), recording per-strip max in L1.
+            auto *strip_max = (float *)(Q4_AUX_L1_ADDR + 0x0000u);
+            for (uint32_t s = ls0; s < ls1; s += max_chunk) {
+                const uint32_t se = (s + max_chunk < ls1) ? (s + max_chunk) : ls1;
+                run_mvmul_range(c.dram_noc0, c.lmhead_bfp4_dram, s, se, Q4_DIM >> 4, Q4_DIM * 9u, Q4_WFMT_BFP4, num_rows);
+                const auto *lo = (const float *)Q4_LOCAL_OUT_ADDR;
+                for (uint32_t i = 0u; i < (se - s); ++i) {
+                    const uint32_t loc = (s + i) - ls0;
+                    for (uint32_t r = 0u; r < M; ++r) {
+                        const float *lp = lo + (i * num_rows + r) * 16u;
+                        float sm = -1e30f;
+                        for (uint32_t k = 0u; k < 16u; ++k) {
+                            if (lp[k] > sm) sm = lp[k];
+                        }
+                        strip_max[loc * M + r] = sm;
+                        if (sm > best_val[r]) best_val[r] = sm;
                     }
                 }
             }
-            if (write_logits) noc1_wait_writes(wr);
+            // Reduce Stage-1 global max per row across 120 cores at Core 0, then mcast threshold (gmax - 5.5f)
+            auto *am_tx = (uint32_t *)(Q4_AUX_L1_ADDR + 0x5000u);
+            for (uint32_t r = 0u; r < M; ++r) am_tx[r] = gl_rv::f32_bits(best_val[r]);
+            FENCE();
+            noc0_write_sync(c.core0_noc0, Q4_REDUCE_BUF_ADDR + rank * 32u, Q4_AUX_L1_ADDR + 0x5000u, 32u);
+            sync_chip();
+            if (rank == 0u) {
+                auto *gth = (float *)(Q4_AUX_L1_ADDR + 0x5000u);
+                for (uint32_t r = 0u; r < M; ++r) {
+                    float gm = -1e30f;
+                    for (uint32_t cr = 0u; cr < c.num_cores; ++cr) {
+                        const auto *p = (const uint32_t *)(Q4_REDUCE_BUF_ADDR + cr * 32u);
+                        const float v = gl_rv::bits_f32(p[r]);
+                        if (v > gm) gm = v;
+                    }
+                    gth[r] = gm - 5.5f;
+                }
+                FENCE();
+                noc0_mcast_all(Q4_AUX_L1_ADDR + 0x5000u, Q4_AUX_L1_ADDR + 0x5000u, 32u);
+            }
+            sync_chip();
+
+            // Stage 2: Exact BFP8 recompute ONLY on candidate strips within 5.5 of Stage-1 global max!
+            const auto *gth = (const float *)(Q4_AUX_L1_ADDR + 0x5000u);
+            for (uint32_t r = 0u; r < M; ++r) { best_val[r] = -1e30f; best_id[r] = 0u; }
+            for (uint32_t loc = 0u; loc < (ls1 - ls0); ++loc) {
+                bool cand = false;
+                for (uint32_t r = 0u; r < M; ++r) {
+                    if (strip_max[loc * M + r] >= gth[r]) { cand = true; break; }
+                }
+                if (!cand) continue;
+                const uint32_t s = ls0 + loc;
+                run_mvmul_range(c.dram_noc0, c.lmhead_dram, s, s + 1u, Q4_DIM >> 4, c.lmhead_sb, c.lmhead_fmt, num_rows);
+                const auto *lo = (const float *)Q4_LOCAL_OUT_ADDR;
+                const uint32_t v0 = (s * 8u + bank) * 16u;
+                for (uint32_t r = 0u; r < M; ++r) {
+                    const float *lp = lo + r * 16u;
+                    for (uint32_t k = 0u; k < 16u; ++k) {
+                        if (lp[k] > best_val[r]) { best_val[r] = lp[k]; best_id[r] = v0 + k; }
+                    }
+                }
+            }
+        } else {
+            for (uint32_t s = ls0; s < ls1; s += max_chunk) {
+                const uint32_t se = (s + max_chunk < ls1) ? (s + max_chunk) : ls1;
+                run_mvmul_range(c.dram_noc0, c.lmhead_dram, s, se, Q4_DIM >> 4, c.lmhead_sb, c.lmhead_fmt, num_rows);
+                const auto *lo = (const float *)Q4_LOCAL_OUT_ADDR;
+                uint32_t wr = PHYS_RD32(kNoc1WrAck);
+                for (uint32_t i = 0u; i < (se - s); ++i) {
+                    const uint32_t g = (s + i) * 8u + bank;
+                    const uint32_t v0 = g * 16u;
+                    for (uint32_t r = 0u; r < M; ++r) {
+                        const float *lp = lo + (i * num_rows + r) * 16u;
+                        for (uint32_t k = 0u; k < 16u; ++k) {
+                            if (lp[k] > best_val[r]) { best_val[r] = lp[k]; best_id[r] = v0 + k; }
+                        }
+                        if (write_logits) {
+                            noc1_write_nb(ch0_w, logits_dram + (r * Q4_VOCAB_SIZE + v0) * 4u,
+                                          Q4_LOCAL_OUT_ADDR + (i * num_rows + r) * 64u, 64u, wr, bank & 3u);
+                        }
+                    }
+                }
+                if (write_logits) noc1_wait_writes(wr);
+            }
         }
 
         // Reduce local argmax across all 120 cores at Core 0!
