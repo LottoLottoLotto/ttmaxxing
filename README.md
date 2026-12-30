@@ -1,32 +1,117 @@
+# TTMaxxing (`ttmx`)
 
-# TTMaxxing (`ttmx`) — NemoChonk-Nano-95B on `4× Blackhole` (`2× P300c`)
+**Tenstorrent-native bare-metal and TT-NN inference engine** for Blackhole hardware (`1× P150a` and `4× Blackhole QuietBox 2`).
 
-## Default `tt-metal` Pin
-- **Default (`cand`):** `ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64@sha256:44e142d934b709a7a91290e68c2fc2d44aab2a601003bc865367fc2830b1bfd4` (`v0.86.0-dev20261221`, commit `33a2dc1c`, `TT_METAL_TRACE_ALLOC_TRACKING=1`).
-- **Legacy fallback (`--tt-metal-pin pinned`):** `ghcr.io/tenstorrent/tt-inference-server/vllm-tt-metal-src-release-ubuntu-22.04-amd64@sha256:955f52308b34ee907d8f1446d5299769bf9e2d470490565efc5319c0bb141ebe` (`8c48a109`, v0.17.0).
+`ttmx` provides a single CLI and OpenAI-compatible HTTP/SSE server for pulling, managing, and serving Tenstorrent bare-metal `ttx.bundle/v1` models (zero TT-Metal / zero Docker / zero PyTorch on device) as well as TT-NN model plugins.
 
-## Running `ttmx` Cardless Tests
+---
+
+## Features
+
+- **Built-in Bare-Metal Model Catalog & `ttx.bundle/v1` Manager:** `ttmx list-models`, `ttmx pull <model-or-hf-repo>`, `ttmx list-bundles`, `ttmx remove-bundle`, and 1-command `ttmx serve <model>`.
+- **Native Block-Diffusion Backend (`libdg_regen.so`):** Bare-metal C++20 + 5-RISC Blackhole firmware for `DiffusionGemma-26B-A4B-it` on 1× P150a (`132–135 ms/step`, up to `207.7 tok/s`, full **256K** context in `18.36 / 32 GiB` DRAM, bit-exact 64-token KV prefix caching + SWA ring snapshotting).
+- **OpenAI-Compatible API:** `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`, `/v1/models`, `/v1/diffusion/stats`, `/tokenize`, `/metrics` (Prometheus), and `/health`.
+- **OpenAI Tool Calling & Reasoning Separation:** Supports `tools`, `tool_choice` (`auto`, `none`, `required`, or forced function), multi-turn `role: "tool"` messages, structured `tool_calls` (non-streaming & SSE, Qwen/Hermes `<tool_call>` + Gemma `call:func{...}` + JSON), and `reasoning_content` extraction (`<think>`, `<|thought|>`, Gemma `thought\n`).
+- **TT-NN & `emx` Integration:** Full support for `NemoChonk-Nano-95B` on `4× Blackhole` (`2× P300c`) with `ttmx serve --model nemochonk` and `emx engine validate deploy/emx/ttmx.yaml`.
+
+---
+
+## Installation
+
 ```bash
+git clone https://github.com/LottoLottoLotto/ttmaxxing.git
+cd ttmaxxing
 pip install --no-build-isolation --no-deps -e .
-ttmx test          # or: make test (runs all 6 CPU suites + import lint + standalone kernel lint + preflight_check)
 ```
 
-## Pulling & Serving Bare-Metal HF Bundles (`ttx.bundle/v1`)
+Requires Python `>= 3.10`, `numpy`, and (for HF bundle pulling & tokenizers) `huggingface_hub` + `transformers`.
+
+---
+
+## Quick Start: Bare-Metal Models on P150a / QB2
+
 ```bash
-# Pull any Tenstorrent bare-metal bundle from HuggingFace into ~/.cache/ttmx/bundles/
-ttmx pull Lottolabs/DiffusionGemma-26B-A4B-TT-Baremetal-P150
-ttmx list-bundles
+# List built-in bare-metal bundles and registered model plugins
+ttmx list-models
 
-# Serve directly (auto-pulls if not cached; supports full 256K context & OpenAI tool calling)
-ttmx serve Lottolabs/DiffusionGemma-26B-A4B-TT-Baremetal-P150 --port 18098 --max-ctx 262144
+# Pull DiffusionGemma-26B-A4B-it bare-metal bundle from HuggingFace
+ttmx pull diffusiongemma-26b
+
+# Serve natively on 1x Blackhole P150a with full 256K context
+ttmx serve diffusiongemma-26b --host 127.0.0.1 --port 18098 --max-ctx 262144
 ```
 
-### OpenAI Tool Calling (`tools`, `tool_choice`, `tool_calls`)
-Both the standard `ttmx` server (`ttmx/api/server.py`) and the native bare-metal diffusion server (`ttmx/backend/diffusion.py`) support OpenAI `tools`, `tool_choice` (`"auto"`, `"none"`, `"required"`, or `{"type": "function", "function": {"name": "..."}}`), multi-turn `role: "tool"` messages, structured `tool_calls` (non-streaming & SSE), and `reasoning_content` separation (`<think>`, `<|thought|>`, Gemma `thought\n`).
+You can also pass any HuggingFace `ttx.bundle/v1` repo ID or local bundle directory directly:
 
-## Serving via `ttmx` / `emx`
+```bash
+ttmx serve Lottolabs/DiffusionGemma-26B-A4B-TT-Baremetal-P150 --port 18098 --max-ctx 262144
+ttmx serve /path/to/local/bundle --port 18098
+```
+
+### Built-In Bare-Metal Catalog
+
+| Alias | HuggingFace Bundle | Hardware | Mode | Max Context |
+|---|---|---|---|---:|
+| `diffusiongemma-26b` | `Lottolabs/DiffusionGemma-26B-A4B-TT-Baremetal-P150` | 1× Blackhole P150a | Diffusion (BFP4/BFP8) | `262,144` |
+| `glimmer-1.5-30b` | `Lottolabs/Muse-Glimmer-1.5-30B-TT-QB2-Experimental` | 4× Blackhole QB2 | Autoregressive (BFP4/BFP8) | `32,768` |
+| `deepseek-v4.1-flash` | `Lottolabs/DeepSeek-V4.1-Flash-TT-Baremetal-QB2-Experimental` | 4× Blackhole QB2 | Autoregressive (MXFP4/BFP8) | `131,072` |
+
+---
+
+## OpenAI Tool Calling & Streaming Examples
+
+```bash
+# Chat completion with OpenAI tool calling
+curl -s http://127.0.0.1:18098/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "google/diffusiongemma-26B-A4B-it",
+    "messages": [{"role": "user", "content": "What is the current weather in Austin, TX?"}],
+    "tools": [{
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get the current weather in a given location",
+        "parameters": {
+          "type": "object",
+          "properties": {"location": {"type": "string"}},
+          "required": ["location"]
+        }
+      }
+    }],
+    "tool_choice": "required",
+    "max_tokens": 256
+  }'
+```
+
+---
+
+## TT-NN Plugin Serving (`NemoChonk-Nano-95B` on `4× Blackhole`)
+
+- **Default `tt-metal` pin (`cand`):** `ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64@sha256:44e142d934b709a7a91290e68c2fc2d44aab2a601003bc865367fc2830b1bfd4` (`v0.86.0-dev20261221`, commit `33a2dc1c`)
+- **Legacy fallback (`--tt-metal-pin pinned`):** `v0.17.0` (`8c48a109`)
+
 ```bash
 ttmx serve --model nemochonk --port 8010 --max-seq-len 262144
-ttmx serve --model nemochonk --tt-metal-pin pinned --port 8010 --max-seq-len 33024  # legacy pin
 emx engine validate deploy/emx/ttmx.yaml
 ```
+
+---
+
+## CLI Reference
+
+```bash
+ttmx list-models                        # List registered plugins & bare-metal catalog
+ttmx pull <alias-or-hf-repo>            # Download a ttx.bundle/v1 bundle into ~/.cache/ttmx/bundles/
+ttmx list-bundles                       # Show locally cached bundles
+ttmx remove-bundle <name>               # Delete a cached bundle
+ttmx serve <target> [options]           # Serve a bare-metal bundle or registered plugin
+ttmx check-model <name> [--mode fake]   # Run conformance harness
+ttmx test                               # Run all cardless CPU test suites + import lint + preflight
+```
+
+---
+
+## License
+
+Apache-2.0 (see `NOTICE`). Model weights pulled from HuggingFace are governed by their respective upstream model licenses.
