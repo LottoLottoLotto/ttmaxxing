@@ -31,10 +31,14 @@ from ttmx.core.rapidtt import (
     build_rapidtt_get_cmd,
     build_rapidtt_levels_cmd,
     build_rapidtt_serve_cmd,
+    check_rapidtt_iommu,
     ensure_rapidtt_installed,
+    format_iommu_error,
     format_rapidtt_model_arg,
+    has_rapidtt_runtime,
     list_rapidtt_catalog,
     resolve_rapidtt_target,
+    run_rapidtt_setup,
 )
 from ttmx.core.registry import default_registry
 
@@ -191,6 +195,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     pl.add_argument("--cache-dir", default="", help="Bundle cache directory (default: ~/.cache/ttmx/bundles)")
     pl.add_argument("--cards", type=int, default=None, help="Number of P150a cards (RapidTT weights)")
     pl.add_argument("--host-rank", type=int, default=None, help="Multi-host rank 0 or 1 (RapidTT weights)")
+    pl.add_argument("--jobs", type=int, default=None, help="Parallel download jobs (RapidTT weights, default: 4)")
     pl.add_argument("--rapidtt-dir", default="", help="Path to RapidTT checkout")
     pl.add_argument("--rapidtt-home", default="", help="RapidTT runtime/weights dir")
     pl.add_argument("--rapidtt-machine", default="", help="Path to RapidTT machine.json")
@@ -200,6 +205,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     rt_list = rt_sub.add_parser("list", help="List built-in RapidTT models, precision levels, and install status")
     rt_list.add_argument("--rapidtt-dir", default="", help="Path to RapidTT checkout")
+    rt_list.add_argument("--home", default="", help="RapidTT home dir (default: ~/.local/share/rapidtt)")
 
     rt_setup = rt_sub.add_parser("setup", help="Clone/install RapidTT and run `bin/rapidtt setup`")
     rt_setup.add_argument("--rapidtt-dir", default="", help="Path to RapidTT checkout")
@@ -219,6 +225,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     rt_get.add_argument("model", help="RapidTT model[:level] (e.g. qwen4-35b-a3b or deepseek-v4.1-flash-1214:compact)")
     rt_get.add_argument("--cards", type=int, default=None)
     rt_get.add_argument("--host-rank", type=int, default=None, help="Multi-host rank (0 or 1)")
+    rt_get.add_argument("--jobs", type=int, default=None, help="Parallel download jobs (default: 4)")
+    rt_get.add_argument("--list", dest="list_only", action="store_true", help="List files and total size without downloading")
+    rt_get.add_argument("--check", dest="check_sha", action="store_true", help="Verify SHA-256 of downloaded files")
     rt_get.add_argument("--rapidtt-dir", default="")
     rt_get.add_argument("--home", default="")
     rt_get.add_argument("--machine", default="")
@@ -236,6 +245,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     rt_serve.add_argument("--rapidtt-dir", default="")
     rt_serve.add_argument("--home", default="")
     rt_serve.add_argument("--machine", default="")
+    rt_serve.add_argument("extra", nargs=argparse.REMAINDER, help="Extra RapidTT server/engine flags (after --)")
 
     lb = sub.add_parser("list-bundles", help="List locally cached ttx.bundle/v1 bare-metal bundles")
     lb.add_argument("--cache-dir", default="", help="Bundle cache directory (default: ~/.cache/ttmx/bundles)")
@@ -431,22 +441,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "rapidtt":
         import subprocess
 
+        def _call_clean(cmd: List[str], env: dict) -> int:
+            try:
+                return subprocess.call(cmd, env=env)
+            except KeyboardInterrupt:
+                return 130
+
         rdir = Path(args.rapidtt_dir).expanduser() if getattr(args, "rapidtt_dir", "") else None
         rhome = Path(args.home).expanduser() if getattr(args, "home", "") else None
         rmachine = Path(args.machine).expanduser() if getattr(args, "machine", "") else None
         if args.rapidtt_cmd == "list":
-            print(json.dumps(list_rapidtt_catalog(rapidtt_dir=rdir), indent=2))
+            print(json.dumps(list_rapidtt_catalog(rapidtt_dir=rdir, home=rhome), indent=2))
             return 0
         if args.rapidtt_cmd == "setup":
-            bin_path = ensure_rapidtt_installed(
+            bin_path, rc = run_rapidtt_setup(
                 rapidtt_dir=rdir,
-                run_setup=True,
                 home=rhome,
                 hosts=args.hosts,
                 machine=rmachine,
             )
-            print(json.dumps({"rapidtt_bin": str(bin_path), "status": "ok"}, indent=2))
-            return 0
+            if rc == 0:
+                print(json.dumps({"rapidtt_bin": str(bin_path), "status": "ok"}, indent=2))
+            return rc
         resolved = resolve_rapidtt_target(args.model, allow_bare=True)
         if resolved is None:
             p.error(f"Unknown RapidTT model {args.model!r}; run `ttmx rapidtt list` to see supported models")
@@ -463,18 +479,32 @@ def main(argv: Optional[List[str]] = None) -> int:
                 hosts=args.hosts,
                 machine=rmachine,
             )
-            return subprocess.call(cmd, env=env)
+            return _call_clean(cmd, env)
         if args.rapidtt_cmd == "get":
             cmd = build_rapidtt_get_cmd(
                 bin_path,
                 model_arg,
                 cards=args.cards,
                 host_rank=args.host_rank,
+                jobs=args.jobs,
+                list_only=args.list_only,
+                check_sha=args.check_sha,
                 home=rhome,
                 machine=rmachine,
             )
-            return subprocess.call(cmd, env=env)
+            return _call_clean(cmd, env)
         if args.rapidtt_cmd == "serve":
+            if not has_rapidtt_runtime(home=rhome):
+                print("ttmx: RapidTT runtime not found; run `ttmx rapidtt setup` first.", file=sys.stderr)
+                return 1
+            if not args.hosts:
+                bad_iommu = check_rapidtt_iommu()
+                if bad_iommu:
+                    print(format_iommu_error(bad_iommu), file=sys.stderr)
+                    return 1
+            extra = list(args.extra or [])
+            if extra and extra[0] == "--":
+                extra = extra[1:]
             cmd = build_rapidtt_serve_cmd(
                 bin_path,
                 model_arg,
@@ -488,8 +518,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 home=rhome,
                 machine=rmachine,
                 no_images=args.no_images,
+                extra_args=extra,
             )
-            return subprocess.call(cmd, env=env)
+            return _call_clean(cmd, env)
 
     if args.cmd == "pull":
         rt_resolved = resolve_rapidtt_target(args.repo_id, allow_bare=False)
@@ -506,10 +537,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 format_rapidtt_model_arg(spec, level),
                 cards=args.cards,
                 host_rank=args.host_rank,
+                jobs=args.jobs,
                 home=rhome,
                 machine=rmachine,
             )
-            return subprocess.call(cmd, env=build_rapidtt_env(home=rhome))
+            try:
+                return subprocess.call(cmd, env=build_rapidtt_env(home=rhome))
+            except KeyboardInterrupt:
+                return 130
         cdir = Path(args.cache_dir).expanduser() if args.cache_dir else None
         manifest = pull_bundle(args.repo_id, cache_dir=cdir, revision=args.revision)
         print(json.dumps(manifest.to_summary(), indent=2))
@@ -574,6 +609,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 rhome = Path(args.rapidtt_home).expanduser() if args.rapidtt_home else None
                 rmachine = Path(args.rapidtt_machine).expanduser() if args.rapidtt_machine else None
                 bin_path = ensure_rapidtt_installed(rapidtt_dir=rdir)
+                if not has_rapidtt_runtime(home=rhome):
+                    print("ttmx: RapidTT runtime not found; run `ttmx rapidtt setup` first.", file=sys.stderr)
+                    return 1
+                if not args.rapidtt_hosts:
+                    bad_iommu = check_rapidtt_iommu()
+                    if bad_iommu:
+                        print(format_iommu_error(bad_iommu), file=sys.stderr)
+                        return 1
                 cmd = build_rapidtt_serve_cmd(
                     bin_path,
                     format_rapidtt_model_arg(spec, level),
@@ -588,7 +631,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     machine=rmachine,
                     no_images=args.no_images,
                 )
-                return subprocess.call(cmd, env=build_rapidtt_env(api_key=api_key, home=rhome))
+                try:
+                    return subprocess.call(cmd, env=build_rapidtt_env(api_key=api_key, home=rhome))
+                except KeyboardInterrupt:
+                    return 130
             if args.backend == "rapidtt":
                 p.error(f"Unknown RapidTT model {bundle_target!r}; run `ttmx rapidtt list` to see supported models")
 

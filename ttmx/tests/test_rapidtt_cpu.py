@@ -16,8 +16,12 @@ from ttmx.core.rapidtt import (
     build_rapidtt_levels_cmd,
     build_rapidtt_serve_cmd,
     build_rapidtt_setup_cmd,
+    check_rapidtt_iommu,
     find_rapidtt_bin,
+    format_iommu_error,
     format_rapidtt_model_arg,
+    has_rapidtt_runtime,
+    has_rapidtt_weights,
     list_rapidtt_catalog,
     resolve_rapidtt_target,
 )
@@ -91,6 +95,8 @@ def test_command_builders_and_env() -> None:
         "deepseek-v4.1-flash-1214:compact",
         cards=4,
         host_rank=1,
+        jobs=12,
+        list_only=True,
         home=Path("/data/rapidtt"),
     ) == [
         "/opt/rapidtt/bin/rapidtt",
@@ -102,6 +108,9 @@ def test_command_builders_and_env() -> None:
         "4",
         "--host",
         "1",
+        "--jobs",
+        "12",
+        "--list",
     ]
 
     assert build_rapidtt_serve_cmd(
@@ -152,6 +161,29 @@ def test_find_bin_and_cli() -> None:
         b.parent.mkdir(parents=True)
         b.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         assert find_rapidtt_bin(root) == b.resolve()
+
+        # Runtime & weights detection
+        rhome = root / "home"
+        assert has_rapidtt_runtime(rhome) is False
+        assert has_rapidtt_weights("muse-glimmer-1.5", rhome) is False
+        (rhome / "runtime").mkdir(parents=True)
+        (rhome / "runtime" / "python").write_text("", encoding="utf-8")
+        (rhome / "muse-glimmer-1.5" / "standard").mkdir(parents=True)
+        assert has_rapidtt_runtime(rhome) is True
+        assert has_rapidtt_weights("muse-glimmer-1.5", rhome) is True
+        cat = list_rapidtt_catalog(rapidtt_dir=root, home=rhome)
+        gl = [x for x in cat if x["model_id"] == "muse-glimmer-1.5"][0]
+        assert gl["engine_installed"] is True and gl["weights_installed"] is True
+
+        # IOMMU preflight check (DMA-FQ passes, identity fails)
+        sysfs = root / "sysfs"
+        (sysfs / "tenstorrent!0" / "device" / "iommu_group").mkdir(parents=True)
+        (sysfs / "tenstorrent!0" / "device" / "iommu_group" / "type").write_text("DMA-FQ\n", encoding="utf-8")
+        assert check_rapidtt_iommu(sysfs) == []
+        (sysfs / "tenstorrent!0" / "device" / "iommu_group" / "type").write_text("identity\n", encoding="utf-8")
+        bad = check_rapidtt_iommu(sysfs)
+        assert bad == [("0", "identity")]
+        assert "iommu=pt" in format_iommu_error(bad)
 
     # Smoke-test CLI `rapidtt list` and `list-models`
     repo_root = Path(__file__).resolve().parents[2]

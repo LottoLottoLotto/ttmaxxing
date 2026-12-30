@@ -34,7 +34,7 @@ class RapidTTModelSpec:
     def ttmx_alias(self) -> str:
         return f"rapidtt/{self.model_id}"
 
-    def to_dict(self, installed: bool = False) -> Dict[str, Any]:
+    def to_dict(self, installed: bool = False, weights_installed: bool = False) -> Dict[str, Any]:
         return {
             "name": self.ttmx_alias,
             "model_id": self.model_id,
@@ -49,6 +49,7 @@ class RapidTTModelSpec:
             "modalities": list(self.modalities),
             "kind": "rapidtt",
             "engine_installed": installed,
+            "weights_installed": weights_installed,
         }
 
 
@@ -185,25 +186,78 @@ def format_rapidtt_model_arg(spec: RapidTTModelSpec, level: str = "") -> str:
     return f"{spec.model_id}:{level}" if level else spec.model_id
 
 
-def list_rapidtt_catalog(rapidtt_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+def has_rapidtt_weights(model_id: str, home: Optional[Path] = None) -> bool:
+    """True if converted weights for `model_id` appear to be present under `home`."""
+    root = (home or default_rapidtt_home()).expanduser()
+    mdir = root / model_id
+    if not mdir.is_dir():
+        return False
+    return any(mdir.iterdir())
+
+
+def has_rapidtt_runtime(home: Optional[Path] = None) -> bool:
+    root = (home or default_rapidtt_home()).expanduser()
+    return (root / "runtime" / "python").is_file()
+
+
+def check_rapidtt_iommu(sysfs_root: Optional[Path] = None) -> List[Tuple[str, str]]:
+    """Return list of `(card_id, iommu_type)` for local Blackhole cards lacking DMA IOMMU.
+
+    RapidTT uses `tt_pin_pages()` (`TENSTORRENT_IOCTL_PIN_PAGES`) for its per-step
+    mailbox and host-RAM reads, which TT-KMD rejects with `EINVAL` when Linux is
+    booted with `iommu=pt` (`identity`) or IOMMU disabled.
+    """
+    base = Path(sysfs_root) if sysfs_root is not None else Path("/sys/class/tenstorrent")
+    if not base.is_dir():
+        return []
+    bad: List[Tuple[str, str]] = []
+    for entry in sorted(base.iterdir()):
+        name = entry.name
+        if not name.startswith("tenstorrent!"):
+            continue
+        card_id = name.split("!", 1)[1]
+        iommu_file = entry / "device" / "iommu_group" / "type"
+        if not iommu_file.is_file():
+            bad.append((card_id, "off"))
+            continue
+        mode = iommu_file.read_text(encoding="utf-8", errors="replace").strip()
+        if not mode.startswith("DMA"):
+            bad.append((card_id, mode or "unknown"))
+    return bad
+
+
+def format_iommu_error(bad_cards: Sequence[Tuple[str, str]]) -> str:
+    details = ", ".join(f"card {cid} ({mode})" for cid, mode in bad_cards)
+    return (
+        f"ttmx: RapidTT requires IOMMU DMA translation (not passthrough/off), "
+        f"but detected: {details}.\n"
+        f"      RapidTT's host<->card mailbox (tt_pin_pages) fails with EINVAL under `iommu=pt`.\n"
+        f"      Fix: enable IOMMU in BIOS, remove `iommu=pt` from /etc/default/grub, "
+        f"run `sudo update-grub`, and reboot."
+    )
+
+
+def list_rapidtt_catalog(
+    rapidtt_dir: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
     installed = find_rapidtt_bin(rapidtt_dir) is not None
-    return [spec.to_dict(installed=installed) for spec in RAPIDTT_MODELS]
+    return [
+        spec.to_dict(
+            installed=installed,
+            weights_installed=has_rapidtt_weights(spec.model_id, home=home),
+        )
+        for spec in RAPIDTT_MODELS
+    ]
 
 
 def ensure_rapidtt_installed(
     *,
     rapidtt_dir: Optional[Path] = None,
-    run_setup: bool = False,
-    home: Optional[Path] = None,
-    hosts: str = "",
-    machine: Optional[Path] = None,
 ) -> Path:
     """Return path to `bin/rapidtt`, cloning the official repo if not yet installed."""
     existing = find_rapidtt_bin(rapidtt_dir)
     if existing is not None:
-        if run_setup:
-            cmd = build_rapidtt_setup_cmd(existing, home=home, hosts=hosts, machine=machine)
-            subprocess.run(cmd, check=True)
         return existing
 
     dest = (rapidtt_dir or default_rapidtt_repo_dir()).expanduser()
@@ -214,10 +268,21 @@ def ensure_rapidtt_installed(
     if not bin_path.is_file():
         raise RuntimeError(f"Cloned RapidTT into {dest}, but {bin_path} is missing")
     bin_path.chmod(bin_path.stat().st_mode | 0o111)
-    if run_setup:
-        cmd = build_rapidtt_setup_cmd(bin_path, home=home, hosts=hosts, machine=machine)
-        subprocess.run(cmd, check=True)
     return bin_path.resolve()
+
+
+def run_rapidtt_setup(
+    *,
+    rapidtt_dir: Optional[Path] = None,
+    home: Optional[Path] = None,
+    hosts: str = "",
+    machine: Optional[Path] = None,
+) -> Tuple[Path, int]:
+    """Ensure RapidTT is cloned and run `bin/rapidtt setup`, returning `(bin_path, exit_code)`."""
+    bin_path = ensure_rapidtt_installed(rapidtt_dir=rapidtt_dir)
+    cmd = build_rapidtt_setup_cmd(bin_path, home=home, hosts=hosts, machine=machine)
+    rc = subprocess.call(cmd, env=build_rapidtt_env(home=home))
+    return bin_path, rc
 
 
 def _append_common_flags(
@@ -269,6 +334,9 @@ def build_rapidtt_get_cmd(
     *,
     cards: Optional[int] = None,
     host_rank: Optional[int] = None,
+    jobs: Optional[int] = None,
+    list_only: bool = False,
+    check_sha: bool = False,
     home: Optional[Path] = None,
     machine: Optional[Path] = None,
     extra_args: Optional[Sequence[str]] = None,
@@ -279,6 +347,12 @@ def build_rapidtt_get_cmd(
         cmd.extend(["--cards", str(cards)])
     if host_rank is not None:
         cmd.extend(["--host", str(host_rank)])
+    if jobs is not None:
+        cmd.extend(["--jobs", str(jobs)])
+    if list_only:
+        cmd.append("--list")
+    if check_sha:
+        cmd.append("--check")
     if extra_args:
         cmd.extend(extra_args)
     return cmd
