@@ -19,6 +19,11 @@
 | **OpenAI API & Tool Calling** | Delegated to vLLM inside container | Full vLLM OpenAI server (tools, guided decoding, continuous batching) | **Built-in OpenAI `/v1/chat/completions`, SSE streaming, `tools`/`tool_calls`, `reasoning_content`, Prometheus `/metrics`** |
 | **Prefix Caching** | Delegated to vLLM | vLLM paged KV prefix cache | **Bit-exact 64-token KV prefix cache + SWA ring snapshotting** (`16k` repeat prefill `9.1 s → 315 ms`, **`28.8×`** faster) |
 
+> **Strictly a superset — you don't give up anything from `tt-cli` or `vllm-tt-plugin`:**
+> - **TT-NN & Docker models still work natively:** `ttmx` includes full TT-NN / containerized TT-Metalium plugin serving (`ttmx serve --model nemochonk --tt-metal-pin cand|pinned`, `run_container.sh`, and `emx` integration).
+> - **Any `ttx.bundle/v1` launcher works:** For non-diffusion bundles, `ttmx serve <bundle>` executes whatever `serve.command` (`run.sh`) is declared in `tt-bundle.yaml` — whether that launches a bare-metal `lib*_regen.so` engine, a TT-NN runtime, or a Dockerized `vllm-tt-plugin` container.
+> - **Zero lock-in:** Keep TT-NN/Docker compatibility whenever you need it, and use zero-Docker, `<2 s`-boot bare-metal kernels + native block diffusion whenever you want maximum Blackhole performance.
+
 ---
 
 ## Features
