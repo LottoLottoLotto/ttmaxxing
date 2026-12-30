@@ -26,6 +26,16 @@ from ttmx.core.bundles import (
 )
 from ttmx.core.fast_prefill import SERVE_DECODE, SERVE_PREFILL, set_server_flags
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB
+from ttmx.core.rapidtt import (
+    build_rapidtt_env,
+    build_rapidtt_get_cmd,
+    build_rapidtt_levels_cmd,
+    build_rapidtt_serve_cmd,
+    ensure_rapidtt_installed,
+    format_rapidtt_model_arg,
+    list_rapidtt_catalog,
+    resolve_rapidtt_target,
+)
 from ttmx.core.registry import default_registry
 
 
@@ -124,10 +134,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp.add_argument("--max-seq-len", "--max-ctx", dest="max_seq_len", type=int, default=None)
     sp.add_argument("--max-num-seqs", type=int, default=1)
     sp.add_argument("--tp", type=int, default=4)
-    sp.add_argument("--backend", choices=("ttnn", "baremetal", "diffusion", "fake"), default="ttnn")
+    sp.add_argument("--backend", choices=("ttnn", "baremetal", "diffusion", "rapidtt", "fake"), default="ttnn")
     sp.add_argument("--baremetal-lib", default="", help="Optional override path to lib*_regen.so")
     sp.add_argument("--pull", action="store_true", help="Auto-pull HF ttx.bundle/v1 repo if not cached locally")
     sp.add_argument("--cache-dir", default="", help="Bundle cache directory (default: ~/.cache/ttmx/bundles)")
+    sp.add_argument("--cards", type=int, default=None, help="Number of Blackhole P150a cards (RapidTT backend)")
+    sp.add_argument("--rapidtt-dir", default="", help="Path to RapidTT checkout (default: $RAPIDTT_DIR or ~/.local/share/ttmx/rapidtt)")
+    sp.add_argument("--rapidtt-home", default="", help="RapidTT runtime/weights dir (default: $RAPIDTT_HOME or ~/.local/share/rapidtt)")
+    sp.add_argument("--rapidtt-hosts", default="", help="Comma-separated RapidTT hosts (e.g. localhost,you@host2)")
+    sp.add_argument("--rapidtt-machine", default="", help="Path to RapidTT machine.json")
+    sp.add_argument("--kv-pool", default="", help="RapidTT KV pool size (e.g. 256k, 2m)")
+    sp.add_argument("--no-images", action="store_true", help="Disable RapidTT vision encoder to keep more experts on card")
     sp.add_argument("--in-process", action="store_true", help="Run engine in-process (used inside Docker / emx)")
     sp.add_argument("--lock-mode", choices=("self", "emx", "none"), default=os.environ.get("TTMX_LOCK_MODE", "self"))
     sp.add_argument("--stock-cache", default=os.environ.get("NEMOCHONK_STOCK_CACHE", str(Path.home() / ".cache" / "ttmx" / "nemochonk_tt_cache")))
@@ -168,10 +185,57 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="reasoning_effort of requests that leave it out (default: the model's own; for nemochonk high, as in the model card)",
     )
 
-    pl = sub.add_parser("pull", help="Pull a ttx.bundle/v1 bare-metal model bundle from HuggingFace")
-    pl.add_argument("repo_id", help="HuggingFace repo ID (e.g. Lottolabs/DiffusionGemma-26B-A4B-TT-Baremetal-P150)")
+    pl = sub.add_parser("pull", help="Pull a bare-metal bundle (ttx.bundle/v1, tt-regen/v1) or RapidTT model weights")
+    pl.add_argument("repo_id", help="Catalog alias, HF repo ID, or rapidtt/<model>[:<level>]")
     pl.add_argument("--revision", default=None, help="Optional git branch/tag/commit")
     pl.add_argument("--cache-dir", default="", help="Bundle cache directory (default: ~/.cache/ttmx/bundles)")
+    pl.add_argument("--cards", type=int, default=None, help="Number of P150a cards (RapidTT weights)")
+    pl.add_argument("--host-rank", type=int, default=None, help="Multi-host rank 0 or 1 (RapidTT weights)")
+    pl.add_argument("--rapidtt-dir", default="", help="Path to RapidTT checkout")
+    pl.add_argument("--rapidtt-home", default="", help="RapidTT runtime/weights dir")
+    pl.add_argument("--rapidtt-machine", default="", help="Path to RapidTT machine.json")
+
+    rt = sub.add_parser("rapidtt", help="Manage and run Drednauts RapidTT models on 1/2/4x Blackhole P150a")
+    rt_sub = rt.add_subparsers(dest="rapidtt_cmd", required=True)
+
+    rt_list = rt_sub.add_parser("list", help="List built-in RapidTT models, precision levels, and install status")
+    rt_list.add_argument("--rapidtt-dir", default="", help="Path to RapidTT checkout")
+
+    rt_setup = rt_sub.add_parser("setup", help="Clone/install RapidTT and run `bin/rapidtt setup`")
+    rt_setup.add_argument("--rapidtt-dir", default="", help="Path to RapidTT checkout")
+    rt_setup.add_argument("--home", default="", help="RapidTT home dir (default: ~/.local/share/rapidtt)")
+    rt_setup.add_argument("--hosts", default="", help="Comma-separated hosts (e.g. localhost,you@host2)")
+    rt_setup.add_argument("--machine", default="", help="Path to machine.json")
+
+    rt_levels = rt_sub.add_parser("levels", help="Show which RapidTT precision levels fit on this machine")
+    rt_levels.add_argument("model", help="RapidTT model name (e.g. qwen4-35b-a3b)")
+    rt_levels.add_argument("--cards", type=int, default=None)
+    rt_levels.add_argument("--rapidtt-dir", default="")
+    rt_levels.add_argument("--home", default="")
+    rt_levels.add_argument("--hosts", default="")
+    rt_levels.add_argument("--machine", default="")
+
+    rt_get = rt_sub.add_parser("get", help="Download RapidTT converted weights (`bin/rapidtt get`)")
+    rt_get.add_argument("model", help="RapidTT model[:level] (e.g. qwen4-35b-a3b or deepseek-v4.1-flash-1214:compact)")
+    rt_get.add_argument("--cards", type=int, default=None)
+    rt_get.add_argument("--host-rank", type=int, default=None, help="Multi-host rank (0 or 1)")
+    rt_get.add_argument("--rapidtt-dir", default="")
+    rt_get.add_argument("--home", default="")
+    rt_get.add_argument("--machine", default="")
+
+    rt_serve = rt_sub.add_parser("serve", help="Serve a RapidTT model (`bin/rapidtt serve`)")
+    rt_serve.add_argument("model", help="RapidTT model[:level] (e.g. qwen4-35b-a3b or mistral-5-nano:compact)")
+    rt_serve.add_argument("--host", default="127.0.0.1")
+    rt_serve.add_argument("--port", type=int, default=8010)
+    rt_serve.add_argument("--cards", type=int, default=None)
+    rt_serve.add_argument("--hosts", default="", help="Comma-separated hosts (e.g. localhost,you@host2)")
+    rt_serve.add_argument("--batch", type=int, default=None, help="Max concurrent requests (default: 8, up to 32)")
+    rt_serve.add_argument("--kv-pool", default="", help="Total KV pool size (e.g. 256k, 2m)")
+    rt_serve.add_argument("--max-model-len", "--max-ctx", dest="max_model_len", type=int, default=None)
+    rt_serve.add_argument("--no-images", action="store_true", help="Disable vision encoder to keep more experts on card")
+    rt_serve.add_argument("--rapidtt-dir", default="")
+    rt_serve.add_argument("--home", default="")
+    rt_serve.add_argument("--machine", default="")
 
     lb = sub.add_parser("list-bundles", help="List locally cached ttx.bundle/v1 bare-metal bundles")
     lb.add_argument("--cache-dir", default="", help="Bundle cache directory (default: ~/.cache/ttmx/bundles)")
@@ -270,6 +334,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("master_followup_cpu", [sys.executable, str(root / "ttmx/tests/test_master_followup_cpu.py")]),
             ("b7_trace_arena_cpu", [sys.executable, str(root / "ttmx/tests/test_b7_trace_arena_cpu.py")]),
             ("bundles_and_tools_cpu", [sys.executable, str(root / "ttmx/tests/test_bundles_and_tools_cpu.py")]),
+            ("rapidtt_cpu", [sys.executable, str(root / "ttmx/tests/test_rapidtt_cpu.py")]),
             ("preflight_check", [sys.executable, str(root / "preflight_check.py")]),
         ]
         for name, cmd in suites:
@@ -363,7 +428,88 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
 
+    if args.cmd == "rapidtt":
+        import subprocess
+
+        rdir = Path(args.rapidtt_dir).expanduser() if getattr(args, "rapidtt_dir", "") else None
+        rhome = Path(args.home).expanduser() if getattr(args, "home", "") else None
+        rmachine = Path(args.machine).expanduser() if getattr(args, "machine", "") else None
+        if args.rapidtt_cmd == "list":
+            print(json.dumps(list_rapidtt_catalog(rapidtt_dir=rdir), indent=2))
+            return 0
+        if args.rapidtt_cmd == "setup":
+            bin_path = ensure_rapidtt_installed(
+                rapidtt_dir=rdir,
+                run_setup=True,
+                home=rhome,
+                hosts=args.hosts,
+                machine=rmachine,
+            )
+            print(json.dumps({"rapidtt_bin": str(bin_path), "status": "ok"}, indent=2))
+            return 0
+        resolved = resolve_rapidtt_target(args.model, allow_bare=True)
+        if resolved is None:
+            p.error(f"Unknown RapidTT model {args.model!r}; run `ttmx rapidtt list` to see supported models")
+        spec, level = resolved
+        model_arg = format_rapidtt_model_arg(spec, level)
+        bin_path = ensure_rapidtt_installed(rapidtt_dir=rdir)
+        env = build_rapidtt_env(home=rhome)
+        if args.rapidtt_cmd == "levels":
+            cmd = build_rapidtt_levels_cmd(
+                bin_path,
+                spec.model_id,
+                cards=args.cards,
+                home=rhome,
+                hosts=args.hosts,
+                machine=rmachine,
+            )
+            return subprocess.call(cmd, env=env)
+        if args.rapidtt_cmd == "get":
+            cmd = build_rapidtt_get_cmd(
+                bin_path,
+                model_arg,
+                cards=args.cards,
+                host_rank=args.host_rank,
+                home=rhome,
+                machine=rmachine,
+            )
+            return subprocess.call(cmd, env=env)
+        if args.rapidtt_cmd == "serve":
+            cmd = build_rapidtt_serve_cmd(
+                bin_path,
+                model_arg,
+                host=args.host,
+                port=args.port,
+                cards=args.cards,
+                hosts=args.hosts,
+                batch=args.batch,
+                kv_pool=args.kv_pool,
+                max_model_len=args.max_model_len,
+                home=rhome,
+                machine=rmachine,
+                no_images=args.no_images,
+            )
+            return subprocess.call(cmd, env=env)
+
     if args.cmd == "pull":
+        rt_resolved = resolve_rapidtt_target(args.repo_id, allow_bare=False)
+        if rt_resolved is not None:
+            import subprocess
+
+            spec, level = rt_resolved
+            rdir = Path(args.rapidtt_dir).expanduser() if args.rapidtt_dir else None
+            rhome = Path(args.rapidtt_home).expanduser() if args.rapidtt_home else None
+            rmachine = Path(args.rapidtt_machine).expanduser() if args.rapidtt_machine else None
+            bin_path = ensure_rapidtt_installed(rapidtt_dir=rdir)
+            cmd = build_rapidtt_get_cmd(
+                bin_path,
+                format_rapidtt_model_arg(spec, level),
+                cards=args.cards,
+                host_rank=args.host_rank,
+                home=rhome,
+                machine=rmachine,
+            )
+            return subprocess.call(cmd, env=build_rapidtt_env(home=rhome))
         cdir = Path(args.cache_dir).expanduser() if args.cache_dir else None
         manifest = pull_bundle(args.repo_id, cache_dir=cdir, revision=args.revision)
         print(json.dumps(manifest.to_summary(), indent=2))
@@ -399,6 +545,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         out = {
             "plugins": plugins,
             "baremetal_bundles": list_catalog(),
+            "rapidtt_models": list_rapidtt_catalog(),
         }
         print(json.dumps(out, indent=2))
         return 0
@@ -415,8 +562,37 @@ def main(argv: Optional[List[str]] = None) -> int:
         set_server_flags(SERVE_DECODE, args.fast_decode)
         api_key = os.environ.get("TTMX_API_KEY", "")
 
-        # Check if user passed a ttx.bundle/v1 target (local bundle dir, catalog alias, cached bundle, or HF repo_id)
+        # Check if user passed a RapidTT target (`rapidtt/<model>[:<level>]`, `Drednauts/rapidtt-*`, or `--backend rapidtt`)
         bundle_target = args.target or (args.model if args.model != "nemochonk" else "")
+        if bundle_target and args.backend != "fake":
+            rt_resolved = resolve_rapidtt_target(bundle_target, allow_bare=(args.backend == "rapidtt"))
+            if rt_resolved is not None:
+                import subprocess
+
+                spec, level = rt_resolved
+                rdir = Path(args.rapidtt_dir).expanduser() if args.rapidtt_dir else None
+                rhome = Path(args.rapidtt_home).expanduser() if args.rapidtt_home else None
+                rmachine = Path(args.rapidtt_machine).expanduser() if args.rapidtt_machine else None
+                bin_path = ensure_rapidtt_installed(rapidtt_dir=rdir)
+                cmd = build_rapidtt_serve_cmd(
+                    bin_path,
+                    format_rapidtt_model_arg(spec, level),
+                    host=args.host,
+                    port=args.port,
+                    cards=args.cards,
+                    hosts=args.rapidtt_hosts,
+                    batch=args.max_num_seqs if args.max_num_seqs > 1 else None,
+                    kv_pool=args.kv_pool,
+                    max_model_len=args.max_seq_len,
+                    home=rhome,
+                    machine=rmachine,
+                    no_images=args.no_images,
+                )
+                return subprocess.call(cmd, env=build_rapidtt_env(api_key=api_key, home=rhome))
+            if args.backend == "rapidtt":
+                p.error(f"Unknown RapidTT model {bundle_target!r}; run `ttmx rapidtt list` to see supported models")
+
+        # Check if user passed a ttx.bundle/v1 target (local bundle dir, catalog alias, cached bundle, or HF repo_id)
         if bundle_target and args.backend != "fake":
             cdir = Path(args.cache_dir).expanduser() if args.cache_dir else None
             is_catalog = lookup_catalog(bundle_target) is not None

@@ -2,7 +2,7 @@
 
 **Tenstorrent-native bare-metal and TT-NN inference engine** for Blackhole hardware (`1× P150a` and `4× Blackhole QuietBox 2`).
 
-`ttmx` provides a single CLI and OpenAI-compatible HTTP/SSE server for pulling, managing, and serving Tenstorrent bare-metal **`ttx.bundle/v1`** and community **`tt-regen/v1`** models (zero TT-Metal / zero Docker / zero PyTorch on device) as well as TT-NN model plugins.
+`ttmx` provides a single CLI and OpenAI-compatible HTTP/SSE server for pulling, managing, and serving Tenstorrent bare-metal **`ttx.bundle/v1`** and community **`tt-regen/v1`** models (zero TT-Metal / zero Docker / zero PyTorch on device), **[Drednauts RapidTT](https://github.com/drednauts-engineering/rapidtt)** multi-card P150a models, and TT-NN model plugins.
 
 ---
 
@@ -29,6 +29,7 @@
 ## Features
 
 - **Built-in Bare-Metal Model Catalog (`ttx.bundle/v1` & `tt-regen/v1`):** `ttmx list-models`, `ttmx pull <model-or-hf-repo>`, `ttmx list-bundles`, `ttmx remove-bundle`, and 1-command `ttmx serve <model>` covering 12 pre-registered P150a & QuietBox 2 bundles (`Lottolabs`, `tt-hous`, and `moconnor`).
+- **RapidTT Multi-Card P150a Support (`drednauts-engineering/rapidtt`):** First-class `ttmx rapidtt` & `--backend rapidtt` integration for all 5 RapidTT models (`Qwen4-35B-A3B`, `Muse Glimmer 1.5`, `DeepSeek V4.1 Flash`, `Mistral 5 Nano`, `Mistral 5 Flash`) across 1, 2, or 4 Blackhole P150a cards (1–2 hosts) with vision, continuous batching (up to 32 users), host-RAM expert offloading, and OpenAI + Anthropic APIs.
 - **Native Block-Diffusion Backend (`libdg_regen.so`):** Bare-metal C++20 + 5-RISC Blackhole firmware for `DiffusionGemma-26B-A4B-it` on 1× P150a (`132–135 ms/step`, up to `207.7 tok/s`, full **256K** context in `18.36 / 32 GiB` DRAM, bit-exact 64-token KV prefix caching + SWA ring snapshotting).
 - **OpenAI-Compatible API:** `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`, `/v1/models`, `/v1/diffusion/stats`, `/tokenize`, `/metrics` (Prometheus), and `/health`.
 - **OpenAI Tool Calling & Reasoning Separation:** Supports `tools`, `tool_choice` (`auto`, `none`, `required`, or forced function), multi-turn `role: "tool"` messages, structured `tool_calls` (non-streaming & SSE, Qwen/Hermes `<tool_call>` + Gemma `call:func{...}` + JSON), and `reasoning_content` extraction (`<think>`, `<|thought|>`, Gemma `thought\n`).
@@ -101,6 +102,37 @@ ttmx serve /path/to/local/bundle --port 18098
 
 ---
 
+## RapidTT Multi-Card P150a Backend (`drednauts-engineering/rapidtt`)
+
+`ttmx` natively wraps **[RapidTT](https://github.com/drednauts-engineering/rapidtt)** (Apache-2.0, by [Drednauts](https://drednauts.com/en/news/rapidtt.html)) for running 1, 2, or 4 Blackhole P150a cards across 1–2 hosts with OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) APIs, vision (image inputs), host-RAM expert offloading, and continuous batching (8–32 concurrent users).
+
+```bash
+# 1. Clone RapidTT (if not installed) and run runtime/machine setup
+ttmx rapidtt setup
+
+# 2. Check which precision levels fit on your card(s) + host RAM
+ttmx rapidtt levels qwen4-35b-a3b
+
+# 3. Download converted weights (automatically downloads only files needed for your card count)
+ttmx pull rapidtt/qwen4-35b-a3b --cards 1
+# Or DeepSeek V4.1 Flash compact on 1x P150a:
+ttmx pull rapidtt/deepseek-v4.1-flash-1214:compact --cards 1
+
+# 4. Serve via `ttmx serve` (auto-forwards TTMX_API_KEY -> RAPIDTT_API_KEY)
+ttmx serve rapidtt/qwen4-35b-a3b --cards 1 --port 8010
+ttmx serve mistral-5-nano:standard --backend rapidtt --cards 2 --no-images --port 8010
+```
+
+| `ttmx` Alias | HuggingFace Weights | Precision Levels | Cards (P150a) | Modalities | Max Context |
+|---|---|---|---|---|---:|
+| `rapidtt/qwen4-35b-a3b` | `Drednauts/rapidtt-qwen4-35b-a3b` | `standard`, `high` | 1, 2, 4 | Text + Image | `1,048,576` |
+| `rapidtt/muse-glimmer-1.5` | `Drednauts/rapidtt-muse-glimmer-1.5` | `standard`, `high` | 1, 2, 4 | Text + Image | `1,048,576` |
+| `rapidtt/deepseek-v4.1-flash-1214` | `Drednauts/rapidtt-deepseek-v4.1-flash-1214` | `compact`, `standard`, `high`, `max` | 1, 2, 4 | Text + Image | `1,048,576` |
+| `rapidtt/mistral-5-nano` | `Drednauts/rapidtt-mistral-5-nano` | `compact`, `standard` | 1, 2, 4 | Text + Image | `1,048,576` |
+| `rapidtt/mistral-5-flash` | `Drednauts/rapidtt-mistral-5-flash` | `compact`, `standard` | 4 | Text + Image | `1,048,576` |
+
+---
+
 ## OpenAI Tool Calling & Streaming Examples
 
 ```bash
@@ -157,11 +189,12 @@ Full source for all five bare-metal Blackhole inference engines lives in [`barem
 ## CLI Reference
 
 ```bash
-ttmx list-models                        # List registered plugins & bare-metal catalog
-ttmx pull <alias-or-hf-repo>            # Download a ttx.bundle/v1 bundle into ~/.cache/ttmx/bundles/
+ttmx list-models                        # List registered plugins, bare-metal bundles & RapidTT models
+ttmx pull <alias-or-hf-repo>            # Download a bare-metal bundle or rapidtt/<model>[:<level>] weights
 ttmx list-bundles                       # Show locally cached bundles
 ttmx remove-bundle <name>               # Delete a cached bundle
-ttmx serve <target> [options]           # Serve a bare-metal bundle or registered plugin
+ttmx serve <target> [options]           # Serve a bare-metal bundle, RapidTT model, or registered plugin
+ttmx rapidtt <list|setup|levels|get|serve>  # Direct Drednauts RapidTT management & serving
 ttmx check-model <name> [--mode fake]   # Run conformance harness
 ttmx test                               # Run all cardless CPU test suites + import lint + preflight
 ```
