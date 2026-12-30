@@ -87,7 +87,7 @@ class Qwen4Runtime {
     double dflash_append_ctx(uint32_t c_rows, const uint32_t *positions, uint32_t slot_id = 0u,
                              uint32_t b32_row_off = 0xFFFFFFFFu, bool from_pf = false);
     double dflash_propose_7(uint32_t anchor_id, uint32_t anchor_pos, uint32_t ctx_len, uint32_t out_drafts[7],
-                            uint32_t slot_id = 0u);
+                            uint32_t slot_id = 0u, float *out_probs = nullptr);
     double dflash_propose_pair_3(uint32_t slot0, uint32_t anchor0, uint32_t pos0, uint32_t ctx0, uint32_t out0[3],
                                  uint32_t slot1, uint32_t anchor1, uint32_t pos1, uint32_t ctx1, uint32_t out1[3]);
     void dflash_spec_step(uint32_t slot_id, uint32_t anchor_id, uint32_t anchor_pos, uint32_t ctx_len,

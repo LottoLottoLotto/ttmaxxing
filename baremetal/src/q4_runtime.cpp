@@ -1324,7 +1324,7 @@ double Qwen4Runtime::dflash_append_ctx(uint32_t c_rows, const uint32_t *position
 }
 
 double Qwen4Runtime::dflash_propose_7(uint32_t anchor_id, uint32_t anchor_pos, uint32_t ctx_len,
-                                      uint32_t out_drafts[7], uint32_t slot_id) {
+                                      uint32_t out_drafts[7], uint32_t slot_id, float *out_probs) {
     if (!has_dflash()) throw std::runtime_error("DFlash-2 not loaded");
     if (slot_id >= dflash_desc_.max_df_slots) throw std::runtime_error("dflash_propose_7 slot_id out of range");
     constexpr uint32_t kMaskTokenId = 248077u;
@@ -1422,16 +1422,26 @@ double Qwen4Runtime::dflash_propose_7(uint32_t anchor_id, uint32_t anchor_pos, u
         for (uint32_t j = 0u; j < kSelRank; ++j) pred_vec[j] = nc::bf16_to_fp32(pcb[j]) * proj_h[dr][j];
         uint32_t best_id = gtop[dr][0].id;
         float best_sc = -1e30f;
+        float scs[Q4_DF_TOP_K];
         for (uint32_t k = 0u; k < Q4_DF_TOP_K; ++k) {
             const uint32_t cid = gtop[dr][k].id;
             const uint16_t *scb = sel_succ_cb_.data() + size_t(cid) * kSelRank;
             float dot = 0.0f;
             for (uint32_t j = 0u; j < kSelRank; ++j) dot += pred_vec[j] * nc::bf16_to_fp32(scb[j]);
             const float sc = gtop[dr][k].val + dot;
+            scs[k] = sc;
             if (sc > best_sc) {
                 best_sc = sc;
                 best_id = cid;
             }
+        }
+        if (out_probs) {
+            float denom = 0.0f;
+            for (uint32_t k = 0u; k < Q4_DF_TOP_K; ++k) {
+                const float d = scs[k] - best_sc;
+                denom += (d > -20.0f) ? std::exp(d) : 0.0f;
+            }
+            out_probs[dr] = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
         }
         pred = best_id;
         out_drafts[dr] = best_id;
@@ -1577,25 +1587,50 @@ void Qwen4Runtime::dflash_spec_step(uint32_t slot_id, uint32_t anchor_id, uint32
     if (!has_dflash()) throw std::runtime_error("DFlash-2 not loaded");
     const auto t0 = std::chrono::steady_clock::now();
 
-    // 1. Draft 7 candidate tokens: try 0-ms Prompt-Copy N-Gram drafter first, fall back to DFlash-2!
+    // 1. Draft up to 7 candidate tokens: try 0-ms Prompt-Copy N-Gram drafter first, fall back to DFlash-2!
     uint32_t drafts[7]{};
+    float draft_probs[7]{1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     double draft_ms = 0.0;
     const bool allow_copy = !(std::getenv("Q4_NO_COPY_DRAFT") && std::getenv("Q4_NO_COPY_DRAFT")[0] == '1');
-    if (!allow_copy || !copy_drafters_[slot_id].propose(anchor_id, drafts, 7u)) {
-        draft_ms = dflash_propose_7(anchor_id, anchor_pos, ctx_len, drafts, slot_id);
+    const bool copy_hit = allow_copy && copy_drafters_[slot_id].propose(anchor_id, drafts, 7u);
+    if (!copy_hit) {
+        draft_ms = dflash_propose_7(anchor_id, anchor_pos, ctx_len, drafts, slot_id, draft_probs);
     }
 
-    // 2. Prepare M=8 causal verify inputs [anchor_id, drafts[0..6]] & save per-step host PLE history!
+    // Cost-aware margin/probability draft pruning (RapidTT draft_tree.py style):
+    // Prune low-survival tail drafts so M = 1 + k_use avoids paying ~2 ms/row of extra MoE expert reads!
+    uint32_t k_use = 7u;
+    if (!copy_hit) {
+        float prune_th = 0.25f;
+        if (const char *pe = std::getenv("Q4_PRUNE_THRESH")) {
+            prune_th = std::strtof(pe, nullptr);
+        }
+        if (prune_th > 0.0f) {
+            float surv = 1.0f;
+            k_use = 0u;
+            for (uint32_t k = 0u; k < 7u; ++k) {
+                surv *= draft_probs[k];
+                if (surv >= prune_th) {
+                    k_use = k + 1u;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    const uint32_t M_ver = 1u + k_use; // 1..8
+
+    // 2. Prepare M_ver causal verify inputs [anchor_id, drafts[0..k_use-1]] & save per-step host PLE history!
     const auto tv0 = std::chrono::steady_clock::now();
     uint32_t toks[8] = {anchor_id, drafts[0], drafts[1], drafts[2], drafts[3], drafts[4], drafts[5], drafts[6]};
     uint32_t pos[8];
-    for (uint32_t r = 0u; r < 8u; ++r) pos[r] = anchor_pos + r;
+    for (uint32_t r = 0u; r < M_ver; ++r) pos[r] = anchor_pos + r;
 
-    std::vector<float> emb_f32(8u * kDim);
-    std::vector<float> ple_f32(8u * kDim, 0.0f);
+    std::vector<float> emb_f32(size_t(M_ver) * kDim);
+    std::vector<float> ple_f32(size_t(M_ver) * kDim, 0.0f);
     std::array<uint32_t, 2> ple_after[8];
     auto h = ple_hist_[slot_id];
-    for (uint32_t r = 0u; r < 8u; ++r) {
+    for (uint32_t r = 0u; r < M_ver; ++r) {
         const uint32_t tid = toks[r];
         const uint16_t *src = emb_bf16_ + size_t(tid) * kDim;
         float *dst = emb_f32.data() + size_t(r) * kDim;
@@ -1614,10 +1649,10 @@ void Qwen4Runtime::dflash_spec_step(uint32_t slot_id, uint32_t anchor_id, uint32
 
     Q4DecCmd cmd{};
     cmd.cmd = Q4_CMD_DECODE_STEP;
-    cmd.num_rows = 8u;
+    cmd.num_rows = M_ver;
     cmd.pt_stride_u16 = 2048u;
-    cmd.flags = 8u | 16u; // capture 5 target taps + causal single-seq verify with rollback snapshots!
-    for (uint32_t r = 0u; r < 8u; ++r) {
+    cmd.flags = 8u | ((M_ver > 1u) ? 16u : 0u); // capture 5 target taps + causal verify rollback when M_ver > 1!
+    for (uint32_t r = 0u; r < M_ver; ++r) {
         cmd.slot_id[r] = slot_id;
         cmd.pos[r] = pos[r];
         cmd.seq_len[r] = pos[r] + 1u;
@@ -1639,7 +1674,7 @@ void Qwen4Runtime::dflash_spec_step(uint32_t slot_id, uint32_t anchor_id, uint32
     // 3. Exact lossless greedy verification (bit-identical to plain M=1!)
     uint32_t n_acc = 1u;
     out_accepted[0] = res.argmax_id[0];
-    for (uint32_t k = 0u; k < 7u; ++k) {
+    for (uint32_t k = 0u; k < k_use; ++k) {
         if (res.argmax_id[k] == drafts[k]) {
             out_accepted[n_acc++] = res.argmax_id[k + 1u];
         } else {
@@ -1650,16 +1685,17 @@ void Qwen4Runtime::dflash_spec_step(uint32_t slot_id, uint32_t anchor_id, uint32
     // Feed committed tokens [anchor_id, drafts[0..n_acc-2]] into PromptCopyDrafter (exact accepted prefix!)
     copy_drafters_[slot_id].add(toks, n_acc);
 
-    // 4. Commit rollback snapshot (n_acc - 1) -> active slot_id
-    const auto tc0 = std::chrono::steady_clock::now();
-    {
+    // 4. Commit rollback snapshot (n_acc - 1) -> active slot_id (only needed when M_ver > 1!)
+    double commit_ms = 0.0;
+    if (M_ver > 1u) {
+        const auto tc0 = std::chrono::steady_clock::now();
         Q4DecCmd ccmd{};
         ccmd.cmd = Q4_CMD_COMMIT_VERIFY;
         ccmd.slot_id[0] = slot_id;
         ccmd.reset_slot_id = n_acc - 1u;
         launch_cmd_and_wait(ccmd, 5.0);
+        commit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
     }
-    const double commit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
 
     // 5. Append n_acc accepted context taps into DFlash-2 sliding KV ring!
     const double append_ms = dflash_append_ctx(n_acc, pos, slot_id);
