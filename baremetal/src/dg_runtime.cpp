@@ -5,8 +5,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -576,10 +578,99 @@ void DiffusionGemmaRuntime::compute_soft_embeds_f32(const DgTokenSample *samples
     for (auto &th : thrs) th.join();
 }
 
+// RapidTT-inspired 300W TDP AICLK pacer for sustained long-context prefill on Blackhole P150a.
+// Polls /sys/class/tenstorrent/tenstorrent!0/tt_aiclk (~14 us) between 64-token prefill chunks
+// and inserts brief rests (<= 0.3 s) before Blackhole's 1-second 300W TDP window latches its
+// sticky 1/3 matmul throttle at 800 MHz. Zero overhead on short prompts.
+struct BlackholeTdpPacer {
+    static constexpr double kLeastMhz = 800.0;
+    static constexpr double kNearMhz  = 60.0;
+    static constexpr double kSteep    = 3.0;
+    static constexpr double kHorizonS = 0.8;
+    static constexpr double kLongestS = 0.3;
+    static constexpr double kEveryS   = 0.15;
+    static constexpr double kShortS   = 1.25;
+    static constexpr double kFreshS   = 3.0;
+    static constexpr double kPauseS   = 1.0;
+
+    bool enabled = true;
+    double busy_s = 0.0;
+    uint32_t rows = 0u;
+    bool has_seen = false;
+    double seen_t = 0.0;
+    double seen_mhz = 1350.0;
+    double began_t = 0.0;
+    double until_t = -kPauseS;
+
+    static double now_s() {
+        using clk = std::chrono::steady_clock;
+        return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
+    }
+
+    bool read_aiclk_mhz(double &out_mhz) {
+        std::ifstream f("/sys/class/tenstorrent/tenstorrent!0/tt_aiclk");
+        if (!f.is_open()) {
+            enabled = false;
+            return false;
+        }
+        double val = 0.0;
+        if (!(f >> val) || val <= 0.0) {
+            enabled = false;
+            return false;
+        }
+        out_mhz = val;
+        return true;
+    }
+
+    void record(double chunk_s, uint32_t chunk_rows) {
+        busy_s += chunk_s;
+        rows += chunk_rows;
+        const double now = now_s();
+        if (now - chunk_s > until_t + kPauseS) {
+            began_t = now - chunk_s;
+        }
+        until_t = now;
+    }
+
+    double maybe_rest(uint32_t remaining_rows) {
+        if (!enabled || rows == 0u || busy_s < kEveryS || remaining_rows == 0u) return 0.0;
+        const double busy = busy_s;
+        const uint32_t r = rows;
+        busy_s = 0.0;
+        rows = 0u;
+        if (double(remaining_rows) * busy < kShortS * double(r) && until_t < began_t + kFreshS) {
+            return 0.0;
+        }
+        double mhz = 0.0;
+        if (!read_aiclk_mhz(mhz)) return 0.0;
+        const double now = now_s();
+        const double then = has_seen ? seen_t : 0.0;
+        const double was = has_seen ? seen_mhz : mhz;
+        has_seen = true;
+        seen_t = now;
+        seen_mhz = mhz;
+        const double dt = std::max(now - then, 1e-4);
+        const double drop = std::max(0.0, was - mhz);
+        const double soon = mhz - kHorizonS * drop / dt;
+        const double thresh = kLeastMhz + kNearMhz;
+        if (soon >= thresh) return 0.0;
+        const double rest_s = std::min(kLongestS, busy * kSteep * (thresh - soon) / thresh);
+        if (rest_s > 0.001) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(rest_s));
+            return rest_s;
+        }
+        return 0.0;
+    }
+};
+
 DgStepStats DiffusionGemmaRuntime::encode_tokens(const uint32_t *token_ids, uint32_t num_tokens, uint32_t start_pos,
                                                  bool debug_norms, std::vector<float> *out_norms) {
     DgStepStats tot{};
     std::vector<float> x_in(DG_MAX_N * DG_DIM);
+    BlackholeTdpPacer pacer{};
+    if (const char *env = std::getenv("DG_NO_TDP_PACE"); env && env[0] == '1') {
+        pacer.enabled = false;
+    }
     for (uint32_t off = 0u; off < num_tokens; off += DG_MAX_N) {
         const uint32_t ch = std::min(DG_MAX_N, num_tokens - off);
         const auto t0 = std::chrono::steady_clock::now();
@@ -596,7 +687,10 @@ DgStepStats DiffusionGemmaRuntime::encode_tokens(const uint32_t *token_ids, uint
         launch_cmd_and_wait(cmd, 30.0);
 
         const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        tot.wall_ms += wall;
+        pacer.record(wall / 1000.0, ch);
+        const uint32_t rem = (off + ch < num_tokens) ? (num_tokens - (off + ch)) : 0u;
+        const double rest_s = pacer.maybe_rest(rem);
+        tot.wall_ms += wall + rest_s * 1000.0;
         tot.dev_ms += double(cmd.cyc_total) / (kClkMhz * 1000.0);
         tot.qkv_ms += double(cmd.cyc_attn_qkv) / (kClkMhz * 1000.0);
         tot.fa_ms += double(cmd.cyc_attn_fa) / (kClkMhz * 1000.0);
