@@ -2,7 +2,7 @@
 
 **Tenstorrent-native bare-metal and TT-NN inference engine** for Blackhole hardware (`1× P150a` and `4× Blackhole QuietBox 2`).
 
-`ttmx` provides a single CLI and OpenAI-compatible HTTP/SSE server for pulling, managing, and serving Tenstorrent bare-metal `ttx.bundle/v1` models (zero TT-Metal / zero Docker / zero PyTorch on device) as well as TT-NN model plugins.
+`ttmx` provides a single CLI and OpenAI-compatible HTTP/SSE server for pulling, managing, and serving Tenstorrent bare-metal **`ttx.bundle/v1`** and community **`tt-regen/v1`** models (zero TT-Metal / zero Docker / zero PyTorch on device) as well as TT-NN model plugins.
 
 ---
 
@@ -28,7 +28,7 @@
 
 ## Features
 
-- **Built-in Bare-Metal Model Catalog & `ttx.bundle/v1` Manager:** `ttmx list-models`, `ttmx pull <model-or-hf-repo>`, `ttmx list-bundles`, `ttmx remove-bundle`, and 1-command `ttmx serve <model>`.
+- **Built-in Bare-Metal Model Catalog (`ttx.bundle/v1` & `tt-regen/v1`):** `ttmx list-models`, `ttmx pull <model-or-hf-repo>`, `ttmx list-bundles`, `ttmx remove-bundle`, and 1-command `ttmx serve <model>` covering 12 pre-registered P150a & QuietBox 2 bundles (`Lottolabs`, `tt-hous`, and `moconnor`).
 - **Native Block-Diffusion Backend (`libdg_regen.so`):** Bare-metal C++20 + 5-RISC Blackhole firmware for `DiffusionGemma-26B-A4B-it` on 1× P150a (`132–135 ms/step`, up to `207.7 tok/s`, full **256K** context in `18.36 / 32 GiB` DRAM, bit-exact 64-token KV prefix caching + SWA ring snapshotting).
 - **OpenAI-Compatible API:** `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`, `/v1/models`, `/v1/diffusion/stats`, `/tokenize`, `/metrics` (Prometheus), and `/health`.
 - **OpenAI Tool Calling & Reasoning Separation:** Supports `tools`, `tool_choice` (`auto`, `none`, `required`, or forced function), multi-turn `role: "tool"` messages, structured `tool_calls` (non-streaming & SSE, Qwen/Hermes `<tool_call>` + Gemma `call:func{...}` + JSON), and `reasoning_content` extraction (`<think>`, `<|thought|>`, Gemma `thought\n`).
@@ -38,10 +38,19 @@
 
 ## Installation
 
+### Option 1 — Install via `pip`
+```bash
+pip install "git+https://github.com/LottoLottoLotto/ttmaxxing.git#egg=ttmx[bundles]"
+```
+
+### Option 2 — Prebuilt Standalone Binaries (P150 & QuietBox)
+Download the target archive from [GitHub Releases](https://github.com/LottoLottoLotto/ttmaxxing/releases) (`ttmx-*-p150-linux-x86_64.tar.gz` or `ttmx-*-quietbox-linux-x86_64.tar.gz`), extract, and run `./install.sh`.
+
+### Option 3 — From Source
 ```bash
 git clone https://github.com/LottoLottoLotto/ttmaxxing.git
 cd ttmaxxing
-pip install --no-build-isolation --no-deps -e .
+pip install --no-build-isolation --no-deps -e ".[bundles]"
 ```
 
 Requires Python `>= 3.10`, `numpy`, and (for HF bundle pulling & tokenizers) `huggingface_hub` + `transformers`.
@@ -57,11 +66,16 @@ ttmx list-models
 # Pull DiffusionGemma-26B-A4B-it bare-metal bundle from HuggingFace
 ttmx pull diffusiongemma-26b
 
-# Serve natively on 1x Blackhole P150a with full 256K context
+# Serve DiffusionGemma-26B natively on 1x Blackhole P150a (full 256K context)
 ttmx serve diffusiongemma-26b --host 127.0.0.1 --port 18098 --max-ctx 262144
+
+# Or pull & serve community tt-regen/v1 bundles (P150a or QuietBox 2)
+ttmx serve qwen4-35b-p150 --port 20000
+ttmx serve dory2-4b-p150 --port 20000
+ttmx serve qwen4-35b-qb2 --port 20000
 ```
 
-You can also pass any HuggingFace `ttx.bundle/v1` repo ID or local bundle directory directly:
+You can also pass any HuggingFace `ttx.bundle/v1` / `tt-regen/v1` repo ID or local bundle directory directly:
 
 ```bash
 ttmx serve Lottolabs/DiffusionGemma-26B-A4B-TT-Baremetal-P150 --port 18098 --max-ctx 262144
