@@ -8,7 +8,88 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+
+@dataclass(frozen=True)
+class CatalogEntry:
+    alias: str
+    repo_id: str
+    base_model: str
+    hardware: str
+    quantization: str
+    max_ctx: int
+    kind: str = "baremetal"
+    mode: str = "autoregressive"
+    aliases: Tuple[str, ...] = ()
+
+    def to_dict(self, installed: bool = False) -> Dict[str, Any]:
+        return {
+            "name": self.alias,
+            "aliases": list(self.aliases),
+            "repo_id": self.repo_id,
+            "base_model": self.base_model,
+            "hardware": self.hardware,
+            "quantization": self.quantization,
+            "max_ctx": self.max_ctx,
+            "kind": self.kind,
+            "mode": self.mode,
+            "installed": installed,
+        }
+
+
+BUILTIN_BUNDLES: Tuple[CatalogEntry, ...] = (
+    CatalogEntry(
+        alias="diffusiongemma-26b",
+        aliases=("diffusiongemma", "diffusion-26b", "diffusiongemma-26b-a4b-it", "google/diffusiongemma-26B-A4B-it"),
+        repo_id="Lottolabs/DiffusionGemma-26B-A4B-TT-Baremetal-P150",
+        base_model="google/diffusiongemma-26B-A4B-it",
+        hardware="1x Blackhole P150a",
+        quantization="Mixed BFP4/BFP8",
+        max_ctx=262144,
+        kind="baremetal",
+        mode="diffusion",
+    ),
+    CatalogEntry(
+        alias="glimmer-1.5-30b",
+        aliases=("muse-glimmer-1.5-30b",),
+        repo_id="Lottolabs/Muse-Glimmer-1.5-30B-TT-QB2-Experimental",
+        base_model="meta-llama/Muse-Glimmer-1.5-30B",
+        hardware="4x Blackhole QB2 (2x P300c)",
+        quantization="Mixed BFP4/BFP8",
+        max_ctx=32768,
+        kind="baremetal",
+        mode="autoregressive",
+    ),
+    CatalogEntry(
+        alias="deepseek-v4.1-flash",
+        aliases=("deepseek-v4.1",),
+        repo_id="Lottolabs/DeepSeek-V4.1-Flash-TT-Baremetal-QB2-Experimental",
+        base_model="deepseek-ai/DeepSeek-V4.1",
+        hardware="4x Blackhole QB2 (2x P300c)",
+        quantization="MXFP4/BFP8",
+        max_ctx=131072,
+        kind="baremetal",
+        mode="autoregressive",
+    ),
+)
+
+
+def lookup_catalog(name: str) -> Optional[CatalogEntry]:
+    key = name.strip().lower()
+    for entry in BUILTIN_BUNDLES:
+        if key == entry.alias.lower() or key == entry.repo_id.lower() or key in {a.lower() for a in entry.aliases}:
+            return entry
+    return None
+
+
+def list_catalog(cache_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    base = (cache_dir or default_bundle_cache()).expanduser()
+    out: List[Dict[str, Any]] = []
+    for entry in BUILTIN_BUNDLES:
+        installed = (base / repo_id_to_dirname(entry.repo_id) / "tt-bundle.yaml").is_file()
+        out.append(entry.to_dict(installed=installed))
+    return out
 
 
 def default_bundle_cache() -> Path:
@@ -185,7 +266,10 @@ def pull_bundle(
     revision: Optional[str] = None,
     token: Optional[str] = None,
 ) -> BundleManifest:
-    """Download a ttx.bundle/v1 bare-metal model bundle from HuggingFace."""
+    """Download a ttx.bundle/v1 bare-metal model bundle from HuggingFace (accepts catalog alias or HF repo_id)."""
+    cat = lookup_catalog(repo_id)
+    if cat is not None:
+        repo_id = cat.repo_id
     base = (cache_dir or default_bundle_cache()).expanduser()
     base.mkdir(parents=True, exist_ok=True)
     dest = base / repo_id_to_dirname(repo_id)
@@ -248,22 +332,25 @@ def resolve_bundle(
     auto_pull: bool = False,
     revision: Optional[str] = None,
 ) -> Optional[BundleManifest]:
-    """Resolve a local bundle dir, cached bundle name/repo_id, or pull from HF if auto_pull=True."""
+    """Resolve a local bundle dir, catalog alias, cached bundle name/repo_id, or pull from HF if auto_pull=True."""
     p = Path(target).expanduser()
     if p.is_dir() and (p / "tt-bundle.yaml").is_file():
         return load_bundle_manifest(p)
 
+    cat = lookup_catalog(target)
+    effective_target = cat.repo_id if cat is not None else target
+
     base = (cache_dir or default_bundle_cache()).expanduser()
-    cand = base / repo_id_to_dirname(target)
+    cand = base / repo_id_to_dirname(effective_target)
     if cand.is_dir() and (cand / "tt-bundle.yaml").is_file():
         return load_bundle_manifest(cand)
 
     for b in list_bundles(base):
-        if b.name == target or b.weights_repo_id == target:
+        if b.name == target or b.weights_repo_id == target or b.name == effective_target:
             return b
 
-    if auto_pull and "/" in target and not target.startswith(("/", ".", "~")):
-        return pull_bundle(target, cache_dir=base, revision=revision)
+    if auto_pull and "/" in effective_target and not effective_target.startswith(("/", ".", "~")):
+        return pull_bundle(effective_target, cache_dir=base, revision=revision)
     return None
 
 

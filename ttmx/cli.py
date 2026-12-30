@@ -18,6 +18,8 @@ from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.core.bundles import (
     build_bundle_serve_cmd,
     list_bundles,
+    list_catalog,
+    lookup_catalog,
     pull_bundle,
     remove_bundle,
     resolve_bundle,
@@ -382,7 +384,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.cmd == "list-models":
-        out = [
+        plugins = [
             {
                 "name": m.name,
                 "arch": m.arch,
@@ -390,9 +392,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "supported_chips": list(m.supported_chips),
                 "formats": list(m.formats),
                 "max_ctx": m.max_ctx,
+                "kind": "plugin",
             }
             for m in reg.list_models()
         ]
+        out = {
+            "plugins": plugins,
+            "baremetal_bundles": list_catalog(),
+        }
         print(json.dumps(out, indent=2))
         return 0
 
@@ -408,11 +415,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         set_server_flags(SERVE_DECODE, args.fast_decode)
         api_key = os.environ.get("TTMX_API_KEY", "")
 
-        # Check if user passed a ttx.bundle/v1 target (local bundle dir, cached bundle, or HF repo_id)
+        # Check if user passed a ttx.bundle/v1 target (local bundle dir, catalog alias, cached bundle, or HF repo_id)
         bundle_target = args.target or (args.model if args.model != "nemochonk" else "")
         if bundle_target and args.backend != "fake":
             cdir = Path(args.cache_dir).expanduser() if args.cache_dir else None
-            auto_pull = bool(args.pull or ("/" in bundle_target and not Path(bundle_target).exists()))
+            is_catalog = lookup_catalog(bundle_target) is not None
+            auto_pull = bool(args.pull or is_catalog or ("/" in bundle_target and not Path(bundle_target).exists()))
             manifest_b = resolve_bundle(bundle_target, cache_dir=cdir, auto_pull=auto_pull)
             if manifest_b is not None:
                 served_name = args.served_model_name or manifest_b.weights_repo_id or manifest_b.name
