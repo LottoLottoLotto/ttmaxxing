@@ -130,8 +130,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp.add_argument("--cache-dir", default="", help="Bundle cache directory (default: ~/.cache/ttmx/bundles)")
     sp.add_argument("--in-process", action="store_true", help="Run engine in-process (used inside Docker / emx)")
     sp.add_argument("--lock-mode", choices=("self", "emx", "none"), default=os.environ.get("TTMX_LOCK_MODE", "self"))
-    sp.add_argument("--stock-cache", default=os.environ.get("NEMOCHONK_STOCK_CACHE", "/home/ttuser/work/scratch/nemochonk_tt_cache"))
-    sp.add_argument("--k1-cache", default=os.environ.get("NEMOCHONK_K1_CACHE", "/home/ttuser/work/scratch/nemochonk_k1_cache"))
+    sp.add_argument("--stock-cache", default=os.environ.get("NEMOCHONK_STOCK_CACHE", str(Path.home() / ".cache" / "ttmx" / "nemochonk_tt_cache")))
+    sp.add_argument("--k1-cache", default=os.environ.get("NEMOCHONK_K1_CACHE", str(Path.home() / ".cache" / "ttmx" / "nemochonk_k1_cache")))
     sp.add_argument("--no-warmup", action="store_true")
     sp.add_argument(
         "--fast-prefill",

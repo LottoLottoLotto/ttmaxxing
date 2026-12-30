@@ -1,4 +1,4 @@
-PYTHON ?= /home/ttuser/work/venvs/nemochonk-cpu/bin/python
+PYTHON ?= python3
 
 .PHONY: test preflight lint host-kernels
 
