@@ -7,9 +7,12 @@ import json
 import os
 import shutil
 import subprocess
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -23,9 +26,12 @@ class CatalogEntry:
     kind: str = "baremetal"
     mode: str = "autoregressive"
     aliases: Tuple[str, ...] = ()
+    weights_repo_id: str = ""
+    group: str = "baremetal-regen"
+    notes: str = ""
 
     def to_dict(self, installed: bool = False) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "name": self.alias,
             "aliases": list(self.aliases),
             "repo_id": self.repo_id,
@@ -35,11 +41,20 @@ class CatalogEntry:
             "max_ctx": self.max_ctx,
             "kind": self.kind,
             "mode": self.mode,
+            "group": self.group,
             "installed": installed,
         }
+        if self.weights_repo_id:
+            out["weights_repo_id"] = self.weights_repo_id
+        if self.notes:
+            out["notes"] = self.notes
+        return out
 
 
 BUILTIN_BUNDLES: Tuple[CatalogEntry, ...] = (
+    # =========================================================================
+    # Group 1: Bare-Metal -regen / tt-lab Bundles & Paired .ttq Weights
+    # =========================================================================
     # --- 1x Blackhole P150a ---
     CatalogEntry(
         alias="diffusiongemma-26b",
@@ -51,84 +66,119 @@ BUILTIN_BUNDLES: Tuple[CatalogEntry, ...] = (
         max_ctx=262144,
         kind="baremetal",
         mode="diffusion",
+        group="baremetal-regen",
     ),
     CatalogEntry(
         alias="qwen4-35b-p150",
         aliases=("qwen4-35b-a3b-p150", "qwen4-35b-a3b-p150-regen"),
         repo_id="tt-hous/qwen4-35b-a3b-p150-regen",
+        weights_repo_id="tt-hous/Qwen4-35B-A3B-p150-ttq",
         base_model="Qwen/Qwen4-35B-A3B",
         hardware="1x Blackhole P150a",
         quantization="Mixed BFP4/BFP8 (ttq)",
-        max_ctx=131072,
+        max_ctx=262144,
         kind="baremetal",
         mode="autoregressive",
+        group="baremetal-regen",
+        notes="tt-lab C++20, 34.1 GB weights + 11.5 GB mmap PLE table, up to 262K ctx (1u) or 4x32K",
     ),
     CatalogEntry(
         alias="dory2-4b-p150",
         aliases=("dory2.0-4b-p150", "dory2.0-4b-p150-regen", "dory2-4b"),
         repo_id="moconnor/dory2.0-4b-p150-regen",
+        weights_repo_id="moconnor/Dory2.0-4B-P150-ttq",
         base_model="nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B",
         hardware="1x Blackhole P150a",
         quantization="Mixed BFP4/BFP8 (ttq)",
         max_ctx=131072,
         kind="baremetal",
         mode="autoregressive",
+        group="baremetal-regen",
     ),
     # --- 4x Blackhole QuietBox 2 (2x P300c) ---
     CatalogEntry(
         alias="qwen4-35b-qb2",
         aliases=("qwen4-35b-a3b-qb2", "qwen4-35b-a3b-qb2-regen"),
         repo_id="moconnor/qwen4-35b-a3b-qb2-regen",
+        weights_repo_id="moconnor/Qwen4-35B-A3B-QB2-ttq",
         base_model="Qwen/Qwen4-35B-A3B",
         hardware="4x Blackhole QB2 (2x P300c)",
         quantization="Mixed BFP4/BFP8 (ttq)",
-        max_ctx=131072,
+        max_ctx=1048576,
         kind="baremetal",
         mode="autoregressive",
-    ),
-    CatalogEntry(
-        alias="qwen3.8-27b-qb2",
-        aliases=("qwen3.8-27b-qb2-regen",),
-        repo_id="moconnor/qwen3.8-27b-qb2-regen",
-        base_model="Qwen/Qwen3.8-27B",
-        hardware="4x Blackhole QB2 (2x P300c)",
-        quantization="Mixed BFP4/BFP8 (ttq + dflash2)",
-        max_ctx=131072,
-        kind="baremetal",
-        mode="autoregressive",
+        group="baremetal-regen",
+        notes="tt-lab C++20, Adaptive MTP-3/1, opt-in DFlash2+SAM, 480c Vision, up to 1M CoW KV",
     ),
     CatalogEntry(
         alias="gemma4-31b-qb2",
         aliases=("gemma4-31b-qb2-regen", "gemma-4-31b-qb2"),
         repo_id="moconnor/gemma4-31b-qb2-regen",
+        weights_repo_id="moconnor/Gemma-4-31B-IT-QB2-ttq",
         base_model="google/gemma-4-31B-it",
         hardware="4x Blackhole QB2 (2x P300c)",
         quantization="Mixed BFP4/BFP8 (ttq + MTP)",
         max_ctx=131072,
         kind="baremetal",
         mode="autoregressive",
+        group="baremetal-regen",
+        notes="gemma4-tt v2 bare-metal, 4-layer MTP Assistant (Top-64 Leviathan), 480c SigLIP Vision, 950/1350 MHz DVFS",
     ),
     CatalogEntry(
-        alias="inkling2-mini-qb2",
-        aliases=("inkling2-mini-qb2-regen", "inkling-2-mini-qb2"),
-        repo_id="moconnor/inkling2-mini-qb2-regen",
-        base_model="thinkingmachines/Inkling-2-Mini",
+        alias="qwen3.8-flash-next-qb2",
+        aliases=("qwen3.8-flash-next-qb2-regen", "qwen3.8-flash-next"),
+        repo_id="apbernalTT/qwen3.8-flash-next-qb2-regen",
+        weights_repo_id="apbernalTT/Qwen3.8-Flash-Next-QB2-ttq",
+        base_model="Qwen/Qwen3.8-Flash-Next",
         hardware="4x Blackhole QB2 (2x P300c)",
         quantization="Mixed BFP4/BFP8 (ttq + MTP)",
-        max_ctx=131072,
+        max_ctx=262144,
         kind="baremetal",
         mode="autoregressive",
+        group="baremetal-regen",
+        notes="Multimodal MoE (tt-lab), ~98 GiB mixed BFP4/BFP8 + 26.8 GiB mmap PLE, MTP-3/4, 256K ctx",
+    ),
+    CatalogEntry(
+        alias="qwen3.8-27b-qb2",
+        aliases=("qwen3.8-27b-qb2-regen",),
+        repo_id="moconnor/qwen3.8-27b-qb2-regen",
+        weights_repo_id="moconnor/Qwen3.8-27B-QB2-ttq",
+        base_model="Qwen/Qwen3.8-27B",
+        hardware="4x Blackhole QB2 (2x P300c)",
+        quantization="Mixed BFP4/BFP8 (ttq + dflash2)",
+        max_ctx=262144,
+        kind="baremetal",
+        mode="autoregressive",
+        group="baremetal-regen",
+        notes="qwen-tt, text/image/video, tool calling, DFlash2 speculative decoding, 262K ctx",
     ),
     CatalogEntry(
         alias="glimmer-1.5-30b-qb2",
         aliases=("muse-glimmer-1.5-30b-qb2-regen", "glimmer-1.5-30b-regen"),
         repo_id="moconnor/muse-glimmer-1.5-30b-qb2-regen",
+        weights_repo_id="moconnor/Muse-Glimmer-1.5-30B-QB2-ttq",
         base_model="meta-llama/Muse-Glimmer-1.5-30B",
         hardware="4x Blackhole QB2 (2x P300c)",
         quantization="Mixed BFP4/BFP8 (ttq + dflash2)",
         max_ctx=131072,
         kind="baremetal",
         mode="autoregressive",
+        group="baremetal-regen",
+        notes="Pre-packed hardware-native Blackhole BFP .ttq weights (TP=4)",
+    ),
+    CatalogEntry(
+        alias="inkling2-mini-qb2",
+        aliases=("inkling2-mini-qb2-regen", "inkling-2-mini-qb2", "inkling-2-mini-qb2-regen", "moconnor/inkling-2-mini-qb2-regen"),
+        repo_id="moconnor/inkling2-mini-qb2-regen",
+        weights_repo_id="moconnor/Inkling-2-Mini-QB2-ttq",
+        base_model="thinkingmachines/Inkling-2-Mini",
+        hardware="4x Blackhole QB2 (2x P300c)",
+        quantization="Mixed BFP4/BFP8 (ttq + MTP)",
+        max_ctx=131072,
+        kind="baremetal",
+        mode="autoregressive",
+        group="baremetal-regen",
+        notes="21.7 GiB Core38 mixed BFP4/BFP8 24-layer looped MoE + spec decode",
     ),
     CatalogEntry(
         alias="nemochonk-95b-qb2",
@@ -140,6 +190,7 @@ BUILTIN_BUNDLES: Tuple[CatalogEntry, ...] = (
         max_ctx=262144,
         kind="baremetal",
         mode="autoregressive",
+        group="baremetal-regen",
     ),
     CatalogEntry(
         alias="gpt-oss-120b-qb2",
@@ -151,6 +202,7 @@ BUILTIN_BUNDLES: Tuple[CatalogEntry, ...] = (
         max_ctx=131072,
         kind="baremetal",
         mode="autoregressive",
+        group="baremetal-regen",
     ),
     CatalogEntry(
         alias="glimmer-1.5-30b",
@@ -162,6 +214,7 @@ BUILTIN_BUNDLES: Tuple[CatalogEntry, ...] = (
         max_ctx=32768,
         kind="baremetal",
         mode="autoregressive",
+        group="baremetal-regen",
     ),
     CatalogEntry(
         alias="deepseek-v4.1-flash",
@@ -173,8 +226,453 @@ BUILTIN_BUNDLES: Tuple[CatalogEntry, ...] = (
         max_ctx=131072,
         kind="baremetal",
         mode="autoregressive",
+        group="baremetal-regen",
+    ),
+    # =========================================================================
+    # Group 2: Official Tenstorrent Engineer tt-model-catalog Bundles (vLLM / v5.1)
+    # =========================================================================
+    CatalogEntry(
+        alias="qwen3.8-27b-qb2-vllm",
+        aliases=("qwen3.8-27b-QB2", "moconnor/qwen3.8-27b-QB2"),
+        repo_id="moconnor/qwen3.8-27b-QB2",
+        base_model="Qwen/Qwen3.8-27B",
+        hardware="4x Blackhole QB2 (1x4 mesh)",
+        quantization="vLLM + DFlash2",
+        max_ctx=131072,
+        kind="tt-model-catalog",
+        mode="autoregressive",
+        group="official-catalog",
+        notes="QuietBox 2 (1x4 mesh) vLLM + DFlash2 bundle",
+    ),
+    CatalogEntry(
+        alias="gpt-oss-120b-blackhole-fast",
+        aliases=("gpt-oss-120b-fast",),
+        repo_id="jashansinghTT/gpt-oss-120b-blackhole-fast",
+        base_model="openai/gpt-oss-120b",
+        hardware="4x Blackhole (P150x4 / QB2)",
+        quantization="Fused Blackhole MoE",
+        max_ctx=131072,
+        kind="tt-model-catalog",
+        mode="autoregressive",
+        group="official-catalog",
+        notes="Fast 4-chip Blackhole GPT-OSS-120B bundle (~246 tok/s c=1 fused decode, 3.8x vs baseline vLLM)",
+    ),
+    CatalogEntry(
+        alias="gpt-oss-120b-p150x4",
+        aliases=("tt-hous/gpt-oss-120b-p150x4",),
+        repo_id="tt-hous/gpt-oss-120b",
+        base_model="openai/gpt-oss-120b",
+        hardware="4x Blackhole P150x4",
+        quantization="tt-model-catalog v5.1",
+        max_ctx=131072,
+        kind="tt-model-catalog",
+        mode="autoregressive",
+        group="official-catalog",
+        notes="4-chip Blackhole P150x4 bundle for openai/gpt-oss-120b",
+    ),
+    CatalogEntry(
+        alias="gpt-oss-20b-p150",
+        aliases=("tt-hous/gpt-oss-20b-p150", "gpt-oss-20b"),
+        repo_id="tt-hous/gpt-oss-20b",
+        base_model="openai/gpt-oss-20b",
+        hardware="1x/2x Blackhole (P150 / P150x2)",
+        quantization="tt-model-catalog v5.1",
+        max_ctx=131072,
+        kind="tt-model-catalog",
+        mode="autoregressive",
+        group="official-catalog",
+        notes="Single-card P150 / P150x2 bundle for gpt-oss-20b",
+    ),
+    CatalogEntry(
+        alias="muse-glimmer-30b-vllm",
+        aliases=("muse-glimmer-30b",),
+        repo_id="tt-hous/muse-glimmer-30b",
+        base_model="meta-llama/Muse-Glimmer-1.5-30B",
+        hardware="Blackhole P150 / P150x2 / P150x4",
+        quantization="tt-model-catalog v5.1",
+        max_ctx=131072,
+        kind="tt-model-catalog",
+        mode="autoregressive",
+        group="official-catalog",
+        notes="Supports P150, P150x2, and P150x4 topologies for interactive agentic coding",
+    ),
+    CatalogEntry(
+        alias="qwen3.8-27b-p150x4",
+        aliases=("tt-hous/qwen3.8-27b",),
+        repo_id="tt-hous/qwen3.8-27b",
+        base_model="Qwen/Qwen3.8-27B",
+        hardware="4x Blackhole P150x4",
+        quantization="vLLM (tt-model-catalog v5.1)",
+        max_ctx=131072,
+        kind="tt-model-catalog",
+        mode="autoregressive",
+        group="official-catalog",
+        notes="P150x4 vLLM bundle (131K context, reasoning & tool parsers)",
+    ),
+    CatalogEntry(
+        alias="clef",
+        aliases=("tt-hous/clef",),
+        repo_id="tt-hous/clef",
+        base_model="tt-hous/clef",
+        hardware="Blackhole P150 / P150x4",
+        quantization="tt-model-catalog",
+        max_ctx=32768,
+        kind="tt-model-catalog",
+        mode="classifier",
+        group="official-catalog",
+        notes="Decision / classifier port (P150 / P150x4)",
+    ),
+    CatalogEntry(
+        alias="laya",
+        aliases=("tt-hous/laya",),
+        repo_id="tt-hous/laya",
+        base_model="tt-hous/laya",
+        hardware="Blackhole P150 / P150x4",
+        quantization="tt-model-catalog",
+        max_ctx=32768,
+        kind="tt-model-catalog",
+        mode="classifier",
+        group="official-catalog",
+        notes="Decision / classifier port (P150 / P150x4)",
+    ),
+    CatalogEntry(
+        alias="laya-typed-decisions",
+        aliases=("tt-hous/laya-typed-decisions",),
+        repo_id="tt-hous/laya-typed-decisions",
+        base_model="tt-hous/laya-typed-decisions",
+        hardware="Blackhole P150 / P150x4",
+        quantization="tt-model-catalog",
+        max_ctx=32768,
+        kind="tt-model-catalog",
+        mode="classifier",
+        group="official-catalog",
+        notes="Typed decisions / classifier port (P150 / P150x4)",
+    ),
+    CatalogEntry(
+        alias="kev-9b",
+        aliases=("tt-hous/kev-9b",),
+        repo_id="tt-hous/kev-9b",
+        base_model="tt-hous/kev-9b",
+        hardware="Blackhole P150 / P150x4",
+        quantization="tt-model-catalog",
+        max_ctx=32768,
+        kind="tt-model-catalog",
+        mode="classifier",
+        group="official-catalog",
+        notes="Decision / classifier port (P150 / P150x4)",
+    ),
+    # =========================================================================
+    # Group 3: Community tt-model v6 Thin Bundles & Tensix Weights (Xylolabs)
+    # =========================================================================
+    CatalogEntry(
+        alias="xylo-qwen4-35b-a3b",
+        aliases=("Qwen4-35B-A3B-tt-model",),
+        repo_id="Xylolabs/Qwen4-35B-A3B-tt-model",
+        base_model="Qwen/Qwen4-35B-A3B",
+        hardware="1x Blackhole P150",
+        quantization="BFP4/BFP8 (tensix-runner)",
+        max_ctx=131072,
+        kind="tt-model-v6",
+        mode="autoregressive",
+        group="community-xylolabs",
+        notes="Xylolabs thin v6 bundle (tensix-runner, ttnn==0.83.0)",
+    ),
+    CatalogEntry(
+        alias="xylo-gemma-4-31b-it",
+        aliases=("gemma-4-31B-it-tt-model",),
+        repo_id="Xylolabs/gemma-4-31B-it-tt-model",
+        base_model="google/gemma-4-31B-it",
+        hardware="1x Blackhole P150",
+        quantization="BFP4/BFP8 (tensix-runner)",
+        max_ctx=131072,
+        kind="tt-model-v6",
+        mode="autoregressive",
+        group="community-xylolabs",
+        notes="Xylolabs thin v6 bundle (tensix-runner, ttnn==0.83.0)",
+    ),
+    CatalogEntry(
+        alias="xylo-qwen3.8-27b",
+        aliases=("Qwen3.8-27B-tt-model",),
+        repo_id="Xylolabs/Qwen3.8-27B-tt-model",
+        base_model="Qwen/Qwen3.8-27B",
+        hardware="1x Blackhole P150",
+        quantization="BFP4/BFP8 (tensix-runner)",
+        max_ctx=131072,
+        kind="tt-model-v6",
+        mode="autoregressive",
+        group="community-xylolabs",
+        notes="Xylolabs thin v6 bundle (tensix-runner, ttnn==0.83.0)",
+    ),
+    CatalogEntry(
+        alias="xylo-muse-glimmer-1.5-30b",
+        aliases=("Muse-Glimmer-1.5-30B-tt-model",),
+        repo_id="Xylolabs/Muse-Glimmer-1.5-30B-tt-model",
+        base_model="meta-llama/Muse-Glimmer-1.5-30B",
+        hardware="1x Blackhole P150",
+        quantization="BFP4/BFP8 (tensix-runner)",
+        max_ctx=131072,
+        kind="tt-model-v6",
+        mode="autoregressive",
+        group="community-xylolabs",
+        notes="Xylolabs thin v6 bundle (tensix-runner, ttnn==0.83.0)",
+    ),
+    CatalogEntry(
+        alias="xylo-glm-4.7-flash",
+        aliases=("GLM-4.7-Flash-tt-model",),
+        repo_id="Xylolabs/GLM-4.7-Flash-tt-model",
+        base_model="zai-org/GLM-4.7-Flash",
+        hardware="1x Blackhole P150",
+        quantization="BFP4/BFP8 (tensix-runner)",
+        max_ctx=131072,
+        kind="tt-model-v6",
+        mode="autoregressive",
+        group="community-xylolabs",
+        notes="Xylolabs thin v6 bundle (tensix-runner, ttnn==0.83.0)",
+    ),
+    CatalogEntry(
+        alias="xylo-hy-mt3-30b-a3b",
+        aliases=("Hy-MT3-30B-A3B-tt-model",),
+        repo_id="Xylolabs/Hy-MT3-30B-A3B-tt-model",
+        base_model="tencent/Hy-MT3-30B-A3B",
+        hardware="1x Blackhole P150",
+        quantization="BFP4/BFP8 (tensix-runner)",
+        max_ctx=131072,
+        kind="tt-model-v6",
+        mode="autoregressive",
+        group="community-xylolabs",
+        notes="Xylolabs thin v6 bundle (tensix-runner, ttnn==0.83.0)",
+    ),
+    CatalogEntry(
+        alias="xylo-raon-1-mini",
+        aliases=("Raon-1-mini-tt-model",),
+        repo_id="Xylolabs/Raon-1-mini-tt-model",
+        base_model="Raon-1-mini",
+        hardware="1x Blackhole P150",
+        quantization="BFP4/BFP8 (tensix-runner)",
+        max_ctx=131072,
+        kind="tt-model-v6",
+        mode="autoregressive",
+        group="community-xylolabs",
+        notes="Xylolabs thin v6 bundle (tensix-runner, ttnn==0.83.0)",
+    ),
+    CatalogEntry(
+        alias="xylo-ornith-1.5-9b",
+        aliases=("Ornith-1.5-9B-tt-model",),
+        repo_id="Xylolabs/Ornith-1.5-9B-tt-model",
+        base_model="Ornith-1.5-9B",
+        hardware="1x Blackhole P150",
+        quantization="BFP4/BFP8 (tensix-runner)",
+        max_ctx=131072,
+        kind="tt-model-v6",
+        mode="autoregressive",
+        group="community-xylolabs",
+        notes="Xylolabs thin v6 bundle (tensix-runner, ttnn==0.83.0)",
+    ),
+    CatalogEntry(
+        alias="xylo-qwen3-32b",
+        aliases=("Qwen3-32B-tt-model",),
+        repo_id="Xylolabs/Qwen3-32B-tt-model",
+        base_model="Qwen/Qwen3-32B",
+        hardware="1x Blackhole P150",
+        quantization="BFP4/BFP8 (tensix-runner)",
+        max_ctx=131072,
+        kind="tt-model-v6",
+        mode="autoregressive",
+        group="community-xylolabs",
+        notes="Xylolabs thin v6 bundle (tensix-runner, ttnn==0.83.0)",
+    ),
+    CatalogEntry(
+        alias="xylo-qwen3.5-27b",
+        aliases=("Qwen3.5-27B-tt-model",),
+        repo_id="Xylolabs/Qwen3.5-27B-tt-model",
+        base_model="Qwen/Qwen3.5-27B",
+        hardware="1x Blackhole P150",
+        quantization="BFP4/BFP8 (tensix-runner)",
+        max_ctx=131072,
+        kind="tt-model-v6",
+        mode="autoregressive",
+        group="community-xylolabs",
+        notes="Xylolabs thin v6 bundle (tensix-runner, ttnn==0.83.0)",
+    ),
+    CatalogEntry(
+        alias="xylo-qwen3-vl-8b",
+        aliases=("Qwen3-VL-8B-Instruct-tt-model",),
+        repo_id="Xylolabs/Qwen3-VL-8B-Instruct-tt-model",
+        base_model="Qwen/Qwen3-VL-8B-Instruct",
+        hardware="1x Blackhole P150",
+        quantization="BFP4/BFP8 (tensix-runner)",
+        max_ctx=131072,
+        kind="tt-model-v6",
+        mode="vision",
+        group="community-xylolabs",
+        notes="Xylolabs thin v6 VLM bundle (tensix-runner, ttnn==0.83.0)",
+    ),
+    CatalogEntry(
+        alias="xylo-paddleocr-vl-1.8",
+        aliases=("PaddleOCR-VL-1.8-Tenstorrent-Tensix",),
+        repo_id="Xylolabs/PaddleOCR-VL-1.8-Tenstorrent-Tensix",
+        base_model="PaddlePaddle/PaddleOCR-VL",
+        hardware="1x Blackhole P150",
+        quantization="BFP4/BFP8 (Tensix)",
+        max_ctx=32768,
+        kind="tensix-weights",
+        mode="vision",
+        group="community-xylolabs",
+        notes="Vision/OCR Tensix weights",
+    ),
+    CatalogEntry(
+        alias="xylo-granite-docling-v2-2b",
+        aliases=("granite-docling-v2-2b-Tenstorrent-Tensix",),
+        repo_id="Xylolabs/granite-docling-v2-2b-Tenstorrent-Tensix",
+        base_model="ibm-granite/granite-docling-v2-2b",
+        hardware="1x Blackhole P150",
+        quantization="BFP4/BFP8 (Tensix)",
+        max_ctx=32768,
+        kind="tensix-weights",
+        mode="vision",
+        group="community-xylolabs",
+        notes="Vision/OCR Tensix weights",
+    ),
+    CatalogEntry(
+        alias="xylo-clef-2",
+        aliases=("clef-2-Tenstorrent-Tensix",),
+        repo_id="Xylolabs/clef-2-Tenstorrent-Tensix",
+        base_model="clef-2",
+        hardware="1x Blackhole P150",
+        quantization="BFP4/BFP8 (Tensix)",
+        max_ctx=32768,
+        kind="tensix-weights",
+        mode="vision",
+        group="community-xylolabs",
+        notes="Vision/OCR Tensix weights",
+    ),
+    CatalogEntry(
+        alias="xylo-qwen3-tts-0.6b",
+        aliases=("Qwen3-TTS-12Hz-0.6B-Base-Tenstorrent-Tensix",),
+        repo_id="Xylolabs/Qwen3-TTS-12Hz-0.6B-Base-Tenstorrent-Tensix",
+        base_model="Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+        hardware="1x Blackhole P150",
+        quantization="BFP4/BFP8 (Tensix)",
+        max_ctx=32768,
+        kind="tensix-weights",
+        mode="audio",
+        group="community-xylolabs",
+        notes="Audio/TTS Tensix weights",
     ),
 )
+
+HF_SYNC_AUTHORS: Tuple[str, ...] = ("moconnor", "tt-hous", "apbernalTT", "jashansinghTT")
+
+
+def default_synced_catalog_path(cache_dir: Optional[Path] = None) -> Path:
+    base = (cache_dir or default_bundle_cache()).expanduser()
+    return base.parent / "hf-catalog.json"
+
+
+def load_synced_catalog(path: Optional[Path] = None, cache_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    p = (path or default_synced_catalog_path(cache_dir)).expanduser()
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        entries = data.get("entries", [])
+        return entries if isinstance(entries, list) else []
+    except Exception:
+        return []
+
+
+def _classify_hf_repo(repo_id: str, tags: Iterable[str]) -> Tuple[str, str]:
+    low = repo_id.lower()
+    tag_set = {str(t).lower() for t in tags}
+    if low.endswith("-regen") or "regen" in tag_set:
+        return "baremetal", "baremetal-regen"
+    if low.endswith("-ttq") or "ttq" in tag_set:
+        return "ttq-weights", "baremetal-regen"
+    if low.startswith("xylolabs/"):
+        kind = "tt-model-v6" if low.endswith("-tt-model") else "tensix-weights"
+        return kind, "community-xylolabs"
+    return "tt-model-catalog", "official-catalog"
+
+
+def sync_hf_catalog(
+    *,
+    cache_dir: Optional[Path] = None,
+    out_path: Optional[Path] = None,
+    authors: Iterable[str] = HF_SYNC_AUTHORS,
+    include_community: bool = False,
+    timeout: float = 15.0,
+    fetcher: Optional[Callable[[str], Any]] = None,
+) -> Dict[str, Any]:
+    """Query the live Hugging Face Hub API for regen, tt-model-catalog, and author .ttq repos and cache them."""
+
+    def _default_fetch(url: str) -> Any:
+        req = urllib.request.Request(url, headers={"User-Agent": "ttmx-catalog-sync/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    fetch = fetcher or _default_fetch
+    queries: List[Tuple[str, str]] = [
+        ("tag:regen", "https://huggingface.co/api/models?filter=regen&limit=100"),
+        ("tag:tt-model-catalog", "https://huggingface.co/api/models?filter=tt-model-catalog&limit=200"),
+    ]
+    author_list = list(authors)
+    if include_community and "Xylolabs" not in author_list:
+        author_list.append("Xylolabs")
+    for author in author_list:
+        q_author = urllib.parse.quote(author, safe="")
+        queries.append((f"author:{author}", f"https://huggingface.co/api/models?author={q_author}&limit=100"))
+
+    builtin_ids = {e.repo_id.lower() for e in BUILTIN_BUNDLES}
+    merged: Dict[str, Dict[str, Any]] = {}
+    errors: List[str] = []
+
+    for label, url in queries:
+        try:
+            rows = fetch(url)
+            if not isinstance(rows, list):
+                continue
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
+            continue
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            repo_id = str(item.get("id") or "").strip()
+            if not repo_id:
+                continue
+            key = repo_id.lower()
+            tags = [str(t) for t in (item.get("tags") or []) if isinstance(t, str)]
+            kind, group = _classify_hf_repo(repo_id, tags)
+            rec = merged.get(key)
+            if rec is None:
+                merged[key] = {
+                    "repo_id": repo_id,
+                    "kind": kind,
+                    "group": group,
+                    "tags": sorted(set(tags)),
+                    "sources": [label],
+                    "downloads": int(item.get("downloads") or 0),
+                    "likes": int(item.get("likes") or 0),
+                    "in_builtin": key in builtin_ids,
+                }
+            else:
+                if label not in rec["sources"]:
+                    rec["sources"].append(label)
+                rec["tags"] = sorted(set(rec["tags"]) | set(tags))
+
+    entries = sorted(merged.values(), key=lambda r: (r["group"], r["repo_id"].lower()))
+    payload = {
+        "synced_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "total": len(entries),
+        "new_count": sum(1 for e in entries if not e["in_builtin"]),
+        "errors": errors,
+        "entries": entries,
+    }
+    dest = (out_path or default_synced_catalog_path(cache_dir)).expanduser()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    payload["path"] = str(dest)
+    return payload
 
 
 def lookup_catalog(name: str) -> Optional[CatalogEntry]:
@@ -198,10 +696,12 @@ def is_bundle_dir(path: Path) -> bool:
     return False
 
 
-def list_catalog(cache_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+def list_catalog(cache_dir: Optional[Path] = None, *, group: Optional[str] = None) -> List[Dict[str, Any]]:
     base = (cache_dir or default_bundle_cache()).expanduser()
     out: List[Dict[str, Any]] = []
     for entry in BUILTIN_BUNDLES:
+        if group and entry.group != group:
+            continue
         installed = is_bundle_dir(base / repo_id_to_dirname(entry.repo_id))
         out.append(entry.to_dict(installed=installed))
     return out

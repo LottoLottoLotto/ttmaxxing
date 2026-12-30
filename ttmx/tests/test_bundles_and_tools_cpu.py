@@ -17,11 +17,14 @@ from ttmx.api.tools import (
 from ttmx.core.bundles import (
     build_bundle_serve_cmd,
     list_bundles,
+    list_catalog,
     load_bundle_manifest,
+    load_synced_catalog,
     lookup_catalog,
     remove_bundle,
     repo_id_to_dirname,
     resolve_bundle,
+    sync_hf_catalog,
 )
 
 
@@ -89,6 +92,29 @@ serve:
         ]
         assert lookup_catalog("qwen4-35b-p150") is not None
         assert lookup_catalog("qwen4-35b-p150").repo_id == "tt-hous/qwen4-35b-a3b-p150-regen"
+        assert lookup_catalog("qwen4-35b-p150").weights_repo_id == "tt-hous/Qwen4-35B-A3B-p150-ttq"
+        assert lookup_catalog("qwen3.8-flash-next-qb2").repo_id == "apbernalTT/qwen3.8-flash-next-qb2-regen"
+        assert lookup_catalog("qwen3.8-flash-next-qb2").weights_repo_id == "apbernalTT/Qwen3.8-Flash-Next-QB2-ttq"
+        assert lookup_catalog("gpt-oss-120b-blackhole-fast").group == "official-catalog"
+        assert lookup_catalog("xylo-qwen4-35b-a3b").group == "community-xylolabs"
+
+        assert len(list_catalog(cache, group="baremetal-regen")) >= 13
+        assert len(list_catalog(cache, group="official-catalog")) >= 10
+        assert len(list_catalog(cache, group="community-xylolabs")) >= 15
+
+        # Mocked HF Hub sync test (no network required)
+        def fake_fetch(url: str):
+            if "filter=regen" in url:
+                return [{"id": "moconnor/qwen4-35b-a3b-qb2-regen", "tags": ["regen"], "downloads": 100}]
+            if "author=tt-hous" in url:
+                return [{"id": "tt-hous/new-experimental-regen", "tags": ["regen"], "downloads": 5}]
+            return []
+
+        sync_out = cache / "hf-catalog.json"
+        rep = sync_hf_catalog(cache_dir=cache, out_path=sync_out, authors=("tt-hous",), fetcher=fake_fetch)
+        assert rep["total"] == 2
+        assert rep["new_count"] == 1
+        assert len(load_synced_catalog(path=sync_out)) == 2
 
 
 def test_tools_and_reasoning() -> None:

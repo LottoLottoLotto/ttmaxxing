@@ -16,13 +16,16 @@ from ttmx import __version__
 from ttmx.api.server import serve_in_process, serve_subprocess
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.core.bundles import (
+    HF_SYNC_AUTHORS,
     build_bundle_serve_cmd,
     list_bundles,
     list_catalog,
+    load_synced_catalog,
     lookup_catalog,
     pull_bundle,
     remove_bundle,
     resolve_bundle,
+    sync_hf_catalog,
 )
 from ttmx.core.fast_prefill import SERVE_DECODE, SERVE_PREFILL, set_server_flags
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB
@@ -258,7 +261,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     cp.add_argument("name", help="Registered model name (e.g. nemochonk)")
     cp.add_argument("--mode", choices=("fake", "card"), default="fake")
 
-    sub.add_parser("list-models", help="List registered model plugins from model.toml manifests")
+    sc = sub.add_parser("sync-catalog", help="Sync live Tenstorrent regen, tt-model-catalog, and .ttq repos from Hugging Face Hub")
+    sc.add_argument("--cache-dir", default="", help="Bundle cache directory (default: ~/.cache/ttmx/bundles)")
+    sc.add_argument("--out", default="", help="Output JSON path (default: ~/.cache/ttmx/hf-catalog.json)")
+    sc.add_argument("--authors", default=",".join(HF_SYNC_AUTHORS), help="Comma-separated HF authors to sync")
+    sc.add_argument("--include-community", action="store_true", help="Also include Xylolabs community Tensix/tt-model repos")
+    sc.add_argument("--json", action="store_true", help="Print full synced catalog JSON to stdout")
+
+    lm = sub.add_parser("list-models", help="List registered model plugins, curated bundles, and synced HF catalog")
+    lm.add_argument("--group", default="", choices=("", "baremetal-regen", "official-catalog", "community-xylolabs"), help="Filter catalog bundles by group")
+    lm.add_argument("--include-synced", action="store_true", help="Include cached Hugging Face sync entries from `ttmx sync-catalog`")
     sub.add_parser("test", help="Run all cardless CPU test suites, import lint, and preflight_check")
     pm = sub.add_parser("premerge", help="Full CPU suite + preflight + gate artifact verification (commit + staleness ON by default)")
     pm.add_argument("--manifest", default="", help="Per-step gate manifest JSON (e.g. ttmx/gates/step_b2.json)")
@@ -564,6 +576,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Removed bundle: {args.name}")
         return 0
 
+    if args.cmd == "sync-catalog":
+        cdir = Path(args.cache_dir).expanduser() if args.cache_dir else None
+        out_p = Path(args.out).expanduser() if args.out else None
+        authors = [a.strip() for a in str(args.authors).split(",") if a.strip()]
+        rep = sync_hf_catalog(
+            cache_dir=cdir,
+            out_path=out_p,
+            authors=authors,
+            include_community=bool(args.include_community),
+        )
+        if args.json:
+            print(json.dumps(rep, indent=2))
+        else:
+            summary = {
+                "synced_at": rep["synced_at"],
+                "path": rep["path"],
+                "total": rep["total"],
+                "new_count": rep["new_count"],
+                "errors": rep["errors"],
+            }
+            print(json.dumps(summary, indent=2))
+        return 0 if not rep["errors"] or rep["total"] > 0 else 1
+
     if args.cmd == "list-models":
         plugins = [
             {
@@ -577,11 +612,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             }
             for m in reg.list_models()
         ]
-        out = {
-            "plugins": plugins,
-            "baremetal_bundles": list_catalog(),
-            "rapidtt_models": list_rapidtt_catalog(),
-        }
+        if args.group:
+            out: Dict[str, Any] = {
+                "group": args.group,
+                "bundles": list_catalog(group=args.group),
+            }
+        else:
+            out = {
+                "plugins": plugins,
+                "baremetal_bundles": list_catalog(group="baremetal-regen"),
+                "official_catalog": list_catalog(group="official-catalog"),
+                "community_bundles": list_catalog(group="community-xylolabs"),
+                "rapidtt_models": list_rapidtt_catalog(),
+            }
+        if args.include_synced:
+            out["synced_hf_catalog"] = load_synced_catalog()
         print(json.dumps(out, indent=2))
         return 0
 
