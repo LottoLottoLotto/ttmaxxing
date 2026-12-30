@@ -1,0 +1,139 @@
+name: Release (P150 & QuietBox)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: false
+        default: "v0.2.0"
+
+permissions:
+  contents: write
+
+jobs:
+  python-dist:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/*
+
+  build-target:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: p150
+            arch: blackhole-p150a
+            default_model: diffusiongemma-26b
+            default_ctx: "262144"
+          - target: quietbox
+            arch: blackhole-qb2-p300x2
+            default_model: nemochonk
+            default_ctx: "262144"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build & runtime deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller numpy huggingface_hub transformers tokenizers
+          pip install --no-build-isolation --no-deps -e .
+      - name: Build standalone ttmx binary (${{ matrix.target }})
+        run: |
+          cat > _ttmx_entry.py <<'EOF'
+          from ttmx.cli import main
+          raise SystemExit(main())
+          EOF
+          pyinstaller --onefile --name ttmx \
+            --collect-submodules ttmx \
+            --collect-data ttmx \
+            --hidden-import huggingface_hub \
+            --hidden-import transformers \
+            --hidden-import tokenizers \
+            _ttmx_entry.py
+      - name: Smoke test standalone binary
+        run: |
+          ./dist/ttmx --version
+          ./dist/ttmx list-models
+          ./dist/ttmx list-bundles
+      - name: Package ${{ matrix.target }} release archive
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v0.2.0' }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          DEFAULT_MODEL: ${{ matrix.default_model }}
+          DEFAULT_CTX: ${{ matrix.default_ctx }}
+        run: |
+          PKG="ttmx-${TAG}-${TARGET}-linux-x86_64"
+          mkdir -p "release/${PKG}"
+          cp dist/ttmx "release/${PKG}/ttmx"
+          cp LICENSE NOTICE README.md "release/${PKG}/"
+          if [ "${TARGET}" = "quietbox" ]; then
+            cp -r deploy run_container.sh "release/${PKG}/"
+          fi
+          cat > "release/${PKG}/install.sh" <<'INST'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          DEST="${TTMX_INSTALL_DIR:-${HOME}/.local/bin}"
+          mkdir -p "$DEST"
+          install -m 0755 "${HERE}/ttmx" "${DEST}/ttmx"
+          echo "Installed ttmx to ${DEST}/ttmx"
+          "${DEST}/ttmx" --version
+          INST
+          chmod +x "release/${PKG}/install.sh"
+          cat > "release/${PKG}/TARGET.txt" <<EOF
+          target=${TARGET}
+          arch=${ARCH}
+          tag=${TAG}
+          default_model=${DEFAULT_MODEL}
+          default_ctx=${DEFAULT_CTX}
+          EOF
+          tar -C release -czf "release/${PKG}.tar.gz" "${PKG}"
+          sha256sum "release/${PKG}.tar.gz" > "release/${PKG}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ttmx-${{ matrix.target }}-linux-x86_64
+          path: |
+            release/*.tar.gz
+            release/*.sha256
+
+  publish-release:
+    needs: [python-dist, build-target]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          cd all-artifacts
+          sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            all-artifacts/*.whl
+            all-artifacts/*.tar.gz
+            all-artifacts/SHA256SUMS.txt
