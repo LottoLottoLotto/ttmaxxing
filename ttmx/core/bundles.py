@@ -90,7 +90,7 @@ BUILTIN_BUNDLES: Tuple[CatalogEntry, ...] = (
         base_model="nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B",
         hardware="1x Blackhole P150a",
         quantization="Mixed BFP4/BFP8 (ttq)",
-        max_ctx=131072,
+        max_ctx=262144,
         kind="baremetal",
         mode="autoregressive",
         group="baremetal-regen",
@@ -915,8 +915,9 @@ def pull_bundle(
     cache_dir: Optional[Path] = None,
     revision: Optional[str] = None,
     token: Optional[str] = None,
+    with_weights: bool = False,
 ) -> BundleManifest:
-    """Download a ttx.bundle/v1 bare-metal model bundle from HuggingFace (accepts catalog alias or HF repo_id)."""
+    """Download a ttx.bundle/v1 or tt-regen/v1 model bundle from HuggingFace (accepts catalog alias or HF repo_id)."""
     cat = lookup_catalog(repo_id)
     if cat is not None:
         repo_id = cat.repo_id
@@ -925,31 +926,32 @@ def pull_bundle(
     dest = base / repo_id_to_dirname(repo_id)
     dest.mkdir(parents=True, exist_ok=True)
 
-    downloaded = False
-    try:
-        from huggingface_hub import snapshot_download  # type: ignore
+    def _download_repo(target_repo: str, local_dir: Optional[Path], rev: Optional[str]) -> None:
+        try:
+            from huggingface_hub import snapshot_download  # type: ignore
 
-        snapshot_download(
-            repo_id=repo_id,
-            revision=revision,
-            local_dir=str(dest),
-            token=token,
-        )
-        downloaded = True
-    except ImportError:
-        pass
+            kwargs: Dict[str, Any] = {"repo_id": target_repo, "revision": rev, "token": token}
+            if local_dir is not None:
+                kwargs["local_dir"] = str(local_dir)
+            snapshot_download(**kwargs)
+            return
+        except ImportError:
+            pass
 
-    if not downloaded:
         hf_bin = shutil.which("hf") or shutil.which("huggingface-cli")
         if not hf_bin:
             raise RuntimeError(
                 "Neither huggingface_hub Python package nor 'hf' CLI is available; "
                 "install huggingface_hub (`pip install huggingface_hub`)."
             )
-        cmd = [hf_bin, "download", repo_id, "--local-dir", str(dest)]
-        if revision:
-            cmd.extend(["--revision", revision])
+        cmd = [hf_bin, "download", target_repo]
+        if local_dir is not None:
+            cmd.extend(["--local-dir", str(local_dir)])
+        if rev:
+            cmd.extend(["--revision", rev])
         subprocess.run(cmd, check=True)
+
+    _download_repo(repo_id, dest, revision)
 
     run_sh = dest / "run.sh"
     if run_sh.is_file():
@@ -958,7 +960,12 @@ def pull_bundle(
         if exe.is_file() and not exe.name.endswith(".so"):
             exe.chmod(exe.stat().st_mode | 0o111)
 
-    return load_bundle_manifest(dest)
+    manifest = load_bundle_manifest(dest)
+    if with_weights:
+        weights_repo = manifest.weights_repo_id or (cat.weights_repo_id if cat is not None else "")
+        if weights_repo and "/" in weights_repo:
+            _download_repo(weights_repo, None, None)
+    return manifest
 
 
 def list_bundles(cache_dir: Optional[Path] = None) -> List[BundleManifest]:

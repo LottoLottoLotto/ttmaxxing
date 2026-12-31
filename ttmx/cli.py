@@ -195,6 +195,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     pl = sub.add_parser("pull", help="Pull a bare-metal bundle (ttx.bundle/v1, tt-regen/v1) or RapidTT model weights")
     pl.add_argument("repo_id", help="Catalog alias, HF repo ID, or rapidtt/<model>[:<level>]")
     pl.add_argument("--revision", default=None, help="Optional git branch/tag/commit")
+    pl.add_argument("--with-weights", action="store_true", help="Also pre-download paired .ttq weights into the shared HF Hub cache")
     pl.add_argument("--cache-dir", default="", help="Bundle cache directory (default: ~/.cache/ttmx/bundles)")
     pl.add_argument("--cards", type=int, default=None, help="Number of P150a cards (RapidTT weights)")
     pl.add_argument("--host-rank", type=int, default=None, help="Multi-host rank 0 or 1 (RapidTT weights)")
@@ -558,7 +559,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             except KeyboardInterrupt:
                 return 130
         cdir = Path(args.cache_dir).expanduser() if args.cache_dir else None
-        manifest = pull_bundle(args.repo_id, cache_dir=cdir, revision=args.revision)
+        manifest = pull_bundle(args.repo_id, cache_dir=cdir, revision=args.revision, with_weights=bool(args.with_weights))
         print(json.dumps(manifest.to_summary(), indent=2))
         return 0
 
