@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import json
+import mmap
 import os
+import re
 import shutil
 import subprocess
 import urllib.parse
@@ -851,6 +853,15 @@ class BundleManifest:
         return lib if lib.endswith(".so") else self.name
 
     @property
+    def ignores_api_key(self) -> bool:
+        """A bare-metal server binary without the key support that newer tt-lab engines have."""
+        binary = self.bundle_dir / self.runtime_binary
+        if self.kind != "baremetal" or binary.suffix == ".so" or not self.runtime_binary or not binary.is_file():
+            return False
+        with open(binary, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return data.find(b"TTX_API_KEY") < 0
+
+    @property
     def needs_install(self) -> bool:
         return (self.bundle_dir / "install.sh").is_file() and not (self.bundle_dir / "venv" / "bin" / "python").is_file()
 
@@ -1116,6 +1127,26 @@ def remove_bundle(target: str, *, cache_dir: Optional[Path] = None) -> bool:
         return False
     shutil.rmtree(b.bundle_dir)
     return True
+
+
+def bundle_weights_args(manifest: BundleManifest, weights: str = "", store: Optional[Path] = None) -> List[str]:
+    """run.sh arguments for the weights directory: `weights`, which is remembered, or the one remembered before."""
+    store = store or Path("~/.cache/ttmx/weights.json").expanduser()
+    known: Dict[str, str] = json.loads(store.read_text(encoding="utf-8")) if store.is_file() else {}
+    if not weights and manifest.name not in known:
+        return []
+    path = Path(weights or known[manifest.name]).expanduser().resolve()
+    if not path.is_dir():
+        raise ValueError(f"weights directory {path} does not exist: pass --weights DIR")
+    run = manifest.bundle_dir / "run.sh"
+    text = run.read_text(encoding="utf-8") if run.is_file() else ""
+    flag = next((f for f in ("--packed-dir", "--model-dir") if re.search(rf"^\s*{f}\)", text, re.M)), None)
+    if flag is None:
+        raise ValueError(f"{manifest.name} does not take --weights: see its README for where it looks for them")
+    if weights:
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_text(json.dumps({**known, manifest.name: str(path)}, indent=2), encoding="utf-8")
+    return [flag, str(path)]
 
 
 def build_bundle_serve_cmd(

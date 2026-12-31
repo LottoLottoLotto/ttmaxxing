@@ -104,12 +104,22 @@ ttmx serve /path/to/local/bundle --port 18098
 | `deepseek-v4.1-flash` | `Lottolabs/DeepSeek-V4.1-Flash-TT-Baremetal-QB2-Experimental` | 4× Blackhole QB2 | Autoregressive (MXFP4/BFP8) | `131,072` |
 | `hy4.1-flash` | `Lottolabs/Hy4.1-Flash-TT-Baremetal-QB2-Experimental` | 4× Blackhole QB2 | Autoregressive (K-BFP4/BFP8 + DFly2.1) | `1,048,576` |
 
-### Switching models: board resets
+### Switching models
+
+```bash
+ttmx serve hy4.1-flash          # start a model
+ttmx switch nemochonk-95b-qb2   # from another terminal: stop it, reset the boards if needed, start this one
+ttmx stop
+```
+
+`switch` takes the same options as `serve` and uses the same default port, so clients keep their URL. If the weights are not where the bundle looks for them, add `--weights DIR` once; `ttmx` remembers it for that model. `ttmx` only stops what it started: a model that runs in `emx` needs `emx stop`.
+
+Some bare-metal bundles bring their own server without API key support. `ttmx` warns when `TTMX_API_KEY` is set and such a model starts.
 
 Every bare-metal engine leaves its own firmware on the chips, and so does TT-Metal. Another engine that starts on top of it can crash or hang. `ttmx serve` therefore resets the boards (`tt-smi -r`) when the model changes, says so, and starts about a minute later:
 
 ```
-ttmx: the chips last ran tt-metal. Switching to libhy41_regen.so needs a board reset: about a minute ...
+ttmx: the chips last ran nemochonk-95b-qb2. Switching to hy4.1-flash needs a board reset: about a minute ...
 ```
 
 - Restarting the same model, or going from one TT-NN model to another, needs no reset. The first start after a boot gets one, because `ttmx` cannot know what ran before.
@@ -242,6 +252,7 @@ ttmx pull <alias-or-hf-repo>            # Download a bare-metal bundle or rapidt
 ttmx list-bundles                       # Show locally cached bundles
 ttmx remove-bundle <name>               # Delete a cached bundle
 ttmx serve <target> [options]           # Serve a bare-metal bundle, RapidTT model, or registered plugin
+ttmx switch <model>                     # Like serve, but stops the running model first (ttmx stop only stops it)
 ttmx chips <status|reset>               # See what ran on the chips last, or reset the boards
 ttmx rapidtt <list|setup|levels|get|serve>  # Direct Drednauts RapidTT management & serving
 ttmx emx <setup|sync|manifest>          # Register ttmx & pulled bundles natively in EndpointMaxxing (emx)
