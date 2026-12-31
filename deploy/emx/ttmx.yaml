@@ -124,6 +124,8 @@ launch:
     - ["{bin}", rm, -f, "emx-{instance}"]
   prepare:
     - [mkdir, -p, "{cache}", "{k1_cache}", "{kernel_cache}"]
+    # Resets the boards if a bare-metal model ran on them last
+    - [env, "PYTHONPATH={ttmx_root}", python3, -m, ttmx.cli, chips, prepare, tt-metal]
 
 health:
   path: /health

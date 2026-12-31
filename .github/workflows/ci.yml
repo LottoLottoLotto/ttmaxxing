@@ -32,6 +32,7 @@ jobs:
         run: |
           PYTHONPATH=. python ttmx/tests/test_m2_contract.py
           PYTHONPATH=. python ttmx/tests/test_baremetal_backend_cpu.py
+          PYTHONPATH=. python ttmx/tests/test_chips_cpu.py
       - name: CLI smoke check & wheel build
         run: |
           ttmx --version

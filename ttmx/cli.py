@@ -16,6 +16,7 @@ from typing import List, Optional, Sequence, Tuple
 from ttmx import __version__
 from ttmx.api.server import serve_in_process, serve_subprocess
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
+from ttmx.core import chips
 from ttmx.core.bundles import (
     HF_SYNC_AUTHORS,
     build_bundle_serve_cmd,
@@ -157,6 +158,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp.add_argument("--rapidtt-machine", default="", help="Path to RapidTT machine.json")
     sp.add_argument("--kv-pool", default="", help="RapidTT KV pool size (e.g. 256k, 2m)")
     sp.add_argument("--no-images", action="store_true", help="Disable RapidTT vision encoder to keep more experts on card")
+    sp.add_argument(
+        "--chip-reset",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Reset the boards when another model's firmware ran on them last (default: on; takes about a minute)",
+    )
     sp.add_argument("--in-process", action="store_true", help="Run engine in-process (used inside Docker / emx)")
     sp.add_argument("--lock-mode", choices=("self", "emx", "none"), default=os.environ.get("TTMX_LOCK_MODE", "self"))
     sp.add_argument("--stock-cache", default=os.environ.get("NEMOCHONK_STOCK_CACHE", str(Path.home() / ".cache" / "ttmx" / "nemochonk_tt_cache")))
@@ -196,6 +203,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=os.environ.get("TTMX_REASONING_EFFORT"),
         help="reasoning_effort of requests that leave it out (default: the model's own; for nemochonk high, as in the model card)",
     )
+
+    ch = sub.add_parser("chips", help="Board resets between models with different firmware")
+    ch_sub = ch.add_subparsers(dest="chips_cmd", required=True)
+    ch_sub.add_parser("status", help="Show what ttmx started last and who uses the chips")
+    ch_sub.add_parser("reset", help="Reset all boards now, for example after a hang")
+    ch_prep = ch_sub.add_parser("prepare", help="Reset the boards if something other than ENGINE ran last (for launchers such as emx)")
+    ch_prep.add_argument("engine", help=f"{chips.TT_METAL} for TT-NN models")
+    ch_prep.add_argument("--devices", type=int, default=4, help="Chips that it uses (default: 4)")
 
     pl = sub.add_parser("pull", help="Pull a bare-metal bundle (ttx.bundle/v1, tt-regen/v1) or RapidTT model weights")
     pl.add_argument("repo_id", help="Catalog alias, HF repo ID, or rapidtt/<model>[:<level>]")
@@ -383,6 +398,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("emx_cpu", [sys.executable, str(root / "ttmx/tests/test_emx_cpu.py")]),
             ("neighbour_gate_cpu", [sys.executable, str(root / "ttmx/tests/test_neighbour_gate_cpu.py")]),
             ("soak_cpu", [sys.executable, str(root / "ttmx/tests/test_soak_cpu.py")]),
+            ("chips_cpu", [sys.executable, str(root / "ttmx/tests/test_chips_cpu.py")]),
             ("baremetal_backend_cpu", [sys.executable, str(root / "ttmx/tests/test_baremetal_backend_cpu.py")]),
             ("api_checks_cpu", [sys.executable, str(root / "ttmx/tests/test_api_checks_cpu.py")]),
             ("prefill_turns_cpu", [sys.executable, str(root / "ttmx/tests/test_prefill_turns_cpu.py")]),
@@ -712,7 +728,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(rep, indent=2))
         return 0 if rep["all_pass"] else 1
 
+    if args.cmd == "chips":
+        if args.chips_cmd == "status":
+            print(json.dumps({"chips": len(chips.present()), "last_engine": chips.last_engine(), "in_use_by": chips.users()}, indent=2))
+            return 0
+        try:
+            chips.reset() if args.chips_cmd == "reset" else chips.prepare(args.engine, args.devices)
+        except RuntimeError as exc:
+            print(f"ttmx: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
     if args.cmd == "serve":
+
+        def prepare_chips(engine: str, devices: int) -> None:
+            try:
+                chips.prepare(engine, devices, may_reset=args.chip_reset)
+            except RuntimeError as exc:
+                raise SystemExit(f"ttmx: {exc}")
+
         set_server_flags(SERVE_PREFILL, args.fast_prefill)
         set_server_flags(SERVE_DECODE, args.fast_decode)
         api_key = os.environ.get("TTMX_API_KEY", "")
@@ -730,6 +764,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 tok = BaremetalTokenizer(args.baremetal_lib, tok_json if tok_json.is_file() else None)
             effort = reasoning_effort(tok)
+            prepare_chips(Path(args.baremetal_lib).name, args.tp)
             adapter = BaremetalCLibAdapter(
                 args.baremetal_lib,
                 model_dir,
@@ -788,6 +823,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     machine=rmachine,
                     no_images=args.no_images,
                 )
+                if not args.rapidtt_hosts:
+                    prepare_chips("rapidtt", args.cards or len(chips.present()))
                 try:
                     return subprocess.call(cmd, env=build_rapidtt_env(api_key=api_key, home=rhome))
                 except KeyboardInterrupt:
@@ -805,6 +842,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 served_name = args.served_model_name or manifest_b.weights_repo_id or manifest_b.name
                 eff_ctx = args.max_seq_len if args.max_seq_len is not None else manifest_b.max_model_len
                 if manifest_b.is_diffusion or args.backend == "diffusion":
+                    prepare_chips(manifest_b.chip_engine, manifest_b.devices)
                     from ttmx.backend.diffusion import serve_diffusion_bundle
 
                     return serve_diffusion_bundle(
@@ -822,6 +860,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if manifest_b.kind == "tt-model-container" and not manifest_b.serve_command:
                     tt_cli = shutil.which("tt-model") or shutil.which("tt")
                     if tt_cli:
+                        prepare_chips(manifest_b.chip_engine, manifest_b.devices)
                         cat_e = lookup_catalog(bundle_target)
                         target_id = cat_e.repo_id if cat_e is not None else str(manifest_b.bundle_dir)
                         try:
@@ -850,6 +889,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     served_name=served_name,
                     max_ctx=eff_ctx,
                 )
+                prepare_chips(manifest_b.chip_engine, manifest_b.devices)
                 try:
                     return subprocess.call(cmd)
                 except KeyboardInterrupt:
@@ -896,6 +936,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         eff_max_seq_len = int(args.max_seq_len) if args.max_seq_len is not None else int(manifest.max_ctx)
         exp_max_ctx = int(args.max_seq_len) if args.max_seq_len is not None else None
+        if args.lock_mode != "emx":  # emx has done it before the launch, see launch.prepare in deploy/emx/ttmx.yaml
+            prepare_chips(manifest.name if "baremetal" in manifest.arch else chips.TT_METAL, max(manifest.supported_chips))
         if args.in_process:
             adapter_cls = reg.load_adapter_cls(manifest.name)
             adapter = adapter_cls(

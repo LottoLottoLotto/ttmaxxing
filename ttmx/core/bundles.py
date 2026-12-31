@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from ttmx.core.chips import TT_METAL
+
 
 @dataclass(frozen=True)
 class CatalogEntry:
@@ -839,6 +841,14 @@ class BundleManifest:
         if (self.bundle_dir / "runtime" / "libdg_regen.so").is_file():
             return True
         return "diffusion" in self.name.lower()
+
+    @property
+    def chip_engine(self) -> str:
+        """What runs on the chips, for `chips.prepare`."""
+        if self.kind in ("ttnn", "tt-model-container"):
+            return TT_METAL
+        lib = Path(self.runtime_binary).name
+        return lib if lib.endswith(".so") else self.name
 
     @property
     def needs_install(self) -> bool:

@@ -104,6 +104,19 @@ ttmx serve /path/to/local/bundle --port 18098
 | `deepseek-v4.1-flash` | `Lottolabs/DeepSeek-V4.1-Flash-TT-Baremetal-QB2-Experimental` | 4× Blackhole QB2 | Autoregressive (MXFP4/BFP8) | `131,072` |
 | `hy4.1-flash` | `Lottolabs/Hy4.1-Flash-TT-Baremetal-QB2-Experimental` | 4× Blackhole QB2 | Autoregressive (K-BFP4/BFP8 + DFly2.1) | `1,048,576` |
 
+### Switching models: board resets
+
+Every bare-metal engine leaves its own firmware on the chips, and so does TT-Metal. Another engine that starts on top of it can crash or hang. `ttmx serve` therefore resets the boards (`tt-smi -r`) when the model changes, says so, and starts about a minute later:
+
+```
+ttmx: the chips last ran tt-metal. Switching to libhy41_regen.so needs a board reset: about a minute ...
+```
+
+- Restarting the same model, or going from one TT-NN model to another, needs no reset. The first start after a boot gets one, because `ttmx` cannot know what ran before.
+- `ttmx` does not reset boards that a process is using, and does not reset when a model takes only some of the chips. It tells you what to do instead.
+- `ttmx` only knows what it started itself. After running other Tenstorrent software, or after a hang: `ttmx chips reset`.
+- `ttmx serve --no-chip-reset` turns it off. `ttmx chips status` shows what ran last.
+
 ### Hy4.1-Flash on QuietBox 2
 
 The bundle has the engine but no weights. Pack them once (about 450 GB download, 160 GB packed), then serve:
@@ -229,6 +242,7 @@ ttmx pull <alias-or-hf-repo>            # Download a bare-metal bundle or rapidt
 ttmx list-bundles                       # Show locally cached bundles
 ttmx remove-bundle <name>               # Delete a cached bundle
 ttmx serve <target> [options]           # Serve a bare-metal bundle, RapidTT model, or registered plugin
+ttmx chips <status|reset>               # See what ran on the chips last, or reset the boards
 ttmx rapidtt <list|setup|levels|get|serve>  # Direct Drednauts RapidTT management & serving
 ttmx emx <setup|sync|manifest>          # Register ttmx & pulled bundles natively in EndpointMaxxing (emx)
 ttmx sync-catalog [--include-community] # Sync live Tenstorrent regen & tt-model repos from HuggingFace
