@@ -160,6 +160,7 @@ class NemoChonkAdapter(TTModelAdapter):
         kv_pool_blocks: Optional[int] = None,
         enable_lookup_draft: Optional[bool] = None,
         moe_device_topk: Optional[bool] = None,
+        tt_metal_pin: Optional[str] = None,  # the one asked for; the server compares it with the loaded one
     ) -> None:
         check_server_expert_flags()
         eff_prec = (precision or os.environ.get("NEMOCHONK_PRECISION", "bfp8")).strip().lower()

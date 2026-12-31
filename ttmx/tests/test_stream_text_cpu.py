@@ -118,6 +118,9 @@ class ScriptedEngine:
     def problem(self) -> None:
         return None
 
+    def loaded_runtime_info(self) -> Dict[str, Any]:
+        return {}
+
     def validate_admission(self, prompt_ids: List[int], max_new: int, **_: Any) -> int:
         return 0
 
