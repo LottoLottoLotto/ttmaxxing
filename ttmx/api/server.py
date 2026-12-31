@@ -50,11 +50,12 @@ _SUPPORTED_CHAT_KEYS = frozenset({
     "model", "messages", "prompt_token_ids", "max_tokens", "max_completion_tokens",
     "temperature", "top_k", "top_p", "min_p", "seed", "spec_k", "prefix_reuse", "stream",
     "stream_options", "reasoning_effort", "stop", "n", "user",
-    "tools", "tool_choice", "parallel_tool_calls",
+    "tools", "tool_choice", "parallel_tool_calls", "logprobs", "top_logprobs",
 })
 _SUPPORTED_COMPLETIONS_KEYS = frozenset({
     "model", "prompt", "prompt_token_ids", "max_tokens", "temperature", "top_k", "top_p",
     "min_p", "seed", "spec_k", "prefix_reuse", "stream", "stop", "n", "user",
+    "logprobs", "top_logprobs",
 })
 _SUPPORTED_MESSAGES_KEYS = frozenset({
     "model", "system", "messages", "max_tokens", "temperature", "top_k", "top_p", "min_p",
@@ -677,8 +678,12 @@ class InProcessEngine(_Engine):
             self.prefill_s_total += p_s
             meta["t_dec0"] = t_now
             meta["out_q"].put(("reused", req.reused_tokens))
+            if req.guess is not None and "before_logprob" in info:
+                meta["out_q"].put(("logprob", (req.guess, *info["before_logprob"])))
             for token in new:
                 meta["out_q"].put(("tok", token))
+            if "first_logprob" in info:
+                meta["out_q"].put(("logprob", (first_tok, *info["first_logprob"])))
         req.generated_ids += new
         done_reason = "stop" if first_tok in self._eos else ("length" if len(req.generated_ids) >= req.max_new_tokens else "")
         if done_reason:
@@ -1144,6 +1149,8 @@ class InProcessEngine(_Engine):
                         if not r.cancelled:
                             meta["out_q"].put(("reused", r.reused_tokens))
                             meta["out_q"].put(("tok", first_tok))
+                            if idx_r < len(res.token_logprobs) and res.token_logprobs[idx_r]:
+                                meta["out_q"].put(("logprob", (first_tok, *res.token_logprobs[idx_r][0])))
                     r.generated_ids.append(first_tok)
                     r.decode_pos = len(r.prompt_ids)
                     done_reason = "stop" if first_tok in self._eos else ("length" if len(r.generated_ids) >= r.max_new_tokens else "")
@@ -1163,10 +1170,14 @@ class InProcessEngine(_Engine):
                     meta["drafted"] = meta.get("drafted", 0) + res.drafted_counts[idx_r]
             done_reason = ""
             hold = len(live) > 1
-            for tok_i in res.emitted_tokens[idx_r]:
+            slot_lps = res.token_logprobs[idx_r] if idx_r < len(res.token_logprobs) else ()
+            for j_tok, tok_i in enumerate(res.emitted_tokens[idx_r]):
                 r.generated_ids.append(tok_i)
                 if meta is not None and not r.cancelled:
-                    (meta["out_q"].hold if hold else meta["out_q"].put)(("tok", tok_i))
+                    emit_fn = meta["out_q"].hold if hold else meta["out_q"].put
+                    emit_fn(("tok", tok_i))
+                    if j_tok < len(slot_lps):
+                        emit_fn(("logprob", (tok_i, *slot_lps[j_tok])))
                 if tok_i in self._eos:
                     done_reason = "stop"
                     break
@@ -1219,6 +1230,7 @@ class InProcessEngine(_Engine):
         seed: int,
         spec_k: int,
         prefix_reuse: bool,
+        top_logprobs: int,
         tenant_id: str,
         guess: Optional[int],
         need_blocks: int,
@@ -1247,7 +1259,14 @@ class InProcessEngine(_Engine):
                 guess=guess,
                 max_new_tokens=max_new,
                 sampling=SamplingConfig(
-                    temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p, seed=seed, spec_k=spec_k),
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    min_p=min_p,
+                    seed=seed,
+                    spec_k=0 if top_logprobs >= 0 else spec_k,
+                    top_logprobs=top_logprobs,
+                ),
                 need_blocks=need_blocks,
                 prefix_reuse=prefix_reuse,
                 enqueued_at=time.monotonic(),
@@ -1308,6 +1327,7 @@ class InProcessEngine(_Engine):
         seed: int = 42,
         spec_k: int = -1,
         prefix_reuse: bool = True,
+        top_logprobs: int = -1,
         tenant_id: str = "default",
         guess: Optional[int] = None,
         gone: Callable[[], bool] = _never,
@@ -1316,15 +1336,16 @@ class InProcessEngine(_Engine):
         second token at once, and is only an answer's token if the model really gives it.
 
         `gone` tells whether the client has left. Then the request ends with `ClientGone`, also if it had no token to send."""
-        need_blocks = self.validate_admission(prompt_ids, max_new, spec_k=spec_k, guess=guess)
+        eff_spec_k = 0 if top_logprobs >= 0 else spec_k
+        need_blocks = self.validate_admission(prompt_ids, max_new, spec_k=eff_spec_k, guess=guess)
         if guess is not None and not (self.adapter.takes_guesses and max_new >= 2 and self.info.chunks.takes_guess(len(prompt_ids))):
             guess = None
         if self.total_slots > 1:
             yield from self._generate_batched(
                 prompt_ids, max_new,
                 temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-                seed=seed, spec_k=spec_k, prefix_reuse=prefix_reuse, tenant_id=tenant_id, guess=guess,
-                need_blocks=need_blocks, gone=gone,
+                seed=seed, spec_k=eff_spec_k, prefix_reuse=prefix_reuse, top_logprobs=top_logprobs,
+                tenant_id=tenant_id, guess=guess, need_blocks=need_blocks, gone=gone,
             )
             return
         t_q0, slot_was_free, failed_guess = time.perf_counter(), not self.lock.locked(), False
@@ -1337,10 +1358,16 @@ class InProcessEngine(_Engine):
             self._req_n += 1
             req_id = f"req-{self._req_n}"
             sampling = SamplingConfig(
-                temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p, seed=seed, spec_k=spec_k
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                min_p=min_p,
+                seed=seed,
+                spec_k=eff_spec_k,
+                top_logprobs=top_logprobs,
             )
             bs = self.info.kv_block_size
-            extra_k = 0 if spec_k == 0 else (max(0, int(self.info.max_draft_k)) if spec_k < 0 else min(int(spec_k), int(self.info.max_draft_k)))
+            extra_k = 0 if eff_spec_k == 0 else (max(0, int(self.info.max_draft_k)) if eff_spec_k < 0 else min(int(eff_spec_k), int(self.info.max_draft_k)))
             total_pos = min(self.max_ctx, len(prompt_ids) + max_new + extra_k)
             need_blocks = max(1, (total_pos + bs - 1) // bs)
             while self._prefixes.save_slice(urgent=True):  # this request overwrites the rows of the last one
@@ -1385,7 +1412,7 @@ class InProcessEngine(_Engine):
                     self._prefixes.finish_state()
                     self.adapter.reset_slot(0)
                     prompt_ids, guess, reused = prompt_ids[:-1], None, 0
-                    first_tok, _ = self.adapter.prefill_chunk(
+                    first_tok, info = self.adapter.prefill_chunk(
                         0, prompt_ids, 0, block_table, sampling, is_final=True, full_prompt_ids=prompt_ids)
                 yield ("reused", reused)
 
@@ -1395,7 +1422,11 @@ class InProcessEngine(_Engine):
                 self.prefill_tokens_total += max(0, len(prompt_ids) - reused)
                 if guess is not None:
                     yield ("tok", guess)
+                    if "before_logprob" in info:
+                        yield ("logprob", (guess, *info["before_logprob"]))
                 yield ("tok", first_tok)
+                if "first_logprob" in info:
+                    yield ("logprob", (first_tok, *info["first_logprob"]))
 
                 generated = 1 if guess is None else 2
                 cur_tok = first_tok
@@ -1415,7 +1446,7 @@ class InProcessEngine(_Engine):
                         next_check = self._progress_at = time.monotonic()
                         next_check += CLIENT_CHECK_S
                     self._kv_pool.assert_valid_step({req_id: (tenant_id, block_table, len(all_blocks))})
-                    use_spec = (spec_k != 0) and (cur_pos + extra_k < self.max_ctx)
+                    use_spec = (eff_spec_k != 0) and (cur_pos + extra_k < self.max_ctx)
                     span = (1 + extra_k) if use_spec else 1
                     for bi in range(cur_pos // bs, (cur_pos + span - 1) // bs + 1):
                         if bi >= len(all_blocks):
@@ -1442,8 +1473,11 @@ class InProcessEngine(_Engine):
                         drafted += res.drafted_counts[0]
                     if res.accepted_counts:
                         accepted += res.accepted_counts[0]
-                    for tok_i in res.emitted_tokens[0]:
+                    slot0_lps = res.token_logprobs[0] if res.token_logprobs else ()
+                    for j_tok, tok_i in enumerate(res.emitted_tokens[0]):
                         yield ("tok", tok_i)
+                        if j_tok < len(slot0_lps):
+                            yield ("logprob", (tok_i, *slot0_lps[j_tok]))
                         generated += 1
                         cur_tok = tok_i
                         if tok_i in self._eos:
@@ -1597,10 +1631,12 @@ class EngineClient(_Engine):
         seed: int = 42,
         spec_k: int = -1,
         prefix_reuse: bool = True,
+        top_logprobs: int = -1,
         tenant_id: str = "default",
         guess: Optional[int] = None,
         gone: Callable[[], bool] = _never,
     ) -> Iterator[Tuple[str, Any]]:
+        del top_logprobs
         self.validate_admission(prompt_ids, max_new, spec_k=spec_k, guess=guess)
         assert self.proc.stdin is not None and self.proc.stdout is not None
         with self._turn(gone):
@@ -1724,7 +1760,33 @@ class TTMXHTTPServer(ThreadingHTTPServer):
         self.tok = tok
         self.model_name = model_name
         self.api_key = api_key
+        rt_info = engine.loaded_runtime_info() or {}
+        prec = str(rt_info.get("precision", "default"))
+        be = str(rt_info.get("backend", "ttmx"))
+        self.system_fingerprint = f"fp_ttmx_{__version__}_{be}_{prec}"
         super().__init__(addr, _Handler)
+
+    def format_logprob_entry(
+        self,
+        tok_id: int,
+        chosen_lp: float,
+        alts: Sequence[Tuple[int, float]],
+    ) -> Dict[str, Any]:
+        tok_s = self.tok.decode([int(tok_id)], skip_special_tokens=False)
+        top_list = []
+        for alt_id, alt_lp in alts:
+            alt_s = self.tok.decode([int(alt_id)], skip_special_tokens=False)
+            top_list.append({
+                "token": alt_s,
+                "logprob": round(float(alt_lp), 6),
+                "bytes": list(alt_s.encode("utf-8")),
+            })
+        return {
+            "token": tok_s,
+            "logprob": round(float(chosen_lp), 6),
+            "bytes": list(tok_s.encode("utf-8")),
+            "top_logprobs": top_list,
+        }
 
     def reasoning_effort_of(self, req: Dict[str, Any]) -> str:
         """The request's effort as the model gets it; the server's default if it leaves the field out or sends null."""
@@ -2094,6 +2156,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         generated: List[int] = []
+        logprob_entries: List[Dict[str, Any]] = []
+        want_logprobs = opts.sampling.get("top_logprobs", -1) >= 0
         done_meta: Dict[str, Any] = {}
         reused_tokens = 0
         ttft_ms = 0.0
@@ -2126,6 +2190,10 @@ class _Handler(BaseHTTPRequestHandler):
                             _, hit_stop = matcher.feed(answer.final)
                             if hit_stop:
                                 break
+                elif kind == "logprob":
+                    if want_logprobs and len(logprob_entries) < len(generated):
+                        tid_lp, chosen_lp, alts_lp = val
+                        logprob_entries.append(srv.format_logprob_entry(tid_lp, chosen_lp, alts_lp))
                 elif kind == "done":
                     done_meta = val
         finally:
@@ -2159,7 +2227,16 @@ class _Handler(BaseHTTPRequestHandler):
         reused = int(done_meta.get("reused", reused_tokens))
 
         if path == "/v1/completions":
-            choice = {"index": 0, "text": content_full, "finish_reason": finish_reason}
+            comp_lps = None
+            if want_logprobs:
+                comp_lps = {
+                    "tokens": [e["token"] for e in logprob_entries],
+                    "token_logprobs": [e["logprob"] for e in logprob_entries],
+                    "top_logprobs": [
+                        {t["token"]: t["logprob"] for t in e["top_logprobs"]} for e in logprob_entries
+                    ],
+                }
+            choice = {"index": 0, "text": content_full, "logprobs": comp_lps, "finish_reason": finish_reason}
         else:
             visible = final_text if (final_ids or think_ids) else content_full
             msg: Dict[str, Any] = {
@@ -2176,6 +2253,7 @@ class _Handler(BaseHTTPRequestHandler):
             choice = {
                 "index": 0,
                 "message": msg,
+                "logprobs": {"content": logprob_entries} if want_logprobs else None,
                 "finish_reason": finish_reason,
             }
         self._send_json(
@@ -2184,7 +2262,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "id": req_id,
                 "object": "text_completion" if path == "/v1/completions" else "chat.completion",
                 "created": int(time.time()),
-                "model": srv.model_name,
+                "model": srv.model_id if hasattr(srv, "model_id") else srv.model_name,
+                "system_fingerprint": srv.system_fingerprint,
                 "choices": [choice],
                 "usage": {
                     "prompt_tokens": len(prompt_ids),
@@ -2233,10 +2312,13 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
         def _sse(payload: Dict[str, Any]) -> None:
+            payload.setdefault("system_fingerprint", srv.system_fingerprint)
             self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode("utf-8"))
             self.wfile.flush()
 
         generated: List[int] = []
+        logprob_entries: List[Dict[str, Any]] = []
+        want_logprobs = opts.sampling.get("top_logprobs", -1) >= 0
         done_meta: Dict[str, Any] = {}
         reused_tokens = 0
         matcher = StopMatcher(stops)

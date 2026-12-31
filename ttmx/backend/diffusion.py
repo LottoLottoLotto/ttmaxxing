@@ -442,6 +442,7 @@ def serve_diffusion(
                                 "object": "chat.completion",
                                 "created": created,
                                 "model": engine.model_id,
+                                "system_fingerprint": f"fp_ttmx_dg_{engine.model_id[:24]}",
                                 "choices": [{"index": 0, "message": msg, "finish_reason": fin_reason}],
                                 "usage": {
                                     "prompt_tokens": len(prompt_ids),
@@ -455,6 +456,7 @@ def serve_diffusion(
                                 "object": "text_completion",
                                 "created": created,
                                 "model": engine.model_id,
+                                "system_fingerprint": f"fp_ttmx_dg_{engine.model_id[:24]}",
                                 "choices": [{"index": 0, "text": out_text, "finish_reason": fin_reason}],
                                 "usage": {
                                     "prompt_tokens": len(prompt_ids),

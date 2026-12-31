@@ -25,6 +25,7 @@ from ttmx.core.interfaces import (
     StepResult,
     TTModelAdapter,
 )
+from ttmx.core.spec_stats import AdaptiveSpecController
 from ttmx.models.qwen4_baremetal.tokenizer import load_eos_token_ids
 
 
@@ -134,6 +135,30 @@ def _sample_from_logits(
     return int(cand_ids[int(rng.choice(len(cand_ids), p=probs))])
 
 
+def _extract_top_logprobs(
+    logits: np.ndarray,
+    chosen_tok: int,
+    top_k: int,
+) -> Tuple[float, Tuple[Tuple[int, float], ...]]:
+    """Compute exact log-softmax for chosen_tok and top-K alternatives in float64."""
+    x = logits.astype(np.float64, copy=False)
+    m = float(np.max(x))
+    lse = m + float(np.log(np.sum(np.exp(x - m))))
+    chosen_lp = float(x[int(chosen_tok)] - lse)
+    k = max(0, min(20, int(top_k)))
+    if k == 0:
+        return chosen_lp, ()
+    k_sel = min(k, x.shape[0])
+    part = np.argpartition(x, -k_sel)[-k_sel:]
+    order = part[np.argsort(x[part])[::-1]]
+    alts = tuple((int(idx), float(x[int(idx)] - lse)) for idx in order)
+    return chosen_lp, alts
+
+
+# Regime-transition token IDs in Qwen4 vocab (248,320): </think>, <tool_call>, ``` code fences
+_QWEN4_REGIME_RESET_TOKENS = (248069, 248058, 73594, 13872)
+
+
 class Qwen4BaremetalAdapter(TTModelAdapter):
     """Bare-metal 1x Blackhole P150 adapter for Qwen4-35B-A3B (`B=1..32`, DFlash-2 at `B=1..4`)."""
 
@@ -227,8 +252,7 @@ class Qwen4BaremetalAdapter(TTModelAdapter):
         self._slot_bt_arr: Dict[int, np.ndarray] = {}
         self._dflash_valid: Dict[int, bool] = {}
         self._dflash_ctx_len: Dict[int, int] = {}
-        self._dflash_rounds: Dict[int, int] = {}
-        self._dflash_ema_em: Dict[int, float] = {}
+        self._spec_ctrl: Dict[int, AdaptiveSpecController] = {}
         self._logits_buf = np.empty((_MAX_FULL_LOGITS_SLOTS, self._vocab_size), dtype=np.float32)
         self._b1_s = (ctypes.c_uint32 * 1)(0)
         self._b1_t = (ctypes.c_uint32 * 1)(0)
@@ -324,6 +348,30 @@ class Qwen4BaremetalAdapter(TTModelAdapter):
         ]
         lib.q4_decode_step.restype = ctypes.c_int
 
+        lib.q4_decode_step_taps.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            u32_p,
+            u32_p,
+            u32_p,
+            u32_p,
+            f32_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            st_p,
+        ]
+        lib.q4_decode_step_taps.restype = ctypes.c_int
+
+        if hasattr(lib, "q4_dflash_append_ctx_slot"):
+            lib.q4_dflash_append_ctx_slot.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                u32_p,
+                ctypes.POINTER(ctypes.c_double),
+            ]
+            lib.q4_dflash_append_ctx_slot.restype = ctypes.c_int
+
         lib.q4_dflash_spec_step.argtypes = [
             ctypes.c_void_p,
             ctypes.c_uint32,
@@ -364,7 +412,7 @@ class Qwen4BaremetalAdapter(TTModelAdapter):
         }
 
     def is_solo_spec_active(self) -> bool:
-        return bool(self._has_dflash and self._dflash_valid.get(0, False))
+        return bool(self._has_dflash and any(self._dflash_valid.values()))
 
     def demote_solo_spec_to_batched(self) -> None:
         return None
@@ -467,7 +515,7 @@ class Qwen4BaremetalAdapter(TTModelAdapter):
             raise ValueError("prefill_chunk received empty token_ids")
 
         toks = np.asarray(token_ids, dtype=np.uint32)
-        need_logits = bool(is_final and sampling.temperature > 0.0)
+        need_logits = bool(is_final and (sampling.temperature > 0.0 or sampling.top_logprobs >= 0))
         out_top1 = ctypes.c_uint32(0)
         out_val = ctypes.c_float(0.0)
         stats = _Q4StepStats()
@@ -533,19 +581,26 @@ class Qwen4BaremetalAdapter(TTModelAdapter):
             if want_dflash_taps:
                 self._dflash_valid[slot] = True
                 self._dflash_ctx_len[slot] = start_pos + len(toks)
-                self._dflash_rounds[slot] = 0
-                self._dflash_ema_em[slot] = 3.2
+                self._spec_ctrl[slot] = AdaptiveSpecController(
+                    max_k=7,
+                    regime_reset_tokens=_QWEN4_REGIME_RESET_TOKENS,
+                )
 
             first_tok = -1
+            meta_out: Dict[str, Any] = {"prefill_ms": float(stats.wall_ms)}
             if is_final:
-                if need_logits:
+                if sampling.temperature > 0.0:
                     rng = self._rng_for(slot, sampling.seed)
                     first_tok = _sample_from_logits(self._logits_buf[0], sampling, rng, self._slot_history.get(slot))
                 else:
                     first_tok = int(out_top1.value)
+                if sampling.top_logprobs >= 0:
+                    meta_out["first_logprob"] = _extract_top_logprobs(
+                        self._logits_buf[0], first_tok, sampling.top_logprobs
+                    )
                 self._slot_history.setdefault(slot, []).append(first_tok)
 
-        return first_tok, {"prefill_ms": float(stats.wall_ms)}
+        return first_tok, meta_out
 
     def decode_step(self, cmd: StepCmd) -> StepResult:
         m_rows = len(cmd.slot_ids)
@@ -553,30 +608,43 @@ class Qwen4BaremetalAdapter(TTModelAdapter):
             raise ValueError(f"decode_step m_rows={m_rows} out of [1..{_MAX_SLOTS_HW}]")
 
         samplings = cmd.sampling if cmd.sampling else tuple(SamplingConfig() for _ in range(m_rows))
+        any_logprobs = any(s.top_logprobs >= 0 for s in samplings)
 
-        # Shared greedy DFlash-2 speculative decode across B=1..4 (K=7 for B=1, K=3 for B=2..4; 100% lossless)
+        # Shared greedy DFlash-2 speculative decode across B=1..4 with statistical K* + CUSUM regime control
         if (
             self._has_dflash
             and 1 <= m_rows <= 4
             and cmd.mode not in ("plain", "plain_yield_traced", "plain_untraced")
             and not cmd.return_logits
+            and not any_logprobs
             and all(s.temperature <= 0.0 and s.spec_k != 0 for s in samplings)
             and (not cmd.max_new_remaining or all(rem > 1 for rem in cmd.max_new_remaining))
         ):
-            k_draft = 7 if m_rows == 1 else 3
+            cap_k = 7 if m_rows == 1 else 3
             with self._lock:
                 if self._closed or not self._handle:
                     raise RuntimeError("Qwen4BaremetalAdapter is closed")
                 all_ready = True
+                chosen_ks: List[int] = []
                 for r in range(m_rows):
                     sl = int(cmd.slot_ids[r])
                     bt = cmd.block_tables[r] if r < len(cmd.block_tables) else ()
                     blks = self._sync_page_table_locked(sl, bt)
                     avail_toks = len(blks) * _KV_BLOCK_SIZE - int(cmd.logical_pos[r])
-                    if not self._dflash_valid.get(sl, False) or avail_toks < (k_draft + 1):
+                    if not self._dflash_valid.get(sl, False) or avail_toks < (cap_k + 1):
                         all_ready = False
                         break
-                if all_ready:
+                    req_k = samplings[r].spec_k
+                    if req_k > 0:
+                        chosen_ks.append(min(int(req_k), cap_k))
+                    else:
+                        ctrl = self._spec_ctrl.setdefault(
+                            sl,
+                            AdaptiveSpecController(max_k=7, regime_reset_tokens=_QWEN4_REGIME_RESET_TOKENS),
+                        )
+                        chosen_ks.append(ctrl.choose_k(cap_k=cap_k))
+                k_draft = max(chosen_ks) if (all_ready and chosen_ks) else 0
+                if all_ready and k_draft > 0:
                     cmd.on_launched()
                     s_arr = np.asarray(cmd.slot_ids, dtype=np.uint32)
                     a_arr = np.asarray(cmd.token_ids, dtype=np.uint32)
@@ -605,17 +673,21 @@ class Qwen4BaremetalAdapter(TTModelAdapter):
                     emitted_all = []
                     drafted_all = []
                     accepted_all = []
-                    min_ema = 2.85 if m_rows == 1 else 2.25
                     for r in range(m_rows):
                         sl = int(cmd.slot_ids[r])
                         n_em = int(n_em_arr[r])
                         em_list = [int(em_flat[r * 8 + j]) for j in range(n_em)]
                         self._dflash_ctx_len[sl] = int(cmd.logical_pos[r]) + n_em
-                        self._dflash_rounds[sl] = self._dflash_rounds.get(sl, 0) + 1
-                        ema = 0.65 * self._dflash_ema_em.get(sl, 3.2) + 0.35 * float(n_em)
-                        self._dflash_ema_em[sl] = ema
-                        if samplings[r].spec_k < 0 and self._dflash_rounds[sl] >= 5 and ema < min_ema:
-                            self._dflash_valid[sl] = False
+                        ctrl = self._spec_ctrl.get(sl)
+                        if ctrl is not None:
+                            ctrl.observe_spec_step(
+                                k_draft,
+                                max(0, n_em - 1),
+                                total_ms=float(df_stats.total_ms),
+                                draft_ms=float(df_stats.draft_ms),
+                                verify_ms=float(df_stats.verify_ms),
+                                emitted_tokens=em_list,
+                            )
                         self._slot_history.setdefault(sl, []).extend(em_list)
                         emitted_all.append(tuple(em_list))
                         drafted_all.append(k_draft)
@@ -627,9 +699,61 @@ class Qwen4BaremetalAdapter(TTModelAdapter):
                         accepted_counts=tuple(accepted_all),
                         device_ms=float(df_stats.total_ms),
                     )
+                if (
+                    all_ready
+                    and k_draft == 0
+                    and m_rows == 1
+                    and hasattr(self._lib, "q4_dflash_append_ctx_slot")
+                ):
+                    # K* == 0: run fast single-token decode WITH tap capture so DFlash-2 KV ring stays warm
+                    # for instant re-entry on periodic probe or </think> / <tool_call> regime transition!
+                    sl0 = int(cmd.slot_ids[0])
+                    cmd.on_launched()
+                    self._b1_s[0] = sl0
+                    self._b1_t[0] = int(cmd.token_ids[0])
+                    self._b1_p[0] = int(cmd.logical_pos[0])
+                    rc = self._lib.q4_decode_step_taps(
+                        self._handle,
+                        ctypes.c_uint32(1),
+                        self._b1_s,
+                        self._b1_t,
+                        self._b1_p,
+                        self._b1_top1,
+                        self._b1_val,
+                        ctypes.c_int(0),
+                        ctypes.c_int(1),
+                        ctypes.byref(self._b1_st),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"q4_decode_step_taps(M=1) failed (rc={rc})")
+                    ams = ctypes.c_double(0.0)
+                    rc_app = self._lib.q4_dflash_append_ctx_slot(
+                        self._handle,
+                        ctypes.c_uint32(sl0),
+                        ctypes.c_uint32(1),
+                        self._b1_p,
+                        ctypes.byref(ams),
+                    )
+                    if rc_app == 0:
+                        self._dflash_ctx_len[sl0] = int(cmd.logical_pos[0]) + 1
+                    else:
+                        self._dflash_valid[sl0] = False
+                    tok = int(self._b1_top1[0])
+                    ctrl0 = self._spec_ctrl.get(sl0)
+                    if ctrl0 is not None:
+                        ctrl0.observe_plain_step(
+                            step_ms=float(self._b1_st.wall_ms),
+                            emitted_tokens=(tok,),
+                        )
+                    self._slot_history.setdefault(sl0, []).append(tok)
+                    return StepResult(
+                        slot_ids=cmd.slot_ids,
+                        emitted_tokens=((tok,),),
+                        device_ms=float(self._b1_st.dev_ms) + float(ams.value),
+                    )
 
         any_sampled = any(s.temperature > 0.0 for s in samplings)
-        need_full_logits = bool(cmd.return_logits or any_sampled)
+        need_full_logits = bool(cmd.return_logits or any_sampled or any_logprobs)
 
         with self._lock:
             if self._closed or not self._handle:
@@ -672,6 +796,7 @@ class Qwen4BaremetalAdapter(TTModelAdapter):
             out_vals = np.zeros(m_rows, dtype=np.float32)
             dev_ms_total = 0.0
             host_logits_chunks: List[np.ndarray] = []
+            tok_lps: List[Tuple[Tuple[float, Tuple[Tuple[int, float], ...]], ...]] = [() for _ in range(m_rows)]
 
             if need_full_logits and m_rows > _MAX_FULL_LOGITS_SLOTS:
                 for off in range(0, m_rows, _MAX_FULL_LOGITS_SLOTS):
@@ -707,6 +832,8 @@ class Qwen4BaremetalAdapter(TTModelAdapter):
                             out_top1[r] = _sample_from_logits(self._logits_buf[k], sc, rng, self._slot_history.get(slot))
                         else:
                             out_top1[r] = int(sub_top1[k])
+                        if sc.top_logprobs >= 0:
+                            tok_lps[r] = (_extract_top_logprobs(self._logits_buf[k], int(out_top1[r]), sc.top_logprobs),)
                     if cmd.return_logits:
                         host_logits_chunks.append(self._logits_buf[:sub_m].copy())
                 emitted = []
@@ -750,6 +877,8 @@ class Qwen4BaremetalAdapter(TTModelAdapter):
                         tok = _sample_from_logits(self._logits_buf[r], sc, rng, self._slot_history.get(slot))
                     else:
                         tok = int(out_top1[r])
+                    if sc.top_logprobs >= 0:
+                        tok_lps[r] = (_extract_top_logprobs(self._logits_buf[r], tok, sc.top_logprobs),)
                     self._slot_history.setdefault(slot, []).append(tok)
                     emitted.append((tok,))
                 host_logits = self._logits_buf[:m_rows].copy() if cmd.return_logits else None
@@ -759,6 +888,7 @@ class Qwen4BaremetalAdapter(TTModelAdapter):
             emitted_tokens=tuple(emitted),
             device_ms=dev_ms_total,
             host_logits=host_logits,
+            token_logprobs=tuple(tok_lps) if any_logprobs else (),
         )
 
     def reset_slot(self, slot: int) -> None:
@@ -771,8 +901,7 @@ class Qwen4BaremetalAdapter(TTModelAdapter):
             self._slot_bt_arr.pop(slot, None)
             self._dflash_valid.pop(slot, None)
             self._dflash_ctx_len.pop(slot, None)
-            self._dflash_rounds.pop(slot, None)
-            self._dflash_ema_em.pop(slot, None)
+            self._spec_ctrl.pop(slot, None)
 
     def release_traces(self) -> None:
         return None

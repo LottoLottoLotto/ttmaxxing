@@ -53,6 +53,35 @@ def _oracle_token(history_h: int, abs_pos: int, sampling: SamplingConfig) -> int
     return 1000 + int(h % 50000)
 
 
+def _oracle_logprobs(
+    history_h: int,
+    abs_pos: int,
+    chosen_tok: int,
+    top_k: int,
+) -> Tuple[float, Tuple[Tuple[int, float], ...]]:
+    """Deterministic synthetic log-probabilities normalized over top candidates for cardless tests."""
+    import math
+
+    k = max(1, min(20, int(top_k) if top_k > 0 else 1))
+    h = _chain_hash(history_h, abs_pos)
+    # Chosen token has highest logit; alternatives have deterministic slightly lower logits
+    raw_logits: List[Tuple[int, float]] = [(int(chosen_tok), 4.0 + ((h & 0xFF) / 512.0))]
+    seen = {int(chosen_tok)}
+    for j in range(1, max(k, 5) + 1):
+        hj = _chain_hash(h, j * 131)
+        alt = 1000 + int(hj % 50000)
+        while alt in seen:
+            alt = 1000 + ((alt - 999) % 50000)
+        seen.add(alt)
+        gap = 0.35 * j + ((hj & 0xFF) / 256.0)
+        raw_logits.append((alt, raw_logits[0][1] - gap))
+    m = raw_logits[0][1]
+    lse = m + math.log(sum(math.exp(v - m) for _, v in raw_logits) + 0.05)
+    normed = [(tid, float(v - lse)) for tid, v in raw_logits]
+    top_out = tuple(normed[: int(top_k)]) if top_k > 0 else ()
+    return normed[0][1], top_out
+
+
 class FakeTokenizer:
     """Zero-dependency byte-level tokenizer for cardless CI and emx contract tests."""
 
@@ -237,7 +266,14 @@ class FakeModelAdapter(TTModelAdapter):
             on_saved(cut, [read, read])
         first = _oracle_token(h, end_pos - 1, sampling) if is_final else -1
         before = {"before": _oracle_token(_history_hash(hist[:-1]), end_pos - 2, sampling)} if last_is_guess else {}
-        return first, {**before, "prefill_path": "fake", "prefill_ms": 0.2, "chunked_prefill_ms": 0.2, "trace_recapture_ms": 0.0}
+        lp_meta: Dict[str, Any] = {}
+        if is_final and sampling.top_logprobs >= 0:
+            lp_meta["first_logprob"] = _oracle_logprobs(h, end_pos - 1, first, sampling.top_logprobs)
+            if last_is_guess:
+                lp_meta["before_logprob"] = _oracle_logprobs(
+                    _history_hash(hist[:-1]), end_pos - 2, before["before"], sampling.top_logprobs
+                )
+        return first, {**before, **lp_meta, "prefill_path": "fake", "prefill_ms": 0.2, "chunked_prefill_ms": 0.2, "trace_recapture_ms": 0.0}
 
     def decode_step(self, cmd: StepCmd) -> StepResult:
         self._hold_event.wait(timeout=10.0)
@@ -248,6 +284,8 @@ class FakeModelAdapter(TTModelAdapter):
         drafted: List[int] = []
         accepted: List[int] = []
         next_k: List[int] = []
+        tok_lps: List[Tuple[Tuple[float, Tuple[Tuple[int, float], ...]], ...]] = []
+        any_lp = False
         for i, slot in enumerate(cmd.slot_ids):
             cur_tok = int(cmd.token_ids[i])
             cur_pos = int(cmd.logical_pos[i])
@@ -280,6 +318,11 @@ class FakeModelAdapter(TTModelAdapter):
             drafted.append(0)
             accepted.append(0)
             next_k.append(0)
+            if sampling.top_logprobs >= 0:
+                any_lp = True
+                tok_lps.append((_oracle_logprobs(h, cur_pos, nxt, sampling.top_logprobs),))
+            else:
+                tok_lps.append(())
         return StepResult(
             slot_ids=cmd.slot_ids,
             emitted_tokens=tuple(emitted),
@@ -287,6 +330,7 @@ class FakeModelAdapter(TTModelAdapter):
             accepted_counts=tuple(accepted),
             next_draft_k=tuple(next_k),
             device_ms=(time.perf_counter() - t0) * 1000.0,
+            token_logprobs=tuple(tok_lps) if any_lp else (),
         )
 
     def kv_parts(self, n_blocks: int) -> int:

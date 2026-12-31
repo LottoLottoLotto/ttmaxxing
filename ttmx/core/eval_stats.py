@@ -175,3 +175,146 @@ def compare_paired_reports(
         "worst_3_docs": worst3,
         "per_domain": domain_summary,
     }
+
+
+# ---------------------------------------------------------------------------
+# VerifyMaxxing (vmx) cache-aware greedy logprob & symmetric near-tie gate
+# ---------------------------------------------------------------------------
+VMX_COMPARED_TOKENS = 32
+VMX_NEAR_TIE_NATS = 0.50
+VMX_DEFAULT_MAX_SCORE = 0.35
+VMX_DEFAULT_MAX_DIVERGED = 0.25
+
+
+@dataclass(frozen=True)
+class LogprobToken:
+    token: str
+    logprob: float
+    top: Tuple[Tuple[str, float], ...] = ()
+
+
+def _is_control_or_ws(tok: str) -> bool:
+    s = tok.strip()
+    if not s:
+        return True
+    if s in ("<think>", "</think>"):
+        return True
+    return s.startswith("<|") and s.endswith("|>") and "<" not in s[2:-2] and ">" not in s[2:-2]
+
+
+def compare_logprob_sequences(
+    seq_a: Sequence[LogprobToken],
+    seq_b: Sequence[LogprobToken],
+    *,
+    near_tie_nats: float = VMX_NEAR_TIE_NATS,
+    compared_tokens: int = VMX_COMPARED_TOKENS,
+) -> Dict[str, Any]:
+    """Compare two greedy token-logprob sequences using VerifyMaxxing's symmetric near-tie rule.
+
+    Walks non-whitespace, non-control tokens up to `compared_tokens`. On equal tokens, records
+    mean |delta logprob| across shared top-K alternatives. At the first differing token, marks
+    `is_near_tie = True` (and `diverged = False`) when each side lists the other's chosen token
+    within `near_tie_nats` of its own chosen token's logprob.
+    """
+    toks_a = [t for t in seq_a if not _is_control_or_ws(t.token)][:compared_tokens]
+    toks_b = [t for t in seq_b if not _is_control_or_ws(t.token)][:compared_tokens]
+    pos_deltas: List[float] = []
+    n = min(len(toks_a), len(toks_b))
+
+    for i in range(n):
+        ta, tb = toks_a[i], toks_b[i]
+        top_a = dict(ta.top)
+        top_b = dict(tb.top)
+        top_a.setdefault(ta.token, ta.logprob)
+        top_b.setdefault(tb.token, tb.logprob)
+        if ta.token != tb.token:
+            a_in_b = top_b.get(ta.token)
+            b_in_a = top_a.get(tb.token)
+            near_tie = (
+                a_in_b is not None
+                and b_in_a is not None
+                and abs(tb.logprob - a_in_b) <= near_tie_nats
+                and abs(ta.logprob - b_in_a) <= near_tie_nats
+            )
+            mean_d = (sum(pos_deltas) / len(pos_deltas)) if pos_deltas else None
+            return {
+                "mean_delta": mean_d,
+                "diverged": not near_tie,
+                "is_near_tie": near_tie,
+                "first_difference": i,
+                "compared_positions": i,
+            }
+        shared = [abs(lp - top_b[tok]) for tok, lp in top_a.items() if tok in top_b]
+        if shared:
+            pos_deltas.append(sum(shared) / len(shared))
+
+    mean_d = (sum(pos_deltas) / len(pos_deltas)) if pos_deltas else None
+    first_diff = None if len(toks_a) == len(toks_b) else n
+    return {
+        "mean_delta": mean_d,
+        "diverged": False,
+        "is_near_tie": False,
+        "first_difference": first_diff,
+        "compared_positions": n,
+    }
+
+
+def compare_logprob_asks(
+    asks_a: Sequence[Sequence[Optional[Sequence[LogprobToken]]]],
+    asks_b: Sequence[Sequence[Optional[Sequence[LogprobToken]]]],
+    *,
+    near_tie_nats: float = VMX_NEAR_TIE_NATS,
+    max_score: float = VMX_DEFAULT_MAX_SCORE,
+    max_diverged: float = VMX_DEFAULT_MAX_DIVERGED,
+    min_compared_prompts: int = 3,
+) -> Dict[str, Any]:
+    """Compare two endpoints/configurations across multiple prompts (each asked 1..2x for cache parity)."""
+    deltas: List[float] = []
+    compared = 0
+    diverged = 0
+    near_ties = 0
+
+    for pa, pb in zip(asks_a, asks_b):
+        best: Optional[Dict[str, Any]] = None
+        for ans_a in pa:
+            if not ans_a:
+                continue
+            for ans_b in pb:
+                if not ans_b:
+                    continue
+                comp = compare_logprob_sequences(ans_a, ans_b, near_tie_nats=near_tie_nats)
+                if best is None:
+                    best = comp
+                else:
+                    # Prefer non-diverged over diverged, then smaller mean_delta
+                    if best["diverged"] != comp["diverged"]:
+                        if best["diverged"] and not comp["diverged"]:
+                            best = comp
+                    else:
+                        bd = best["mean_delta"] if best["mean_delta"] is not None else float("inf")
+                        cd = comp["mean_delta"] if comp["mean_delta"] is not None else float("inf")
+                        if cd < bd:
+                            best = comp
+        if best is None:
+            continue
+        compared += 1
+        if best["mean_delta"] is not None:
+            deltas.append(float(best["mean_delta"]))
+        if best["diverged"]:
+            diverged += 1
+        if best["is_near_tie"]:
+            near_ties += 1
+
+    score = (sum(deltas) / len(deltas)) if deltas else None
+    div_frac = (diverged / compared) if compared > 0 else None
+    if compared < min_compared_prompts or div_frac is None:
+        agree: Optional[bool] = None
+    else:
+        agree = (div_frac <= max_diverged) and (score is None or score <= max_score)
+    return {
+        "compared": compared,
+        "score": round(score, 6) if score is not None else None,
+        "diverged_fraction": round(div_frac, 6) if div_frac is not None else None,
+        "near_tie_prompts": near_ties,
+        "agree": agree,
+    }

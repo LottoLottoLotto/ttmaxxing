@@ -197,9 +197,16 @@ def test_http_strict_400_and_metrics() -> None:
             except urllib.error.HTTPError as e:
                 return e.code, json.loads(e.read().decode())
 
-        # Strict 400 on unsupported params
-        st1, b1 = _post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "logprobs": True})
-        assert st1 == 400 and "logprobs" in b1["error"]["message"], (st1, b1)
+        # Strict 400 on unsupported params + supported OpenAI logprobs / system_fingerprint
+        st1, b1 = _post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "logit_bias": {"1": 5}})
+        assert st1 == 400 and "logit_bias" in b1["error"]["message"], (st1, b1)
+        st_lp, b_lp = _post(
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "logprobs": True, "top_logprobs": 3},
+        )
+        assert st_lp == 200 and len(b_lp["choices"][0]["logprobs"]["content"]) == 4, (st_lp, b_lp)
+        assert len(b_lp["choices"][0]["logprobs"]["content"][0]["top_logprobs"]) == 3
+        assert b_lp.get("system_fingerprint", "").startswith("fp_ttmx_"), b_lp
         st2, b2 = _post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "n": 2})
         assert st2 == 400 and "n=2" in b2["error"]["message"], (st2, b2)
         st3, b3 = _post("/v1/messages", {"messages": [{"role": "user", "content": "hi"}], "bogus_key": 1})

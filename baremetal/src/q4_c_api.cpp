@@ -186,6 +186,19 @@ int q4_dflash_append_ctx(Q4Handle *h, uint32_t c_rows, const uint32_t *positions
     }
 }
 
+int q4_dflash_append_ctx_slot(Q4Handle *h, uint32_t slot_id, uint32_t c_rows, const uint32_t *positions,
+                              double *out_ms) {
+    if (!h) return -1;
+    try {
+        double ms = h->rt.dflash_append_ctx(c_rows, positions, slot_id);
+        if (out_ms) *out_ms = ms;
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "[q4_c_api] q4_dflash_append_ctx_slot failed: %s\n", e.what());
+        return -2;
+    }
+}
+
 int q4_dflash_spec_step(Q4Handle *h, uint32_t slot_id, uint32_t anchor_id, uint32_t anchor_pos, uint32_t ctx_len,
                         uint32_t *out_accepted, uint32_t *out_n_accepted, Q4DFlashStats *out_stats) {
     if (!h) return -1;

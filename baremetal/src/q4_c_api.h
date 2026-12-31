@@ -61,6 +61,8 @@ int q4_prefill_with_taps(Q4Handle *h, uint32_t slot_id, const uint32_t *token_id
                          uint32_t start_pos, uint32_t *out_argmax_id, float *out_argmax_val, float *out_logits,
                          int skip_lmhead, Q4StepStats *out_stats);
 int q4_dflash_append_ctx(Q4Handle *h, uint32_t c_rows, const uint32_t *positions, double *out_ms);
+int q4_dflash_append_ctx_slot(Q4Handle *h, uint32_t slot_id, uint32_t c_rows, const uint32_t *positions,
+                              double *out_ms);
 int q4_dflash_spec_step(Q4Handle *h, uint32_t slot_id, uint32_t anchor_id, uint32_t anchor_pos, uint32_t ctx_len,
                         uint32_t *out_accepted, uint32_t *out_n_accepted, Q4DFlashStats *out_stats);
 int q4_dflash_spec_step_batch(Q4Handle *h, uint32_t B, const uint32_t *slot_ids, const uint32_t *anchor_ids,

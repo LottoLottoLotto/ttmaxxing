@@ -234,10 +234,57 @@ def test_tools_and_reasoning() -> None:
     assert p4.content is None
 
 
+def test_vmx_logprob_gate_and_spec_controller() -> None:
+    from ttmx.core.eval_stats import LogprobToken, compare_logprob_asks, compare_logprob_sequences
+    from ttmx.core.spec_stats import AdaptiveSpecController
+
+    # 1. Symmetric near-tie tolerance: 0.08-nat tie flip is NOT a divergence; 1.4-nat flip IS a divergence
+    seq_a = [
+        LogprobToken("The", -0.05, (("The", -0.05), ("A", -3.20))),
+        LogprobToken("answer", -0.68, (("answer", -0.68), ("result", -0.74))),
+    ]
+    seq_b_tie = [
+        LogprobToken("The", -0.06, (("The", -0.06), ("A", -3.18))),
+        LogprobToken("result", -0.69, (("result", -0.69), ("answer", -0.73))),
+    ]
+    c_tie = compare_logprob_sequences(seq_a, seq_b_tie, near_tie_nats=0.25)
+    assert c_tie["is_near_tie"] is True and c_tie["diverged"] is False
+
+    seq_b_div = [
+        LogprobToken("The", -0.06, (("The", -0.06), ("A", -3.18))),
+        LogprobToken("banana", -0.10, (("banana", -0.10), ("answer", -2.50))),
+    ]
+    c_div = compare_logprob_sequences(seq_a, seq_b_div, near_tie_nats=0.25)
+    assert c_div["diverged"] is True and c_div["is_near_tie"] is False
+
+    # Two-ask cache alignment: fresh differs slightly, cached ask matches 0.0
+    asks_cmp = compare_logprob_asks(
+        [[seq_a, seq_a], [seq_a, seq_a], [seq_a, seq_a]],
+        [[seq_b_div, seq_a], [seq_b_tie, seq_a], [seq_a, seq_a]],
+    )
+    assert asks_cmp["agree"] is True and asks_cmp["score"] == 0.0 and asks_cmp["diverged_fraction"] == 0.0
+
+    # 2. AdaptiveSpecController: drops to K*=0 under 0-accept regime, then re-probes on </think> (248069)
+    ctrl = AdaptiveSpecController(max_k=7, probe_interval=4, regime_reset_tokens=(248069,))
+    assert ctrl.choose_k() == 7  # initial optimistic probe
+    for _ in range(6):
+        ctrl.observe_spec_step(7, 0, total_ms=15.0, draft_ms=3.0, verify_ms=11.0)
+    assert ctrl.choose_k() == 0  # high-entropy regime -> plain decode wins!
+    for _ in range(4):
+        ctrl.observe_plain_step(step_ms=9.1, emitted_tokens=(100,))
+    assert ctrl.choose_k() == 3  # periodic low-cost probe after probe_interval=4!
+    ctrl.observe_spec_step(3, 0, total_ms=12.0, draft_ms=2.8, verify_ms=9.2)
+    assert ctrl.choose_k() == 0
+    # Emit </think> -> immediate regime reset back to full K=7 speculation!
+    ctrl.observe_plain_step(step_ms=9.1, emitted_tokens=(248069,))
+    assert ctrl.regime_resets == 1 and ctrl.choose_k() == 7
+
+
 if __name__ == "__main__":
     from ttmx.core.registry import default_registry
 
     assert "qwen4_baremetal" in {m.name for m in default_registry().list_models()}
     test_bundles()
     test_tools_and_reasoning()
+    test_vmx_logprob_gate_and_spec_controller()
     print("BUNDLES AND TOOLS CPU TESTS PASSED")

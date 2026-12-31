@@ -91,7 +91,8 @@ class Qwen4Runtime {
     double dflash_propose_pair_3(uint32_t slot0, uint32_t anchor0, uint32_t pos0, uint32_t ctx0, uint32_t out0[3],
                                  uint32_t slot1, uint32_t anchor1, uint32_t pos1, uint32_t ctx1, uint32_t out1[3]);
     void dflash_spec_step(uint32_t slot_id, uint32_t anchor_id, uint32_t anchor_pos, uint32_t ctx_len,
-                          uint32_t out_accepted[8], uint32_t *out_n_accepted, DFlashStepStats *out_stats = nullptr);
+                          uint32_t out_accepted[8], uint32_t *out_n_accepted, DFlashStepStats *out_stats = nullptr,
+                          uint32_t max_k = 7u);
     void dflash_spec_step_batch(uint32_t B, const uint32_t *slot_ids, const uint32_t *anchor_ids,
                                 const uint32_t *anchor_pos, const uint32_t *ctx_lens, uint32_t k_draft,
                                 uint32_t *out_emitted_flat, uint32_t *out_n_emitted,

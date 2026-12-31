@@ -9,7 +9,13 @@ from pathlib import Path
 from typing import Dict, List
 
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
-from ttmx.core.eval_stats import DocEvalRow, compare_paired_reports, compute_doc_set_hash
+from ttmx.core.eval_stats import (
+    DocEvalRow,
+    LogprobToken,
+    compare_logprob_sequences,
+    compare_paired_reports,
+    compute_doc_set_hash,
+)
 from ttmx.core.interfaces import DeviceGroup, SamplingConfig, StepCmd
 from ttmx.core.registry import default_registry
 
@@ -53,6 +59,25 @@ def check_model(name: str, mode: str = "fake") -> Dict[str, object]:
                 cur = r_s.emitted_tokens[0][0]
                 out_list.append(cur)
         checks["same_build_twice_identical"] = (run_a == run_b)
+
+        # VerifyMaxxing (vmx) symmetric near-tie logprob gate check
+        lp_cfg = SamplingConfig(spec_k=0, top_logprobs=5)
+        seq_lps = []
+        for _ in range(2):
+            ta_lp, info_lp = adapter.prefill_chunk(0, ids, 0, (1,), lp_cfg)
+            c_lp, alts_lp = info_lp["first_logprob"]
+            rows = [LogprobToken(f"t{ta_lp}", c_lp, tuple((f"t{k}", v) for k, v in alts_lp))]
+            cur_lp = ta_lp
+            for s in range(7):
+                r_lp = adapter.decode_step(
+                    StepCmd(mode="plain", slot_ids=(0,), token_ids=(cur_lp,), logical_pos=(len(ids) + s,), sampling=(lp_cfg,))
+                )
+                cur_lp = r_lp.emitted_tokens[0][0]
+                c_s, alts_s = r_lp.token_logprobs[0][0]
+                rows.append(LogprobToken(f"t{cur_lp}", c_s, tuple((f"t{k}", v) for k, v in alts_s)))
+            seq_lps.append(rows)
+        lp_cmp = compare_logprob_sequences(seq_lps[0], seq_lps[1], near_tie_nats=0.25)
+        checks["vmx_near_tie_logprob_gate"] = (not lp_cmp["diverged"] and (lp_cmp["mean_delta"] or 0.0) == 0.0)
 
         adapter.close()
         checks["clean_close"] = True

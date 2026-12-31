@@ -557,6 +557,7 @@ def test_a3_a4_a5_a6_a7_http_all_dialects_and_batched() -> None:
             "stream_options": {"include_usage": False}, "reasoning_effort": "low",
             "stop": ["ZZZ"], "n": 1, "user": "u1",
             "tools": [], "tool_choice": "auto", "parallel_tool_calls": True,
+            "logprobs": True, "top_logprobs": 5,
         }
         assert set(chat_full.keys()) | {"prompt_token_ids"} == set(_SUPPORTED_CHAT_KEYS)
         assert _post(f"{base}/v1/chat/completions", chat_full)[0] == 200
@@ -577,6 +578,7 @@ def test_a3_a4_a5_a6_a7_http_all_dialects_and_batched() -> None:
             "model": "fake-model", "prompt": "hi", "max_tokens": 4, "temperature": 0.0,
             "top_k": 40, "top_p": 0.9, "min_p": 0.05, "seed": 123, "spec_k": 0, "prefix_reuse": False,
             "stream": False, "stop": ["ZZZ"], "n": 1, "user": "u1",
+            "logprobs": 5, "top_logprobs": 5,
         }
         assert set(comp_full.keys()) | {"prompt_token_ids"} == set(_SUPPORTED_COMPLETIONS_KEYS)
         assert _post(f"{base}/v1/completions", comp_full)[0] == 200

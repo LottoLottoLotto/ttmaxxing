@@ -1587,8 +1587,10 @@ double Qwen4Runtime::dflash_propose_pair_3(uint32_t slot0, uint32_t anchor0, uin
 }
 
 void Qwen4Runtime::dflash_spec_step(uint32_t slot_id, uint32_t anchor_id, uint32_t anchor_pos, uint32_t ctx_len,
-                                    uint32_t out_accepted[8], uint32_t *out_n_accepted, DFlashStepStats *out_stats) {
+                                    uint32_t out_accepted[8], uint32_t *out_n_accepted, DFlashStepStats *out_stats,
+                                    uint32_t max_k) {
     if (!has_dflash()) throw std::runtime_error("DFlash-2 not loaded");
+    max_k = std::max<uint32_t>(1u, std::min<uint32_t>(7u, max_k));
     const auto t0 = std::chrono::steady_clock::now();
 
     // 1. Draft up to 7 candidate tokens: try 0-ms Prompt-Copy N-Gram drafter first, fall back to DFlash-2!
@@ -1603,7 +1605,7 @@ void Qwen4Runtime::dflash_spec_step(uint32_t slot_id, uint32_t anchor_id, uint32
 
     // Cost-aware margin/probability draft pruning (RapidTT draft_tree.py style):
     // Prune low-survival tail drafts so M = 1 + k_use avoids paying ~2 ms/row of extra MoE expert reads!
-    uint32_t k_use = 7u;
+    uint32_t k_use = copy_hit ? 7u : max_k;
     if (!copy_hit) {
         float prune_th = 0.25f;
         if (const char *pe = std::getenv("Q4_PRUNE_THRESH")) {
@@ -1612,7 +1614,7 @@ void Qwen4Runtime::dflash_spec_step(uint32_t slot_id, uint32_t anchor_id, uint32
         if (prune_th > 0.0f) {
             float surv = 1.0f;
             k_use = 0u;
-            for (uint32_t k = 0u; k < 7u; ++k) {
+            for (uint32_t k = 0u; k < max_k; ++k) {
                 surv *= draft_probs[k];
                 if (surv >= prune_th) {
                     k_use = k + 1u;
@@ -1737,9 +1739,9 @@ void Qwen4Runtime::dflash_spec_step_batch(uint32_t B, const uint32_t *slot_ids, 
     const uint32_t L = k_draft + 1u;
     const uint32_t M = B * L;
     if (M > Q4_MAX_M32) throw std::runtime_error("dflash_spec_step_batch B*(k_draft+1) > 32");
-    if (B == 1u && k_draft == 7u) {
+    if (B == 1u) {
         dflash_spec_step(slot_ids[0], anchor_ids[0], anchor_pos[0], ctx_lens[0],
-                         out_emitted_flat, out_n_emitted, out_stats);
+                         out_emitted_flat, out_n_emitted, out_stats, k_draft);
         return;
     }
     const auto t0 = std::chrono::steady_clock::now();

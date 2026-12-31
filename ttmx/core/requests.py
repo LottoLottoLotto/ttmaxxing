@@ -158,6 +158,23 @@ def options(req: Dict[str, Any], length_keys: Sequence[str], stop_key: str, max_
     for name in ("model", "user"):
         if name in req:
             text(req[name], name)
+    top_lp = -1
+    if "logprobs" in req or "top_logprobs" in req:
+        raw_lp = req.get("logprobs")
+        if isinstance(raw_lp, bool):
+            if raw_lp:
+                top_lp = integer(req, "top_logprobs", 0, 0, 20)
+            elif "top_logprobs" in req:
+                raise InvalidRequest("top_logprobs cannot be set when logprobs is false")
+        elif isinstance(raw_lp, int):
+            # OpenAI /v1/completions style integer logprobs: 0..20
+            if not 0 <= raw_lp <= 20:
+                raise InvalidRequest(f"logprobs must be from 0 to 20, got {shown(raw_lp)}")
+            top_lp = int(raw_lp)
+        elif raw_lp is not None:
+            raise InvalidRequest(f"logprobs must be true, false, or an integer 0..20, got {shown(raw_lp)}")
+        elif "top_logprobs" in req:
+            top_lp = integer(req, "top_logprobs", 0, 0, 20)
     return Options(
         max_tokens=integer(req, key, 512, 1, 1 << 31),
         stream=flag(req, "stream", False),
@@ -170,6 +187,7 @@ def options(req: Dict[str, Any], length_keys: Sequence[str], stop_key: str, max_
             "seed": seed,
             "spec_k": integer(req, "spec_k", -1, -1, max_draft_k),
             "prefix_reuse": flag(req, "prefix_reuse", True),
+            "top_logprobs": top_lp,
         },
     )
 

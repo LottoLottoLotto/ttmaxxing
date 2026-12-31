@@ -187,6 +187,7 @@ class SamplingConfig:
     seed: int = 42
     spec_k: int = -1  # -1 = adaptive, 0 = plain M=1, 1..3 = fixed K
     repetition_penalty: float = 1.0
+    top_logprobs: int = -1  # -1 = off, 0..20 = return chosen token logprob + top-K alternatives
 
 
 def _nothing() -> None:
@@ -223,6 +224,8 @@ class StepResult:
     next_draft_k: Tuple[int, ...] = ()
     device_ms: float = 0.0
     host_logits: Optional[Any] = None
+    # Optional per-slot, per-emitted-token (chosen_logprob, ((alt_token_id, alt_logprob), ...))
+    token_logprobs: Tuple[Tuple[Tuple[float, Tuple[Tuple[int, float], ...]], ...], ...] = ()
 
 
 @dataclass
