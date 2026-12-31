@@ -45,6 +45,7 @@ from ttmx.core.rapidtt import (
     run_rapidtt_setup,
 )
 from ttmx.core.registry import default_registry
+from ttmx.core.update import run_update
 
 
 def _newest_covered_code_mtime(root: Path, covers: Sequence[str]) -> Tuple[float, str]:
@@ -270,6 +271,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     sc.add_argument("--include-community", action="store_true", help="Also include Xylolabs community Tensix/tt-model repos")
     sc.add_argument("--json", action="store_true", help="Print full synced catalog JSON to stdout")
 
+    up = sub.add_parser("update", help="Update ttmx (and optionally refresh HF catalog and RapidTT)")
+    up.add_argument("--check", action="store_true", help="Check current vs latest GitHub release without modifying anything")
+    up.add_argument("--catalog", action="store_true", help="Also refresh the cached HuggingFace model catalog")
+    up.add_argument("--include-community", action="store_true", help="Include Xylolabs community repos when --catalog is set")
+    up.add_argument("--rapidtt", action="store_true", help="Also pull latest Drednauts RapidTT checkout if installed")
+    up.add_argument("--rapidtt-dir", default="", help="Optional path to RapidTT checkout")
+    up.add_argument("--ref", default="", help="Optional git tag/branch/commit to update ttmx to (e.g. v0.3.2)")
+
     lm = sub.add_parser("list-models", help="List registered model plugins, curated bundles, and synced HF catalog")
     lm.add_argument("--group", default="", choices=("", "baremetal-regen", "official-catalog", "community-xylolabs"), help="Filter catalog bundles by group")
     lm.add_argument("--include-synced", action="store_true", help="Include cached Hugging Face sync entries from `ttmx sync-catalog`")
@@ -359,6 +368,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("b7_trace_arena_cpu", [sys.executable, str(root / "ttmx/tests/test_b7_trace_arena_cpu.py")]),
             ("bundles_and_tools_cpu", [sys.executable, str(root / "ttmx/tests/test_bundles_and_tools_cpu.py")]),
             ("rapidtt_cpu", [sys.executable, str(root / "ttmx/tests/test_rapidtt_cpu.py")]),
+            ("update_cpu", [sys.executable, str(root / "ttmx/tests/test_update_cpu.py")]),
             ("preflight_check", [sys.executable, str(root / "preflight_check.py")]),
         ]
         for name, cmd in suites:
@@ -577,6 +587,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
         print(f"Removed bundle: {args.name}")
         return 0
+
+    if args.cmd == "update":
+        rdir = Path(args.rapidtt_dir).expanduser() if args.rapidtt_dir else None
+        rep = run_update(
+            check_only=bool(args.check),
+            update_catalog=bool(args.catalog),
+            include_community=bool(args.include_community),
+            update_rapidtt=bool(args.rapidtt),
+            target_ref=str(args.ref or ""),
+            rapidtt_dir=rdir,
+        )
+        print(json.dumps(rep, indent=2))
+        return 0 if rep.get("status") == "ok" else 1
 
     if args.cmd == "sync-catalog":
         cdir = Path(args.cache_dir).expanduser() if args.cache_dir else None

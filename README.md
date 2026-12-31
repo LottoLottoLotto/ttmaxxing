@@ -195,6 +195,7 @@ ttmx list-bundles                       # Show locally cached bundles
 ttmx remove-bundle <name>               # Delete a cached bundle
 ttmx serve <target> [options]           # Serve a bare-metal bundle, RapidTT model, or registered plugin
 ttmx rapidtt <list|setup|levels|get|serve>  # Direct Drednauts RapidTT management & serving
+ttmx update [--check] [--catalog] [--rapidtt]  # Self-update ttmx, HF catalog, and RapidTT
 ttmx check-model <name> [--mode fake]   # Run conformance harness
 ttmx test                               # Run all cardless CPU test suites + import lint + preflight
 ```
