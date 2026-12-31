@@ -715,7 +715,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         api_key = os.environ.get("TTMX_API_KEY", "")
 
         # Check if user passed a RapidTT target (`rapidtt/<model>[:<level>]`, `Drednauts/rapidtt-*`, or `--backend rapidtt`)
-        bundle_target = args.target or (args.model if args.model != "nemochonk" else "")
+        registered_names = {m.name for m in reg.list_models()}
+        bundle_target = args.target or (args.model if args.model not in registered_names else "")
         if bundle_target and args.backend != "fake":
             rt_resolved = resolve_rapidtt_target(bundle_target, allow_bare=(args.backend == "rapidtt"))
             if rt_resolved is not None:
@@ -854,7 +855,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         tok = tok_cls(model_dir)
         default_effort = reasoning_effort(tok)
 
-        eff_max_seq_len = int(args.max_seq_len) if args.max_seq_len is not None else 262144
+        eff_max_seq_len = int(args.max_seq_len) if args.max_seq_len is not None else int(manifest.max_ctx)
         exp_max_ctx = int(args.max_seq_len) if args.max_seq_len is not None else None
         if args.in_process:
             adapter_cls = reg.load_adapter_cls(manifest.name)
@@ -868,6 +869,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 max_slots=args.max_num_seqs,
                 precision=args.precision,
                 kv_pool_blocks=args.kv_pool_blocks,
+                tt_metal_pin=args.tt_metal_pin,
             )
             return serve_in_process(
                 args.host,

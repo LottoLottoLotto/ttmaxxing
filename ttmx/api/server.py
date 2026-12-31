@@ -2100,7 +2100,12 @@ class _Handler(BaseHTTPRequestHandler):
         t_first_tok = 0.0
         matcher = StopMatcher(stops)
         is_completions = (path == "/v1/completions")
+        prompt_opened_think = bool(
+            not is_completions and prompt_ids and srv.tok.THINK_START is not None and prompt_ids[-1] == srv.tok.THINK_START
+        )
         answer = AnswerText(srv.tok, split=not is_completions)
+        if prompt_opened_think:
+            answer.add(int(srv.tok.THINK_START))
         gen_iter = srv.engine.generate(
             prompt_ids, max_tokens,
             **srv.sampling(opts), tenant_id=tenant_id, guess=guess, gone=self._client_gone,
@@ -2131,7 +2136,8 @@ class _Handler(BaseHTTPRequestHandler):
 
         t_end = time.perf_counter()
         wall_decode_ms = (t_end - t_first_tok) * 1000.0 if t_first_tok > 0 else 0.0
-        think_ids, final_ids = srv.tok.split_thinking_and_final(generated)
+        gen_for_split = [int(srv.tok.THINK_START), *generated] if prompt_opened_think else generated
+        think_ids, final_ids = srv.tok.split_thinking_and_final(gen_for_split)
         content_full = srv.tok.decode(generated, skip_special_tokens=True)
         reasoning_text = srv.tok.decode(think_ids, skip_special_tokens=True)
         final_text = srv.tok.decode(final_ids, skip_special_tokens=True)
@@ -2155,7 +2161,7 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/v1/completions":
             choice = {"index": 0, "text": content_full, "finish_reason": finish_reason}
         else:
-            visible = final_text if final_ids else content_full
+            visible = final_text if (final_ids or think_ids) else content_full
             msg: Dict[str, Any] = {
                 "role": "assistant",
                 "content": visible,
@@ -2235,7 +2241,12 @@ class _Handler(BaseHTTPRequestHandler):
         reused_tokens = 0
         matcher = StopMatcher(stops)
         think_matcher = StopMatcher(())  # U+FFFD holdback only; never stops on hidden reasoning
+        prompt_opened_think = bool(
+            not is_completions and prompt_ids and srv.tok.THINK_START is not None and prompt_ids[-1] == srv.tok.THINK_START
+        )
         answer = AnswerText(srv.tok, split=not is_completions)
+        if prompt_opened_think:
+            answer.add(int(srv.tok.THINK_START))
         full_final = ""
         full_think = ""
         gen_iter = srv.engine.generate(
@@ -2337,8 +2348,9 @@ class _Handler(BaseHTTPRequestHandler):
             reused = int(done_meta.get("reused", reused_tokens))
             finish_reason = "stop" if matcher.stopped else done_meta.get("finish_reason", "length")
             if tools and not is_completions:
-                _, final_ids_s = srv.tok.split_thinking_and_final(generated)
-                final_txt_s = srv.tok.decode(final_ids_s if final_ids_s else generated, skip_special_tokens=True)
+                gen_for_split_s = [int(srv.tok.THINK_START), *generated] if prompt_opened_think else generated
+                think_ids_s, final_ids_s = srv.tok.split_thinking_and_final(gen_for_split_s)
+                final_txt_s = srv.tok.decode(final_ids_s if (final_ids_s or think_ids_s) else generated, skip_special_tokens=True)
                 parsed_s = parse_assistant_output(final_txt_s, tools=tools, parse_reasoning=False)
                 if parsed_s.tool_calls:
                     tc_deltas = [

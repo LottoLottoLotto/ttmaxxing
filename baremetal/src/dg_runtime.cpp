@@ -109,6 +109,7 @@ void DiffusionGemmaRuntime::open(const std::string &dgq_path, const std::string 
     }
 
     sess_.open(TtFirmwareBackend::silicon, nullptr, 1u);
+    sess_.hold_all_brisc();
     sess_.apply_dvfs(1350u, true);
     num_cores_ = uint32_t(sess_.grid(0u).coords.size());
 
@@ -145,6 +146,7 @@ void DiffusionGemmaRuntime::open_synthetic(const std::string &emb_bf16_path, uin
         fa_inv_freq_[i] = 1.0f / std::pow(1000000.0f, float(2u * i) / float(DG_FA_HDIM));
 
     sess_.open(TtFirmwareBackend::silicon, nullptr, 1u);
+    sess_.hold_all_brisc();
     sess_.apply_dvfs(1350u, true);
     num_cores_ = uint32_t(sess_.grid(0u).coords.size());
 
@@ -408,7 +410,7 @@ void DiffusionGemmaRuntime::boot_firmware() {
     }
 
     sess_.hold_all_brisc();
-    sess_.multicast_l1(0u, 0u, kBriscDgBin, sizeof(kBriscDgBin));
+    sess_.load_brisc_program(0u, kBriscDgBin, sizeof(kBriscDgBin));
     sess_.multicast_l1(0u, DG_NCRISC_ADDR, kWorkerDgNcriscBin, sizeof(kWorkerDgNcriscBin));
     sess_.multicast_l1(0u, DG_TRISC0_ADDR, kWorkerDgTrisc0Bin, sizeof(kWorkerDgTrisc0Bin));
     sess_.multicast_l1(0u, DG_TRISC1_ADDR, kWorkerDgTrisc1Bin, sizeof(kWorkerDgTrisc1Bin));

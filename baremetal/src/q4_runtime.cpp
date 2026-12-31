@@ -106,6 +106,7 @@ void Qwen4Runtime::open(const std::string &q4q_path, const std::string &ple_int8
     }
 
     sess_.open(TtFirmwareBackend::silicon, nullptr, 1u);
+    sess_.hold_all_brisc();
     sess_.apply_dvfs(1350u, true);
     num_cores_ = uint32_t(sess_.grid(0u).coords.size());
 
@@ -889,6 +890,9 @@ DecodeStepStats Qwen4Runtime::decode_step(uint32_t M, const uint32_t *slot_ids, 
             ple_.lookup_token(h[0], h[1], tid, ple_f32.data() + size_t(r) * kDim);
             h[0] = h[1];
             h[1] = tid;
+        }
+        if (slot_ids[r] < copy_drafters_.size()) {
+            copy_drafters_[slot_ids[r]].add(&tid, 1u);
         }
     }
     sess_.write_dram(0u, 0u, scratch_dram_addr_ + Q4_DSCR_X_IN, emb_f32.data(), emb_f32.size() * sizeof(float));

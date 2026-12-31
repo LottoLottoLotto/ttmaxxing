@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: © 2026 Lottolabs
+# SPDX-License-Identifier: Apache-2.0
+
+[model]
+name = "qwen4_baremetal"
+arch = "qwen4_hybrid_moe_baremetal"
+interface_version = 3
+adapter = "ttmx.models.qwen4_baremetal.adapter:Qwen4BaremetalAdapter"
+tokenizer = "ttmx.models.qwen4_baremetal.tokenizer:Qwen4BaremetalTokenizer"
+supported_chips = [1]
+formats = ["q4q"]
+default_model_dir = "/var/tmp/qwen4-35b-a3b/hf"
+
+[capabilities]
+recurrent_state = true
+spec_decode = true
+vision = false
+max_ctx = 131072
+kv_block_size = 64
+n_kv_layers = 10
+notes = "Qwen4-35B-A3B + 5L DFlash-2 bare-metal 5-RISC P150 engine (libqwen4_regen.so, B=1..32, zero TT-Metal/Docker/PyTorch)"
+
+[default_sampling]
+temperature = 0.0
+top_p = 1.0
+top_k = 0
+min_p = 0.005
+
+[memory_plan]
+weights_gib_total = 19.74
+state_mib_per_slot_per_chip = 64.0
+kv_kib_per_block_per_chip = 680
+trace_region_mib = 0
+
+[prefill]
+chunked_crossover = 1
+chunk_size = 2048
+large_chunk_size = 4096

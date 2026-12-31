@@ -139,6 +139,8 @@ def prepare_messages_with_tools(
 _THINK_TAG_RE = re.compile(r"<think>(.*?)</think>\s*", re.DOTALL)
 _GEMMA_THOUGHT_TAG_RE = re.compile(r"<\|thought\|>(.*?)<\|/thought\|>\s*", re.DOTALL)
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_QWEN_FUNC_RE = re.compile(r"<function=([^>\s]+)>\s*(.*?)\s*</function>", re.DOTALL)
+_QWEN_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>(.*?)</parameter>", re.DOTALL)
 _GEMMA_CALL_RE = re.compile(r"(?:<\|)?call:([A-Za-z0-9_.\-]+)\s*(\{.*?\})(?:<\|>)?", re.DOTALL)
 
 
@@ -229,21 +231,43 @@ def parse_assistant_output(
     tool_calls: List[Dict[str, Any]] = []
     cleaned = body
 
-    # 1. Standard <tool_call>{...}</tool_call> tags (Qwen / Hermes / ttmx system prompt)
+    # 1. Standard <tool_call>{...}</tool_call> or Qwen3.5/Qwen4 <function=...><parameter=...> tags
     matches = list(_TOOL_CALL_TAG_RE.finditer(cleaned))
     if matches:
         for m in matches:
-            blob = m.group(1).strip()
+            blob = re.sub(r"^(?:<tool_call>\s*)+", "", m.group(1).strip())
+            parsed_json = False
             try:
                 obj = json.loads(blob)
+                if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+                    fname = obj["name"].strip()
+                    if not allowed_names or fname in allowed_names:
+                        tool_calls.append(_make_tool_call(fname, obj.get("arguments", {})))
+                    parsed_json = True
             except Exception:
-                continue
-            if isinstance(obj, dict) and isinstance(obj.get("name"), str):
-                fname = obj["name"].strip()
-                if not allowed_names or fname in allowed_names:
-                    tool_calls.append(_make_tool_call(fname, obj.get("arguments", {})))
+                pass
+            if not parsed_json:
+                for fm in _QWEN_FUNC_RE.finditer(blob):
+                    fname = fm.group(1).strip()
+                    if allowed_names and fname not in allowed_names:
+                        continue
+                    fbody = fm.group(2)
+                    fargs: Dict[str, Any] = {}
+                    for pm in _QWEN_PARAM_RE.finditer(fbody):
+                        pk = pm.group(1).strip()
+                        pv = pm.group(2)
+                        if pv.startswith("\n"):
+                            pv = pv[1:]
+                        if pv.endswith("\n"):
+                            pv = pv[:-1]
+                        try:
+                            fargs[pk] = json.loads(pv)
+                        except Exception:
+                            fargs[pk] = pv
+                    tool_calls.append(_make_tool_call(fname, fargs))
         if tool_calls:
-            cleaned = _TOOL_CALL_TAG_RE.sub("", cleaned).strip()
+            cleaned = _TOOL_CALL_TAG_RE.sub("", cleaned)
+            cleaned = cleaned.replace("<tool_call>", "").replace("</tool_call>", "").strip()
 
     # 2. Gemma 4 / DiffusionGemma native call:func{...} syntax
     if not tool_calls:

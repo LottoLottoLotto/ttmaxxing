@@ -222,8 +222,22 @@ def test_tools_and_reasoning() -> None:
     p3 = parse_assistant_output('```json\n{"name": "get_weather", "arguments": {"city": "Tokyo"}}\n```', tools=tools)
     assert len(p3.tool_calls) == 1 and json.loads(p3.tool_calls[0]["function"]["arguments"]) == {"city": "Tokyo"}
 
+    # Qwen3.5 / Qwen4 native XML <function=...><parameter=...>...</parameter></function> tool call
+    p4 = parse_assistant_output(
+        "<tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n"
+        "<parameter=unit>\ncelsius\n</parameter>\n</function>\n</tool_call>",
+        tools=tools,
+    )
+    assert len(p4.tool_calls) == 1
+    assert p4.tool_calls[0]["function"]["name"] == "get_weather"
+    assert json.loads(p4.tool_calls[0]["function"]["arguments"]) == {"city": "Tokyo", "unit": "celsius"}
+    assert p4.content is None
+
 
 if __name__ == "__main__":
+    from ttmx.core.registry import default_registry
+
+    assert "qwen4_baremetal" in {m.name for m in default_registry().list_models()}
     test_bundles()
     test_tools_and_reasoning()
     print("BUNDLES AND TOOLS CPU TESTS PASSED")

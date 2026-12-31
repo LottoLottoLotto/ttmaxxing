@@ -139,6 +139,7 @@ void GlimmerRuntime::open(const std::string &glq_path, uint32_t max_kv_blocks, c
     pf_rsin_buf_.resize(size_t(GL_PF_MAX_H) * 8192u, 0.0f);
 
     sess_.open(TtFirmwareBackend::silicon, nullptr, 1u);
+    sess_.hold_all_brisc();
     sess_.apply_dvfs(1350u, true);
 
     load_weights_to_dram();

@@ -67,6 +67,7 @@ void Inkling2Runtime::open(const std::string &inkq_path, uint32_t max_kv_blocks,
     }
 
     sess_.open(TtFirmwareBackend::silicon, nullptr, 1u);
+    sess_.hold_all_brisc();
     sess_.apply_dvfs(1350u, true);
     num_cores_ = uint32_t(sess_.grid(0u).coords.size());
 

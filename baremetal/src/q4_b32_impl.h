@@ -8,33 +8,34 @@
 // Persistent across all 40 layers (100% disjoint from MVMUL_MT ring, pf_run_hc, pf_run_router_and_shared):
 constexpr uint32_t kB32DescL1 = Q4_X_HC_SHARD_ADDR; // 16 KiB (0x029000..0x02D000): Q4B32Desc (8,960 B)
 
-// Balanced o_proj ([2048, 4096], 16 spb, BFP8) using MVMUL_MT + 2-helper split-K for ds=15 -> pf_inject_hc!
-[[gnu::noinline, gnu::optimize("Os")]] static void b32_run_o_proj_balanced(uint32_t mix_out_dram, uint32_t M,
-                                                                           uint32_t rg) {
+// Balanced o_proj ([2048, 4096], 16 spb, BFP8/BFP4) using MVMUL_MT + 2-helper split-K for ds=15 -> pf_inject_hc!
+[[gnu::noinline, gnu::optimize("Os")]] static void b32_run_o_proj_balanced(uint32_t mix_out_dram, uint32_t mix_out_fmt,
+                                                                           uint32_t M, uint32_t rg) {
     const volatile Q4DecCfg &c = cfg_ro();
     const uint32_t bank = c.dram_bank;
     const uint32_t R = rg * 8u;
     const uint32_t x_tile_b = rg * 256u;
     const uint32_t s_bytes = R * 64u; // <= 2,048 B
+    const uint32_t out_sb = Q4_GDN_OUT_DIM * wfmt_mul(mix_out_fmt);
     uint32_t os0 = 0u, os1 = 0u;
     my_bank_range(Q4_DIM_SPB, os0, os1);
     if (c.bank_workers != 15u) {
-        run_mvmul_mt_range(c.dram_noc0, mix_out_dram, os0, os1, Q4_GDN_OUT_DIM >> 4, Q4_GDN_OUT_DIM * 17u,
-                           Q4_WFMT_BFP8, rg);
+        run_mvmul_mt_range(c.dram_noc0, mix_out_dram, os0, os1, Q4_GDN_OUT_DIM >> 4, out_sb,
+                           mix_out_fmt, rg);
         pf_inject_hc(M, R);
         return;
     }
     constexpr uint32_t kHelpBuf  = Q4_X_ACT_ADDR + 0x40000u;   // 2 * 2 KiB = 4 KiB on bank_sub==14
     constexpr uint32_t kHelpFlag = Q4_SYNC_ARR_ADDR + 0x0640u; // 2 * 16 B on bank_sub==14
-    constexpr uint32_t kHalfB    = 128u * 272u;
+    const uint32_t kHalfB        = 128u * wfmt_tb(mix_out_fmt);
     const uint32_t lep_o = ++g_local_ep;
     const uint32_t my_os1 = (c.bank_sub == 14u) ? (os0 + 1u) : os1;
-    run_mvmul_mt_range(c.dram_noc0, mix_out_dram, os0, my_os1, Q4_GDN_OUT_DIM >> 4, Q4_GDN_OUT_DIM * 17u,
-                       Q4_WFMT_BFP8, rg);
+    run_mvmul_mt_range(c.dram_noc0, mix_out_dram, os0, my_os1, Q4_GDN_OUT_DIM >> 4, out_sb,
+                       mix_out_fmt, rg);
     if (c.bank_sub < 2u) {
         const uint32_t ch = c.bank_sub;
-        const uint32_t ds15_dram = mix_out_dram + 15u * (Q4_GDN_OUT_DIM * 17u) + ch * kHalfB;
-        run_mvmul_mt_range(c.dram_noc0, ds15_dram, 0u, 1u, 128u, kHalfB, Q4_WFMT_BFP8, rg,
+        const uint32_t ds15_dram = mix_out_dram + 15u * out_sb + ch * kHalfB;
+        run_mvmul_mt_range(c.dram_noc0, ds15_dram, 0u, 1u, 128u, kHalfB, mix_out_fmt, rg,
                            Q4_X_ACT_ADDR + ch * 128u * x_tile_b, Q4_LOCAL_OUT_ADDR + s_bytes);
         const uint32_t tgt14 = c.all_coords[14u * 8u + bank];
         noc0_write_sync(tgt14, kHelpBuf + ch * s_bytes, Q4_LOCAL_OUT_ADDR + s_bytes, s_bytes);
@@ -197,11 +198,11 @@ constexpr uint32_t kB32DescL1 = Q4_X_HC_SHARD_ADDR; // 16 KiB (0x029000..0x02D00
     constexpr uint32_t kB32GdnCo  = Q4_W_RING_ADDR + 0x64000u; // 16 KiB: [n_qkv][M][16] FP32
     constexpr uint32_t kB32GdnH   = Q4_W_RING_ADDR + 0x68000u; // 48 KiB: [M][n_qkv][48] FP32 (ends +0x72800)
 
-    // 1. Merged qkvz [12288, 2048] (96 spb, BFP8) via MVMUL_MT
+    // 1. Merged qkvz [12288, 2048] (96 spb, BFP8/BFP4) via MVMUL_MT
     const uint32_t tg0 = wall_clock();
     uint32_t s0 = 0u, s1 = 0u;
     my_bank_range(Q4_GDN_QKVZ_SPB, s0, s1);
-    run_mvmul_mt_range(c.dram_noc0, L.mix_proj_dram, s0, s1, Q4_DIM >> 4, Q4_DIM * 17u, Q4_WFMT_BFP8, rg);
+    run_mvmul_mt_range(c.dram_noc0, L.mix_proj_dram, s0, s1, Q4_DIM >> 4, Q4_DIM * wfmt_mul(L.mix_proj_fmt), L.mix_proj_fmt, rg);
 
     // 2a. Per-slot causal conv1d (-O2 strip-major) + SFPU SiLU + CONTIGUOUS L1-to-L1 scatter (32x fewer NOC writes!)
     const uint32_t qkv_s1 = (s1 < 64u) ? s1 : 64u;
@@ -505,7 +506,7 @@ constexpr uint32_t kB32DescL1 = Q4_X_HC_SHARD_ADDR; // 16 KiB (0x029000..0x02D00
     if (rank == 0u) g_sub_cyc[7] += (tg3 - tg2);
 
     // 5. Balanced gdn.out via MVMUL_MT -> pf_inject_hc!
-    b32_run_o_proj_balanced(L.mix_out_dram, M, rg);
+    b32_run_o_proj_balanced(L.mix_out_dram, L.mix_out_fmt, M, rg);
     if (rank == 0u) g_sub_cyc[8] += (wall_clock() - tg3);
 }
 
@@ -539,10 +540,10 @@ constexpr uint32_t kB32DescL1 = Q4_X_HC_SHARD_ADDR; // 16 KiB (0x029000..0x02D00
     }
     const uint32_t r_mid = (M > 1u) ? ((M + 1u) >> 1) : 1u;
 
-    // 1. Merged qkvg (72 spb, BFP8) via MVMUL_MT -> L1-to-L1 scatter!
+    // 1. Merged qkvg (72 spb, BFP8/BFP4) via MVMUL_MT -> L1-to-L1 scatter!
     uint32_t s0 = 0u, s1 = 0u;
     my_bank_range(72u, s0, s1);
-    run_mvmul_mt_range(c.dram_noc0, L.mix_proj_dram, s0, s1, Q4_DIM >> 4, Q4_DIM * 17u, Q4_WFMT_BFP8, rg);
+    run_mvmul_mt_range(c.dram_noc0, L.mix_proj_dram, s0, s1, Q4_DIM >> 4, Q4_DIM * wfmt_mul(L.mix_proj_fmt), L.mix_proj_fmt, rg);
     for (uint32_t i = 0u; i < (s1 - s0); ++i) {
         const uint32_t g = (s0 + i) * 8u + bank;
         const uint32_t off_in_h = (g & 15u) * 64u;
@@ -859,7 +860,7 @@ constexpr uint32_t kB32DescL1 = Q4_X_HC_SHARD_ADDR; // 16 KiB (0x029000..0x02D00
     if (rank == 0u) g_sub_cyc[11] += (tf3 - tf2);
 
     // 4. Balanced fa.o via MVMUL_MT -> pf_inject_hc!
-    b32_run_o_proj_balanced(L.mix_out_dram, M, rg);
+    b32_run_o_proj_balanced(L.mix_out_dram, L.mix_out_fmt, M, rg);
     if (rank == 0u) g_sub_cyc[12] += (wall_clock() - tf3);
 }
 
@@ -919,7 +920,7 @@ constexpr uint32_t kB32DescL1 = Q4_X_HC_SHARD_ADDR; // 16 KiB (0x029000..0x02D00
         }
         {
             const uint32_t t0 = wall_clock();
-            pf_run_hc(L.ahc_norm_dram, L.ahc_w_down_dram, L.ahc_w_up_dram, L.ahc_w_inj_dram, true, M, rg);
+            pf_run_hc(L.ahc_norm_dram, L.ahc_w_down_dram, L.ahc_w_up_dram, L.ahc_w_inj_dram, true, M, rg, false, L.hc_fmt);
             if (rank == 0u) cyc_hc += (wall_clock() - t0);
         }
         if (L.is_full_attn) {
@@ -933,7 +934,7 @@ constexpr uint32_t kB32DescL1 = Q4_X_HC_SHARD_ADDR; // 16 KiB (0x029000..0x02D00
         }
         {
             const uint32_t t0 = wall_clock();
-            pf_run_hc(L.mhc_norm_dram, L.mhc_w_down_dram, L.mhc_w_up_dram, L.mhc_w_inj_dram, true, M, rg);
+            pf_run_hc(L.mhc_norm_dram, L.mhc_w_down_dram, L.mhc_w_up_dram, L.mhc_w_inj_dram, true, M, rg, false, L.hc_fmt);
             if (rank == 0u) cyc_hc += (wall_clock() - t0);
         }
         {
