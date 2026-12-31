@@ -15,7 +15,7 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip build
+          python -m pip install --upgrade pip build setuptools numpy
           pip install --no-build-isolation --no-deps -e .
       - name: Import lint
         run: PYTHONPATH=. python ttmx/tests/test_import_lint.py
@@ -28,6 +28,10 @@ jobs:
           PYTHONPATH=. python ttmx/tests/test_emx_cpu.py
       - name: API & server tests
         run: PYTHONPATH=. python ttmx/tests/test_api_checks_cpu.py
+      - name: Auth & bare-metal backend tests
+        run: |
+          PYTHONPATH=. python ttmx/tests/test_m2_contract.py
+          PYTHONPATH=. python ttmx/tests/test_baremetal_backend_cpu.py
       - name: CLI smoke check & wheel build
         run: |
           ttmx --version
