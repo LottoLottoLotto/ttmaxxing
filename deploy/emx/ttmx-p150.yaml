@@ -41,14 +41,19 @@ accelerator:
 flags:
   ctx: ["--max-ctx", "{value}"]
 
+detect:
+  tt-bundle:
+    files: [tt-bundle.yaml, tt_kernel_manifest.json, bundle_config.json]
+    config: [config.json, hf/config.json]
+
 capabilities:
-  formats: [safetensors]
+  formats: [tt-bundle]
   quantizations: ["*"]
   apis: [chat, completions]
   features: [tenstorrent, baremetal, diffusion, ttnn, tools]
 
 routing:
-  priority: {safetensors: 0}
+  priority: {tt-bundle: 100}
 
 memory:
   mode: none
