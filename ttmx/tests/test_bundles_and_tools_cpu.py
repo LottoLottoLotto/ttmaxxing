@@ -92,6 +92,52 @@ serve:
         ]
         assert lookup_catalog("qwen4-35b-p150") is not None
         assert lookup_catalog("qwen4-35b-p150").repo_id == "tt-hous/qwen4-35b-a3b-p150-regen"
+
+        # TT-NN v6 thin bundle (tt_kernel_manifest.json + bundle_config.json + run.sh + install.sh)
+        v6dir = cache / repo_id_to_dirname("Xylolabs/Ornith-1.5-9B-tt-model")
+        v6dir.mkdir(parents=True)
+        (v6dir / "run.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (v6dir / "install.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (v6dir / "tt_kernel_manifest.json").write_text(
+            json.dumps({
+                "schema_version": "6",
+                "name": "ornith-1.5-9b-tt-model",
+                "arch": "blackhole",
+                "device_count": 1,
+                "weights": {"repo_id": "Xylolabs/Ornith-1.5-9B-Tenstorrent-Tensix"},
+                "mesh": {"devices": 1, "topology": "P150"},
+                "resources": {"max_model_len": 4224, "max_num_seqs": 1},
+            }),
+            encoding="utf-8",
+        )
+        (v6dir / "bundle_config.json").write_text(
+            json.dumps({"engine": "tensix-runner", "max_seq": 4224, "chips": 1, "mesh_topology": "P150"}),
+            encoding="utf-8",
+        )
+        v6m = resolve_bundle("xylo-ornith-1.5-9b", cache_dir=cache)
+        assert v6m is not None and v6m.spec == "tt-model/v6" and v6m.kind == "ttnn"
+        assert v6m.max_model_len == 4224 and v6m.needs_install is True
+        assert build_bundle_serve_cmd(v6m, host="127.0.0.1", port=18099, max_ctx=4224) == [
+            str(v6dir.resolve() / "run.sh"), "--host", "127.0.0.1", "--port", "18099", "--max-model-len", "4224",
+        ]
+
+        # Official v5.1 OCI container bundle (tt_kernel_manifest.json + image/, no run.sh)
+        v5dir = cache / repo_id_to_dirname("tt-hous/kev-9b")
+        (v5dir / "image").mkdir(parents=True)
+        (v5dir / "tt_kernel_manifest.json").write_text(
+            json.dumps({
+                "schema_version": "5.1",
+                "name": "kev-9b",
+                "arch": "blackhole",
+                "device_count": 1,
+                "weights": {"repo_id": "Qwen/Qwen3.5-9B-Base"},
+                "container": {"kind": "tt-dit-server", "image": {"tag": "tt-model/kev-9b:abc"}},
+            }),
+            encoding="utf-8",
+        )
+        v5m = resolve_bundle("kev-9b", cache_dir=cache)
+        assert v5m is not None and v5m.spec == "tt-model/v5.1" and v5m.kind == "tt-model-container"
+        assert v5m.weights_repo_id == "Qwen/Qwen3.5-9B-Base" and v5m.serve_command == []
         assert lookup_catalog("qwen4-35b-p150").weights_repo_id == "tt-hous/Qwen4-35B-A3B-p150-ttq"
         assert lookup_catalog("qwen3.8-flash-next-qb2").repo_id == "apbernalTT/qwen3.8-flash-next-qb2-regen"
         assert lookup_catalog("qwen3.8-flash-next-qb2").weights_repo_id == "apbernalTT/Qwen3.8-Flash-Next-QB2-ttq"

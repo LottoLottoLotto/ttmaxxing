@@ -684,14 +684,14 @@ def lookup_catalog(name: str) -> Optional[CatalogEntry]:
 
 
 def is_bundle_dir(path: Path) -> bool:
-    """True if path is a ttx.bundle/v1 dir (tt-bundle.yaml) or a tt-regen bundle (run.sh + PROVENANCE/manifest)."""
+    """True if path is a ttx.bundle/v1, tt-model/v5.1, tt-model/v6, or tt-regen/v1 bundle directory."""
     if not path.is_dir():
         return False
     if (path / "tt-bundle.yaml").is_file():
         return True
-    if (path / "run.sh").is_file() and (
-        (path / "PROVENANCE.json").is_file() or (path / "tt_kernel_manifest.json").is_file()
-    ):
+    if (path / "tt_kernel_manifest.json").is_file():
+        return True
+    if (path / "run.sh").is_file() and (path / "PROVENANCE.json").is_file():
         return True
     return False
 
@@ -827,6 +827,10 @@ class BundleManifest:
             return True
         return "diffusion" in self.name.lower()
 
+    @property
+    def needs_install(self) -> bool:
+        return (self.bundle_dir / "install.sh").is_file() and not (self.bundle_dir / "venv" / "bin" / "python").is_file()
+
     def to_summary(self) -> Dict[str, Any]:
         return {
             "name": self.name,
@@ -837,6 +841,7 @@ class BundleManifest:
             "topology": self.topology,
             "max_model_len": self.max_model_len,
             "is_diffusion": self.is_diffusion,
+            "needs_install": self.needs_install,
             "weights_repo_id": self.weights_repo_id,
             "bundle_dir": str(self.bundle_dir),
         }
@@ -872,7 +877,54 @@ def load_bundle_manifest(bundle_dir: Path) -> BundleManifest:
             raw=data,
         )
 
-    # Support community `tt-regen` bundles (run.sh + PROVENANCE.json / tt_kernel_manifest.json)
+    # Support Tenstorrent `tt_kernel_manifest.json` bundles (v6 thin TT-NN venv bundles & v5.1 container bundles)
+    km_path = bundle_dir / "tt_kernel_manifest.json"
+    is_baremetal_regen = (bundle_dir / "runtime" / "tt-lab").is_file() or (bundle_dir / "bin" / "tt-lab").is_file()
+    if km_path.is_file() and not is_baremetal_regen:
+        km: Dict[str, Any] = {}
+        try:
+            km = json.loads(km_path.read_text(encoding="utf-8"))
+        except Exception:
+            km = {}
+        bcfg: Dict[str, Any] = {}
+        bcfg_p = bundle_dir / "bundle_config.json"
+        if bcfg_p.is_file():
+            try:
+                bcfg = json.loads(bcfg_p.read_text(encoding="utf-8"))
+            except Exception:
+                bcfg = {}
+        schema = str(km.get("schema_version") or "6")
+        mesh = km.get("mesh") if isinstance(km.get("mesh"), dict) else {}
+        res = km.get("resources") if isinstance(km.get("resources"), dict) else {}
+        weights = km.get("weights") if isinstance(km.get("weights"), dict) else {}
+        container = km.get("container") if isinstance(km.get("container"), dict) else {}
+        devices = int(bcfg.get("chips") or mesh.get("devices") or km.get("device_count") or 1)
+        topo = str(bcfg.get("mesh_topology") or mesh.get("topology") or ("P300x2" if devices >= 4 else "P150"))
+        max_len = int(bcfg.get("max_seq") or res.get("max_model_len") or 32768)
+        weights_id = str(bcfg.get("weights_repo") or weights.get("repo_id") or "")
+        has_run_sh = (bundle_dir / "run.sh").is_file()
+        is_container = (not has_run_sh) and (bool(container) or (bundle_dir / "image").is_dir())
+        engine_desc = str(bcfg.get("engine") or container.get("kind") or "ttnn")
+        return BundleManifest(
+            spec=f"tt-model/v{schema}",
+            name=str(km.get("name") or bcfg.get("bundle_name") or bundle_dir.name),
+            bundle_dir=bundle_dir.resolve(),
+            description=f"Tenstorrent TT-NN bundle ({engine_desc})",
+            kind="tt-model-container" if is_container else "ttnn",
+            arch=str(km.get("arch") or "blackhole"),
+            devices=devices,
+            topology=topo,
+            max_model_len=max_len,
+            max_num_seqs=int(res.get("max_num_seqs") or 1),
+            weights_repo_id=weights_id,
+            runtime_binary="venv/bin/python" if has_run_sh else str((container.get("image") or {}).get("tag", "")),
+            serve_command=["{bundle_dir}/run.sh", "--host", "{host}", "--port", "{port}"] if has_run_sh else [],
+            health_path="/health",
+            ctx_flag="--max-model-len" if has_run_sh else "",
+            raw=km,
+        )
+
+    # Support community `tt-regen` bundles (run.sh + PROVENANCE.json / runtime/tt-lab)
     if (bundle_dir / "run.sh").is_file():
         prov: Dict[str, Any] = {}
         prov_p = bundle_dir / "PROVENANCE.json"
@@ -909,6 +961,18 @@ def load_bundle_manifest(bundle_dir: Path) -> BundleManifest:
     raise FileNotFoundError(f"Missing tt-bundle.yaml or run.sh in {bundle_dir}")
 
 
+def ensure_bundle_venv(manifest: BundleManifest) -> int:
+    """Run a bundle's `install.sh` if it ships one and its isolated `venv/` is not built yet."""
+    if not manifest.needs_install:
+        return 0
+    install_sh = manifest.bundle_dir / "install.sh"
+    install_sh.chmod(install_sh.stat().st_mode | 0o111)
+    try:
+        return subprocess.call(["bash", str(install_sh)], cwd=str(manifest.bundle_dir))
+    except KeyboardInterrupt:
+        return 130
+
+
 def pull_bundle(
     repo_id: str,
     *,
@@ -916,6 +980,7 @@ def pull_bundle(
     revision: Optional[str] = None,
     token: Optional[str] = None,
     with_weights: bool = False,
+    run_install: bool = True,
 ) -> BundleManifest:
     """Download a ttx.bundle/v1 or tt-regen/v1 model bundle from HuggingFace (accepts catalog alias or HF repo_id)."""
     cat = lookup_catalog(repo_id)
@@ -953,14 +1018,19 @@ def pull_bundle(
 
     _download_repo(repo_id, dest, revision)
 
-    run_sh = dest / "run.sh"
-    if run_sh.is_file():
-        run_sh.chmod(run_sh.stat().st_mode | 0o111)
+    for script_name in ("run.sh", "install.sh"):
+        sp = dest / script_name
+        if sp.is_file():
+            sp.chmod(sp.stat().st_mode | 0o111)
     for exe in (dest / "runtime").glob("*"):
         if exe.is_file() and not exe.name.endswith(".so"):
             exe.chmod(exe.stat().st_mode | 0o111)
 
     manifest = load_bundle_manifest(dest)
+    if run_install and manifest.needs_install:
+        rc = ensure_bundle_venv(manifest)
+        if rc != 0:
+            raise RuntimeError(f"Bundle install.sh failed with exit code {rc} in {dest}")
     if with_weights:
         weights_repo = manifest.weights_repo_id or (cat.weights_repo_id if cat is not None else "")
         if weights_repo and "/" in weights_repo:

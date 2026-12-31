@@ -18,6 +18,7 @@ from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
 from ttmx.core.bundles import (
     HF_SYNC_AUTHORS,
     build_bundle_serve_cmd,
+    ensure_bundle_venv,
     list_bundles,
     list_catalog,
     load_synced_catalog,
@@ -705,7 +706,32 @@ def main(argv: Optional[List[str]] = None) -> int:
                         api_key=api_key,
                         so_override=args.baremetal_lib,
                     )
+                import shutil
                 import subprocess
+
+                if manifest_b.kind == "tt-model-container" and not manifest_b.serve_command:
+                    tt_cli = shutil.which("tt-model") or shutil.which("tt")
+                    if tt_cli:
+                        cat_e = lookup_catalog(bundle_target)
+                        target_id = cat_e.repo_id if cat_e is not None else str(manifest_b.bundle_dir)
+                        try:
+                            return subprocess.call([tt_cli, "serve", target_id, "--port", str(args.port)])
+                        except KeyboardInterrupt:
+                            return 130
+                    print(
+                        f"ttmx: {manifest_b.name} ({manifest_b.spec}) is an OCI container bundle (no run.sh).\n"
+                        f"      Install Tenstorrent's `tt` / `tt-model` CLI to run container bundles, or use a\n"
+                        f"      standalone v6 TT-NN bundle (e.g. `ttmx serve xylo-ornith-1.5-9b`) or bare-metal bundle.",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+                if manifest_b.needs_install:
+                    print(f"ttmx: provisioning isolated venv for {manifest_b.name} via install.sh ...", file=sys.stderr, flush=True)
+                    irc = ensure_bundle_venv(manifest_b)
+                    if irc != 0:
+                        print(f"ttmx: install.sh failed (rc={irc}) in {manifest_b.bundle_dir}", file=sys.stderr)
+                        return irc
 
                 cmd = build_bundle_serve_cmd(
                     manifest_b,
@@ -714,7 +740,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     served_name=served_name,
                     max_ctx=eff_ctx,
                 )
-                return subprocess.call(cmd)
+                try:
+                    return subprocess.call(cmd)
+                except KeyboardInterrupt:
+                    return 130
 
         if args.backend == "fake":
             served_name = args.served_model_name or args.model
