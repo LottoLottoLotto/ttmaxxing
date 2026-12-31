@@ -2035,10 +2035,14 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         if path == "/slots":
+            if not self._check_auth(srv):
+                return
             busy = srv.engine.busy_slots()
             self._send_json(200, {"slots": [{"id": i, "state": "busy" if i in busy else "idle"} for i in range(srv.engine.total_slots)]})
             return
         if path == "/admin/status":
+            if not self._check_auth(srv):
+                return
             busy = len(srv.engine.busy_slots())
             kv_free = getattr(getattr(srv.engine, "_kv_pool", None), "num_free_blocks", -1)
             kv_raw = getattr(getattr(srv.engine, "_kv_pool", None), "num_blocks", 0)
@@ -2095,6 +2099,8 @@ class _Handler(BaseHTTPRequestHandler):
         if body is None:
             return
         if evicts:
+            if not self._check_auth(srv):
+                return
             tenant = path.split("/")[3]
             n_s, n_b = srv.engine.evict_tenant(tenant)
             self._send_json(200, {"tenant": tenant, "evicted_snapshots": n_s, "invalidated_blocks": n_b})

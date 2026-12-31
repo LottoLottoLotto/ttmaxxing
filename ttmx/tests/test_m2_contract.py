@@ -91,7 +91,10 @@ def main() -> int:
         assert st == 200 and m2["data"][0]["id"] == "Fake-M2-Model", m2
 
         # Baseline admin status
-        st, adm0 = _http_req(port, "GET", "/admin/status")
+        for path in ("/slots", "/admin/status"):
+            st, _ = _http_req(port, "GET", path)
+            assert st == 401, f"expected 401 on {path} without key, got {st}"
+        st, adm0 = _http_req(port, "GET", "/admin/status", headers=bearer)
         assert st == 200 and adm0["active_slots"] == 0 and adm0["free_slots"] == 1, adm0
         init_free_blocks = adm0["kv_blocks_free"]
         assert init_free_blocks > 0, adm0
@@ -193,7 +196,11 @@ def main() -> int:
             {"prompt_token_ids": [100 + (i % 50) for i in range(2100)], "max_tokens": 4, "prefix_reuse": True},
             headers={**bearer, "X-EMX-Tenant": "tenant_evict"},
         )
-        st, ev = _http_req(port, "POST", "/admin/tenants/tenant_evict/evict")
+        for hdrs in (None, {"Authorization": "Bearer wrong"}):
+            st, _ = _http_req(port, "POST", "/admin/tenants/tenant_evict/evict", headers=hdrs)
+            assert st == 401, f"expected 401 on evict without the key, got {st}"
+        # The snapshot is still there: the refused calls evicted nothing
+        st, ev = _http_req(port, "POST", "/admin/tenants/tenant_evict/evict", headers=xkey)
         assert st == 200 and ev["evicted_snapshots"] == 1, ev
 
         # 6. 20 mid-stream client aborts -> 0 leaked KV blocks, 0 leaked slots
@@ -221,7 +228,7 @@ def main() -> int:
         deadline = time.monotonic() + 60.0
         adm_end: Dict[str, Any] = {}
         while time.monotonic() < deadline:
-            st, adm_end = _http_req(port, "GET", "/admin/status")
+            st, adm_end = _http_req(port, "GET", "/admin/status", headers=bearer)
             if adm_end.get("active_slots") == 0 and adm_end.get("kv_blocks_free") == init_free_blocks:
                 break
             time.sleep(0.05)
