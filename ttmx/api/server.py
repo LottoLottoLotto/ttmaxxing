@@ -2130,7 +2130,7 @@ class _Handler(BaseHTTPRequestHandler):
         if "prompt_token_ids" in req:
             prompt_ids = requests.token_ids(req["prompt_token_ids"])
         elif path == "/v1/completions":
-            prompt_ids = [1] + srv.tokens_of(srv.tok.encode_text, requests.text(req.get("prompt", ""), "prompt"))
+            prompt_ids = [getattr(srv.tok, "BOS_ID", 1)] + srv.tokens_of(srv.tok.encode_text, requests.text(req.get("prompt", ""), "prompt"))
         else:
             raw_msgs = req.get("messages")
             has_tool_msgs = isinstance(raw_msgs, list) and any(

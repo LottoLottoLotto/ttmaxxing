@@ -102,6 +102,22 @@ ttmx serve /path/to/local/bundle --port 18098
 | `kev-9b` | `tt-hous/kev-9b` | 1× Blackhole P150a | TT-NN v5.1 (tt-model-catalog) | `32,768` |
 | `glimmer-1.5-30b` | `Lottolabs/Muse-Glimmer-1.5-30B-TT-QB2-Experimental` | 4× Blackhole QB2 | Autoregressive (BFP4/BFP8) | `32,768` |
 | `deepseek-v4.1-flash` | `Lottolabs/DeepSeek-V4.1-Flash-TT-Baremetal-QB2-Experimental` | 4× Blackhole QB2 | Autoregressive (MXFP4/BFP8) | `131,072` |
+| `hy4.1-flash` | `Lottolabs/Hy4.1-Flash-TT-Baremetal-QB2-Experimental` | 4× Blackhole QB2 | Autoregressive (K-BFP4/BFP8 + DFly2.1) | `1,048,576` |
+
+### Hy4.1-Flash on QuietBox 2
+
+The bundle has the engine but no weights. Pack them once (about 450 GB download, 160 GB packed), then serve:
+
+```bash
+ttmx pull hy4.1-flash          # prints where the bundle is
+hf download tencent/Hy4.1-flash --local-dir Hy4.1-flash
+<bundle-dir>/run.sh --prepare-only --src-dir Hy4.1-flash
+ttmx serve hy4.1-flash --port 8010 --max-seq-len 16384
+```
+
+- One request at a time, text only. Answers are always greedy; temperature and other sampling settings are ignored.
+- `reasoning_effort`: `none` (default) or `high`.
+- Prefill: 1,233 to 1,536 t/s for 2K to 32K tokens. Decode with drafts: 54 to 60 t/s on real text, 104 to 134 t/s on repeated text.
 
 ---
 

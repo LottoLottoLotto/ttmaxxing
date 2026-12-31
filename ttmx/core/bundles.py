@@ -228,6 +228,19 @@ BUILTIN_BUNDLES: Tuple[CatalogEntry, ...] = (
         mode="autoregressive",
         group="baremetal-regen",
     ),
+    CatalogEntry(
+        alias="hy4.1-flash",
+        aliases=("hy4.1", "tencent/Hy4.1-flash"),
+        repo_id="Lottolabs/Hy4.1-Flash-TT-Baremetal-QB2-Experimental",
+        base_model="tencent/Hy4.1-flash",
+        hardware="4x Blackhole QB2 (2x P300c)",
+        quantization="K-BFP4/BFP8 + DFly2.1",
+        max_ctx=1048576,
+        kind="baremetal",
+        mode="autoregressive",
+        group="baremetal-regen",
+        notes="Weights are not included: download tencent/Hy4.1-flash and pack it with the bundle's hy41-pack",
+    ),
     # =========================================================================
     # Group 2: Official Tenstorrent Engineer tt-model-catalog Bundles (vLLM / v5.1)
     # =========================================================================

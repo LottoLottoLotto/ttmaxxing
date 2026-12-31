@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import signal
@@ -145,7 +146,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp.add_argument("--max-num-seqs", type=int, default=1)
     sp.add_argument("--tp", type=int, default=4)
     sp.add_argument("--backend", choices=("ttnn", "baremetal", "diffusion", "rapidtt", "fake"), default="ttnn")
-    sp.add_argument("--baremetal-lib", default="", help="Optional override path to lib*_regen.so")
+    sp.add_argument("--baremetal-lib", default="", help="Path to lib*_regen.so: overrides a diffusion bundle's own; with --backend baremetal, the engine library (libhy41_regen.so, libling_regen.so) that serves the packed model dir --model")
+    sp.add_argument("--baremetal-dspark", action=argparse.BooleanOptionalAction, default=True, help="Speculative drafting with --backend baremetal (default: on)")
     sp.add_argument("--pull", action="store_true", help="Auto-pull HF ttx.bundle/v1 repo if not cached locally")
     sp.add_argument("--cache-dir", default="", help="Bundle cache directory (default: ~/.cache/ttmx/bundles)")
     sp.add_argument("--cards", type=int, default=None, help="Number of Blackhole P150a cards (RapidTT backend)")
@@ -381,6 +383,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("emx_cpu", [sys.executable, str(root / "ttmx/tests/test_emx_cpu.py")]),
             ("neighbour_gate_cpu", [sys.executable, str(root / "ttmx/tests/test_neighbour_gate_cpu.py")]),
             ("soak_cpu", [sys.executable, str(root / "ttmx/tests/test_soak_cpu.py")]),
+            ("baremetal_backend_cpu", [sys.executable, str(root / "ttmx/tests/test_baremetal_backend_cpu.py")]),
             ("api_checks_cpu", [sys.executable, str(root / "ttmx/tests/test_api_checks_cpu.py")]),
             ("prefill_turns_cpu", [sys.executable, str(root / "ttmx/tests/test_prefill_turns_cpu.py")]),
             ("one_long_slot_cpu", [sys.executable, str(root / "ttmx/tests/test_one_long_slot_cpu.py")]),
@@ -713,6 +716,42 @@ def main(argv: Optional[List[str]] = None) -> int:
         set_server_flags(SERVE_PREFILL, args.fast_prefill)
         set_server_flags(SERVE_DECODE, args.fast_decode)
         api_key = os.environ.get("TTMX_API_KEY", "")
+
+        if args.backend == "baremetal" and args.baremetal_lib:
+            from ttmx.backend.baremetal import BaremetalCLibAdapter, BaremetalTokenizer, Hy41Tokenizer
+
+            model_dir = args.model_dir or args.model
+            served_name = args.served_model_name or args.model
+            tok_json = Path(model_dir) / "tokenizer.json"
+            if hasattr(ctypes.CDLL(args.baremetal_lib), "hy41_engine_create"):
+                if not tok_json.is_file():
+                    p.error(f"{tok_json} is missing: copy it from the tencent/Hy4.1-flash checkpoint")
+                tok = Hy41Tokenizer(args.baremetal_lib, tok_json)
+            else:
+                tok = BaremetalTokenizer(args.baremetal_lib, tok_json if tok_json.is_file() else None)
+            effort = reasoning_effort(tok)
+            adapter = BaremetalCLibAdapter(
+                args.baremetal_lib,
+                model_dir,
+                model_id=served_name,
+                num_chips=args.tp,
+                max_seq_len=int(args.max_seq_len) if args.max_seq_len is not None else 8192,
+                enable_dspark=args.baremetal_dspark,
+            )
+            return serve_in_process(
+                args.host,
+                args.port,
+                adapter,
+                tok,
+                model_name=served_name,
+                total_slots=1,
+                api_key=api_key,
+                max_queue_depth=args.max_queue_depth,
+                queue_timeout_s=args.queue_timeout_s,
+                concurrent_decode_share=args.concurrent_decode_share,
+                prefix_cache_gb=args.prefix_cache_gb,
+                default_reasoning_effort=effort,
+            )
 
         # Check if user passed a RapidTT target (`rapidtt/<model>[:<level>]`, `Drednauts/rapidtt-*`, or `--backend rapidtt`)
         registered_names = {m.name for m in reg.list_models()}
