@@ -48,6 +48,10 @@ class Model(fakes.Groups):
 class NeighboursMatter(Model):
     """Now and then a lane next to three others answers differently."""
 
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.slower = 0.001
+
     def answer(self, cmd, result):
         return fakes.changed(result, [0]) if len(cmd.slot_ids) >= 4 and sum(cmd.logical_pos) % 2 == 0 else result
 

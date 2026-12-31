@@ -16,9 +16,11 @@ from ttmx.core.emx import (
 
 
 def test_render_manifest_contains_native_tt_bundle_detect() -> None:
-    y = render_emx_manifest("/usr/local/bin/ttmx")
+    y = render_emx_manifest("/usr/local/bin/ttmx", devices=4)
     assert "spec: emx.engine/v1" in y
     assert "id: ttmx" in y
+    assert "devices: 4" in y
+    assert '"{home}/.local/bin/ttmx"' in y
     assert "formats: [tt-bundle]" in y
     assert "tt-bundle.yaml" in y
     assert "tt_kernel_manifest.json" in y

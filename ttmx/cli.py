@@ -282,9 +282,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     emx_p = sub.add_parser("emx", help="Register ttmx and its pulled bundles natively with EndpointMaxxing (emx)")
     emx_sub = emx_p.add_subparsers(dest="emx_cmd", required=True)
-    emx_sub.add_parser("manifest", help="Print the native emx.engine/v1 YAML manifest for ttmx")
+    emx_man = emx_sub.add_parser("manifest", help="Print the native emx.engine/v1 YAML manifest for ttmx")
+    emx_man.add_argument("--devices", type=int, default=0, help="Tenstorrent chip count (0 = auto-detect, e.g. 1 on P150, 4 on QB2)")
     emx_setup = emx_sub.add_parser("setup", help="Validate and register ttmx as a native emx engine")
     emx_setup.add_argument("--emx-bin", default="", help="Explicit path to emx binary")
+    emx_setup.add_argument("--devices", type=int, default=0, help="Tenstorrent chip count (0 = auto-detect)")
     emx_setup.add_argument("--no-force", action="store_true", help="Do not overwrite an existing ttmx engine manifest in emx")
     emx_setup.add_argument("--dry-run", action="store_true", help="Print what would be registered without calling emx")
     emx_sync = emx_sub.add_parser("sync", help="Register locally installed ttmx bundles in emx (auto-detected as tt-bundle)")
@@ -373,6 +375,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("batched_tiers", [sys.executable, str(root / "ttmx/tests/test_batched_tiers_cpu.py")]),
             ("decode_tier_cpu", [sys.executable, str(root / "ttmx/tests/test_decode_tier_cpu.py")]),
             ("kv_wipe_cpu", [sys.executable, str(root / "ttmx/tests/test_kv_wipe_cpu.py")]),
+            ("bundles_and_tools_cpu", [sys.executable, str(root / "ttmx/tests/test_bundles_and_tools_cpu.py")]),
+            ("rapidtt_cpu", [sys.executable, str(root / "ttmx/tests/test_rapidtt_cpu.py")]),
+            ("update_cpu", [sys.executable, str(root / "ttmx/tests/test_update_cpu.py")]),
             ("emx_cpu", [sys.executable, str(root / "ttmx/tests/test_emx_cpu.py")]),
             ("neighbour_gate_cpu", [sys.executable, str(root / "ttmx/tests/test_neighbour_gate_cpu.py")]),
             ("soak_cpu", [sys.executable, str(root / "ttmx/tests/test_soak_cpu.py")]),
@@ -619,11 +624,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.cmd == "emx":
         if args.emx_cmd == "manifest":
-            sys.stdout.write(render_emx_manifest())
+            sys.stdout.write(render_emx_manifest(devices=args.devices))
             return 0
         if args.emx_cmd == "setup":
             rep = setup_emx_engine(
                 emx_bin=args.emx_bin or None,
+                devices=args.devices,
                 force=not bool(args.no_force),
                 dry_run=bool(args.dry_run),
             )
@@ -838,6 +844,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         model_dir = model_dir or manifest.default_model_dir
         served_name = args.served_model_name or manifest.name
 
+        if not args.in_process and args.max_num_seqs > 1:
+            raise SystemExit(
+                f"ERROR: --max-num-seqs {args.max_num_seqs} is not supported without --in-process "
+                "(the subprocess stdio protocol serves 1 slot at a time). Pass --in-process for multi-slot."
+            )
+
         tok_cls = reg.load_tokenizer_cls(manifest.name)
         tok = tok_cls(model_dir)
         default_effort = reasoning_effort(tok)
@@ -874,12 +886,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 prefix_cache_gb=args.prefix_cache_gb,
                 default_reasoning_effort=default_effort,
                 default_sampling=manifest.default_sampling,
-            )
-
-        if args.max_num_seqs > 1:
-            raise SystemExit(
-                f"ERROR: --max-num-seqs {args.max_num_seqs} is not supported without --in-process "
-                "(the subprocess stdio protocol serves 1 slot at a time). Pass --in-process for multi-slot."
             )
 
         env = os.environ.copy()

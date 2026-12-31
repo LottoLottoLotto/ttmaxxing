@@ -21,6 +21,11 @@ jobs:
         run: PYTHONPATH=. python ttmx/tests/test_import_lint.py
       - name: Bundle & OpenAI tool-calling tests
         run: PYTHONPATH=. python ttmx/tests/test_bundles_and_tools_cpu.py
+      - name: RapidTT, self-update & EndpointMaxxing (emx) tests
+        run: |
+          PYTHONPATH=. python ttmx/tests/test_rapidtt_cpu.py
+          PYTHONPATH=. python ttmx/tests/test_update_cpu.py
+          PYTHONPATH=. python ttmx/tests/test_emx_cpu.py
       - name: API & server tests
         run: PYTHONPATH=. python ttmx/tests/test_api_checks_cpu.py
       - name: CLI smoke check & wheel build

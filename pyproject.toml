@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ttmx"
-version = "0.3.2"
+version = "0.3.3"
 description = "TTMaxxing — Tenstorrent-native bare-metal and TT-NN inference engine"
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -12,8 +12,8 @@ requires-python = ">=3.10"
 dependencies = ["numpy"]
 
 [project.optional-dependencies]
-bundles = ["huggingface_hub>=0.25", "transformers>=4.45"]
-all = ["huggingface_hub>=0.25", "transformers>=4.45"]
+bundles = ["huggingface_hub>=0.25", "transformers>=4.45", "tokenizers>=0.20"]
+all = ["huggingface_hub>=0.25", "transformers>=4.45", "tokenizers>=0.20"]
 
 [project.urls]
 Homepage = "https://github.com/LottoLottoLotto/ttmaxxing"

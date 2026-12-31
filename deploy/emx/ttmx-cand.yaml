@@ -15,8 +15,8 @@ binary:
 
 vars:
   image: "ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64@sha256:44e142d934b709a7a91290e68c2fc2d44aab2a601003bc865367fc2830b1bfd4"
-  ttmx_root: "/home/ttuser/work/nemochonk"
-  pydeps: "/home/ttuser/work/scratch/tt_cand_pydeps"
+  ttmx_root: "{home}/work/ttmaxxing"
+  pydeps: "{home}/work/scratch/tt_cand_pydeps"
   cache: "{data}/ttmx-cache-cand/{name}"
   k1_cache: "{cache}/k1"
   kernel_cache: "{cache}/kernel"
@@ -147,6 +147,9 @@ flags:
   tp: [--tp, "{value}"]
 
 capabilities:
-  formats: [any]
+  formats: ["*"]
   quantizations: ["*"]
   apis: [chat, completions, responses, messages]
+
+routing:
+  priority: {"*": 0}

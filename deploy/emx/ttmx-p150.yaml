@@ -11,7 +11,7 @@ homepage: https://github.com/LottoLottoLotto/ttmaxxing
 
 binary:
   env: TTMX_BIN
-  candidates: [ttmx, /home/lotto/.local/bin/ttmx]
+  candidates: [ttmx, "{home}/.local/bin/ttmx"]
   version: ["--version"]
 
 launch:

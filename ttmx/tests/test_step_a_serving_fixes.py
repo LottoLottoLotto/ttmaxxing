@@ -556,6 +556,7 @@ def test_a3_a4_a5_a6_a7_http_all_dialects_and_batched() -> None:
             "min_p": 0.05, "seed": 123, "spec_k": 0, "prefix_reuse": False, "stream": False,
             "stream_options": {"include_usage": False}, "reasoning_effort": "low",
             "stop": ["ZZZ"], "n": 1, "user": "u1",
+            "tools": [], "tool_choice": "auto", "parallel_tool_calls": True,
         }
         assert set(chat_full.keys()) | {"prompt_token_ids"} == set(_SUPPORTED_CHAT_KEYS)
         assert _post(f"{base}/v1/chat/completions", chat_full)[0] == 200

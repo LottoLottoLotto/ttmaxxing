@@ -33,7 +33,7 @@
 - **Native Block-Diffusion Backend (`libdg_regen.so`):** Bare-metal C++20 + 5-RISC Blackhole firmware for `DiffusionGemma-26B-A4B-it` on 1× P150a (`132–135 ms/step`, up to `207.7 tok/s`, full **256K** context in `18.36 / 32 GiB` DRAM, bit-exact 64-token KV prefix caching + SWA ring snapshotting).
 - **OpenAI-Compatible API:** `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`, `/v1/models`, `/v1/diffusion/stats`, `/tokenize`, `/metrics` (Prometheus), and `/health`.
 - **OpenAI Tool Calling & Reasoning Separation:** Supports `tools`, `tool_choice` (`auto`, `none`, `required`, or forced function), multi-turn `role: "tool"` messages, structured `tool_calls` (non-streaming & SSE, Qwen/Hermes `<tool_call>` + Gemma `call:func{...}` + JSON), and `reasoning_content` extraction (`<think>`, `<|thought|>`, Gemma `thought\n`).
-- **TT-NN & `emx` Integration:** Full support for `NemoChonk-Nano-95B` on `4× Blackhole` (`2× P300c`) with `ttmx serve --model nemochonk` and `emx engine validate deploy/emx/ttmx.yaml`.
+- **TT-NN & `emx` Integration:** Native 1-command **[EndpointMaxxing (`emx`)](https://github.com/LottoLottoLotto/endpointmaxxing)** integration (`ttmx emx setup && ttmx emx sync` using `emx`'s declarative `tt-bundle` format detection), plus full TT-NN plugin support for `NemoChonk-Nano-95B` on `4× Blackhole` (`2× P300c`).
 
 ---
 
@@ -88,15 +88,18 @@ ttmx serve /path/to/local/bundle --port 18098
 | Alias | HuggingFace Bundle | Hardware | Mode | Max Context |
 |---|---|---|---|---:|
 | `diffusiongemma-26b` | `Lottolabs/DiffusionGemma-26B-A4B-TT-Baremetal-P150` | 1× Blackhole P150a | Diffusion (BFP4/BFP8) | `262,144` |
-| `qwen4-35b-p150` | `tt-hous/qwen4-35b-a3b-p150-regen` | 1× Blackhole P150a | Autoregressive (regen/ttq) | `131,072` |
-| `dory2-4b-p150` | `moconnor/dory2.0-4b-p150-regen` | 1× Blackhole P150a | Autoregressive (regen/ttq) | `131,072` |
-| `qwen4-35b-qb2` | `moconnor/qwen4-35b-a3b-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen/ttq) | `131,072` |
-| `qwen3.8-27b-qb2` | `moconnor/qwen3.8-27b-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen/dflash2) | `131,072` |
+| `qwen4-35b-p150` | `tt-hous/qwen4-35b-a3b-p150-regen` | 1× Blackhole P150a | Autoregressive (regen/ttq) | `262,144` |
+| `dory2-4b-p150` | `moconnor/dory2.0-4b-p150-regen` | 1× Blackhole P150a | Autoregressive (regen/ttq) | `262,144` |
+| `qwen4-35b-qb2` | `moconnor/qwen4-35b-a3b-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen/ttq) | `1,048,576` |
+| `qwen3.8-flash-next-qb2` | `apbernalTT/qwen3.8-flash-next-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen/MTP) | `262,144` |
+| `qwen3.8-27b-qb2` | `moconnor/qwen3.8-27b-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen/dflash2) | `262,144` |
 | `gemma4-31b-qb2` | `moconnor/gemma4-31b-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen/MTP) | `131,072` |
 | `inkling2-mini-qb2` | `moconnor/inkling2-mini-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen/MTP) | `131,072` |
 | `glimmer-1.5-30b-qb2` | `moconnor/muse-glimmer-1.5-30b-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen/dflash2) | `131,072` |
 | `nemochonk-95b-qb2` | `moconnor/nemochonk-nano-95b-a7b-preview-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen) | `262,144` |
 | `gpt-oss-120b-qb2` | `moconnor/gpt-oss-120b-qb2-regen` | 4× Blackhole QB2 | Autoregressive (regen/dflash) | `131,072` |
+| `xylo-ornith-1.5-9b` | `Xylolabs/Ornith-1.5-9B-tt-model` | 1× Blackhole P150a | TT-NN v6 (BFP4 Tensix) | `4,224` |
+| `kev-9b` | `tt-hous/kev-9b` | 1× Blackhole P150a | TT-NN v5.1 (tt-model-catalog) | `32,768` |
 | `glimmer-1.5-30b` | `Lottolabs/Muse-Glimmer-1.5-30B-TT-QB2-Experimental` | 4× Blackhole QB2 | Autoregressive (BFP4/BFP8) | `32,768` |
 | `deepseek-v4.1-flash` | `Lottolabs/DeepSeek-V4.1-Flash-TT-Baremetal-QB2-Experimental` | 4× Blackhole QB2 | Autoregressive (MXFP4/BFP8) | `131,072` |
 
@@ -161,6 +164,22 @@ curl -s http://127.0.0.1:18098/v1/chat/completions \
 
 ---
 
+## Native EndpointMaxxing (`emx`) Integration
+
+`ttmx` integrates natively with **[EndpointMaxxing (`emx` >= v0.3.9)](https://github.com/LottoLottoLotto/endpointmaxxing)** via declarative `tt-bundle` format detection — unifying Tenstorrent Blackhole cards alongside NVIDIA/AMD/Apple GPUs and multi-host meshes behind a single OpenAI `/v1` endpoint:
+
+```bash
+# 1. Register ttmx as a native emx engine (auto-detects chip count: 1x P150 or 4x QB2)
+ttmx emx setup
+
+# 2. Register all locally pulled ttmx bundles in emx (auto-detected as format: tt-bundle)
+ttmx emx sync
+```
+
+All `deploy/emx/*.yaml` manifests (`ttmx-p150.yaml`, `ttmx.yaml`, `ttmx-cand.yaml`) also validate cleanly via `emx engine validate deploy/emx/*.yaml`.
+
+---
+
 ## TT-NN Plugin Serving (`NemoChonk-Nano-95B` on `4× Blackhole`)
 
 - **Default `tt-metal` pin (`cand`):** `ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64@sha256:44e142d934b709a7a91290e68c2fc2d44aab2a601003bc865367fc2830b1bfd4` (`v0.86.0-dev20261221`, commit `33a2dc1c`)
@@ -195,6 +214,8 @@ ttmx list-bundles                       # Show locally cached bundles
 ttmx remove-bundle <name>               # Delete a cached bundle
 ttmx serve <target> [options]           # Serve a bare-metal bundle, RapidTT model, or registered plugin
 ttmx rapidtt <list|setup|levels|get|serve>  # Direct Drednauts RapidTT management & serving
+ttmx emx <setup|sync|manifest>          # Register ttmx & pulled bundles natively in EndpointMaxxing (emx)
+ttmx sync-catalog [--include-community] # Sync live Tenstorrent regen & tt-model repos from HuggingFace
 ttmx update [--check] [--catalog] [--rapidtt]  # Self-update ttmx, HF catalog, and RapidTT
 ttmx check-model <name> [--mode fake]   # Run conformance harness
 ttmx test                               # Run all cardless CPU test suites + import lint + preflight

@@ -2,4 +2,4 @@
 # SPDX-License-Identifier: Apache-2.0
 """TTMaxxing (ttmx) — Tenstorrent-native inference engine."""
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"

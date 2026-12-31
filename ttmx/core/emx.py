@@ -17,10 +17,10 @@ EMX_ENGINE_MANIFEST = """# SPDX-FileCopyrightText: © 2026 Lottolabs
 # SPDX-License-Identifier: Apache-2.0
 spec: emx.engine/v1
 id: ttmx
-name: TTMaxxing (ttmx) native Tenstorrent Blackhole engine (P150)
+name: TTMaxxing (ttmx) native Tenstorrent Blackhole engine ({devices}x chip)
 description: >-
   Native TTMaxxing (ttmx) CLI serving bare-metal (ttx.bundle/v1, tt-regen/v1),
-  TT-NN v6 (tt-model/v6), and RapidTT bundles directly on 1x Blackhole P150a
+  TT-NN v6 (tt-model/v6), and RapidTT bundles directly on Blackhole hardware
   without Docker. Registered model path is the local bundle directory.
 homepage: https://github.com/LottoLottoLotto/ttmaxxing
 
@@ -49,7 +49,7 @@ health:
 
 accelerator:
   kind: tenstorrent
-  devices: 1
+  devices: {devices}
   lock: emx
   reset_on_kill: true
 
@@ -78,13 +78,26 @@ slots:
 """
 
 
-def render_emx_manifest(ttmx_bin: Optional[str] = None) -> str:
+def detect_tt_devices() -> int:
+    """Count Tenstorrent chips exposed by TT-KMD (defaults to 1 when none detected)."""
+    proc_tt = Path("/proc/driver/tenstorrent")
+    if proc_tt.is_dir():
+        chips = [p for p in proc_tt.iterdir() if p.name.isdigit()]
+        if chips:
+            return len(chips)
+    return 1
+
+
+def render_emx_manifest(ttmx_bin: Optional[str] = None, *, devices: int = 0) -> str:
     """Return the emx.engine/v1 YAML manifest for ttmx."""
-    candidates: List[str] = ["ttmx"]
-    resolved = ttmx_bin or shutil.which("ttmx") or str(Path.home() / ".local" / "bin" / "ttmx")
-    if resolved and resolved not in candidates:
-        candidates.append(resolved)
-    return EMX_ENGINE_MANIFEST.replace("{candidates}", ", ".join(candidates))
+    candidates: List[str] = ["ttmx", '"{home}/.local/bin/ttmx"']
+    if ttmx_bin and ttmx_bin not in ("ttmx",):
+        candidates.append(ttmx_bin)
+    eff_devices = devices if devices > 0 else detect_tt_devices()
+    return (
+        EMX_ENGINE_MANIFEST.replace("{candidates}", ", ".join(candidates))
+        .replace("{devices}", str(eff_devices))
+    )
 
 
 def find_emx_binary(explicit: Optional[str] = None) -> Optional[str]:
@@ -113,6 +126,7 @@ def emx_model_name_for_bundle(bundle: BundleManifest) -> str:
 def setup_emx_engine(
     *,
     emx_bin: Optional[str] = None,
+    devices: int = 0,
     force: bool = True,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
@@ -121,12 +135,14 @@ def setup_emx_engine(
     if not emx:
         return {"status": "error", "error": "emx binary not found on PATH or ~/.local/bin/emx"}
 
-    yaml_text = render_emx_manifest()
+    eff_devices = devices if devices > 0 else detect_tt_devices()
+    yaml_text = render_emx_manifest(devices=eff_devices)
     if dry_run:
         return {
             "status": "ok",
             "dry_run": True,
             "emx_bin": emx,
+            "devices": eff_devices,
             "manifest": yaml_text,
         }
 
