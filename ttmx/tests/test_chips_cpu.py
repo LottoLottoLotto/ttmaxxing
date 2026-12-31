@@ -29,7 +29,7 @@ def machine(n_chips: int = 4, code: int = 0):
         smi = root / "tt-smi"
         smi.write_text(f'#!/bin/sh\necho "$@" >> {root}/resets\necho broken board\nexit {code}\n')
         smi.chmod(0o755)
-        env = {"TT_SMI": str(smi), "TTMX_CHIP_STATE": str(root / "state" / "chips.json")}
+        env = {"HOME": td, "TT_SMI": str(smi), "TTMX_CHIP_STATE": str(root / "state" / "chips.json")}
         with patch.object(chips, "PROC", root / "proc"), patch.object(chips, "BOOT_ID", root / "boot"), patch.object(chips, "SETTLE_S", 0), patch.object(chips, "GRACE_S", 0), patch.dict(os.environ, env):
             os.environ.pop(chips.CLAIMED, None)
             yield root

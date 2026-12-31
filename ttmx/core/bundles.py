@@ -1129,13 +1129,19 @@ def remove_bundle(target: str, *, cache_dir: Optional[Path] = None) -> bool:
     return True
 
 
+def remembered_weights(manifest: BundleManifest, store: Optional[Path] = None) -> str:
+    store = store or Path("~/.cache/ttmx/weights.json").expanduser()
+    return json.loads(store.read_text(encoding="utf-8")).get(manifest.name, "") if store.is_file() else ""
+
+
 def bundle_weights_args(manifest: BundleManifest, weights: str = "", store: Optional[Path] = None) -> List[str]:
     """run.sh arguments for the weights directory: `weights`, which is remembered, or the one remembered before."""
     store = store or Path("~/.cache/ttmx/weights.json").expanduser()
     known: Dict[str, str] = json.loads(store.read_text(encoding="utf-8")) if store.is_file() else {}
-    if not weights and manifest.name not in known:
+    weights_dir = weights or remembered_weights(manifest, store)
+    if not weights_dir:
         return []
-    path = Path(weights or known[manifest.name]).expanduser().resolve()
+    path = Path(weights_dir).expanduser().resolve()
     if not path.is_dir():
         raise ValueError(f"weights directory {path} does not exist: pass --weights DIR")
     run = manifest.bundle_dir / "run.sh"

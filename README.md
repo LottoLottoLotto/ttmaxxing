@@ -114,6 +114,8 @@ ttmx stop
 
 `switch` takes the same options as `serve` and uses the same default port, so clients keep their URL. If the weights are not where the bundle looks for them, add `--weights DIR` once; `ttmx` remembers it for that model. `ttmx` only stops what it started: a model that runs in `emx` needs `emx stop`.
 
+`ttmx doctor` finds missing and changed files. It compares bundles with the published files, and weights with their names, sizes and dates at the first check or start (`--accept` after an intended change). It does not read the contents of weights. `serve` and `switch` do the same check first: missing files stop the start before the running model is touched, changed ones give a warning.
+
 Some bare-metal bundles bring their own server without API key support. `ttmx` warns when `TTMX_API_KEY` is set and such a model starts.
 
 Every bare-metal engine leaves its own firmware on the chips, and so does TT-Metal. Another engine that starts on top of it can crash or hang. `ttmx serve` therefore resets the boards (`tt-smi -r`) when the model changes, says so, and starts about a minute later:
@@ -253,6 +255,7 @@ ttmx list-bundles                       # Show locally cached bundles
 ttmx remove-bundle <name>               # Delete a cached bundle
 ttmx serve <target> [options]           # Serve a bare-metal bundle, RapidTT model, or registered plugin
 ttmx switch <model>                     # Like serve, but stops the running model first (ttmx stop only stops it)
+ttmx doctor [model]                     # Find missing or changed bundle and weight files
 ttmx chips <status|reset>               # See what ran on the chips last, or reset the boards
 ttmx rapidtt <list|setup|levels|get|serve>  # Direct Drednauts RapidTT management & serving
 ttmx emx <setup|sync|manifest>          # Register ttmx & pulled bundles natively in EndpointMaxxing (emx)

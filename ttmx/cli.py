@@ -16,7 +16,7 @@ from typing import List, Optional, Sequence, Tuple
 from ttmx import __version__
 from ttmx.api.server import serve_in_process, serve_subprocess
 from ttmx.backend.fake import FakeModelAdapter, FakeTokenizer
-from ttmx.core import chips
+from ttmx.core import chips, doctor
 from ttmx.core.bundles import (
     HF_SYNC_AUTHORS,
     build_bundle_serve_cmd,
@@ -206,6 +206,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="reasoning_effort of requests that leave it out (default: the model's own; for nemochonk high, as in the model card)",
     )
 
+    dr = sub.add_parser("doctor", help="Find missing or changed files of installed bundles and their weights")
+    dr.add_argument("model", nargs="?", default="", help="Only this one (default: all)")
+    dr.add_argument("--accept", action="store_true", help="Take the weights as they are now for the next comparison")
+    dr.add_argument("--json", action="store_true")
+    dr.add_argument("--cache-dir", default="")
     sub.add_parser("stop", help="Stop the model that `ttmx serve` or `ttmx switch` runs")
     ch = sub.add_parser("chips", help="Board resets between models with different firmware")
     ch_sub = ch.add_subparsers(dest="chips_cmd", required=True)
@@ -402,6 +407,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("neighbour_gate_cpu", [sys.executable, str(root / "ttmx/tests/test_neighbour_gate_cpu.py")]),
             ("soak_cpu", [sys.executable, str(root / "ttmx/tests/test_soak_cpu.py")]),
             ("chips_cpu", [sys.executable, str(root / "ttmx/tests/test_chips_cpu.py")]),
+            ("doctor_cpu", [sys.executable, str(root / "ttmx/tests/test_doctor_cpu.py")]),
             ("baremetal_backend_cpu", [sys.executable, str(root / "ttmx/tests/test_baremetal_backend_cpu.py")]),
             ("api_checks_cpu", [sys.executable, str(root / "ttmx/tests/test_api_checks_cpu.py")]),
             ("prefill_turns_cpu", [sys.executable, str(root / "ttmx/tests/test_prefill_turns_cpu.py")]),
@@ -624,7 +630,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.cmd == "remove-bundle":
         cdir = Path(args.cache_dir).expanduser() if args.cache_dir else None
+        gone = resolve_bundle(args.name, cache_dir=cdir)
         ok = remove_bundle(args.name, cache_dir=cdir)
+        if ok and gone is not None:
+            doctor.forget(gone.bundle_dir)
         if not ok:
             print(f"Bundle not found in cache: {args.name}", file=sys.stderr)
             return 1
@@ -730,6 +739,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         rep = check_model(args.name, mode=args.mode)
         print(json.dumps(rep, indent=2))
         return 0 if rep["all_pass"] else 1
+
+    if args.cmd == "doctor":
+        reports = doctor.check_all(args.model, accept=args.accept, cache_dir=Path(args.cache_dir) if args.cache_dir else None)
+        if args.model and not reports:
+            print(f"ttmx: no installed bundle {args.model}: see `ttmx list-bundles`", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps([{**vars(r), "ok": r.ok} for r in reports], indent=2))
+        for r in [] if args.json else reports:
+            print(f"{r.model}: {'CANNOT START' if r.blocking else 'ok' if r.ok else 'CHECK'}")
+            for title, lines in (("missing", r.missing), ("changed", r.changed), ("", r.notes)):
+                for line in lines:
+                    print(f"  {title + ': ' if title else ''}{line}")
+        return 0 if all(r.ok for r in reports) else 1
 
     if args.cmd == "stop":
         try:
@@ -905,6 +928,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     cmd += bundle_weights_args(manifest_b, args.weights)
                 except ValueError as exc:
                     print(f"ttmx: {exc}", file=sys.stderr)
+                    return 1
+                health = doctor.check(manifest_b)
+                for line in health.changed:
+                    print(f"ttmx: WARNING: changed: {line}", file=sys.stderr)
+                if health.blocking:
+                    for line in health.blocking:
+                        print(f"ttmx: missing: {line}", file=sys.stderr)
+                    print(f"ttmx: not starting {health.model}. If it does not need these weights any more: `ttmx doctor --accept {args.target or args.model}`", file=sys.stderr)
                     return 1
                 if api_key and manifest_b.ignores_api_key:
                     print(
