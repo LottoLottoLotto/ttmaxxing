@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: © 2026 Lottolabs
+# SPDX-License-Identifier: Apache-2.0
+spec: emx.engine/v1
+id: ttmx
+name: TTMaxxing (ttmx) native Tenstorrent Blackhole engine (P150)
+description: >-
+  Native TTMaxxing (ttmx) CLI serving bare-metal (ttx.bundle/v1, tt-regen/v1),
+  TT-NN v6 (tt-model/v6), and RapidTT bundles directly on 1x Blackhole P150a
+  without Docker. Registered model path is the local bundle directory.
+homepage: https://github.com/LottoLottoLotto/ttmaxxing
+
+binary:
+  env: TTMX_BIN
+  candidates: [ttmx, /home/lotto/.local/bin/ttmx]
+  version: ["--version"]
+
+launch:
+  command:
+    - "{bin}"
+    - serve
+    - "{model_path}"
+    - --host
+    - 127.0.0.1
+    - --port
+    - "{port}"
+    - --served-model-name
+    - "{name}"
+  stop_signal: SIGTERM
+  stop_timeout: 30s
+
+health:
+  path: /health
+  timeout: 15m
+
+accelerator:
+  kind: tenstorrent
+  devices: 1
+  lock: emx
+  reset_on_kill: true
+
+flags:
+  ctx: ["--max-ctx", "{value}"]
+
+capabilities:
+  formats: [safetensors]
+  quantizations: ["*"]
+  apis: [chat, completions]
+  features: [tenstorrent, baremetal, diffusion, ttnn, tools]
+
+routing:
+  priority: {safetensors: 0}
+
+memory:
+  mode: none
+
+slots:
+  count: 1
