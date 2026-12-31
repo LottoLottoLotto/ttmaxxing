@@ -28,6 +28,7 @@ from ttmx.core.bundles import (
     resolve_bundle,
     sync_hf_catalog,
 )
+from ttmx.core.emx import render_emx_manifest, setup_emx_engine, sync_bundles_to_emx
 from ttmx.core.fast_prefill import SERVE_DECODE, SERVE_PREFILL, set_server_flags
 from ttmx.core.prefix_store import DEFAULT_BUDGET_GB
 from ttmx.core.rapidtt import (
@@ -279,6 +280,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     up.add_argument("--rapidtt-dir", default="", help="Optional path to RapidTT checkout")
     up.add_argument("--ref", default="", help="Optional git tag/branch/commit to update ttmx to (e.g. v0.3.2)")
 
+    emx_p = sub.add_parser("emx", help="Register ttmx and its pulled bundles natively with EndpointMaxxing (emx)")
+    emx_sub = emx_p.add_subparsers(dest="emx_cmd", required=True)
+    emx_sub.add_parser("manifest", help="Print the native emx.engine/v1 YAML manifest for ttmx")
+    emx_setup = emx_sub.add_parser("setup", help="Validate and register ttmx as a native emx engine")
+    emx_setup.add_argument("--emx-bin", default="", help="Explicit path to emx binary")
+    emx_setup.add_argument("--no-force", action="store_true", help="Do not overwrite an existing ttmx engine manifest in emx")
+    emx_setup.add_argument("--dry-run", action="store_true", help="Print what would be registered without calling emx")
+    emx_sync = emx_sub.add_parser("sync", help="Register locally installed ttmx bundles in emx (auto-detected as tt-bundle)")
+    emx_sync.add_argument("models", nargs="*", help="Optional subset of bundle aliases/names to register (default: all installed)")
+    emx_sync.add_argument("--cache-dir", default="", help="Bundle cache directory (default: ~/.cache/ttmx/bundles)")
+    emx_sync.add_argument("--emx-bin", default="", help="Explicit path to emx binary")
+    emx_sync.add_argument("--no-force", action="store_true", help="Do not overwrite existing emx model entries")
+    emx_sync.add_argument("--dry-run", action="store_true", help="Print the emx model add commands without running them")
+
     lm = sub.add_parser("list-models", help="List registered model plugins, curated bundles, and synced HF catalog")
     lm.add_argument("--group", default="", choices=("", "baremetal-regen", "official-catalog", "community-xylolabs"), help="Filter catalog bundles by group")
     lm.add_argument("--include-synced", action="store_true", help="Include cached Hugging Face sync entries from `ttmx sync-catalog`")
@@ -358,6 +373,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("batched_tiers", [sys.executable, str(root / "ttmx/tests/test_batched_tiers_cpu.py")]),
             ("decode_tier_cpu", [sys.executable, str(root / "ttmx/tests/test_decode_tier_cpu.py")]),
             ("kv_wipe_cpu", [sys.executable, str(root / "ttmx/tests/test_kv_wipe_cpu.py")]),
+            ("emx_cpu", [sys.executable, str(root / "ttmx/tests/test_emx_cpu.py")]),
             ("neighbour_gate_cpu", [sys.executable, str(root / "ttmx/tests/test_neighbour_gate_cpu.py")]),
             ("soak_cpu", [sys.executable, str(root / "ttmx/tests/test_soak_cpu.py")]),
             ("api_checks_cpu", [sys.executable, str(root / "ttmx/tests/test_api_checks_cpu.py")]),
@@ -600,6 +616,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         print(json.dumps(rep, indent=2))
         return 0 if rep.get("status") == "ok" else 1
+
+    if args.cmd == "emx":
+        if args.emx_cmd == "manifest":
+            sys.stdout.write(render_emx_manifest())
+            return 0
+        if args.emx_cmd == "setup":
+            rep = setup_emx_engine(
+                emx_bin=args.emx_bin or None,
+                force=not bool(args.no_force),
+                dry_run=bool(args.dry_run),
+            )
+            print(json.dumps(rep, indent=2))
+            return 0 if rep.get("status") == "ok" else 1
+        if args.emx_cmd == "sync":
+            cdir = Path(args.cache_dir).expanduser() if args.cache_dir else None
+            rep = sync_bundles_to_emx(
+                emx_bin=args.emx_bin or None,
+                cache_dir=cdir,
+                models=args.models or None,
+                force=not bool(args.no_force),
+                dry_run=bool(args.dry_run),
+            )
+            print(json.dumps(rep, indent=2))
+            return 0 if rep.get("status") == "ok" else 1
+        return 2
 
     if args.cmd == "sync-catalog":
         cdir = Path(args.cache_dir).expanduser() if args.cache_dir else None
