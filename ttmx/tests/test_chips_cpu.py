@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from ttmx import cli
 from ttmx.core import chips
-from ttmx.core.bundles import BundleManifest, bundle_weights_args
+from ttmx.core.bundles import BundleManifest, build_bundle_serve_cmd, bundle_weights_args
 
 
 @contextlib.contextmanager
@@ -169,6 +169,16 @@ def test_a_server_without_key_support_is_noticed() -> None:
             (root / name).write_bytes(content)
         noticed = [BundleManifest(spec="", name="m", bundle_dir=root, runtime_binary=b).ignores_api_key for b in ("old", "new", "lib.so", "", "missing")]
         assert noticed == [True, False, False, False, False]
+
+
+def test_deep_idle_is_switched_off_where_it_exists() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "with").write_bytes(b"\x7fELF\0--idle-stage2-sec\0")
+        (root / "without").write_bytes(b"\x7fELF\0--port\0")
+        for binary, want in (("with", ["--idle-stage2-sec", "0", "--model-dir", "w"]), ("without", ["--model-dir", "w"])):
+            m = BundleManifest(spec="", name="m", bundle_dir=root, runtime_binary=binary, serve_command=["run"])
+            assert build_bundle_serve_cmd(m, host="h", port=1, extra_args=["--model-dir", "w"]) == ["run", *want]
 
 
 def test_weights_are_remembered() -> None:

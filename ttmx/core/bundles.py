@@ -855,11 +855,20 @@ class BundleManifest:
     @property
     def ignores_api_key(self) -> bool:
         """A bare-metal server binary without the key support that newer tt-lab engines have."""
+        return self._server_binary_contains(b"TTX_API_KEY") is False
+
+    @property
+    def has_deep_idle(self) -> bool:
+        """A bare-metal server binary with NemoChonk's deep idle mode, which hangs the chips on the next request."""
+        return self._server_binary_contains(b"--idle-stage2-sec") is True
+
+    def _server_binary_contains(self, text: bytes) -> Optional[bool]:
+        """None when the bundle has no bare-metal server binary of its own."""
         binary = self.bundle_dir / self.runtime_binary
         if self.kind != "baremetal" or binary.suffix == ".so" or not self.runtime_binary or not binary.is_file():
-            return False
+            return None
         with open(binary, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            return data.find(b"TTX_API_KEY") < 0
+            return data.find(text) >= 0
 
     @property
     def needs_install(self) -> bool:
@@ -1189,6 +1198,8 @@ def build_bundle_serve_cmd(
         ]
     if max_ctx is not None and manifest.ctx_flag:
         cmd.extend([manifest.ctx_flag, str(max_ctx)])
+    if manifest.has_deep_idle:
+        cmd.extend(["--idle-stage2-sec", "0"])  # never
     if extra_args:
         cmd.extend(extra_args)
     return cmd
