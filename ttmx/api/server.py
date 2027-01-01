@@ -1393,6 +1393,7 @@ class InProcessEngine(_Engine):
                     if cut != cuts[-1]:
                         self._prefixes.finish_state()  # the next one needs the buffer
 
+                self.adapter.begin_prompt(tenant_id, prefix_reuse)
                 first_tok, info = self.adapter.prefill_chunk(
                     0,
                     prompt_ids[reused:],
@@ -1414,6 +1415,7 @@ class InProcessEngine(_Engine):
                     prompt_ids, guess, reused = prompt_ids[:-1], None, 0
                     first_tok, info = self.adapter.prefill_chunk(
                         0, prompt_ids, 0, block_table, sampling, is_final=True, full_prompt_ids=prompt_ids)
+                reused = max(reused, int(info.get("cached_tokens", 0)))
                 yield ("reused", reused)
 
                 prompt_s = time.perf_counter() - t_pre0
@@ -1537,7 +1539,7 @@ class InProcessEngine(_Engine):
 
     def evict_tenant(self, tenant_id: str) -> Tuple[int, int]:
         with self.lock:
-            n_s = self._prefixes.evict_tenant(tenant_id)
+            n_s = self._prefixes.evict_tenant(tenant_id) + self.adapter.drop_saved_prompts(tenant_id)
             n_b = self._kv_pool.evict_tenant(tenant_id)
             return n_s, n_b
 

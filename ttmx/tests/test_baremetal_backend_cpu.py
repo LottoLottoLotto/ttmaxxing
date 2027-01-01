@@ -146,7 +146,56 @@ int hy41_engine_spec_step(void *v, int32_t t, uint32_t p, float conf, int32_t *o
     for (int i = 0; i < 8; ++i) o[i] = t + 1 + i;
     e->n += 8; *n = 8; return 0;
 }
+#ifdef SAVES_PROMPTS
+typedef struct { float temp, top_p, min_p; int32_t top_k; uint64_t seed; } samp_t;
+static uint64_t ram, scope_of[16]; static int len_of[16], n_saved;
+void hy41_engine_set_kv_ram(void *e, uint64_t b) { ram = b; }
+int hy41_engine_drop_saved(void *e, uint64_t s) {
+    int k = 0;
+    for (int i = 0; i < n_saved; ++i) if (scope_of[i] == s && len_of[i]) { len_of[i] = 0; ++k; }
+    return k;
+}
+int hy41_engine_prompt(void *v, uint64_t s, int reuse, const int32_t *t, size_t n, const samp_t *p, int *cached, stats_t *st) {
+    int k = 0;
+    for (int i = 0; reuse && i < n_saved; ++i) if (scope_of[i] == s && len_of[i] > k && len_of[i] <= (int)n) k = len_of[i];
+    scope_of[n_saved] = s; len_of[n_saved++] = (int)n;
+    ((eng_t *)v)->n = (int)n; *cached = k; st->ms = 1; st->cached = k; st->computed = (int)n - k;
+    return (int)(p->temp * 10 + 0.5f) * 100 + p->top_k;
+}
+int hy41_engine_next(void *v, int32_t t, uint32_t p, const samp_t *s, int draft, int32_t *o, size_t cap, size_t *n, int *drafted) {
+    eng_t *e = v; if (p != (uint32_t)e->n || cap < 8 || ram != (uint64_t)2 << 30) return -1;
+    *n = draft ? 3 : 1; *drafted = draft ? 5 : 0;
+    for (size_t i = 0; i < *n; ++i) o[i] = t + 1 + (int)i;
+    e->n += (int)*n; return 0;
+}
+#endif
 """
+
+
+def _hy41_saves_prompts() -> None:
+    """Tenants do not see each other's saved prompts, an eviction drops them, and the engine gets the sampling values."""
+    with tempfile.TemporaryDirectory(prefix="ttmx_hy41_ram_test_") as td:
+        src, so = Path(td) / "mock_hy41.c", Path(td) / "libmock_hy41_ram_regen.so"
+        src.write_text(_MOCK_HY41_SRC, encoding="utf-8")
+        subprocess.check_call(["gcc", "-DSAVES_PROMPTS", "-shared", "-fPIC", "-O2", str(src), "-o", str(so)])
+        eng = InProcessEngine(BaremetalCLibAdapter(so, td, max_seq_len=16384, kv_ram_gb=2), total_slots=1, prefix_cache_gb=0.0)
+
+        def ask(n: int, tenant: str, **kw: object) -> tuple[list[int], dict]:
+            events = list(eng.generate(list(range(5, 5 + n)), 8, tenant_id=tenant, **kw))
+            return [v for k, v in events if k == "tok"], next(v for k, v in events if k == "done")
+
+        try:
+            toks, done = ask(300, "a", temperature=0.7, top_k=40)
+            assert toks == list(range(740, 748)), toks
+            assert done["reused"] == 0 and done["drafted"] % 5 == 0 and done["drafted"] > 0, done
+            assert ask(300, "a")[1]["reused"] == 300 and ask(400, "a")[1]["reused"] == 300
+            assert ask(300, "b")[1]["reused"] == 0
+            assert ask(400, "a", prefix_reuse=False)[1]["reused"] == 0
+            assert eng.evict_tenant("a")[0] > 0 and ask(300, "a")[1]["reused"] == 0
+            assert ask(300, "b")[1]["reused"] == 300
+            assert ask(300, "b", spec_k=0)[1]["drafted"] == 0
+        finally:
+            eng.close()
 
 
 def _hy41() -> None:
@@ -246,6 +295,7 @@ def main() -> None:
             httpd.server_close()
             eng.close()
     _hy41()
+    _hy41_saves_prompts()
     print("BAREMETAL BACKEND CPU TEST PASSED")
 
 

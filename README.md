@@ -140,9 +140,11 @@ hf download tencent/Hy4.1-flash --local-dir Hy4.1-flash
 ttmx serve hy4.1-flash --port 8010 --max-seq-len 16384
 ```
 
-- One request at a time, text only. Answers are always greedy; temperature and other sampling settings are ignored.
+- One request at a time, text only. Sampling settings work, also with drafts.
+- Earlier prompts stay in host RAM, so the next turn of a chat starts at once: 0.2 s instead of 6 s for 7.7K tokens. Up to a quarter of the free RAM, at most 32 GB; change it with `--kv-ram-gb`. Evicting a tenant deletes theirs.
+- Needs `ttmx` v0.3.10 and the bundle of January 2027. Update an older one with `ttmx pull hy4.1-flash`.
 - `reasoning_effort`: `none` (default) or `high`.
-- Prefill: 1,233 to 1,536 t/s for 2K to 32K tokens. Decode with drafts: 54 to 60 t/s on real text, 104 to 134 t/s on repeated text.
+- Prefill: 1,233 to 1,536 t/s for 2K to 32K tokens. Decode with drafts: 57 to 137 t/s on real text, 77 on average over eight prompts; about 50 to 58 on long reasoning.
 
 ---
 

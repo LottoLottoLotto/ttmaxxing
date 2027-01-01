@@ -150,6 +150,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp.add_argument("--backend", choices=("ttnn", "baremetal", "diffusion", "rapidtt", "fake"), default="ttnn")
     sp.add_argument("--baremetal-lib", default="", help="Path to lib*_regen.so: overrides a diffusion bundle's own; with --backend baremetal, the engine library (libhy41_regen.so, libling_regen.so) that serves the packed model dir --model")
     sp.add_argument("--baremetal-dspark", action=argparse.BooleanOptionalAction, default=True, help="Speculative drafting with --backend baremetal (default: on)")
+    sp.add_argument("--kv-ram-gb", type=float, default=None, help="Host RAM for saved prompts of Hy4.1 with --backend baremetal, 0 = off (default: a quarter of the free RAM, at most 32)")
     sp.add_argument("--pull", action="store_true", help="Auto-pull HF ttx.bundle/v1 repo if not cached locally")
     sp.add_argument("--cache-dir", default="", help="Bundle cache directory (default: ~/.cache/ttmx/bundles)")
     sp.add_argument("--cards", type=int, default=None, help="Number of Blackhole P150a cards (RapidTT backend)")
@@ -807,6 +808,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 num_chips=args.tp,
                 max_seq_len=int(args.max_seq_len) if args.max_seq_len is not None else 8192,
                 enable_dspark=args.baremetal_dspark,
+                kv_ram_gb=args.kv_ram_gb,
             )
             return serve_in_process(
                 args.host,

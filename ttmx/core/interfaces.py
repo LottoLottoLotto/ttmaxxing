@@ -344,6 +344,14 @@ class TTModelAdapter(ABC):
     ) -> DraftOut:
         raise NotImplementedError("Model does not support standalone draft_step")
 
+    # An engine that saves prompts itself. It reports what it reused as `cached_tokens` of `prefill_chunk`.
+    def begin_prompt(self, tenant_id: str, reuse: bool) -> None:
+        """Whose prompt the next `prefill_chunk` is, and whether it may continue from a saved one of theirs."""
+
+    def drop_saved_prompts(self, tenant_id: str) -> int:
+        """Forget the tenant's saved prompts. Returns how many there were."""
+        return 0
+
     # Saved prefixes (core/prefix_store.py). `blocks` hold the rows of the logical blocks `first`, `first` + 1, ...
     supports_prefix_cache = False
 
